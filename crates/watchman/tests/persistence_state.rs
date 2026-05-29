@@ -1,0 +1,253 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::json;
+use watchman::persistence::{restore_statefile, save_statefile};
+use watchman::protocol::ProtocolState;
+use watchman::root::RootRegistry;
+use watchman::trigger::TriggerRegistry;
+use watchman::watcher::WatcherOutcome;
+
+#[test]
+fn statefile_stores_watched_roots_and_triggers_under_compatible_keys() {
+    let root = temp_root("shape-root");
+    let statefile = temp_root("shape-state").join("state.json");
+
+    let mut roots = RootRegistry::default();
+    let watched = roots.watch_path(&root).unwrap();
+    let mut triggers = TriggerRegistry::default();
+    triggers
+        .register(
+            &std::fs::canonicalize(&root).unwrap(),
+            json!({"name":"build","command":["echo","ok"],"append_files":true}),
+            watched.current_clock_string(),
+        )
+        .unwrap();
+
+    save_statefile(&statefile, &roots, &triggers).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&statefile).unwrap()).unwrap();
+    assert!(saved.get("watched").is_some());
+    assert_eq!(
+        saved["watched"][0]["path"],
+        json!(std::fs::canonicalize(&root).unwrap())
+    );
+    assert_eq!(saved["watched"][0]["triggers"][0]["name"], "build");
+}
+
+#[test]
+fn statefile_writes_replace_live_file_via_temp_then_rename() {
+    let root = temp_root("atomic-root");
+    let state_dir = temp_root("atomic-state");
+    let statefile = state_dir.join("state.json");
+
+    let mut roots = RootRegistry::default();
+    roots.watch_path(&root).unwrap();
+    let triggers = TriggerRegistry::default();
+
+    save_statefile(&statefile, &roots, &triggers).unwrap();
+    assert!(!state_dir.join("state.json.tmp").exists());
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&statefile).unwrap()).unwrap();
+    assert!(saved.get("watched").is_some());
+}
+
+#[test]
+fn restore_continues_after_invalid_root_or_trigger_entries() {
+    let valid_root = temp_root("restore-valid");
+    let missing_root = temp_root("restore-missing");
+    std::fs::remove_dir_all(&missing_root).unwrap();
+    let statefile = temp_root("restore-state").join("state.json");
+
+    fs::create_dir_all(statefile.parent().unwrap()).unwrap();
+    fs::write(
+        &statefile,
+        serde_json::to_vec_pretty(&json!({
+            "version": "0.1",
+            "watched": [
+                {
+                    "path": valid_root,
+                    "triggers": [
+                        {"name":"good","command":["echo","ok"]},
+                        {"command":["echo","missing-name"]}
+                    ]
+                },
+                {
+                    "path": missing_root,
+                    "triggers": []
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut roots = RootRegistry::default();
+    let mut triggers = TriggerRegistry::default();
+    let report = restore_statefile(&statefile, &mut roots, &mut triggers).unwrap();
+
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("failed to restore watched root"))
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("failed to restore trigger"))
+    );
+    assert_eq!(roots.list_roots().len(), 1);
+    assert_eq!(
+        triggers
+            .list(&std::fs::canonicalize(valid_root).unwrap())
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn restore_skips_malformed_root_entries_without_losing_valid_state() {
+    let valid_root = temp_root("restore-malformed-valid");
+    let statefile = temp_root("restore-malformed-state").join("state.json");
+
+    fs::create_dir_all(statefile.parent().unwrap()).unwrap();
+    fs::write(
+        &statefile,
+        serde_json::to_vec_pretty(&json!({
+            "version": "0.1",
+            "watched": [
+                {
+                    "path": valid_root,
+                    "triggers": [
+                        {"name":"good","command":["echo","ok"]}
+                    ]
+                },
+                {
+                    "path": 42,
+                    "triggers": []
+                },
+                {
+                    "triggers": []
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut roots = RootRegistry::default();
+    let mut triggers = TriggerRegistry::default();
+    let report = restore_statefile(&statefile, &mut roots, &mut triggers).unwrap();
+
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("failed to restore watched root entry"))
+    );
+    let valid_root = std::fs::canonicalize(valid_root).unwrap();
+    assert_eq!(roots.list_roots(), vec![valid_root.clone()]);
+    assert_eq!(triggers.list(&valid_root).len(), 1);
+}
+
+#[test]
+fn watch_deletion_updates_statefile_so_restart_does_not_restore_stale_root() {
+    let first_root = temp_root("restart-delete-first");
+    let second_root = temp_root("restart-delete-second");
+    let statefile = temp_root("restart-delete-state").join("state.json");
+
+    let mut state = ProtocolState::with_statefile(Some(statefile.clone()));
+    let _ = state.handle_request(&[json!("watch"), json!(first_root.clone())], "/tmp/sock");
+    let _ = state.handle_request(&[json!("watch"), json!(second_root.clone())], "/tmp/sock");
+    let _ = state.handle_request(
+        &[json!("watch-del"), json!(first_root.clone())],
+        "/tmp/sock",
+    );
+
+    let (mut restored, warnings) = ProtocolState::restore_from_statefile(Some(statefile)).unwrap();
+    assert!(warnings.is_empty());
+
+    let watch_list = restored.handle_request(&[json!("watch-list")], "/tmp/sock");
+    assert_eq!(
+        watch_list[0]["roots"],
+        json!([std::fs::canonicalize(second_root).unwrap()])
+    );
+
+    let deleted_root_triggers =
+        restored.handle_request(&[json!("trigger-list"), json!(first_root)], "/tmp/sock");
+    assert_eq!(
+        deleted_root_triggers[0]["error"],
+        json!(format!(
+            "watchman::RootResolveError: failed to resolve root: unable to resolve root {}: failed to resolve root: directory {} is not watched",
+            first_root.display(),
+            first_root.display()
+        ))
+    );
+}
+
+#[test]
+fn canceled_root_updates_statefile_so_restart_does_not_restore_stale_root() {
+    let root = temp_root("restart-cancel-root");
+    let statefile = temp_root("restart-cancel-state").join("state.json");
+
+    let mut state = ProtocolState::with_statefile(Some(statefile.clone()));
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    assert!(state.apply_watcher_outcome_for_test(&root, WatcherOutcome::CancelRoot));
+
+    let (mut restored, warnings) = ProtocolState::restore_from_statefile(Some(statefile)).unwrap();
+    assert!(warnings.is_empty());
+
+    let watch_list = restored.handle_request(&[json!("watch-list")], "/tmp/sock");
+    assert_eq!(watch_list[0]["roots"], json!([]));
+
+    let deleted_root = restored.handle_request(&[json!("trigger-list"), json!(root)], "/tmp/sock");
+    assert_eq!(
+        deleted_root[0]["error"],
+        json!(format!(
+            "watchman::RootResolveError: failed to resolve root: unable to resolve root {}: failed to resolve root: directory {} is not watched",
+            root.display(),
+            root.display()
+        ))
+    );
+}
+
+#[test]
+fn restore_treats_corrupt_statefile_as_warning_instead_of_fatal_error() {
+    let statefile = temp_root("restore-corrupt-state").join("state.json");
+    fs::write(&statefile, b"{not-json\n").unwrap();
+
+    let mut roots = RootRegistry::default();
+    let mut triggers = TriggerRegistry::default();
+    let report = restore_statefile(&statefile, &mut roots, &mut triggers).unwrap();
+
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("failed to parse statefile"))
+    );
+    assert_eq!(roots.list_roots(), Vec::<std::path::PathBuf>::new());
+    assert!(
+        triggers
+            .list(std::path::Path::new("/tmp/missing"))
+            .is_empty()
+    );
+}
+
+fn temp_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "watchman-server-persistence-state-{}-{}",
+        std::process::id(),
+        name
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}

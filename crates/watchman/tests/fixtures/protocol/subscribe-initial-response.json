@@ -1,0 +1,9 @@
+{
+  "normalized_response": {
+    "asserted-states": [],
+    "clock": "<clock>",
+    "subscribe": "my_sub",
+    "version": "<version>"
+  },
+  "scenario": "subscribe-initial-response"
+}

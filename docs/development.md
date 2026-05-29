@@ -1,0 +1,38 @@
+# Development
+
+## Local workflow
+
+The workspace is pinned to stable Rust in `mise.toml`:
+
+```toml
+[tools]
+rust = "stable"
+```
+
+Recommended build loop:
+
+```sh
+mise exec -- cargo build --workspace
+mise exec -- cargo test --workspace
+```
+
+Without `mise`, run the same `cargo` commands directly.
+
+## Repository layout
+
+- `crates/watchman/` — daemon implementation plus Rust client API
+- `crates/serde_bser/` — BSER codec
+
+## Release workflow
+
+`release-please` tracks the two workspace crates through the manifest config and uses the `cargo-workspace` plugin to keep local crate versions in sync when a dependency bump requires it.
+
+Binary packaging is still anchored to `crates/watchman`. The daemon keeps the existing unprefixed `v...` tag series, and when a daemon release is cut the workflow installs `cargo-zigbuild`, uses `zig`, and runs `goreleaser` with `.goreleaser.yaml`.
+
+`crates/serde_bser` gets its own `release-please` tag and GitHub release but is not published to crates.io by automation.
+
+## What is and is not documented
+
+- The repository documents build and test commands.
+- No source-backed lint or typecheck command is documented.
+- If you add a new developer workflow, update this folder and the relevant crate source so the docs stay grounded.

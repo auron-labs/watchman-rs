@@ -1,0 +1,17 @@
+{
+  "plugins": [
+    {
+      "type": "cargo-workspace"
+    }
+  ],
+  "release-type": "rust",
+  "include-component-in-tag": true,
+  "include-v-in-tag": true,
+  "skip-changelog": true,
+  "packages": {
+    "crates/serde_bser": {},
+    "crates/watchman": {
+      "include-component-in-tag": false
+    }
+  }
+}

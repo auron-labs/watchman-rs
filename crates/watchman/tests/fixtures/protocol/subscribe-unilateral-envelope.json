@@ -1,0 +1,11 @@
+{
+  "normalized_response": {
+    "clock": "<clock>",
+    "is_fresh_instance": true,
+    "root": "<root>",
+    "subscription": "my_sub",
+    "unilateral": true,
+    "version": "<version>"
+  },
+  "scenario": "subscribe-unilateral-envelope"
+}

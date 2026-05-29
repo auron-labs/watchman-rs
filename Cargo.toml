@@ -1,0 +1,10 @@
+[workspace]
+members = [
+  "crates/serde_bser",
+  "crates/watchman",
+]
+default-members = [
+  "crates/serde_bser",
+  "crates/watchman",
+]
+resolver = "3"

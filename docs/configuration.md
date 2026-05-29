@@ -1,0 +1,113 @@
+# Configuration
+
+## Configuration sources and precedence
+
+### Daemon startup arguments
+
+`watchman` parses these command-line arguments in `crates/watchman/src/args.rs`:
+
+| Argument | Required | Purpose |
+| --- | --- | --- |
+| `--foreground` | no | Keep the daemon in the foreground instead of double-forking. |
+| `--unix-listener-path=PATH` | yes | Unix socket path the daemon binds to. |
+| `--logfile=PATH` | no | Write daemon logs to this file. |
+| `--statefile=PATH` | no | Restore and persist protocol state from this file. |
+| `--pidfile=PATH` | no | Write the daemon PID through a process lock file. |
+| `--named-pipe-path=PATH` | parsed, but not consumed elsewhere in `src/` | Do not rely on this as documented behavior. |
+
+If `--unix-listener-path` is missing, argument parsing fails with `missing --unix-listener-path`.
+
+### Global and local Watchman config
+
+Configuration is loaded by `crates/watchman/src/config.rs`:
+
+1. System config: `WATCHMAN_CONFIG_FILE`, if set.
+2. Otherwise the platform default path:
+   - Unix: `/etc/watchman.json`
+   - Windows: `C:/ProgramData/facebook/watchman.json`
+3. If the system file is missing, Watchman tries a `.default` file next to it.
+4. User config: `~/.watchman.json` (based on `HOME` on Unix or `USERPROFILE` on Windows) overlays the system config.
+5. Per-root `.watchmanconfig` overlays global values for that root.
+
+Config files must be valid JSON objects. If a file parses to anything else, startup fails with an error like `config <path> must be a JSON object`.
+
+### Client discovery
+
+`watchman::Connector::new()` in `crates/watchman/src/client.rs` uses `WATCHMAN_SOCK` first. If unset, it shells out to:
+
+```sh
+watchman --output-encoding bser-v2 get-sockname
+```
+
+### Test-only / support environment variables
+
+| Variable | Where used | Effect |
+| --- | --- | --- |
+| `WATCHMAN_TROUBLE_URL` | `crates/watchman/src/poison.rs` | Overrides the help URL in poison-state messages. |
+| `WATCHMAN_RUST_EXIT_AFTER_BIND` | `crates/watchman/src/daemon.rs` | Exits immediately after binding the socket. Used as a test hook. |
+
+## Global config keys
+
+### Root admission and filesystem policy
+
+`crates/watchman/src/root.rs` consumes these keys:
+
+| Key | Type | Default / fallback | Used for |
+| --- | --- | --- | --- |
+| `illegal_fstypes` | array of strings | unset | Reject roots on matching filesystem types. |
+| `illegal_fstypes_advice` | string | `relocate the dir to an allowed filesystem type` | Extra text in the rejection message. |
+| `enforce_root_files` | boolean | `false` | Require a root marker file before allowing a watch. |
+| `root_files` | array of strings | `['.watchmanconfig', '.hg', '.git', '.svn']` | Marker files used to admit a root. |
+| `root_restrict_files` | array of strings | legacy fallback | Same as `root_files`, but also forces enforcement. |
+
+`root_files` and `root_restrict_files` are normalized so `.watchmanconfig` is always first.
+
+### Housekeeping timers
+
+`crates/watchman/src/root.rs` also reads these values, with legacy fallbacks:
+
+| Key | Legacy key | Default |
+| --- | --- | --- |
+| `gc_age_seconds` | `gc_age` | `43200` |
+| `gc_interval_seconds` | `gc_interval` | `86400` |
+| `idle_reap_age_seconds` | `idle_reap_age` | `0` |
+
+### Other config data surfaced to clients
+
+`watchman::pdu::WatchmanConfig` currently models `ignore_dirs`, and `watchman audit` uses that list while diffing filesystem state.
+
+## Validation and failure modes
+
+- `load_optional_config_object()` rejects malformed JSON with `failed to parse ...`.
+- Non-object config files fail with `config ... must be a JSON object`.
+- Wrong value types fail with `Expected config value <name> to be <type>`.
+- Root admission can fail when:
+  - the root is on a filesystem listed in `illegal_fstypes`, or
+  - `enforce_root_files` is enabled and none of the configured root markers are present.
+
+## Examples
+
+### Minimal global config
+
+```json
+{
+  "ignore_dirs": ["node_modules"]
+}
+```
+
+### Enforcing root markers
+
+```json
+{
+  "enforce_root_files": true,
+  "root_files": [".watchmanconfig", ".git"]
+}
+```
+
+## Where settings are consumed
+
+- `crates/watchman/src/config.rs` — load and merge config.
+- `crates/watchman/src/root.rs` — root admission, GC timers, idle reaping.
+- `crates/watchman/src/daemon.rs` — startup arguments and persisted state paths.
+- `crates/watchman/src/client.rs` — connector discovery via `WATCHMAN_SOCK` or `watchman` CLI.
+- `crates/watchman/src/audit.rs` — uses `ignore_dirs` while comparing Watchman state with the filesystem.

@@ -1,0 +1,841 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+use crate::args::Args;
+use crate::logging;
+use crate::process_lock::ProcessLock;
+use crate::protocol::{Encoding, ProtocolState};
+use crate::session::ClientSession;
+use crate::signals;
+use anyhow::Context;
+use anyhow::anyhow;
+use std::io::ErrorKind;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::thread;
+
+const BSER_INT8: u8 = 0x03;
+const BSER_INT16: u8 = 0x04;
+const BSER_INT32: u8 = 0x05;
+const BSER_INT64: u8 = 0x06;
+#[cfg(unix)]
+const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(unix)]
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+struct SessionCleanup {
+    state: Arc<Mutex<ProtocolState>>,
+    session_id: u64,
+}
+
+enum ReadRequestResult {
+    Request(Vec<u8>),
+    Idle,
+    Closed,
+}
+
+#[cfg(unix)]
+impl Drop for SessionCleanup {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear_daemon_session_subscriptions(self.session_id);
+    }
+}
+
+pub fn run_foreground(args: Args) -> anyhow::Result<()> {
+    let _process_lock = acquire_lock(&args)?;
+    publish_pid(&args, _process_lock.as_ref())?;
+    serve(args)
+}
+
+pub fn spawn_background(args: Args) -> anyhow::Result<()> {
+    let process_lock = acquire_lock(&args)?;
+
+    unsafe {
+        let first = libc::fork();
+        if first < 0 {
+            return Err(std::io::Error::last_os_error()).context("first fork failed");
+        }
+        if first > 0 {
+            return Ok(());
+        }
+
+        if libc::setsid() == -1 {
+            return Err(std::io::Error::last_os_error()).context("setsid failed");
+        }
+
+        let second = libc::fork();
+        if second < 0 {
+            return Err(std::io::Error::last_os_error()).context("second fork failed");
+        }
+        if second > 0 {
+            libc::_exit(0);
+        }
+    }
+
+    std::env::set_current_dir("/").context("failed to chdir to root")?;
+    detach_stdio_to_dev_null()?;
+    publish_pid(&args, process_lock.as_ref())?;
+    serve(args)
+}
+
+fn acquire_lock(args: &Args) -> anyhow::Result<Option<ProcessLock>> {
+    if let Some(pidfile) = args.pidfile.as_ref() {
+        let lock = ProcessLock::try_acquire(pidfile)?;
+        return Ok(Some(lock));
+    }
+    Ok(None)
+}
+
+fn publish_pid(args: &Args, process_lock: Option<&ProcessLock>) -> anyhow::Result<()> {
+    if args.pidfile.is_some() {
+        if let Some(lock) = process_lock {
+            lock.write_pid()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn serve(args: Args) -> anyhow::Result<()> {
+    signals::install_signal_handlers();
+    logging::initialize(args.logfile.as_deref())?;
+    let _ = std::fs::remove_file(&args.unix_listener_path);
+    let listener = UnixListener::bind(&args.unix_listener_path)?;
+    listener.set_nonblocking(true)?;
+    let (state, warnings) = ProtocolState::restore_from_statefile(args.statefile.clone())?;
+    let state = Arc::new(Mutex::new(state));
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+
+    if std::env::var_os("WATCHMAN_RUST_EXIT_AFTER_BIND").is_some() {
+        return Ok(());
+    }
+
+    let socket_path = args.unix_listener_path.clone();
+    let pidfile_path = args.pidfile.clone();
+    let sockname = args.unix_listener_path.display().to_string();
+
+    loop {
+        if signals::should_stop() {
+            break;
+        }
+        let (stream, _) = match listener.accept() {
+            Ok(result) => result,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+                for error in state.poll_runtime_activity() {
+                    eprintln!("{error}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let state = Arc::clone(&state);
+        let sockname = sockname.clone();
+        thread::spawn(move || {
+            if let Err(err) = handle_client(stream, state, &sockname) {
+                eprintln!("{err}");
+            }
+        });
+    }
+
+    state
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .persist_and_sync()?;
+    drop(listener);
+    cleanup_runtime_artifacts(&socket_path, pidfile_path.as_deref());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn handle_client(
+    mut stream: UnixStream,
+    state: Arc<Mutex<ProtocolState>>,
+    sockname: &str,
+) -> anyhow::Result<()> {
+    stream.set_read_timeout(Some(std::time::Duration::from_millis(50)))?;
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let _cleanup = SessionCleanup {
+        state: Arc::clone(&state),
+        session_id,
+    };
+    let mut session = ClientSession::default();
+    let mut session_encoding = Encoding::Json;
+    let mut pending = Vec::new();
+    loop {
+        if signals::should_stop() {
+            break;
+        }
+        let buf = match read_request(&mut stream, &mut pending)? {
+            ReadRequestResult::Request(buf) => buf,
+            ReadRequestResult::Idle => {
+                let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+                for error in state.poll_runtime_activity() {
+                    eprintln!("{error}");
+                }
+                drop(state);
+                for envelope in session.poll_unilateral() {
+                    write_envelope(&mut stream, session_encoding, &envelope)?;
+                }
+                continue;
+            }
+            ReadRequestResult::Closed => break,
+        };
+        let (encoding, request) = decode_request(&buf)?;
+        session_encoding = encoding;
+        let should_proxy = {
+            let state = state.lock().unwrap_or_else(|err| err.into_inner());
+            state.should_proxy_saved_state_subscription(&request)
+        };
+        if should_proxy {
+            let delegated = {
+                let state = state.lock().unwrap_or_else(|err| err.into_inner());
+                state.open_cpp_delegate_stream()?
+            };
+            if let Some(mut delegated) = delegated {
+                delegated.write_all(&buf)?;
+                proxy_connection(stream, delegated)?;
+                break;
+            }
+        }
+        let response = {
+            let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+            let response = state.handle_request_for_session(&mut session, &request, sockname);
+            state.reconcile_daemon_session_subscriptions(session_id, &mut session);
+            response
+        };
+        let envelopes = response.envelopes();
+        for envelope in envelopes {
+            write_envelope(&mut stream, encoding, &envelope)?;
+        }
+        {
+            let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+            for error in state.poll_runtime_activity() {
+                eprintln!("{error}");
+            }
+        }
+        for envelope in session.poll_unilateral() {
+            write_envelope(&mut stream, encoding, &envelope)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_request(stream: &mut impl Read, pending: &mut Vec<u8>) -> anyhow::Result<ReadRequestResult> {
+    loop {
+        if let Some(request_len) = try_split_request(pending)? {
+            let request = pending.drain(..request_len).collect();
+            return Ok(ReadRequestResult::Request(request));
+        }
+
+        let mut chunk = [0; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) if pending.is_empty() => return Ok(ReadRequestResult::Closed),
+            Ok(0) => return Err(anyhow!("client disconnected mid-request")),
+            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if pending.is_empty() {
+                    return Ok(ReadRequestResult::Idle);
+                }
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn serve(_args: Args) -> anyhow::Result<()> {
+    anyhow::bail!("daemon lifecycle currently supports unix only")
+}
+
+#[cfg(unix)]
+fn proxy_connection(client: UnixStream, delegated: UnixStream) -> anyhow::Result<()> {
+    client.set_read_timeout(Some(PROXY_IO_TIMEOUT))?;
+    client.set_write_timeout(Some(PROXY_IO_TIMEOUT))?;
+    delegated.set_read_timeout(Some(PROXY_IO_TIMEOUT))?;
+    delegated.set_write_timeout(Some(PROXY_IO_TIMEOUT))?;
+
+    let mut client_reader = client.try_clone()?;
+    let mut client_writer = client;
+    let mut delegated_reader = delegated.try_clone()?;
+    let mut delegated_writer = delegated;
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let bridge_done = std::sync::Arc::clone(&done);
+    let bridge = thread::spawn(move || -> std::io::Result<()> {
+        let result = proxy_stream(&mut delegated_reader, &mut client_writer, &bridge_done);
+        bridge_done.store(true, Ordering::Relaxed);
+        let _ = delegated_reader.shutdown(std::net::Shutdown::Both);
+        let _ = client_writer.shutdown(std::net::Shutdown::Both);
+        result
+    });
+    let result = proxy_stream(&mut client_reader, &mut delegated_writer, &done);
+    done.store(true, Ordering::Relaxed);
+    let _ = client_reader.shutdown(std::net::Shutdown::Both);
+    let _ = delegated_writer.shutdown(std::net::Shutdown::Both);
+    bridge
+        .join()
+        .map_err(|_| anyhow::anyhow!("delegate proxy thread panicked"))??;
+    result?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn proxy_stream(
+    reader: &mut UnixStream,
+    writer: &mut UnixStream,
+    done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    let mut buffer = [0; 4096];
+    loop {
+        if signals::should_stop() || done.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => write_proxy_chunk(writer, &buffer[..read], done)?,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(_err) if done.load(Ordering::Relaxed) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_proxy_chunk(
+    writer: &mut UnixStream,
+    mut buffer: &[u8],
+    done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    while !buffer.is_empty() {
+        if signals::should_stop() || done.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match writer.write(buffer) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "delegate proxy write returned zero bytes",
+                ));
+            }
+            Ok(written) => buffer = &buffer[written..],
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(_err) if done.load(Ordering::Relaxed) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn decode_request(data: &[u8]) -> anyhow::Result<(Encoding, Vec<serde_json::Value>)> {
+    if data.starts_with(&[0, 1]) {
+        let normalized = normalize_bser_request(data)?;
+        let v = decode_bser_request(&normalized)?;
+        return Ok((Encoding::BserV1, v));
+    }
+    if data.starts_with(&[0, 2]) {
+        let v = decode_bser_request(data)?;
+        return Ok((Encoding::BserV2, v));
+    }
+    let text = std::str::from_utf8(data)?.trim();
+    let v: Vec<serde_json::Value> = serde_json::from_str(text)?;
+    Ok((Encoding::Json, v))
+}
+
+fn decode_bser_request(data: &[u8]) -> anyhow::Result<Vec<serde_json::Value>> {
+    let request: Vec<serde_bser::value::Value> = serde_bser::from_slice(data)?;
+    request.into_iter().map(bser_value_to_json).collect()
+}
+
+fn bser_value_to_json(value: serde_bser::value::Value) -> anyhow::Result<serde_json::Value> {
+    Ok(match value {
+        serde_bser::value::Value::Array(values) => serde_json::Value::Array(
+            values
+                .into_iter()
+                .map(bser_value_to_json)
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        ),
+        serde_bser::value::Value::Object(entries) => serde_json::Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| Ok((key, bser_value_to_json(value)?)))
+                .collect::<anyhow::Result<serde_json::Map<String, serde_json::Value>>>()?,
+        ),
+        serde_bser::value::Value::ByteString(bytes) => serde_json::Value::String(bytes.try_into()?),
+        serde_bser::value::Value::Integer(number) => serde_json::Value::Number(number.into()),
+        serde_bser::value::Value::Real(number) => serde_json::Number::from_f64(number)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        serde_bser::value::Value::Bool(value) => serde_json::Value::Bool(value),
+        serde_bser::value::Value::Null => serde_json::Value::Null,
+        serde_bser::value::Value::Utf8String(text) => serde_json::Value::String(text),
+    })
+}
+
+fn try_split_request(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
+    let Some(first) = buffer.first() else {
+        return Ok(None);
+    };
+    if *first == 0 {
+        return parse_bser_request_len(buffer);
+    }
+    Ok(buffer
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|idx| idx + 1))
+}
+
+fn parse_bser_request_len(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
+    if buffer.len() < 2 {
+        return Ok(None);
+    }
+    let len_offset = match &buffer[..2] {
+        [0, 1] => 2,
+        [0, 2] => 6,
+        magic => return Err(anyhow!("invalid BSER header: {magic:?}")),
+    };
+    let Some((payload_len, payload_offset)) = parse_bser_int(buffer, len_offset)? else {
+        return Ok(None);
+    };
+    if payload_len < 0 {
+        return Err(anyhow!(
+            "invalid negative BSER payload length: {payload_len}"
+        ));
+    }
+    let total_len = payload_offset
+        .checked_add(payload_len as usize)
+        .ok_or_else(|| anyhow!("invalid BSER payload length overflow: {payload_len}"))?;
+    if buffer.len() < total_len {
+        return Ok(None);
+    }
+    Ok(Some(total_len))
+}
+
+fn parse_bser_int(buffer: &[u8], offset: usize) -> anyhow::Result<Option<(i64, usize)>> {
+    let Some(opcode) = buffer.get(offset).copied() else {
+        return Ok(None);
+    };
+    match opcode {
+        BSER_INT8 => {
+            let Some(value) = buffer.get(offset + 1).copied() else {
+                return Ok(None);
+            };
+            Ok(Some((i8::from_le_bytes([value]) as i64, offset + 2)))
+        }
+        BSER_INT16 => {
+            let end = offset + 3;
+            let Some(bytes) = buffer.get(offset + 1..end) else {
+                return Ok(None);
+            };
+            Ok(Some((
+                i16::from_le_bytes(bytes.try_into().unwrap()) as i64,
+                end,
+            )))
+        }
+        BSER_INT32 => {
+            let end = offset + 5;
+            let Some(bytes) = buffer.get(offset + 1..end) else {
+                return Ok(None);
+            };
+            Ok(Some((
+                i32::from_le_bytes(bytes.try_into().unwrap()) as i64,
+                end,
+            )))
+        }
+        BSER_INT64 => {
+            let end = offset + 9;
+            let Some(bytes) = buffer.get(offset + 1..end) else {
+                return Ok(None);
+            };
+            Ok(Some((i64::from_le_bytes(bytes.try_into().unwrap()), end)))
+        }
+        _ => Err(anyhow!("invalid BSER int opcode: {opcode:#x}")),
+    }
+}
+
+fn normalize_bser_request(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    match data.get(..2) {
+        Some([0, 1]) => {
+            let mut normalized = Vec::with_capacity(data.len() + 4);
+            normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
+            normalized.extend_from_slice(&data[2..]);
+            Ok(normalized)
+        }
+        Some([0, 2]) => Ok(data.to_vec()),
+        Some(magic) => Err(anyhow!("invalid BSER header: {magic:?}")),
+        None => Err(anyhow!("empty BSER request")),
+    }
+}
+
+fn detach_stdio_to_dev_null() -> anyhow::Result<()> {
+    let dev_null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    let fd = dev_null.as_raw_fd();
+    unsafe {
+        if libc::dup2(fd, libc::STDIN_FILENO) == -1
+            || libc::dup2(fd, libc::STDOUT_FILENO) == -1
+            || libc::dup2(fd, libc::STDERR_FILENO) == -1
+        {
+            return Err(std::io::Error::last_os_error()).context("failed to detach stdio");
+        }
+    }
+    Ok(())
+}
+
+fn write_envelope(
+    stream: &mut impl Write,
+    encoding: Encoding,
+    envelope: &serde_json::Value,
+) -> anyhow::Result<()> {
+    match encoding {
+        Encoding::Json => {
+            let mut text = serde_json::to_vec(envelope)?;
+            text.push(b'\n');
+            stream.write_all(&text)?;
+        }
+        Encoding::BserV1 => {
+            let bytes = encode_bser_v1(envelope)?;
+            stream.write_all(&bytes)?;
+        }
+        Encoding::BserV2 => {
+            let bytes = serde_bser::ser::serialize(Vec::new(), envelope)?;
+            stream.write_all(&bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_bser_v1(value: &impl serde::Serialize) -> anyhow::Result<Vec<u8>> {
+    let v2 = serde_bser::ser::serialize(Vec::new(), value)?;
+    let (payload_len, payload_offset) = parse_bser_int(&v2, 6)?
+        .ok_or_else(|| anyhow!("serialized BSER payload missing length header"))?;
+    if payload_len < 0 {
+        return Err(anyhow!(
+            "serialized BSER payload has negative length: {payload_len}"
+        ));
+    }
+    let payload_len = usize::try_from(payload_len)
+        .map_err(|_| anyhow!("serialized BSER payload length out of range: {payload_len}"))?;
+    let payload_end = payload_offset
+        .checked_add(payload_len)
+        .ok_or_else(|| anyhow!("serialized BSER payload length overflow: {payload_len}"))?;
+    let payload = v2
+        .get(payload_offset..payload_end)
+        .ok_or_else(|| anyhow!("serialized BSER payload shorter than advertised"))?;
+
+    let payload_len = i32::try_from(payload.len()).map_err(|_| {
+        anyhow!(
+            "serialized BSER payload too large for v1: {}",
+            payload.len()
+        )
+    })?;
+    let mut v1 = Vec::with_capacity(payload.len() + 7);
+    v1.extend_from_slice(&[0, 1, BSER_INT32]);
+    v1.extend_from_slice(&payload_len.to_le_bytes());
+    v1.extend_from_slice(payload);
+    Ok(v1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Error, ErrorKind, Read};
+
+    #[cfg(unix)]
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+
+    use super::{
+        Encoding, SessionCleanup, bser_value_to_json, decode_request, encode_bser_v1,
+        normalize_bser_request, parse_bser_request_len, proxy_connection, read_request,
+        try_split_request, write_envelope,
+    };
+    use crate::protocol::ProtocolState;
+    use crate::session::ClientSession;
+    use serde_json::json;
+
+    #[test]
+    fn splits_json_requests_on_newline() {
+        assert_eq!(try_split_request(b"[\"get-pid\"]\nrest").unwrap(), Some(12));
+    }
+
+    #[test]
+    fn waits_for_complete_bser_v1_frame() {
+        let request = [json!("version"), json!({"required": ["bser-v2"]})];
+        let mut frame = encode_bser_v1(&request).unwrap();
+        let truncated = frame.split_off(frame.len() - 1);
+
+        assert_eq!(try_split_request(&frame).unwrap(), None);
+
+        frame.extend_from_slice(&truncated);
+        assert_eq!(try_split_request(&frame).unwrap(), Some(frame.len()));
+    }
+
+    #[test]
+    fn decodes_bser_v1_requests_after_normalization() {
+        let request = [json!("version"), json!({"required": ["bser-v2"]})];
+        let frame = encode_bser_v1(&request).unwrap();
+
+        let (encoding, decoded) = decode_request(&frame).unwrap();
+
+        assert!(matches!(encoding, super::Encoding::BserV1));
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn normalizing_v1_adds_v2_capability_header() {
+        let frame = encode_bser_v1(&[json!("get-pid")]).unwrap();
+        let normalized = normalize_bser_request(&frame).unwrap();
+
+        assert_eq!(&normalized[..6], &[0, 2, 0, 0, 0, 0]);
+        assert_eq!(&normalized[6..], &frame[2..]);
+    }
+
+    #[test]
+    fn parses_bser_lengths_as_little_endian() {
+        let frame = [0, 2, 0, 0, 0, 0, super::BSER_INT32, 1, 0, 0, 0, b'x'];
+        assert_eq!(parse_bser_request_len(&frame).unwrap(), Some(frame.len()));
+    }
+
+    #[test]
+    fn waits_for_incomplete_huge_bser_frame() {
+        let frame = [
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            super::BSER_INT64,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0x7f,
+        ];
+        assert_eq!(parse_bser_request_len(&frame).unwrap(), None);
+    }
+
+    #[test]
+    fn read_request_distinguishes_clean_disconnect_from_idle_timeout() {
+        let mut pending = Vec::new();
+        let closed = read_request(&mut Cursor::new(Vec::<u8>::new()), &mut pending).unwrap();
+        assert!(matches!(closed, super::ReadRequestResult::Closed));
+
+        struct TimeoutReader;
+
+        impl Read for TimeoutReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(Error::new(ErrorKind::TimedOut, "timed out"))
+            }
+        }
+
+        let idle = read_request(&mut TimeoutReader, &mut pending).unwrap();
+        assert!(matches!(idle, super::ReadRequestResult::Idle));
+    }
+
+    #[test]
+    fn writes_bser_v1_responses_with_v1_header() {
+        let mut output = Vec::new();
+        let expected = json!({"version": "<version>", "pid": 1});
+        write_envelope(&mut output, Encoding::BserV1, &expected).unwrap();
+        assert_eq!(&output[..3], &[0, 1, super::BSER_INT32]);
+
+        let normalized = normalize_bser_request(&output).unwrap();
+        let decoded: serde_bser::value::Value = serde_bser::from_slice(&normalized).unwrap();
+        assert_eq!(bser_value_to_json(decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn session_cleanup_clears_daemon_subscription_tracking_on_drop() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-daemon-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+        let state = Arc::new(Mutex::new(ProtocolState::default()));
+        let mut session = ClientSession::default();
+        {
+            let mut locked = state.lock().unwrap();
+            let _ = locked.handle_request_for_session(
+                &mut session,
+                &[json!("watch-project"), json!(root)],
+                "/tmp/sock",
+            );
+            let _ = locked.handle_request_for_session(
+                &mut session,
+                &[
+                    json!("subscribe"),
+                    json!(root),
+                    json!("daemon_sub"),
+                    json!({"fields": ["name"]}),
+                ],
+                "/tmp/sock",
+            );
+            locked.sync_daemon_session_subscriptions(1, &session);
+            assert!(locked.has_daemon_subscription_root_for_test(&root));
+        }
+
+        let cleanup = SessionCleanup {
+            state: Arc::clone(&state),
+            session_id: 1,
+        };
+        drop(cleanup);
+
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .has_daemon_subscription_root_for_test(&root)
+        );
+    }
+
+    #[test]
+    fn session_cleanup_clears_daemon_asserted_states_on_drop() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-daemon-asserted-state-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+        let state = Arc::new(Mutex::new(ProtocolState::default()));
+        let mut session = ClientSession::default();
+        {
+            let mut locked = state.lock().unwrap();
+            let _ = locked.handle_request_for_session(
+                &mut session,
+                &[json!("watch-project"), json!(root)],
+                "/tmp/sock",
+            );
+            let entered = locked.handle_request_for_session(
+                &mut session,
+                &[json!("state-enter"), json!(root), json!({"name": "busy"})],
+                "/tmp/sock",
+            );
+            assert_eq!(entered.envelopes()[0]["state-enter"], json!("busy"));
+            locked.reconcile_daemon_session_subscriptions(1, &mut session);
+            let asserted = locked.handle_request(
+                &[json!("debug-get-asserted-states"), json!(root)],
+                "/tmp/sock",
+            );
+            assert_eq!(asserted[0]["states"], json!(["busy"]));
+        }
+
+        let cleanup = SessionCleanup {
+            state: Arc::clone(&state),
+            session_id: 1,
+        };
+        drop(cleanup);
+
+        let asserted = state.lock().unwrap().handle_request(
+            &[json!("debug-get-asserted-states"), json!(root)],
+            "/tmp/sock",
+        );
+        assert_eq!(asserted[0]["states"], json!([]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_connection_exits_when_one_side_closes() {
+        crate::signals::reset_stop_state_for_test();
+        let (client_handler, client_peer) = UnixStream::pair().unwrap();
+        let (delegated_handler, delegated_peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+
+        let thread = std::thread::spawn(move || {
+            let result = proxy_connection(client_handler, delegated_handler);
+            tx.send(result.map(|_| ())).unwrap();
+        });
+
+        drop(client_peer);
+        let result = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("proxy connection should exit after peer close");
+        assert!(result.is_ok());
+
+        drop(delegated_peer);
+        thread.join().unwrap();
+        crate::signals::reset_stop_state_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_connection_exits_when_delegated_side_closes() {
+        crate::signals::reset_stop_state_for_test();
+        let (client_handler, client_peer) = UnixStream::pair().unwrap();
+        let (delegated_handler, delegated_peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+
+        let thread = std::thread::spawn(move || {
+            let result = proxy_connection(client_handler, delegated_handler);
+            tx.send(result.map(|_| ())).unwrap();
+        });
+
+        drop(delegated_peer);
+        let result = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("proxy connection should exit after delegated peer close");
+        assert!(result.is_ok());
+
+        drop(client_peer);
+        thread.join().unwrap();
+        crate::signals::reset_stop_state_for_test();
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn cleanup_runtime_artifacts(
+    socket_path: &std::path::Path,
+    pidfile_path: Option<&std::path::Path>,
+) {
+    let _ = std::fs::remove_file(socket_path);
+    if let Some(pidfile) = pidfile_path {
+        let _ = std::fs::remove_file(pidfile);
+    }
+}

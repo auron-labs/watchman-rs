@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: watchman
+
+builds:
+  - id: daemon
+    builder: rust
+    dir: crates/watchman
+    binary: watchman
+    tool: cargo
+    command: zigbuild
+    targets:
+      - x86_64-unknown-linux-gnu
+      - x86_64-apple-darwin
+      - aarch64-apple-darwin
+
+archives:
+  - id: daemon-archives
+    ids:
+      - daemon
+    formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- .Version }}_
+      {{- if eq .Os "darwin" }}macos{{ else }}{{ .Os }}{{ end }}_
+      {{- .Arch }}
+    files:
+      - LICENSE
+
+checksum:
+  name_template: checksums.txt
+
+brews:
+  - repository:
+      owner: aaronflorey
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/{{ .Env.GITHUB_REPOSITORY }}"
+    description: "Standalone Rust Watchman daemon and diagnostics CLI"
+    license: "MIT"
+    ids:
+      - daemon
+    install: |
+      bin.install "watchman"

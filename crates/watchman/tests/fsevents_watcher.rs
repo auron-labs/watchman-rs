@@ -1,0 +1,274 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+use notify::{Event, EventKind};
+
+use watchman::root::RootRegistry;
+use watchman::view::QueryableView;
+use watchman::watcher::{
+    FileChange, FileChangeKind, FseventsEvent, WatcherOutcome, classify_fsevents_event,
+};
+use watchman::watcher_fsevents::translate_fsevents_notify_event;
+
+#[test]
+fn dropped_fsevents_map_to_desynced_recrawl() {
+    let outcome = classify_fsevents_event(Path::new("/tmp/root"), FseventsEvent::Dropped);
+    assert_eq!(
+        outcome,
+        WatcherOutcome::DesyncedRecrawl {
+            reason: "UserDropped".to_string()
+        }
+    );
+}
+
+#[test]
+fn root_change_fsevents_map_to_cancel_root() {
+    let outcome = classify_fsevents_event(Path::new("/tmp/root"), FseventsEvent::RootChanged);
+    assert_eq!(outcome, WatcherOutcome::CancelRoot);
+}
+
+#[test]
+fn root_invalidated_fsevents_do_not_cancel_root() {
+    let outcome = classify_fsevents_event(Path::new("/tmp/root"), FseventsEvent::RootInvalidated);
+    assert_eq!(outcome, WatcherOutcome::ApplyEvents(vec![]));
+}
+
+#[test]
+fn wrapped_fsevents_do_not_force_immediate_recrawl() {
+    let outcome = classify_fsevents_event(Path::new("/tmp/root"), FseventsEvent::EventIdsWrapped);
+    assert_eq!(outcome, WatcherOutcome::ApplyEvents(vec![]));
+}
+
+#[test]
+fn normal_fsevents_file_events_remain_apply_events() {
+    let change = FileChange {
+        path: PathBuf::from("/tmp/root/file.txt"),
+        kind: FileChangeKind::Modify,
+    };
+    let outcome = classify_fsevents_event(
+        Path::new("/tmp/root"),
+        FseventsEvent::FileEvent(change.clone()),
+    );
+    assert_eq!(outcome, WatcherOutcome::ApplyEvents(vec![change]));
+}
+
+#[test]
+fn fsevents_recrawl_marks_fresh_instance_and_keeps_recrawl_metadata() {
+    let root_path = temp_path("recrawl");
+    fs::create_dir_all(&root_path).unwrap();
+
+    let mut registry = RootRegistry::default();
+    let root = registry
+        .watch_path_with_watcher(&root_path, "fsevents")
+        .unwrap();
+
+    root.view().advance_tick();
+    assert!(!root.is_fresh_instance());
+
+    root.apply_watcher_outcome(WatcherOutcome::DesyncedRecrawl {
+        reason: "UserDropped".to_string(),
+    });
+
+    assert!(root.is_fresh_instance());
+    assert_eq!(root.view().recrawl_info().unwrap().reason, "UserDropped");
+}
+
+#[test]
+fn file_event_outcome_flows_through_shared_apply_events_path() {
+    let root_path = temp_path("apply-events");
+    fs::create_dir_all(&root_path).unwrap();
+
+    let mut registry = RootRegistry::default();
+    let root = registry
+        .watch_path_with_watcher(&root_path, "fsevents")
+        .unwrap();
+
+    let created = root_path.join("created.txt");
+    root.apply_watcher_outcome(WatcherOutcome::ApplyEvents(vec![FileChange {
+        path: created.clone(),
+        kind: FileChangeKind::Create,
+    }]));
+
+    assert!(!root.is_canceled());
+    assert!(!root.is_fresh_instance());
+    assert!(root.view().recrawl_info().is_none());
+    assert_eq!(root.view().pending_changes().len(), 1);
+    assert_eq!(root.view().snapshot_files().len(), 1);
+    assert_eq!(
+        root.view().snapshot_files()[0].path,
+        PathBuf::from("created.txt")
+    );
+}
+
+#[test]
+fn only_root_changed_cancels_root() {
+    let root_path = temp_path("cancel");
+    fs::create_dir_all(&root_path).unwrap();
+
+    let mut registry = RootRegistry::default();
+    let root = registry
+        .watch_path_with_watcher(&root_path, "fsevents")
+        .unwrap();
+
+    root.apply_watcher_outcome(classify_fsevents_event(
+        root_path.as_path(),
+        FseventsEvent::RootInvalidated,
+    ));
+    assert!(!root.is_canceled());
+
+    root.apply_watcher_outcome(classify_fsevents_event(
+        root_path.as_path(),
+        FseventsEvent::RootChanged,
+    ));
+    assert!(root.is_canceled());
+}
+
+#[test]
+fn watched_root_reports_fsevents_identity_when_requested() {
+    let root_path = temp_path("identity");
+    fs::create_dir_all(&root_path).unwrap();
+
+    let mut registry = RootRegistry::default();
+    let root = registry
+        .watch_path_with_watcher(&root_path, "fsevents")
+        .unwrap();
+    assert_eq!(root.watcher(), "fsevents");
+}
+
+#[test]
+fn prepare_for_use_attaches_fsevents_backend_before_marking_ready() {
+    let root_path = temp_path("prepare");
+    fs::create_dir_all(&root_path).unwrap();
+    fs::write(root_path.join("file.txt"), b"hello\n").unwrap();
+
+    let mut registry = RootRegistry::default();
+    let root = registry
+        .watch_path_with_watcher(&root_path, "fsevents")
+        .unwrap();
+
+    assert!(!root.has_backend());
+
+    root.prepare_for_use().unwrap();
+
+    assert!(root.has_backend());
+    assert_eq!(root.backend_name().as_deref(), Some("fsevents"));
+    assert_eq!(root.view().snapshot_files().len(), 1);
+}
+
+#[test]
+fn notify_create_modify_delete_translate_into_file_changes() {
+    let root = Path::new("/tmp/root");
+    let create = Event {
+        kind: EventKind::Create(CreateKind::File),
+        paths: vec![PathBuf::from("/tmp/root/new.txt")],
+        attrs: Default::default(),
+    };
+    let modify = Event {
+        kind: EventKind::Modify(ModifyKind::Any),
+        paths: vec![PathBuf::from("/tmp/root/new.txt")],
+        attrs: Default::default(),
+    };
+    let delete = Event {
+        kind: EventKind::Remove(RemoveKind::File),
+        paths: vec![PathBuf::from("/tmp/root/new.txt")],
+        attrs: Default::default(),
+    };
+
+    assert_eq!(
+        translate_fsevents_notify_event(root, create).unwrap(),
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: PathBuf::from("/tmp/root/new.txt"),
+            kind: FileChangeKind::Create,
+        }])
+    );
+    assert_eq!(
+        translate_fsevents_notify_event(root, modify).unwrap(),
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: PathBuf::from("/tmp/root/new.txt"),
+            kind: FileChangeKind::Modify,
+        }])
+    );
+    assert_eq!(
+        translate_fsevents_notify_event(root, delete).unwrap(),
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: PathBuf::from("/tmp/root/new.txt"),
+            kind: FileChangeKind::Delete,
+        }])
+    );
+}
+
+#[test]
+fn notify_rename_and_rescan_map_to_expected_outcomes() {
+    let root = Path::new("/tmp/root");
+    let rename = Event {
+        kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+        paths: vec![
+            PathBuf::from("/tmp/root/from.txt"),
+            PathBuf::from("/tmp/root/to.txt"),
+        ],
+        attrs: Default::default(),
+    };
+
+    assert_eq!(
+        translate_fsevents_notify_event(root, rename).unwrap(),
+        WatcherOutcome::ApplyEvents(vec![
+            FileChange {
+                path: PathBuf::from("/tmp/root/from.txt"),
+                kind: FileChangeKind::Delete,
+            },
+            FileChange {
+                path: PathBuf::from("/tmp/root/to.txt"),
+                kind: FileChangeKind::Create,
+            },
+        ])
+    );
+
+    let mut attrs = notify::event::EventAttributes::new();
+    attrs.set_flag(notify::event::Flag::Rescan);
+    let rescan = Event {
+        kind: EventKind::Other,
+        paths: vec![],
+        attrs,
+    };
+
+    assert_eq!(
+        translate_fsevents_notify_event(root, rescan).unwrap(),
+        WatcherOutcome::DesyncedRecrawl {
+            reason: "FSEvents dropped stream".to_string(),
+        }
+    );
+}
+
+#[test]
+fn root_escaping_paths_are_filtered_from_notify_translation() {
+    let root = Path::new("/tmp/root");
+    let event = Event {
+        kind: EventKind::Modify(ModifyKind::Any),
+        paths: vec![PathBuf::from("/tmp/root/../evil.txt")],
+        attrs: Default::default(),
+    };
+
+    assert_eq!(
+        translate_fsevents_notify_event(root, event).unwrap(),
+        WatcherOutcome::ApplyEvents(vec![])
+    );
+}
+
+fn temp_path(name: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!(
+        "watchman-server-fsevents-watcher-{}-{}",
+        std::process::id(),
+        name
+    ));
+    let _ = fs::remove_dir_all(&base);
+    base
+}

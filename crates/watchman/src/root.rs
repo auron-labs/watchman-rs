@@ -1,0 +1,612 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::config::{Configuration, default_global_config_path};
+use crate::cookie_sync::{CookieSync, SyncResult};
+use crate::fs_detect::detect_filesystem_type;
+use crate::view::{InMemoryView, QueryableView};
+use crate::watcher::{WatcherBackendRuntime, WatcherOutcome, attach_watcher_backend};
+
+fn default_watcher() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "fsevents"
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "inotify"
+    }
+}
+
+#[derive(Debug)]
+pub struct WatchedRoot {
+    canonical_path: PathBuf,
+    watcher: String,
+    config: Configuration,
+    view: Arc<InMemoryView>,
+    cookie_sync: CookieSync,
+    backend: Mutex<Option<WatcherBackendRuntime>>,
+    canceled: Mutex<bool>,
+    asserted_states: Mutex<BTreeSet<String>>,
+    created_at: Instant,
+    last_activity: Mutex<Instant>,
+    warning: Mutex<Option<String>>,
+    failure_reason: Mutex<Option<String>>,
+    last_reap_timestamp: Mutex<Instant>,
+    enable_parallel_crawl: Mutex<bool>,
+}
+
+impl WatchedRoot {
+    pub fn new(
+        canonical_path: PathBuf,
+        watcher: impl Into<String>,
+        root_number: u64,
+        config: Configuration,
+    ) -> Self {
+        let watcher = watcher.into();
+        Self {
+            canonical_path: canonical_path.clone(),
+            config,
+            view: Arc::new(InMemoryView::new_pending(
+                canonical_path.clone(),
+                watcher.clone(),
+                root_number,
+            )),
+            cookie_sync: CookieSync::new(canonical_path.clone()),
+            watcher,
+            backend: Mutex::new(None),
+            canceled: Mutex::new(false),
+            asserted_states: Mutex::new(BTreeSet::new()),
+            created_at: Instant::now(),
+            last_activity: Mutex::new(Instant::now()),
+            warning: Mutex::new(None),
+            failure_reason: Mutex::new(None),
+            last_reap_timestamp: Mutex::new(Instant::now()),
+            enable_parallel_crawl: Mutex::new(true),
+        }
+    }
+
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    pub fn watcher(&self) -> &str {
+        &self.watcher
+    }
+
+    pub fn wait_until_ready(&self) {
+        self.view.wait_until_ready();
+    }
+
+    pub fn mark_ready(&self) {
+        self.view.mark_ready();
+    }
+
+    pub fn has_backend(&self) -> bool {
+        self.backend
+            .lock()
+            .expect("backend lock poisoned")
+            .is_some()
+    }
+
+    pub fn backend_name(&self) -> Option<String> {
+        self.backend
+            .lock()
+            .expect("backend lock poisoned")
+            .as_ref()
+            .map(|backend| backend.watcher_name().to_string())
+    }
+
+    pub fn prepare_for_use(&self) -> io::Result<()> {
+        if !self.has_backend() {
+            let backend = attach_watcher_backend(self.watcher(), self.canonical_path())?;
+            let mut slot = self.backend.lock().expect("backend lock poisoned");
+            if slot.is_none() {
+                *slot = Some(backend);
+                self.mark_ready();
+            }
+        }
+        self.wait_until_ready();
+        Ok(())
+    }
+
+    pub fn current_clock_string(&self) -> String {
+        self.view.current_clock_string()
+    }
+
+    pub fn is_fresh_instance(&self) -> bool {
+        self.view.is_fresh_instance()
+    }
+
+    pub fn view(&self) -> Arc<InMemoryView> {
+        Arc::clone(&self.view)
+    }
+
+    pub fn apply_watcher_outcome(&self, outcome: WatcherOutcome) {
+        let mut should_touch_activity = false;
+        match &outcome {
+            WatcherOutcome::ApplyEvents(changes) => {
+                if !changes.is_empty() {
+                    self.view
+                        .apply_changes_with_cookie_sync(changes, Some(&self.cookie_sync));
+                    should_touch_activity = true;
+                }
+            }
+            WatcherOutcome::DesyncedRecrawl { reason } => {
+                self.view
+                    .mark_recrawl_with_warning(reason.clone(), self.warning());
+                self.cookie_sync.abort_all_cookies();
+                should_touch_activity = true;
+            }
+            WatcherOutcome::CancelRoot => {}
+        }
+        if should_touch_activity {
+            let mut last = self.last_activity.lock().expect("activity lock poisoned");
+            *last = Instant::now();
+        }
+        if matches!(outcome, WatcherOutcome::CancelRoot) {
+            self.cancel();
+        }
+    }
+
+    pub fn mark_debug_recrawl(&self) {
+        self.view.mark_recrawl("debug-recrawl");
+        self.cookie_sync.abort_all_cookies();
+        let mut last = self.last_activity.lock().expect("activity lock poisoned");
+        *last = Instant::now();
+    }
+
+    pub fn set_asserted_state(&self, name: &str, enter: bool) {
+        let mut asserted = self
+            .asserted_states
+            .lock()
+            .expect("asserted states lock poisoned");
+        if enter {
+            asserted.insert(name.to_string());
+        } else {
+            asserted.remove(name);
+        }
+    }
+
+    pub fn asserted_states(&self) -> BTreeSet<String> {
+        self.asserted_states
+            .lock()
+            .expect("asserted states lock poisoned")
+            .clone()
+    }
+
+    pub fn uptime_seconds(&self) -> u64 {
+        self.created_at.elapsed().as_secs()
+    }
+
+    pub fn filesystem_type(&self) -> String {
+        detect_filesystem_type(&self.canonical_path).unwrap_or_else(|_| "unknown".to_string())
+    }
+
+    pub fn set_parallel_crawl(&self, enabled: bool) {
+        *self
+            .enable_parallel_crawl
+            .lock()
+            .expect("parallel crawl lock poisoned") = enabled;
+    }
+
+    pub fn parallel_crawl_enabled(&self) -> bool {
+        *self
+            .enable_parallel_crawl
+            .lock()
+            .expect("parallel crawl lock poisoned")
+    }
+
+    pub fn poll_settle_ready(&self, quiet_period: Duration) -> bool {
+        let last = *self.last_activity.lock().expect("activity lock poisoned");
+        last.elapsed() >= quiet_period
+    }
+
+    pub fn sync_from_backend(&self) -> io::Result<Vec<WatcherOutcome>> {
+        let outcomes = {
+            let slot = self.backend.lock().expect("backend lock poisoned");
+            let Some(backend) = slot.as_ref() else {
+                return Ok(Vec::new());
+            };
+            backend.drain_outcomes(self.canonical_path())?
+        };
+
+        for outcome in &outcomes {
+            self.apply_watcher_outcome(outcome.clone());
+        }
+        Ok(outcomes)
+    }
+
+    pub fn sync_to_now(&self, timeout: Duration) -> io::Result<SyncResult> {
+        let pending = self.cookie_sync.sync()?;
+        if self.has_backend() {
+            self.sync_from_backend().map(|_| ())?;
+        }
+        let cookie_paths = pending.cookie_file_names().to_vec();
+        for cookie_path in cookie_paths {
+            self.cookie_sync.notify_cookie(&cookie_path);
+        }
+        match pending.wait(timeout)? {
+            crate::cookie_sync::SyncWaitOutcome::Observed(result) => Ok(result),
+            crate::cookie_sync::SyncWaitOutcome::Aborted => Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "syncToNow aborted while waiting for cookie observation",
+            )),
+        }
+    }
+
+    pub fn cookie_sync(&self) -> &CookieSync {
+        &self.cookie_sync
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        *self.canceled.lock().expect("canceled lock poisoned")
+    }
+
+    fn cancel(&self) {
+        let mut canceled = self.canceled.lock().expect("canceled lock poisoned");
+        *canceled = true;
+    }
+
+    pub fn cancel_with_failure_reason(&self, reason: String) {
+        self.set_failure_reason(Some(reason));
+        self.cancel();
+    }
+
+    pub fn note_client_activity(&self) {
+        *self.last_activity.lock().expect("activity lock poisoned") = Instant::now();
+    }
+
+    pub fn should_reap_idle(&self, has_triggers: bool, has_subscribers: bool) -> io::Result<bool> {
+        let idle_reap_age = self.idle_reap_age()?;
+        if idle_reap_age.is_zero() {
+            return Ok(false);
+        }
+
+        let now = Instant::now();
+        let last_activity = *self.last_activity.lock().expect("activity lock poisoned");
+        let mut last_reap = self
+            .last_reap_timestamp
+            .lock()
+            .expect("last reap lock poisoned");
+
+        let should_reap = now > last_activity + idle_reap_age
+            && !has_triggers
+            && !has_subscribers
+            && now > *last_reap;
+        *last_reap = now;
+        Ok(should_reap)
+    }
+
+    pub fn gc_age_seconds(&self) -> io::Result<i64> {
+        get_int_with_legacy_fallback(&self.config, "gc_age_seconds", "gc_age", 43_200)
+    }
+
+    pub fn gc_interval_seconds(&self) -> io::Result<i64> {
+        get_int_with_legacy_fallback(&self.config, "gc_interval_seconds", "gc_interval", 86_400)
+    }
+
+    pub fn local_config_object(&self) -> Option<serde_json::Value> {
+        self.config.local_object()
+    }
+
+    pub fn set_warning(&self, warning: Option<String>) {
+        *self.warning.lock().expect("warning lock poisoned") = warning;
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        self.warning.lock().expect("warning lock poisoned").clone()
+    }
+
+    pub fn set_failure_reason(&self, failure_reason: Option<String>) {
+        *self
+            .failure_reason
+            .lock()
+            .expect("failure reason lock poisoned") = failure_reason;
+    }
+
+    pub fn failure_reason(&self) -> Option<String> {
+        self.failure_reason
+            .lock()
+            .expect("failure reason lock poisoned")
+            .clone()
+    }
+
+    fn idle_reap_age(&self) -> io::Result<Duration> {
+        Ok(Duration::from_secs(get_nonnegative_u64(
+            &self.config,
+            "idle_reap_age_seconds",
+            "idle_reap_age",
+            0,
+        )?))
+    }
+}
+
+#[derive(Clone)]
+pub struct RootResolution {
+    pub root: Arc<WatchedRoot>,
+    pub relative_path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct RootRegistry {
+    roots: BTreeMap<PathBuf, Arc<WatchedRoot>>,
+    next_root_number: u64,
+}
+
+impl RootRegistry {
+    pub fn watch_path(&mut self, path: impl AsRef<Path>) -> std::io::Result<Arc<WatchedRoot>> {
+        let canonical = canonicalize_path(path.as_ref())?;
+        validate_root_admission(&canonical)?;
+        self.get_or_create(canonical, default_watcher())
+    }
+
+    pub fn watch_path_with_watcher(
+        &mut self,
+        path: impl AsRef<Path>,
+        watcher: &str,
+    ) -> std::io::Result<Arc<WatchedRoot>> {
+        let canonical = canonicalize_path(path.as_ref())?;
+        validate_root_admission(&canonical)?;
+        self.get_or_create(canonical, watcher)
+    }
+
+    pub fn watch_project_path(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> std::io::Result<RootResolution> {
+        let canonical = canonicalize_path(path.as_ref())?;
+        if let Some((root, relative_path)) = self
+            .find_enclosing_root(&canonical)
+            .filter(|(root, _)| !root.is_canceled())
+        {
+            return Ok(RootResolution {
+                root,
+                relative_path,
+            });
+        }
+
+        if let Some(project_root) = find_project_root(&canonical)? {
+            validate_root_admission(&project_root)?;
+            let root = self.get_or_create(project_root.clone(), default_watcher())?;
+            let relative_path = relative_path(&project_root, &canonical);
+            return Ok(RootResolution {
+                root,
+                relative_path,
+            });
+        }
+
+        Ok(RootResolution {
+            root: {
+                validate_root_admission(&canonical)?;
+                self.get_or_create(canonical, default_watcher())?
+            },
+            relative_path: None,
+        })
+    }
+
+    pub fn resolve_existing(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> std::io::Result<Option<RootResolution>> {
+        let canonical = canonicalize_path(path.as_ref())?;
+        Ok(self
+            .find_enclosing_root(&canonical)
+            .filter(|(root, _)| !root.is_canceled())
+            .map(|(root, relative_path)| RootResolution {
+                root,
+                relative_path,
+            }))
+    }
+
+    pub fn list_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .values()
+            .filter(|root| !root.is_canceled())
+            .map(|root| root.canonical_path().to_path_buf())
+            .collect()
+    }
+
+    pub fn active_roots(&self) -> Vec<Arc<WatchedRoot>> {
+        self.roots
+            .values()
+            .filter(|root| !root.is_canceled())
+            .cloned()
+            .collect()
+    }
+
+    pub fn remove(&mut self, path: impl AsRef<Path>) -> std::io::Result<Option<Arc<WatchedRoot>>> {
+        let canonical = canonicalize_path(path.as_ref())?;
+        let key = self
+            .find_enclosing_root(&canonical)
+            .map(|(root, _)| root.canonical_path().to_path_buf());
+        Ok(key.and_then(|root| self.roots.remove(&root)))
+    }
+
+    pub fn remove_all(&mut self) -> Vec<PathBuf> {
+        let roots = self.list_roots();
+        self.roots.clear();
+        roots
+    }
+
+    fn get_or_create(&mut self, canonical: PathBuf, watcher: &str) -> io::Result<Arc<WatchedRoot>> {
+        if let Some(existing) = self.roots.get(&canonical) {
+            if existing.is_canceled() {
+                let config = Configuration::for_root(&canonical)?;
+                let root = Arc::new(WatchedRoot::new(
+                    canonical.clone(),
+                    watcher,
+                    self.allocate_root_number(),
+                    config,
+                ));
+                self.roots.insert(canonical, Arc::clone(&root));
+                return Ok(root);
+            }
+            return Ok(Arc::clone(existing));
+        }
+
+        let config = Configuration::for_root(&canonical)?;
+        let root = Arc::new(WatchedRoot::new(
+            canonical.clone(),
+            watcher,
+            self.allocate_root_number(),
+            config,
+        ));
+        self.roots.insert(canonical, Arc::clone(&root));
+        Ok(root)
+    }
+
+    fn allocate_root_number(&mut self) -> u64 {
+        let next = if self.next_root_number == 0 {
+            1
+        } else {
+            self.next_root_number
+        };
+        self.next_root_number = next + 1;
+        next
+    }
+
+    fn find_enclosing_root(&self, path: &Path) -> Option<(Arc<WatchedRoot>, Option<PathBuf>)> {
+        self.roots
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .map(|(root, watched)| (Arc::clone(watched), relative_path(root, path)))
+    }
+}
+
+impl Default for RootRegistry {
+    fn default() -> Self {
+        Self {
+            roots: BTreeMap::new(),
+            next_root_number: 0,
+        }
+    }
+}
+
+fn validate_root_admission(canonical: &Path) -> io::Result<()> {
+    let config = Configuration::global()?;
+    validate_allowed_fs(canonical, &config)?;
+    validate_root_restrictions(canonical, &config)?;
+    Ok(())
+}
+
+fn validate_allowed_fs(path: &Path, config: &Configuration) -> io::Result<()> {
+    let Some(illegal) = config.get_string_array("illegal_fstypes")? else {
+        return Ok(());
+    };
+    let detected = detect_filesystem_type(path)?;
+    if illegal.iter().any(|name| name == &detected) {
+        let advice = config.get_string(
+            "illegal_fstypes_advice",
+            "relocate the dir to an allowed filesystem type",
+        )?;
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "path uses the \"{detected}\" filesystem and is disallowed by global config illegal_fstypes: {advice}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_root_restrictions(path: &Path, config: &Configuration) -> io::Result<()> {
+    let computed = config.compute_root_files()?;
+    if !computed.enforcing {
+        return Ok(());
+    }
+
+    let root_files = computed.root_files;
+    if root_files.iter().any(|name| path.join(name).exists()) {
+        return Ok(());
+    }
+
+    let cfg_path = config
+        .global_config_file_path()?
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| default_global_config_path().display().to_string());
+    let listed = root_files.join(", ");
+    Err(io::Error::new(
+        ErrorKind::PermissionDenied,
+        format!(
+            "Your watchman administrator has configured watchman to prevent watching path `{}`. None of the files listed in global config root_files are present and enforce_root_files is set to true. root_files is defined by the `{cfg_path}` config file and includes {listed}. One or more of these files must be present in order to allow a watch.",
+            path.display()
+        ),
+    ))
+}
+
+fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(root).ok()?;
+    if rel.as_os_str().is_empty() {
+        None
+    } else {
+        Some(rel.components().collect())
+    }
+}
+
+fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+fn find_project_root(path: &Path) -> io::Result<Option<PathBuf>> {
+    let root_files = Configuration::global()?.compute_root_files()?.root_files;
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if root_files.iter().any(|name| candidate.join(name).exists()) {
+            return Ok(Some(candidate.to_path_buf()));
+        }
+        current = candidate.parent();
+    }
+    Ok(None)
+}
+
+fn get_nonnegative_u64(
+    config: &Configuration,
+    primary: &str,
+    legacy: &str,
+    default: u64,
+) -> io::Result<u64> {
+    let value = if config.has_local(primary)
+        || (!config.has_local(legacy) && config.has_global(primary)?)
+    {
+        config.get_int(primary, default as i64)?
+    } else {
+        config.get_int(legacy, default as i64)?
+    };
+    if value < 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Expected config value {} to be a non-negative integer",
+                primary
+            ),
+        ));
+    }
+    Ok(value as u64)
+}
+
+fn get_int_with_legacy_fallback(
+    config: &Configuration,
+    primary: &str,
+    legacy: &str,
+    default: i64,
+) -> io::Result<i64> {
+    if config.has_local(primary) || (!config.has_local(legacy) && config.has_global(primary)?) {
+        config.get_int(primary, default)
+    } else {
+        config.get_int(legacy, default)
+    }
+}

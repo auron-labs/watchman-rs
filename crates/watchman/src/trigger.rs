@@ -1,0 +1,586 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::view::InMemoryView;
+use crate::watcher::WatcherOutcome;
+
+#[derive(Clone, Debug)]
+struct TriggerEntry {
+    definition: Value,
+    since: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TriggerRegistry {
+    roots: BTreeMap<PathBuf, BTreeMap<String, TriggerEntry>>,
+    pending: BTreeMap<PathBuf, PendingTriggerWork>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PendingTriggerWork {
+    changed_paths: BTreeSet<String>,
+    dirty: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TriggerDisposition {
+    Created,
+    Replaced,
+    AlreadyDefined,
+}
+
+impl TriggerDisposition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Replaced => "replaced",
+            Self::AlreadyDefined => "already_defined",
+        }
+    }
+}
+
+impl TriggerRegistry {
+    pub fn register(
+        &mut self,
+        root: &Path,
+        trigger: Value,
+        current_clock: String,
+    ) -> Result<(String, TriggerDisposition), String> {
+        let Some(name) = trigger
+            .as_object()
+            .and_then(|obj| obj.get("name"))
+            .and_then(|value| value.as_str())
+        else {
+            return Err("trigger definition must include a string name".to_string());
+        };
+        let name = name.to_string();
+
+        let triggers = self.roots.entry(root.to_path_buf()).or_default();
+        let disposition = match triggers.get(&name) {
+            Some(existing) if existing.definition == trigger => TriggerDisposition::AlreadyDefined,
+            Some(_) => TriggerDisposition::Replaced,
+            None => TriggerDisposition::Created,
+        };
+        if disposition != TriggerDisposition::AlreadyDefined {
+            triggers.insert(
+                name.clone(),
+                TriggerEntry {
+                    definition: trigger,
+                    since: current_clock,
+                },
+            );
+        }
+        Ok((name, disposition))
+    }
+
+    pub fn execute_matching(&mut self, root: &Path, view: Arc<InMemoryView>) -> Result<(), String> {
+        let Some(triggers) = self.roots.get_mut(root) else {
+            return Ok(());
+        };
+
+        for entry in triggers.values_mut() {
+            let previous_since = entry.since.clone();
+            let current_clock = run_trigger(root, &view, &entry.definition, &previous_since)?;
+            entry.since = current_clock;
+        }
+
+        Ok(())
+    }
+
+    pub fn record_watcher_outcome(&mut self, root: &Path, outcome: &WatcherOutcome) {
+        match outcome {
+            WatcherOutcome::CancelRoot => {
+                self.pending.remove(root);
+            }
+            WatcherOutcome::DesyncedRecrawl { .. } => {
+                let pending = self.pending.entry(root.to_path_buf()).or_default();
+                pending.dirty = true;
+            }
+            WatcherOutcome::ApplyEvents(changes) => {
+                let pending = self.pending.entry(root.to_path_buf()).or_default();
+                for change in changes {
+                    let relative = change
+                        .path
+                        .strip_prefix(root)
+                        .ok()
+                        .map(Path::to_path_buf)
+                        .or_else(|| {
+                            std::fs::canonicalize(&change.path)
+                                .ok()
+                                .and_then(|canonical| {
+                                    canonical.strip_prefix(root).ok().map(Path::to_path_buf)
+                                })
+                        });
+                    if let Some(relative) = relative {
+                        if let Some(normalized) = normalize_relative_path(&relative) {
+                            pending.changed_paths.insert(normalized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn execute_pending(&mut self, root: &Path, view: Arc<InMemoryView>) -> Result<(), String> {
+        let Some(triggers) = self.roots.get_mut(root) else {
+            self.pending.remove(root);
+            return Ok(());
+        };
+
+        let pending = self.pending.remove(root).unwrap_or_default();
+        if pending.changed_paths.is_empty() && !pending.dirty {
+            return Ok(());
+        }
+
+        for entry in triggers.values_mut() {
+            let previous_since = entry.since.clone();
+            if !pending.dirty
+                && !pending.changed_paths.is_empty()
+                && !trigger_might_match_paths(&entry.definition, &pending.changed_paths)
+            {
+                entry.since = query_clock_without_spawning(&view, &previous_since);
+                continue;
+            }
+            let current_clock = run_trigger(root, &view, &entry.definition, &previous_since)?;
+            entry.since = current_clock;
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, root: &Path, name: &str) -> bool {
+        let Some(triggers) = self.roots.get_mut(root) else {
+            return false;
+        };
+        let deleted = triggers.remove(name).is_some();
+        if triggers.is_empty() {
+            self.roots.remove(root);
+        }
+        deleted
+    }
+
+    pub fn remove_root(&mut self, root: &Path) {
+        self.roots.remove(root);
+        self.pending.remove(root);
+    }
+
+    pub fn remove_roots<I>(&mut self, roots: I)
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        for root in roots {
+            self.roots.remove(&root);
+            self.pending.remove(&root);
+        }
+    }
+
+    pub fn list(&self, root: &Path) -> Vec<Value> {
+        self.roots
+            .get(root)
+            .map(|triggers| {
+                triggers
+                    .values()
+                    .map(|entry| entry.definition.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn snapshot(&self) -> Vec<(PathBuf, Vec<Value>)> {
+        self.roots
+            .iter()
+            .map(|(root, triggers)| {
+                (
+                    root.clone(),
+                    triggers
+                        .values()
+                        .map(|entry| entry.definition.clone())
+                        .collect::<Vec<Value>>(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn has_pending(&self, root: &Path) -> bool {
+        self.pending
+            .get(root)
+            .is_some_and(|pending| pending.dirty || !pending.changed_paths.is_empty())
+    }
+}
+
+fn trigger_might_match_paths(definition: &Value, changed_paths: &BTreeSet<String>) -> bool {
+    let scoped_paths = scope_paths_by_relative_root(definition, changed_paths);
+    if scoped_paths.is_empty() {
+        return false;
+    }
+    let Some(expression) = definition.get("expression") else {
+        return true;
+    };
+    expression_might_match(expression, &scoped_paths).unwrap_or(true)
+}
+
+fn scope_paths_by_relative_root(
+    definition: &Value,
+    changed_paths: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(relative_root) = definition.get("relative_root").and_then(Value::as_str) else {
+        return changed_paths.iter().cloned().collect();
+    };
+    let Some(relative_root) = normalize_relative_path(Path::new(relative_root)) else {
+        return Vec::new();
+    };
+    let prefix = format!("{relative_root}/");
+    changed_paths
+        .iter()
+        .filter_map(|path| {
+            if path == &relative_root {
+                Some(String::new())
+            } else {
+                path.strip_prefix(&prefix).map(ToOwned::to_owned)
+            }
+        })
+        .collect()
+}
+
+fn expression_might_match(expression: &Value, scoped_paths: &[String]) -> Option<bool> {
+    let terms = expression.as_array()?;
+    let op = terms.first()?.as_str()?;
+    match op {
+        "suffix" => {
+            let suffix = terms.get(1)?.as_str()?;
+            Some(
+                scoped_paths
+                    .iter()
+                    .any(|path| path.rsplit_once('.').is_some_and(|(_, ext)| ext == suffix)),
+            )
+        }
+        "match" => {
+            let _needle = terms.get(1)?.as_str()?;
+            // Conservative prefiltering: until we implement full Watchman match
+            // semantics here, we must not suppress trigger execution.
+            None
+        }
+        "anyof" => {
+            let mut saw_unknown = false;
+            for term in terms.iter().skip(1) {
+                match expression_might_match(term, scoped_paths) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => saw_unknown = true,
+                }
+            }
+            if saw_unknown { None } else { Some(false) }
+        }
+        "allof" => {
+            let mut saw_unknown = false;
+            for term in terms.iter().skip(1) {
+                match expression_might_match(term, scoped_paths) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => saw_unknown = true,
+                }
+            }
+            if saw_unknown { None } else { Some(true) }
+        }
+        _ => None,
+    }
+}
+
+fn normalize_relative_path(path: &Path) -> Option<String> {
+    let mut out = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => out.push(part.to_string_lossy().to_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join("/"))
+    }
+}
+
+fn run_trigger(
+    root: &Path,
+    view: &Arc<InMemoryView>,
+    definition: &Value,
+    since: &str,
+) -> Result<String, String> {
+    let name_query = build_trigger_query(definition, since, &[Value::String("name".to_string())]);
+    let name_result = crate::query::execute_query(Arc::clone(view), &name_query, None, &[], None);
+    let current_clock = name_result
+        .get("clock")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "trigger query did not return a clock".to_string())?
+        .to_string();
+    let files = extract_file_names(&name_result)?;
+    if files.is_empty() {
+        return Ok(current_clock);
+    }
+
+    if let Err(err) = spawn_trigger_command(root, definition, since, &current_clock, &files, view) {
+        let trigger_name = definition
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>");
+        eprintln!("trigger {root:?}:{trigger_name} failed: {err}");
+    }
+    Ok(current_clock)
+}
+
+fn query_clock_without_spawning(view: &Arc<InMemoryView>, since: &str) -> String {
+    let query = json!({
+        "fields": ["name"],
+        "since": since,
+    });
+    let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None);
+    result
+        .get("clock")
+        .and_then(Value::as_str)
+        .unwrap_or(since)
+        .to_string()
+}
+
+fn build_trigger_query(definition: &Value, since: &str, fields: &[Value]) -> Value {
+    let mut query = serde_json::Map::new();
+    query.insert("fields".to_string(), Value::Array(fields.to_vec()));
+    query.insert("since".to_string(), Value::String(since.to_string()));
+    if let Some(relative_root) = definition.get("relative_root") {
+        query.insert("relative_root".to_string(), relative_root.clone());
+    }
+    if let Some(expression) = definition.get("expression") {
+        query.insert("expression".to_string(), expression.clone());
+    }
+    Value::Object(query)
+}
+
+fn extract_file_names(result: &Value) -> Result<Vec<String>, String> {
+    let Some(files) = result.get("files").and_then(Value::as_array) else {
+        return Err("trigger query did not return a files array".to_string());
+    };
+    files
+        .iter()
+        .map(|file| {
+            file.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "trigger query returned a non-string file entry".to_string())
+        })
+        .collect()
+}
+
+fn spawn_trigger_command(
+    root: &Path,
+    definition: &Value,
+    since: &str,
+    current_clock: &str,
+    files: &[String],
+    view: &Arc<InMemoryView>,
+) -> Result<(), String> {
+    let command = definition
+        .get("command")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "trigger definition must include a command array".to_string())?;
+    let Some(program) = command.first().and_then(Value::as_str) else {
+        return Err("trigger command must begin with a string program name".to_string());
+    };
+
+    let trigger_name = definition
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "trigger definition must include a string name".to_string())?;
+    let max_files_stdin = definition
+        .get("max_files_stdin")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if max_files_stdin < 0 {
+        return Err("max_files_stdin must be >= 0".to_string());
+    }
+    let overflow = max_files_stdin > 0 && files.len() > max_files_stdin as usize;
+    let stdin_files: Vec<String> = if max_files_stdin > 0 {
+        files
+            .iter()
+            .take(max_files_stdin as usize)
+            .cloned()
+            .collect()
+    } else {
+        files.to_vec()
+    };
+
+    let mut child = Command::new(program);
+    for arg in &command[1..] {
+        let Some(arg) = arg.as_str() else {
+            return Err("trigger command arguments must be strings".to_string());
+        };
+        child.arg(arg);
+    }
+    if definition
+        .get("append_files")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        child.args(files);
+    }
+
+    child.env("WATCHMAN_ROOT", root);
+    if let Ok(sock) = std::env::var("WATCHMAN_SOCK") {
+        child.env("WATCHMAN_SOCK", sock);
+    }
+    child.env("WATCHMAN_TRIGGER", trigger_name);
+    child.env("WATCHMAN_SINCE", since);
+    child.env("WATCHMAN_CLOCK", current_clock);
+    child.env(
+        "WATCHMAN_FILES_OVERFLOW",
+        if overflow { "true" } else { "false" },
+    );
+    if let Some(relative_root) = definition.get("relative_root").and_then(Value::as_str) {
+        child.env("WATCHMAN_RELATIVE_ROOT", root.join(relative_root));
+    }
+    child.current_dir(resolve_working_dir(root, definition)?);
+
+    if let Some(stdout) = definition.get("stdout") {
+        child.stdout(open_redirect(stdout, "stdout")?);
+    }
+    if let Some(stderr) = definition.get("stderr") {
+        child.stderr(open_redirect(stderr, "stderr")?);
+    }
+
+    let stdin_payload = build_stdin_payload(definition, &stdin_files, since, view)?;
+    let status = if let Some(payload) = stdin_payload {
+        child.stdin(Stdio::piped());
+        let mut child = child
+            .spawn()
+            .map_err(|err| format!("failed to spawn trigger command: {err}"))?;
+        if let Some(mut handle) = child.stdin.take() {
+            handle
+                .write_all(&payload)
+                .map_err(|err| format!("failed to write trigger stdin: {err}"))?;
+        }
+        child
+            .wait()
+            .map_err(|err| format!("failed to wait on trigger command: {err}"))?
+    } else {
+        child.stdin(Stdio::null());
+        child
+            .status()
+            .map_err(|err| format!("failed to spawn trigger command: {err}"))?
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("trigger command exited with status {status}"))
+    }
+}
+
+fn resolve_working_dir(root: &Path, definition: &Value) -> Result<PathBuf, String> {
+    let base_dir =
+        if let Some(relative_root) = definition.get("relative_root").and_then(Value::as_str) {
+            root.join(relative_root)
+        } else {
+            root.to_path_buf()
+        };
+    let Some(chdir) = definition.get("chdir") else {
+        return Ok(base_dir);
+    };
+    let Some(chdir) = chdir.as_str() else {
+        return Err("trigger chdir must be a string".to_string());
+    };
+    let path = PathBuf::from(chdir);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(base_dir.join(path))
+    }
+}
+
+fn build_stdin_payload(
+    definition: &Value,
+    files: &[String],
+    since: &str,
+    view: &Arc<InMemoryView>,
+) -> Result<Option<Vec<u8>>, String> {
+    let stdin = definition.get("stdin");
+    let Some(stdin) = stdin else {
+        return Ok(None);
+    };
+
+    if stdin.as_str() == Some("/dev/null") {
+        return Ok(None);
+    }
+
+    if stdin.as_str() == Some("NAME_PER_LINE") {
+        let mut payload = Vec::new();
+        for file in files {
+            writeln!(&mut payload, "{file}")
+                .map_err(|err| format!("failed to write trigger stdin: {err}"))?;
+        }
+        return Ok(Some(payload));
+    }
+
+    if let Some(fields) = stdin.as_array() {
+        return render_structured_stdin(definition, fields, since, view).map(Some);
+    }
+
+    Err("unsupported trigger stdin configuration".to_string())
+}
+
+fn render_structured_stdin(
+    definition: &Value,
+    fields: &[Value],
+    since: &str,
+    view: &Arc<InMemoryView>,
+) -> Result<Vec<u8>, String> {
+    let query = build_trigger_query(definition, since, fields);
+    let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None);
+    let mut files = result
+        .get("files")
+        .cloned()
+        .ok_or_else(|| "trigger query did not return stdin payload".to_string())?;
+    let max_files_stdin = definition
+        .get("max_files_stdin")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if max_files_stdin > 0 {
+        let Some(files_array) = files.as_array_mut() else {
+            return Err("trigger query returned a non-array stdin payload".to_string());
+        };
+        files_array.truncate(max_files_stdin as usize);
+    }
+    serde_json::to_vec(&files).map_err(|err| format!("failed to encode trigger stdin: {err}"))
+}
+
+fn open_redirect(value: &Value, label: &str) -> Result<Stdio, String> {
+    let Some(path) = value.as_str() else {
+        return Err(format!("trigger {label} must be a string"));
+    };
+    let (append, path) = if let Some(path) = path.strip_prefix(">>") {
+        (true, path)
+    } else if let Some(path) = path.strip_prefix('>') {
+        (false, path)
+    } else {
+        return Err(format!("trigger {label} must start with > or >>"));
+    };
+    let mut file = OpenOptions::new();
+    file.create(true).write(true);
+    if append {
+        file.append(true);
+    } else {
+        file.truncate(true);
+    }
+    file.open(path)
+        .map(Stdio::from)
+        .map_err(|err| format!("failed to open trigger {label} redirection: {err}"))
+}

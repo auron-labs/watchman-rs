@@ -1,0 +1,558 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+
+use crate::cookie_sync::CookieSync;
+use crate::state::{ClockState, RecrawlInfo};
+use crate::watcher::{FileChange, FileChangeKind, WatcherOutcome};
+
+pub trait QueryableView: Send + Sync {
+    fn name(&self) -> &str;
+    fn wait_until_ready(&self);
+    fn current_clock_string(&self) -> String;
+    fn current_tick(&self) -> u64;
+    fn is_fresh_instance(&self) -> bool;
+    fn recrawl_info(&self) -> Option<RecrawlInfo>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileRecord {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub created_tick: u64,
+    pub observed_tick: u64,
+    pub created_timestamp: i64,
+    pub observed_timestamp: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuerySnapshot {
+    pub root_path: PathBuf,
+    pub current_clock: String,
+    pub clock_prefix: String,
+    pub is_fresh_instance: bool,
+    pub files: Vec<FileRecord>,
+}
+
+#[derive(Debug)]
+struct ViewState {
+    clock: ClockState,
+    files: BTreeMap<PathBuf, FileRecord>,
+    pending: Vec<FileChange>,
+    cursors: BTreeMap<String, u64>,
+    last_age_out_timestamp: i64,
+    last_age_out_tick: u64,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            clock: ClockState::new(1),
+            files: BTreeMap::new(),
+            pending: Vec::new(),
+            cursors: BTreeMap::new(),
+            last_age_out_timestamp: 0,
+            last_age_out_tick: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct InMemoryView {
+    name: String,
+    root_path: PathBuf,
+    ready: Mutex<bool>,
+    ready_cv: Condvar,
+    state: Mutex<ViewState>,
+}
+
+impl InMemoryView {
+    pub fn new_pending(
+        root_path: impl Into<PathBuf>,
+        name: impl Into<String>,
+        root_number: u64,
+    ) -> Self {
+        let mut state = ViewState {
+            clock: ClockState::new(root_number),
+            ..ViewState::default()
+        };
+        state.last_age_out_timestamp = now_unix_seconds();
+        Self {
+            name: name.into(),
+            root_path: root_path.into(),
+            ready: Mutex::new(false),
+            ready_cv: Condvar::new(),
+            state: Mutex::new(state),
+        }
+    }
+
+    pub fn mark_ready(&self) {
+        let already_ready = {
+            let ready = self.ready.lock().expect("ready lock poisoned");
+            *ready
+        };
+        if already_ready {
+            return;
+        }
+
+        self.crawl_root();
+
+        let mut ready = self.ready.lock().expect("ready lock poisoned");
+        if *ready {
+            return;
+        }
+        *ready = true;
+        self.ready_cv.notify_all();
+    }
+
+    pub fn advance_tick(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .clock
+            .advance_tick()
+    }
+
+    pub fn mark_recrawl(&self, reason: impl Into<String>) {
+        self.mark_recrawl_with_warning(reason, None);
+    }
+
+    pub fn mark_recrawl_with_warning(&self, reason: impl Into<String>, warning: Option<String>) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        state.clock.mark_recrawl(reason, warning);
+        let mut discovered = BTreeMap::new();
+        crawl_directory(&self.root_path, &self.root_path, &mut discovered);
+        state.files = discovered
+            .into_keys()
+            .map(|path| {
+                let record = FileRecord {
+                    path: path.clone(),
+                    exists: true,
+                    created_tick: 0,
+                    observed_tick: 0,
+                    created_timestamp: timestamp_for_path(&self.root_path.join(&path)),
+                    observed_timestamp: timestamp_for_path(&self.root_path.join(&path)),
+                };
+                (path, record)
+            })
+            .collect();
+        state.pending.clear();
+    }
+
+    pub fn set_named_cursor(&self, name: impl Into<String>, tick: u64) {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .cursors
+            .insert(name.into(), tick);
+    }
+
+    pub fn named_cursor(&self, name: &str) -> Option<u64> {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .cursors
+            .get(name)
+            .copied()
+    }
+
+    pub fn named_cursors(&self) -> BTreeMap<String, u64> {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .cursors
+            .clone()
+    }
+
+    pub fn consider_age_out(&self, gc_age_secs: i64, gc_interval_secs: i64) {
+        if gc_interval_secs <= 0 {
+            return;
+        }
+        let now = now_unix_seconds();
+        let last = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .last_age_out_timestamp;
+        if now <= last + gc_interval_secs {
+            return;
+        }
+        self.perform_age_out(gc_age_secs);
+    }
+
+    pub fn perform_age_out(&self, gc_age_secs: i64) {
+        let now = now_unix_seconds();
+        let cutoff = now.saturating_sub(gc_age_secs.max(0));
+        let mut state = self.state.lock().expect("state lock poisoned");
+        state
+            .files
+            .retain(|_, record| record.exists || record.observed_timestamp > cutoff);
+        state.last_age_out_timestamp = now;
+        state.last_age_out_tick = state.clock.tick();
+        let last_age_out_tick = state.last_age_out_tick;
+        state.cursors.retain(|_, tick| *tick >= last_age_out_tick);
+    }
+
+    pub fn query_is_fresh_instance(&self, since: Option<&str>) -> bool {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .clock
+            .query_is_fresh_instance(since)
+    }
+
+    pub fn query_snapshot(&self, since: Option<&str>) -> QuerySnapshot {
+        let state = self.state.lock().expect("state lock poisoned");
+        QuerySnapshot {
+            root_path: self.root_path.clone(),
+            current_clock: state.clock.current_clock_string(),
+            clock_prefix: state.clock.clock_prefix(),
+            is_fresh_instance: state.clock.query_is_fresh_instance(since),
+            files: state.files.values().cloned().collect(),
+        }
+    }
+
+    pub fn sync_clock_string(&self) -> String {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        let tick = state.clock.advance_tick();
+        state.clock.render_tick_clock(tick)
+    }
+
+    pub fn apply_watcher_outcome(&self, outcome: &WatcherOutcome) {
+        match outcome {
+            WatcherOutcome::ApplyEvents(changes) => {
+                if !changes.is_empty() {
+                    self.apply_changes(changes);
+                }
+            }
+            WatcherOutcome::DesyncedRecrawl { reason } => {
+                self.mark_recrawl(reason.clone());
+            }
+            WatcherOutcome::CancelRoot => {}
+        }
+    }
+
+    pub fn snapshot_files(&self) -> Vec<FileRecord> {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .files
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn pending_changes(&self) -> Vec<FileChange> {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .pending
+            .clone()
+    }
+
+    pub fn clear_watcher_debug_info(&self) {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .pending
+            .clear();
+    }
+
+    pub fn drain_pending_changes(&self) -> Vec<FileChange> {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        std::mem::take(&mut state.pending)
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .pending
+            .is_empty()
+    }
+
+    fn crawl_root(&self) {
+        let mut discovered = BTreeMap::new();
+        crawl_directory(&self.root_path, &self.root_path, &mut discovered);
+
+        let mut state = self.state.lock().expect("state lock poisoned");
+        for path in discovered.into_keys() {
+            let absolute_path = self.root_path.join(&path);
+            state.files.entry(path.clone()).or_insert(FileRecord {
+                path,
+                exists: true,
+                created_tick: 0,
+                observed_tick: 0,
+                created_timestamp: timestamp_for_path(&absolute_path),
+                observed_timestamp: timestamp_for_path(&absolute_path),
+            });
+        }
+    }
+
+    fn apply_changes(&self, changes: &[FileChange]) {
+        self.apply_changes_with_cookie_sync(changes, None);
+    }
+
+    pub fn apply_changes_with_cookie_sync(
+        &self,
+        changes: &[FileChange],
+        cookie_sync: Option<&CookieSync>,
+    ) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        let tick = state.clock.advance_tick();
+        let mut observed_cookies = Vec::new();
+        for change in changes {
+            if cookie_sync.is_some_and(|sync| sync.is_cookie_path(&change.path)) {
+                observed_cookies.push(change.path.clone());
+                continue;
+            }
+
+            let Some(path) = relative_change_path(&self.root_path, &change.path) else {
+                continue;
+            };
+
+            let entry = state.files.entry(path.clone()).or_insert(FileRecord {
+                path,
+                exists: false,
+                created_tick: tick,
+                observed_tick: tick,
+                created_timestamp: now_unix_seconds(),
+                observed_timestamp: now_unix_seconds(),
+            });
+
+            entry.observed_tick = tick;
+            entry.observed_timestamp = now_unix_seconds();
+            match change.kind {
+                FileChangeKind::Create | FileChangeKind::Modify => {
+                    if !entry.exists {
+                        entry.created_tick = tick;
+                        entry.created_timestamp = entry.observed_timestamp;
+                    }
+                    entry.exists = true;
+                }
+                FileChangeKind::Delete => {
+                    entry.exists = false;
+                }
+            }
+            state.pending.push(change.clone());
+        }
+        drop(state);
+
+        if let Some(sync) = cookie_sync {
+            for cookie in observed_cookies {
+                sync.notify_cookie(&cookie);
+            }
+        }
+    }
+}
+
+impl QueryableView for InMemoryView {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn wait_until_ready(&self) {
+        let mut ready = self.ready.lock().expect("ready lock poisoned");
+        while !*ready {
+            ready = self.ready_cv.wait(ready).expect("ready wait poisoned");
+        }
+    }
+
+    fn current_clock_string(&self) -> String {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .clock
+            .current_clock_string()
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.state.lock().expect("state lock poisoned").clock.tick()
+    }
+
+    fn is_fresh_instance(&self) -> bool {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .clock
+            .is_fresh_instance()
+    }
+
+    fn recrawl_info(&self) -> Option<RecrawlInfo> {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .clock
+            .recrawl_info()
+    }
+}
+
+fn crawl_directory(root: &Path, path: &Path, files: &mut BTreeMap<PathBuf, ()>) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let child = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+
+        if file_type.is_dir() {
+            if let Some(relative) = relative_change_path(root, &child) {
+                files.insert(relative, ());
+            }
+            crawl_directory(root, &child, files);
+            continue;
+        }
+
+        let Some(relative) = relative_change_path(root, &child) else {
+            continue;
+        };
+        files.insert(relative, ());
+    }
+}
+
+fn now_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn timestamp_for_path(path: &Path) -> i64 {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_else(now_unix_seconds)
+}
+
+fn relative_change_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    if relative
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        return None;
+    }
+    Some(relative.components().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::cookie_sync::{CookieSync, SyncWaitOutcome};
+    use crate::watcher::FileChangeKind;
+
+    fn unique_temp_root(label: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "watchman-view-cookie-sync-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn cookie_sync_filters_cookie_paths_from_view_state() {
+        let root = unique_temp_root("filters");
+        let view = InMemoryView::new_pending(&root, "inotify", 1);
+        let sync = CookieSync::new(&root);
+        let pending = sync.sync().unwrap();
+        let cookie = pending.cookie_file_names()[0].clone();
+
+        view.apply_changes_with_cookie_sync(
+            &[
+                FileChange {
+                    path: root.join("visible.txt"),
+                    kind: FileChangeKind::Create,
+                },
+                FileChange {
+                    path: cookie.clone(),
+                    kind: FileChangeKind::Create,
+                },
+            ],
+            Some(&sync),
+        );
+
+        let paths: Vec<PathBuf> = view
+            .snapshot_files()
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert!(paths.contains(&PathBuf::from("visible.txt")));
+        assert!(!paths.iter().any(|path| path == &cookie));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cookie_sync_notifies_only_after_batch_is_applied() {
+        let root = unique_temp_root("ordering");
+        let view = InMemoryView::new_pending(&root, "inotify", 1);
+        let sync = CookieSync::new(&root);
+        let pending = sync.sync().unwrap();
+        let cookie = pending.cookie_file_names()[0].clone();
+
+        view.apply_changes_with_cookie_sync(
+            &[
+                FileChange {
+                    path: root.join("before-cookie.txt"),
+                    kind: FileChangeKind::Create,
+                },
+                FileChange {
+                    path: cookie,
+                    kind: FileChangeKind::Create,
+                },
+            ],
+            Some(&sync),
+        );
+
+        let waited = pending.wait(Duration::from_millis(250)).unwrap();
+        match waited {
+            SyncWaitOutcome::Observed(result) => {
+                assert_eq!(result.cookie_file_names.len(), 1);
+                let paths: Vec<PathBuf> = view
+                    .snapshot_files()
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect();
+                assert!(paths.contains(&PathBuf::from("before-cookie.txt")));
+            }
+            SyncWaitOutcome::Aborted => panic!("cookie sync should have been observed"),
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cookie_sync_abort_releases_waiters_for_retry() {
+        let root = unique_temp_root("abort");
+        let sync = CookieSync::new(&root);
+        let pending = sync.sync().unwrap();
+
+        sync.abort_all_cookies();
+        let outcome = pending.wait(Duration::from_millis(250)).unwrap();
+        assert_eq!(outcome, SyncWaitOutcome::Aborted);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "normalized_response": {
+    "asserted-states": [],
+    "clock": "<clock>",
+    "subscribe": "my_sub",
+    "version": "<version>",
+    "warning": "subscription name 'my_sub' is not unique"
+  },
+  "scenario": "subscribe-duplicate-name-warning"
+}
