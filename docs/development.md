@@ -27,7 +27,7 @@ Without `mise`, run the same `cargo` commands directly.
 
 `release-please` tracks the two workspace crates through the manifest config and uses the `cargo-workspace` plugin to keep local crate versions in sync when a dependency bump requires it.
 
-Binary packaging is still anchored to `crates/watchman`. The daemon keeps the existing unprefixed `v...` tag series, and when a daemon release is cut the workflow installs `cargo-zigbuild`, uses `zig`, and runs `goreleaser` with `.goreleaser.yaml`.
+Binary packaging is still anchored to `crates/watchman`. The daemon keeps the existing unprefixed `v...` tag series, and when a daemon release is cut the workflow installs `cargo-zigbuild`, uses `zig`, and runs `goreleaser` with `.goreleaser.yaml` to publish release archives and the Homebrew tap in `aaronflorey/homebrew-tap`.
 
 `crates/serde_bser` gets its own `release-please` tag and GitHub release but is not published to crates.io by automation.
 

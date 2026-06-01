@@ -94,5 +94,5 @@ Public API from `crates/serde_bser/src/lib.rs`:
 
 ## Notes
 
-- `watchman` supports Unix domain sockets and Windows named pipes internally.
+- `watchman` includes named-pipe plumbing in the crate, but the documented daemon startup path is still `--unix-listener-path`; `--named-pipe-path` is parsed but not wired into daemon startup.
 - The public API surface is larger than listed here; this page covers the entry points most useful for application integration.

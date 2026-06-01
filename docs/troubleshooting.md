@@ -38,6 +38,17 @@ watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
 ```
 
+## Daemon flags cannot be mixed with subcommands
+
+**Symptom:** `watchman audit ...` or `watchman rage ...` fails with `daemon flags cannot be combined with subcommands`.
+
+**Cause:** `crates/watchman/src/args.rs` rejects invocations that combine daemon flags such as `--foreground` or `--unix-listener-path` with a subcommand.
+
+**Fix:** Use one mode per invocation:
+
+- daemon mode: `watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock`
+- command mode: `watchman audit /path/to/repo`
+
 ## `watchman rage` cannot gather diagnostics
 
 **Symptom:** `rage` fails while running helper commands.

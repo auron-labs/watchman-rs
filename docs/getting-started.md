@@ -10,6 +10,8 @@ If you want `watchman audit` or `watchman rage` to discover a server without set
 
 ## Install and build
 
+If you want a released binary instead of building from source, the release workflow publishes `watchman` archives and a Homebrew formula from `.goreleaser.yaml` into `aaronflorey/homebrew-tap`.
+
 If you want the binaries on your `PATH` from this checkout, install them with Cargo:
 
 ```sh
