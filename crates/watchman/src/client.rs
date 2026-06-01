@@ -70,6 +70,7 @@ use tokio_util::codec::FramedRead;
 use crate::fields::QueryFieldList;
 use crate::pdu::*;
 use crate::prelude::*;
+use crate::protocol::COMMAND_SHUTDOWN_SERVER;
 
 static SUB_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -252,6 +253,7 @@ impl Connector {
             request_rx,
             request_queue: VecDeque::new(),
             waiting_response: false,
+            expecting_disconnect: false,
             subscriptions: HashMap::new(),
         };
         tokio::spawn(async move {
@@ -341,6 +343,7 @@ impl ReadWriteStream for UnixStream {}
 
 struct SendRequest {
     buf: Vec<u8>,
+    expects_disconnect: bool,
     tx: tokio::sync::oneshot::Sender<Result<Bytes, String>>,
 }
 
@@ -411,6 +414,7 @@ struct ClientTask {
     request_rx: Receiver<TaskItem>,
     request_queue: VecDeque<SendRequest>,
     waiting_response: bool,
+    expecting_disconnect: bool,
     subscriptions: HashMap<String, UnboundedSender<SubscriptionNotification>>,
 }
 
@@ -437,6 +441,7 @@ impl ClientTask {
                 pdu = self.reader.next().fuse() => {
                     match pdu {
                         Some(pdu) => self.process_pdu(pdu?).await?,
+                        None if self.expecting_disconnect && !self.waiting_response => return Ok(()),
                         None => return Err(TaskError::Eof),
                     }
                 }
@@ -520,6 +525,7 @@ impl ClientTask {
                 .pop_front()
                 .expect("waiting_response is only true when request_queue is not empty");
             self.waiting_response = false;
+            self.expecting_disconnect = request.expects_disconnect;
 
             request.respond(Ok(pdu));
         } else {
@@ -559,11 +565,13 @@ impl ClientInner {
         serde_bser::ser::serialize(&mut request_data, &request).map_err(|source| Error::Serialize {
             source: source.into(),
         })?;
+        let expects_disconnect = request_expects_disconnect(&request_data);
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.request_tx
             .send(TaskItem::QueueRequest(SendRequest {
                 buf: request_data,
+                expects_disconnect,
                 tx,
             }))
             .await
@@ -909,6 +917,19 @@ impl Client {
     }
 }
 
+fn request_expects_disconnect(request_data: &[u8]) -> bool {
+    match serde_bser::from_slice::<Value>(request_data) {
+        Ok(Value::Array(values)) => matches!(
+            values.first(),
+            Some(Value::ByteString(command)) if command.as_ref() == COMMAND_SHUTDOWN_SERVER.as_bytes()
+        ) || matches!(
+            values.first(),
+            Some(Value::Utf8String(command)) if command == COMMAND_SHUTDOWN_SERVER
+        ),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -986,5 +1007,18 @@ mod tests {
         fn assert_bounds<T: std::error::Error + Sync + Send + 'static>() {}
         assert_bounds::<Error>();
         assert_bounds::<TaskError>();
+    }
+
+    #[test]
+    fn request_expects_disconnect_for_shutdown_server() {
+        let mut shutdown_request = vec![];
+        serde_bser::ser::serialize(&mut shutdown_request, &["shutdown-server"])
+            .expect("serialize shutdown request");
+        assert!(request_expects_disconnect(&shutdown_request));
+
+        let mut version_request = vec![];
+        serde_bser::ser::serialize(&mut version_request, &["version"])
+            .expect("serialize version request");
+        assert!(!request_expects_disconnect(&version_request));
     }
 }
