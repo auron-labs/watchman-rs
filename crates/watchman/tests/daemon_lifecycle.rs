@@ -12,6 +12,8 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(unix)]
@@ -132,6 +134,60 @@ fn background_spawn_refuses_second_instance() {
         second.is_err(),
         "background spawn should fail when pidfile already locked"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_can_daemonize_and_accept_requests() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("background-binary.sock");
+    let pidfile = unique_path("background-binary.pid");
+    let logfile = unique_path("background-binary.log");
+    let statefile = unique_path("background-binary.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let pid = read_pidfile(&pidfile).expect("daemon pidfile should be readable");
+    assert!(
+        pid.trim().parse::<u32>().is_ok(),
+        "daemon pidfile should contain a numeric pid"
+    );
+
+    let mut stream = UnixStream::connect(&socket).expect("should connect to background daemon");
+    stream
+        .write_all(b"[\"get-sockname\"]\n")
+        .expect("get-sockname write should succeed");
+    let mut response = vec![0_u8; 4096];
+    let read = stream
+        .read(&mut response)
+        .expect("get-sockname read should succeed");
+    let text = String::from_utf8_lossy(&response[..read]);
+    assert!(
+        text.contains(&socket.display().to_string()),
+        "unexpected response: {text}"
+    );
+    drop(stream);
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
 }
 
 #[test]
@@ -374,6 +430,17 @@ fn wait_for_absence(path: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(25));
     }
     panic!("path was not removed before timeout: {}", path.display());
+}
+
+#[cfg(unix)]
+fn wait_for_file(path: &std::path::Path) {
+    for _ in 0..80 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("file did not appear before timeout: {}", path.display());
 }
 
 #[cfg(unix)]

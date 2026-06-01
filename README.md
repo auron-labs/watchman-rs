@@ -1,93 +1,127 @@
 # watchman-rs
 
-Standalone Rust workspace for a Watchman-compatible daemon, client API, diagnostic subcommands, and a BSER codec crate.
+[![License](https://img.shields.io/github/license/auron-labs/watchman-rs?style=flat-square)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/auron-labs/watchman-rs/rust.yml?branch=main&style=flat-square&label=ci)](https://github.com/auron-labs/watchman-rs/actions/workflows/rust.yml)
+[![Release](https://img.shields.io/github/v/release/auron-labs/watchman-rs?sort=semver&style=flat-square)](https://github.com/auron-labs/watchman-rs/releases)
 
-## What This Repo Includes
+`watchman-rs` is a Rust workspace for running a Watchman-compatible daemon, using a Rust client API, and working with BSER payloads.
 
-- `crates/watchman`: `watchman`, a standalone daemon implementation that also exposes the Rust client API.
-- `crates/serde_bser`: `serde_bser`, a serde implementation of the Watchman BSER encoding.
+If you are here to try the daemon locally, start with the quick start below. If you want crate-level details or deeper behavior, the `docs/` folder has the full reference set.
 
-## Why You Might Use It
+## What this repository is for
 
-- Run a Rust-native Watchman-compatible daemon locally.
-- Inspect or troubleshoot a Watchman installation with `watchman audit` and `watchman rage`.
-- Embed Watchman client support in a Rust application through the `watchman` crate.
-- Read and write BSER payloads in Rust.
+This repo is useful if you want to:
 
-## Install
+- run a Rust-native Watchman-compatible daemon,
+- inspect a Watchman instance with `watchman audit` and `watchman rage`,
+- embed Watchman client support in a Rust application, or
+- read and write BSER data in Rust.
 
-### Download a Release Archive
+The workspace has two crates:
 
-GitHub Releases publish prebuilt archives for supported platforms when a daemon release is cut.
+- `crates/watchman`: the `watchman` daemon binary and Rust client API
+- `crates/serde_bser`: serde support for Watchman's BSER encoding
 
-### Build From Source
+## Quick start
 
-The workspace is pinned to stable Rust with `mise.toml`.
+### 1. Build or install `watchman`
+
+If you want a released binary, the release workflow publishes archives and a Homebrew formula through `aaronflorey/homebrew-tap`.
+
+If you want to build from this checkout, the repo is pinned to stable Rust with `mise.toml`:
 
 ```sh
 mise exec -- cargo build --workspace
 ```
 
-If you do not use `mise`, install stable Rust and run:
+Without `mise`:
 
 ```sh
 cargo build --workspace
 ```
 
-### Install `watchman`
+If you want the binary on your `PATH` from this checkout:
 
 ```sh
 cargo install --path crates/watchman
 ```
 
-## Quick Start
+### 2. Start the daemon
 
-### Start the Daemon
+`watchman` daemonizes by default on Unix. For a normal local run, give it a socket path and, ideally, a pidfile and logfile:
 
-`watchman` currently requires an explicit Unix socket path.
+```sh
+watchman \
+  --unix-listener-path=/tmp/watchman-rs.sock \
+  --pidfile=/tmp/watchman-rs.pid \
+  --logfile=/tmp/watchman-rs.log
+```
+
+For local debugging, keep it attached to your terminal instead:
 
 ```sh
 watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 ```
 
-Optional paths:
+Useful optional paths:
 
 - `--logfile=/path/to/watchman.log`
 - `--statefile=/path/to/state.json`
 - `--pidfile=/path/to/watchman.pid`
 
-### Run an Audit
+### 3. Talk to that daemon
+
+In another shell, point client commands at the socket explicitly:
+
+```sh
+WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
+```
 
 `watchman audit` compares the filesystem against Watchman's view of a repository root.
 
-```sh
-watchman audit /path/to/repo
-```
-
-### Collect Diagnostics
+To collect diagnostics instead:
 
 ```sh
 watchman rage
 ```
 
-## Configuration
+## A few things worth knowing up front
 
-- `watchman` currently requires `--unix-listener-path=...` on startup.
-- `watchman` includes `audit` and `rage` subcommands in the same crate as the daemon and client API.
-- `watchman::Connector` uses `WATCHMAN_SOCK` first. If it is unset, it falls back to `watchman --output-encoding bser-v2 get-sockname`.
-- Server root detection defaults to `.watchmanconfig`, `.hg`, `.git`, and `.svn`.
+- On Unix, omitting `--foreground` causes a double-fork daemon launch. Use `--foreground` when you want logs and startup errors in the current terminal.
+- Daemon mode and subcommand mode are separate. Do not combine daemon flags such as `--foreground` or `--unix-listener-path` with `audit` or `rage`.
+- `watchman::Connector` checks `WATCHMAN_SOCK` first. If it is unset, it falls back to `watchman --output-encoding bser-v2 get-sockname`.
+- Root detection defaults to `.watchmanconfig`, `.hg`, `.git`, and `.svn`.
+- `--named-pipe-path` is parsed by the argument layer, but it is not documented runtime behavior for daemon startup.
 
 ## Troubleshooting
 
-- If the daemon fails to start, confirm that the parent directory for `--unix-listener-path` already exists and is writable.
-- If `watchman` subcommands connect to the wrong instance, set `WATCHMAN_SOCK` explicitly before running commands.
+- If startup fails with `missing --unix-listener-path`, add `--unix-listener-path=/path/to/socket`.
+- If the daemon appears to start and then disappear, pass `--foreground` once to surface startup errors in the current terminal.
+- If binding the socket fails, make sure the parent directory already exists and is writable.
+- If `audit` or `rage` talks to the wrong server, set `WATCHMAN_SOCK` explicitly.
 - If root resolution fails in tests or local experiments, create a `.watchmanconfig` file in the repository root you want to watch.
+
+More detailed failure modes live in [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
 ## Development
 
-Build and test the workspace with the same commands used by CI:
+Local setup and release notes live in [`docs/development.md`](docs/development.md).
+
+The CI-backed workspace commands are:
 
 ```sh
 mise exec -- cargo build --workspace
 mise exec -- cargo test --workspace
 ```
+
+Without `mise`, run the same `cargo` commands directly.
+
+## Documentation
+
+Start here if you want more detail:
+
+- [`docs/getting-started.md`](docs/getting-started.md)
+- [`docs/configuration.md`](docs/configuration.md)
+- [`docs/cli.md`](docs/cli.md)
+- [`docs/api.md`](docs/api.md)
+- [`docs/troubleshooting.md`](docs/troubleshooting.md)
