@@ -22,9 +22,9 @@ use watchman::pdu::{
     Clock, ClockSpec, FatClockData, QueryRequestCommon, SavedStateClockData, ScmAwareClockData,
     SyncTimeout, TriggerRequest,
 };
-use watchman::{CanonicalPath, Connector, Value};
 use watchman::protocol::{Encoding, ProtocolState};
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
+use watchman::{CanonicalPath, Connector, Value};
 
 #[tokio::test]
 async fn rust_daemon_phase5_trigger_lifecycle_contract() {
@@ -1100,7 +1100,11 @@ fn tool_available(program: &str) -> bool {
 
 fn init_git_repo(root: &Path) {
     run(root, "git", &["init", "-b", "main"]);
-    run(root, "git", &["config", "user.email", "watchman@example.com"]);
+    run(
+        root,
+        "git",
+        &["config", "user.email", "watchman@example.com"],
+    );
     run(root, "git", &["config", "user.name", "Watchman Test"]);
     run(root, "git", &["add", "."]);
     run(root, "git", &["commit", "-m", "base"]);

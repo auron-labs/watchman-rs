@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use watchman::{CanonicalPath, Connector};
 use watchman::config::reload_global_config;
 use watchman::protocol::{Encoding, ProtocolState};
 use watchman::signals;
+use watchman::{CanonicalPath, Connector};
 
 #[tokio::test]
 async fn rust_daemon_phase9_watchman_config_file_controls_root_resolution() {

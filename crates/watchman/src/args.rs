@@ -116,6 +116,7 @@ impl TryFrom<DaemonArgs> for Args {
     type Error = anyhow::Error;
 
     fn try_from(args: DaemonArgs) -> Result<Self, Self::Error> {
+        validate_named_pipe_path(args.named_pipe_path.as_ref())?;
         let unix_listener_path = args
             .unix_listener_path
             .ok_or_else(|| anyhow::anyhow!("missing --unix-listener-path"))?;
@@ -179,6 +180,7 @@ impl Args {
             }
         }
 
+        validate_named_pipe_path(named_pipe_path.as_ref())?;
         let unix_listener_path =
             unix_listener_path.ok_or_else(|| anyhow::anyhow!("missing --unix-listener-path"))?;
         let _ = no_spawn;
@@ -193,6 +195,15 @@ impl Args {
     }
 }
 
+fn validate_named_pipe_path(named_pipe_path: Option<&PathBuf>) -> anyhow::Result<()> {
+    if named_pipe_path.is_some() {
+        anyhow::bail!(
+            "--named-pipe-path is not supported in this build; use --unix-listener-path instead"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -205,9 +216,13 @@ mod tests {
     #[test]
     fn parse_rejects_unknown_arguments() {
         let err = Args::parse(
-            ["watchman", "--unix-listener-path=/tmp/watchman.sock", "--bogus"]
-                .into_iter()
-                .map(str::to_string),
+            [
+                "watchman",
+                "--unix-listener-path=/tmp/watchman.sock",
+                "--bogus",
+            ]
+            .into_iter()
+            .map(str::to_string),
         )
         .expect_err("unknown args should fail fast");
 
@@ -245,7 +260,9 @@ mod tests {
         ])
         .expect("daemon flags should parse");
 
-        let Invocation::Daemon(args) = cli.into_invocation().expect("daemon invocation should work")
+        let Invocation::Daemon(args) = cli
+            .into_invocation()
+            .expect("daemon invocation should work")
         else {
             panic!("expected daemon invocation");
         };
@@ -268,17 +285,33 @@ mod tests {
 
     #[test]
     fn cli_rejects_mixing_subcommands_and_daemon_flags() {
-        let err = Cli::from_iter_safe([
-            "watchman",
-            "audit",
-            "/tmp/repo",
-            "--foreground",
-        ])
-        .expect_err("subcommands should not accept daemon flags");
+        let err = Cli::from_iter_safe(["watchman", "audit", "/tmp/repo", "--foreground"])
+            .expect_err("subcommands should not accept daemon flags");
 
         assert!(
             err.to_string().contains("--foreground")
-                || err.to_string().contains("daemon flags cannot be combined with subcommands")
+                || err
+                    .to_string()
+                    .contains("daemon flags cannot be combined with subcommands")
+        );
+    }
+
+    #[test]
+    fn parse_rejects_named_pipe_path() {
+        let err = Args::parse(
+            [
+                "watchman",
+                "--unix-listener-path=/tmp/watchman.sock",
+                "--named-pipe-path=\\\\.\\pipe\\watchman",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect_err("named pipe path should be rejected explicitly");
+
+        assert!(
+            err.to_string()
+                .contains("--named-pipe-path is not supported")
         );
     }
 }

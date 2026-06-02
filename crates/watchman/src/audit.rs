@@ -19,12 +19,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::Connector;
+use crate::prelude::*;
 use ahash::AHashMap;
 use jwalk::WalkDir;
 use serde::Deserialize;
 use structopt::StructOpt;
-use crate::prelude::*;
-use crate::Connector;
 
 #[derive(StructOpt, Debug)]
 #[structopt(
@@ -35,6 +35,12 @@ use crate::Connector;
 pub struct AuditCmd {
     #[structopt(name = "path", parse(from_os_str))]
     path: PathBuf,
+
+    #[structopt(long = "socket", parse(from_os_str))]
+    socket: Option<PathBuf>,
+
+    #[structopt(long = "watchman-cli-path", parse(from_os_str))]
+    watchman_cli_path: Option<PathBuf>,
 
     #[structopt(
         long = "settle_period",
@@ -457,6 +463,18 @@ pub async fn audit_repo(
 }
 
 impl AuditCmd {
+    fn connector(&self) -> Connector {
+        let mut connector = if let Some(socket) = self.socket.as_ref() {
+            Connector::default().unix_domain_socket(socket)
+        } else {
+            Connector::new()
+        };
+        if let Some(path) = self.watchman_cli_path.as_ref() {
+            connector = connector.watchman_cli_path(path);
+        }
+        connector
+    }
+
     fn to_audit_option(&self) -> AuditOption {
         AuditOption {
             settle_period_ms: self.settle_period_ms,
@@ -467,7 +485,7 @@ impl AuditCmd {
     }
 
     pub async fn run(&self) -> anyhow::Result<()> {
-        let client = Connector::new().connect().await?;
+        let client = self.connector().connect().await?;
         let mut out = std::io::stdout();
 
         audit_repo(&mut out, &client, &self.path, self.to_audit_option()).await
@@ -537,10 +555,12 @@ mod tests {
         write_watchman_cli(&bin_dir.join("watchman"), &sock, &args_log);
 
         let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
-        let _path_guard = EnvVarGuard::set("PATH", prepend_path(&bin_dir));
+        let _path_guard = EnvVarGuard::set("PATH", prepend_path(&temp_path("audit-empty-bin")));
 
         let cmd = AuditCmd {
             path: root,
+            socket: None,
+            watchman_cli_path: Some(bin_dir.join("watchman")),
             settle_period_ms: None,
             settle_timeout_ms: None,
             sync_timeout_secs: 120,
@@ -549,6 +569,34 @@ mod tests {
 
         let logged_args = fs::read_to_string(&args_log).unwrap();
         assert_eq!(logged_args.trim(), "--output-encoding bser-v2 get-sockname");
+
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_run_explicit_socket_overrides_watchman_sock() {
+        let _lock = crate::test_support::env_lock().lock().unwrap();
+        let root = temp_path("audit-explicit-socket-root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+        fs::write(root.join("hello.txt"), b"hello\n").unwrap();
+
+        let sock = temp_path("audit-explicit.sock");
+        let _ = fs::remove_file(&sock);
+        let server = spawn_server(&sock, &root, 3);
+        wait_for_socket(&sock);
+
+        let _sock_guard = EnvVarGuard::set("WATCHMAN_SOCK", temp_path("bogus.sock"));
+
+        let cmd = AuditCmd {
+            path: root,
+            socket: Some(sock.clone()),
+            watchman_cli_path: None,
+            settle_period_ms: None,
+            settle_timeout_ms: None,
+            sync_timeout_secs: 120,
+        };
+        cmd.run().await.unwrap();
 
         server.join().unwrap();
     }
@@ -682,7 +730,9 @@ mod tests {
 
     fn prepend_path(bin_dir: &Path) -> OsString {
         let mut paths = vec![bin_dir.to_path_buf()];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
         std::env::join_paths(paths).unwrap()
     }
 

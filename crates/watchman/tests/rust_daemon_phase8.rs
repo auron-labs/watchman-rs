@@ -15,8 +15,8 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use watchman::pdu::GetSockNameResponse;
-use watchman::{CanonicalPath, Connector};
 use watchman::protocol::{Encoding, ProtocolState};
+use watchman::{CanonicalPath, Connector};
 
 #[tokio::test]
 async fn rust_daemon_phase8_connector_discovery_and_request_parity() {

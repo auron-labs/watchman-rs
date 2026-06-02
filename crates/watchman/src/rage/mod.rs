@@ -82,14 +82,15 @@ fn getuid() -> nix::unistd::Uid {
 
 struct WatchmanRage {
     stream: Stream,
+    connector: Connector,
 }
 
 impl WatchmanRage {
-    async fn new() -> Self {
+    async fn new(connector: Connector) -> Self {
         let hostname = System::host_name();
         let stream = Stream::new(hostname);
 
-        Self { stream }
+        Self { stream, connector }
     }
 
     fn empty_line(&mut self) -> Result<()> {
@@ -407,7 +408,7 @@ impl WatchmanRage {
         }
 
         // TODO: connect timeself.stream
-        let client = Connector::new().connect().await?;
+        let client = self.connector.connect().await?;
         let version = client.version().await?;
 
         writeln!(self.stream, "Watchman service information:")?;
@@ -581,7 +582,13 @@ impl WatchmanRage {
     bin_name = "watchman rage",
     about = "Collect diagnostic information about the running Watchman service"
 )]
-pub struct RageCmd {}
+pub struct RageCmd {
+    #[structopt(long = "socket", parse(from_os_str))]
+    socket: Option<PathBuf>,
+
+    #[structopt(long = "watchman-cli-path", parse(from_os_str))]
+    watchman_cli_path: Option<PathBuf>,
+}
 
 fn package_query<T>(packages: &[&'static str], query: T) -> String
 where
@@ -602,8 +609,20 @@ where
 }
 
 impl RageCmd {
+    fn connector(&self) -> Connector {
+        let mut connector = if let Some(socket) = self.socket.as_ref() {
+            Connector::default().unix_domain_socket(socket)
+        } else {
+            Connector::new()
+        };
+        if let Some(path) = self.watchman_cli_path.as_ref() {
+            connector = connector.watchman_cli_path(path);
+        }
+        connector
+    }
+
     pub async fn run(&self) -> Result<()> {
-        let mut rage = WatchmanRage::new().await;
+        let mut rage = WatchmanRage::new(self.connector()).await;
         rage.run().await?;
         rage.wait();
 
@@ -672,6 +691,11 @@ mod tests {
 
         let mut rage = WatchmanRage {
             stream: Stream::new(None),
+            connector: RageCmd {
+                socket: None,
+                watchman_cli_path: Some(bin_dir.join("watchman")),
+            }
+            .connector(),
         };
         rage.print_watchman_service_info().await.unwrap();
 
@@ -681,6 +705,38 @@ mod tests {
             lines,
             vec!["--output-encoding bser-v2 get-sockname", "--pretty debug-status"]
         );
+
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rage_service_info_explicit_socket_overrides_watchman_sock() {
+        let _lock = crate::test_support::env_lock().lock().unwrap();
+        let sock = temp_path("rage-explicit.sock");
+        let _ = fs::remove_file(&sock);
+        let server = spawn_server(&sock, ProtocolState::default(), 2);
+        wait_for_socket(&sock);
+
+        let bin_dir = temp_path("rage-explicit-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let args_log = temp_path("rage-explicit.args");
+        write_watchman_cli(&bin_dir.join("watchman"), &sock, &args_log);
+
+        let _sock_guard = EnvVarGuard::set("WATCHMAN_SOCK", temp_path("bogus.sock"));
+        let _path_guard = EnvVarGuard::set("PATH", prepend_path(&bin_dir));
+
+        let mut rage = WatchmanRage {
+            stream: Stream::new(None),
+            connector: RageCmd {
+                socket: Some(sock.clone()),
+                watchman_cli_path: None,
+            }
+            .connector(),
+        };
+        rage.print_watchman_service_info().await.unwrap();
+
+        let logged_args = fs::read_to_string(&args_log).unwrap();
+        assert_eq!(logged_args.trim(), "--pretty debug-status");
 
         server.join().unwrap();
     }

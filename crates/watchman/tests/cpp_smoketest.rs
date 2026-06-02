@@ -52,7 +52,8 @@ async fn cpp_and_rust_daemons_match_on_smoke_scenario() {
     .await;
 
     assert_eq!(
-        rust_snapshot, cpp_snapshot,
+        rust_snapshot,
+        cpp_snapshot,
         "normalized smoke snapshots differed\nRust: {}\nC++: {}",
         serde_json::to_string_pretty(&rust_snapshot).unwrap(),
         serde_json::to_string_pretty(&cpp_snapshot).unwrap()
@@ -220,7 +221,11 @@ async fn run_smoke_scenario(implementation: Implementation) -> serde_json::Value
 
     let trigger_delete = request_json(
         &client,
-        vec![json!("trigger-del"), json!(watch_root), json!("smoke-trigger")],
+        vec![
+            json!("trigger-del"),
+            json!(watch_root),
+            json!("smoke-trigger"),
+        ],
     )
     .await;
     let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
@@ -333,11 +338,7 @@ fn bser_value_to_json(value: BserValue) -> serde_json::Value {
     }
 }
 
-async fn wait_for_name_in_query(
-    client: &watchman::Client,
-    root: &Path,
-    wanted: &str,
-) {
+async fn wait_for_name_in_query(client: &watchman::Client, root: &Path, wanted: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut last_response = serde_json::Value::Null;
     while Instant::now() < deadline {
@@ -353,10 +354,7 @@ async fn wait_for_name_in_query(
         .await;
         last_response = response.clone();
         let files = response["files"].as_array().cloned().unwrap_or_default();
-        if files
-            .iter()
-            .any(|entry| file_name(entry) == Some(wanted))
-        {
+        if files.iter().any(|entry| file_name(entry) == Some(wanted)) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -428,7 +426,11 @@ fn normalize_value(
     }
 }
 
-fn normalize_string(text: String, parent_key: Option<&str>, paths: &ScenarioPaths) -> serde_json::Value {
+fn normalize_string(
+    text: String,
+    parent_key: Option<&str>,
+    paths: &ScenarioPaths,
+) -> serde_json::Value {
     if matches!(parent_key, Some("version")) {
         return json!("<version>");
     }
@@ -491,11 +493,8 @@ fn canonicalize_path(path: &Path) -> Option<String> {
         .ok()
         .map(|canonical| canonical.to_string_lossy().into_owned())
         .or_else(|| {
-            path.to_str().map(|text| {
-                text.strip_prefix("/private")
-                    .unwrap_or(text)
-                    .to_string()
-            })
+            path.to_str()
+                .map(|text| text.strip_prefix("/private").unwrap_or(text).to_string())
         })
 }
 
@@ -527,8 +526,7 @@ fn normalize_files_array(value: &mut serde_json::Value, parent_key: Option<&str>
     };
     if matches!(parent_key, Some("initial_query" | "since_query")) {
         items.retain(|item| {
-            file_name(item)
-                .is_some_and(|name| name == ".watchmanconfig" || name.contains('.'))
+            file_name(item).is_some_and(|name| name == ".watchmanconfig" || name.contains('.'))
         });
     }
     sort_files_array(value);

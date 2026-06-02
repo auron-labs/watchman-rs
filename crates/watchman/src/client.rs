@@ -85,6 +85,9 @@ pub enum ConnectionLost {
 
 #[derive(Error, Debug)]
 pub enum Error {
+    #[error("Unsupported platform: {0}")]
+    UnsupportedPlatform(&'static str),
+
     #[error("Failed to connect to Watchman: {0}")]
     ConnectionError(tokio::io::Error),
 
@@ -239,7 +242,9 @@ impl Connector {
             .map_err(Error::ConnectionError)?;
 
         #[cfg(windows)]
-        let stream = crate::named_pipe::NamedPipe::connect(sock_path).await?;
+        return Err(Error::UnsupportedPlatform(
+            "watchman-rs currently supports Unix domain socket connections only",
+        ));
 
         let stream: Box<dyn ReadWriteStream> = Box::new(stream);
 
@@ -336,7 +341,10 @@ impl ResolvedRoot {
     }
 }
 
-pub(crate) trait ReadWriteStream: AsyncRead + AsyncWrite + std::marker::Unpin + Send {}
+pub(crate) trait ReadWriteStream:
+    AsyncRead + AsyncWrite + std::marker::Unpin + Send
+{
+}
 
 #[cfg(unix)]
 impl ReadWriteStream for UnixStream {}
@@ -562,8 +570,10 @@ impl ClientInner {
         Response: serde::de::DeserializeOwned,
     {
         let mut request_data = vec![];
-        serde_bser::ser::serialize(&mut request_data, &request).map_err(|source| Error::Serialize {
-            source: source.into(),
+        serde_bser::ser::serialize(&mut request_data, &request).map_err(|source| {
+            Error::Serialize {
+                source: source.into(),
+            }
         })?;
         let expects_disconnect = request_expects_disconnect(&request_data);
 
@@ -919,13 +929,15 @@ impl Client {
 
 fn request_expects_disconnect(request_data: &[u8]) -> bool {
     match serde_bser::from_slice::<Value>(request_data) {
-        Ok(Value::Array(values)) => matches!(
-            values.first(),
-            Some(Value::ByteString(command)) if command.as_ref() == COMMAND_SHUTDOWN_SERVER.as_bytes()
-        ) || matches!(
-            values.first(),
-            Some(Value::Utf8String(command)) if command == COMMAND_SHUTDOWN_SERVER
-        ),
+        Ok(Value::Array(values)) => {
+            matches!(
+                values.first(),
+                Some(Value::ByteString(command)) if command.as_ref() == COMMAND_SHUTDOWN_SERVER.as_bytes()
+            ) || matches!(
+                values.first(),
+                Some(Value::Utf8String(command)) if command == COMMAND_SHUTDOWN_SERVER
+            )
+        }
         _ => false,
     }
 }
@@ -964,7 +976,9 @@ mod tests {
 
             FramedRead::new(reader, BserSplitter)
                 .map_err(TaskError::from)
-                .and_then(|bytes| async move { Ok(serde_bser::from_slice::<TestStruct>(&bytes).unwrap()) })
+                .and_then(|bytes| async move {
+                    Ok(serde_bser::from_slice::<TestStruct>(&bytes).unwrap())
+                })
                 .try_collect()
                 .await
                 .unwrap()

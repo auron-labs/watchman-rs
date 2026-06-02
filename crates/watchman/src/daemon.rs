@@ -240,7 +240,10 @@ fn handle_client(
     Ok(())
 }
 
-fn read_request(stream: &mut impl Read, pending: &mut Vec<u8>) -> anyhow::Result<ReadRequestResult> {
+fn read_request(
+    stream: &mut impl Read,
+    pending: &mut Vec<u8>,
+) -> anyhow::Result<ReadRequestResult> {
     loop {
         if let Some(request_len) = try_split_request(pending)? {
             let request = pending.drain(..request_len).collect();
@@ -265,7 +268,7 @@ fn read_request(stream: &mut impl Read, pending: &mut Vec<u8>) -> anyhow::Result
 
 #[cfg(not(unix))]
 fn serve(_args: Args) -> anyhow::Result<()> {
-    anyhow::bail!("daemon lifecycle currently supports unix only")
+    anyhow::bail!("watchman-rs daemon currently supports Unix only")
 }
 
 #[cfg(unix)]

@@ -26,15 +26,25 @@ watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 
 **Fix:** Use an existing writable directory for `--unix-listener-path`.
 
+## `--named-pipe-path` is rejected
+
+**Symptom:** Startup fails with `--named-pipe-path is not supported in this build`.
+
+**Cause:** The current daemon/client transport is Unix domain sockets only.
+
+**Fix:** Start the daemon with `--unix-listener-path=...` instead.
+
 ## `watchman` subcommands connect to the wrong server
 
 **Symptom:** CLI commands talk to an unexpected Watchman instance.
 
-**Cause:** `watchman::Connector::new()` uses `WATCHMAN_SOCK` first; otherwise it shells out to `watchman --output-encoding bser-v2 get-sockname`.
+**Cause:** `watchman::Connector::new()` uses `WATCHMAN_SOCK` first; otherwise it shells out to `watchman --output-encoding bser-v2 get-sockname`. `audit` and `rage` also accept explicit `--socket` and `--watchman-cli-path` overrides.
 
-**Fix:** Set `WATCHMAN_SOCK` explicitly before running the CLI.
+**Fix:** Prefer the most specific override for your use case:
 
 ```sh
+watchman audit --socket=/tmp/watchman-rs.sock /path/to/repo
+watchman rage --watchman-cli-path=/path/to/watchman
 WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
 ```
 
@@ -74,6 +84,8 @@ WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
 - add a `.watchmanconfig` file to the root,
 - adjust `root_files` / `root_restrict_files` / `enforce_root_files`,
 - move the root to an allowed filesystem.
+
+Recent protocol errors also mention the requested path, suggest `watch-project`, and list the configured root markers.
 
 ## Config file parsing errors
 

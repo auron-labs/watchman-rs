@@ -186,7 +186,7 @@ fn asserts_warning_and_error_raw_envelopes() {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/protocol/subscribe-duplicate-name-warning.json"),
         )
-            .expect("warning fixture"),
+        .expect("warning fixture"),
     )
     .expect("valid warning fixture");
     assert!(warning_fixture.normalized_response.contains_key("warning"));
@@ -201,7 +201,7 @@ fn asserts_warning_and_error_raw_envelopes() {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/protocol/unknown-command-pretty.json"),
         )
-            .expect("error fixture"),
+        .expect("error fixture"),
     )
     .expect("valid error fixture");
     assert!(error_fixture.normalized_response.contains_key("error"));

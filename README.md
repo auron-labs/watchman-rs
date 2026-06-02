@@ -89,17 +89,18 @@ watchman rage
 
 - On Unix, omitting `--foreground` causes a double-fork daemon launch. Use `--foreground` when you want logs and startup errors in the current terminal.
 - Daemon mode and subcommand mode are separate. Do not combine daemon flags such as `--foreground` or `--unix-listener-path` with `audit` or `rage`.
-- `watchman::Connector` checks `WATCHMAN_SOCK` first. If it is unset, it falls back to `watchman --output-encoding bser-v2 get-sockname`.
+- The currently supported daemon and client transport is Unix domain sockets. `--named-pipe-path` now fails explicitly instead of looking partially supported.
+- `watchman::Connector` checks an explicit `--socket` override first, then `WATCHMAN_SOCK`. If neither is set, it falls back to `watchman --output-encoding bser-v2 get-sockname`. `audit` and `rage` also accept `--watchman-cli-path` to override that fallback binary.
 - Root detection defaults to `.watchmanconfig`, `.hg`, `.git`, and `.svn`.
-- `--named-pipe-path` is parsed by the argument layer, but it is not documented runtime behavior for daemon startup.
 
 ## Troubleshooting
 
 - If startup fails with `missing --unix-listener-path`, add `--unix-listener-path=/path/to/socket`.
+- If startup fails with `--named-pipe-path is not supported in this build`, switch to `--unix-listener-path=/path/to/socket`.
 - If the daemon appears to start and then disappear, pass `--foreground` once to surface startup errors in the current terminal.
 - If binding the socket fails, make sure the parent directory already exists and is writable.
-- If `audit` or `rage` talks to the wrong server, set `WATCHMAN_SOCK` explicitly.
-- If root resolution fails in tests or local experiments, create a `.watchmanconfig` file in the repository root you want to watch.
+- If `audit` or `rage` talks to the wrong server, pass `--socket=/path/to/socket` or set `WATCHMAN_SOCK` explicitly. Use `--watchman-cli-path=/path/to/watchman` if fallback discovery should use a non-default CLI.
+- If root resolution fails in tests or local experiments, create a `.watchmanconfig` file in the repository root you want to watch, or run `watch-project` from a directory containing one of the configured root markers.
 
 More detailed failure modes live in [`docs/troubleshooting.md`](docs/troubleshooting.md).
 

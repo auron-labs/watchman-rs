@@ -68,6 +68,25 @@ fn unknown_command_surface() {
 }
 
 #[test]
+fn unwatched_root_errors_suggest_watch_project_and_root_markers() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("watchman-unwatched-root-surface");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(
+        &[json!("query"), json!(root), json!({"fields": ["name"]})],
+        "/tmp/sock",
+    );
+
+    let err = responses[0]["error"].as_str().unwrap();
+    assert!(err.contains(root.to_string_lossy().as_ref()));
+    assert!(err.contains("watch-project"));
+    assert!(err.contains(".watchmanconfig"));
+}
+
+#[test]
 fn subscribe_initial_and_unilateral_surface() {
     let _guard = protocol_surface_test_lock();
     let root = unique_temp_root("watchman-subscribe-surface");
@@ -361,12 +380,10 @@ fn poll_runtime_activity_runs_age_out_on_configured_cadence() {
     std::fs::remove_file(&deleted).unwrap();
     state.apply_watcher_outcome_for_test(
         &root,
-        watchman::watcher::WatcherOutcome::ApplyEvents(vec![
-            watchman::watcher::FileChange {
-                path: deleted,
-                kind: watchman::watcher::FileChangeKind::Delete,
-            },
-        ]),
+        watchman::watcher::WatcherOutcome::ApplyEvents(vec![watchman::watcher::FileChange {
+            path: deleted,
+            kind: watchman::watcher::FileChangeKind::Delete,
+        }]),
     );
 
     assert!(
@@ -1008,8 +1025,10 @@ fn phase11_debug_commands_report_session_subscription_state() {
     let second_drop_privs = state
         .handle_request_for_session(&mut session, &[json!("debug-drop-privs")], "/tmp/sock")
         .envelopes();
-    assert!(second_drop_privs[0]["error"]
-        .as_str()
-        .unwrap()
-        .contains("process owner"));
+    assert!(
+        second_drop_privs[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("process owner")
+    );
 }

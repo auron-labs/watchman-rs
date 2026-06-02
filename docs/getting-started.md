@@ -6,7 +6,7 @@
 - `cargo`.
 - Optional: `mise`, which pins this repo to Rust `stable` via `mise.toml`.
 
-If you want `watchman audit` or `watchman rage` to discover a server without setting `WATCHMAN_SOCK`, you also need a compatible `watchman` CLI on `PATH` because the client falls back to `watchman --output-encoding bser-v2 get-sockname`.
+The currently supported daemon/client transport is Unix domain sockets. If you want `watchman audit` or `watchman rage` to discover a server without setting `WATCHMAN_SOCK` or `--socket`, you also need a compatible `watchman` CLI on `PATH` because the client falls back to `watchman --output-encoding bser-v2 get-sockname`.
 
 ## Install and build
 
@@ -43,10 +43,10 @@ watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 In another shell, point client commands at that socket:
 
 ```sh
-WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
+watchman audit --socket=/tmp/watchman-rs.sock /path/to/repo
 ```
 
-`watchman rage` is available for diagnostics from the same binary as the daemon.
+`watchman rage --socket=/tmp/watchman-rs.sock` is available for diagnostics from the same binary as the daemon.
 
 ## Verify the setup
 

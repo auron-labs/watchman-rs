@@ -39,4 +39,4 @@ The source of truth for behavior lives in the crate sources and workspace files,
 
 - The repository documents `cargo build --workspace` and `cargo test --workspace` as the primary verification commands.
 - No dedicated lint or typecheck command is documented in source.
-- `crates/watchman/src/args.rs` parses `--named-pipe-path`, but no consumer was found in `src/`; do not rely on it as documented runtime behavior.
+- The current daemon/client transport is Unix domain sockets; `--named-pipe-path` is rejected explicitly.

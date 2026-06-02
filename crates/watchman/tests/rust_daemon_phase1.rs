@@ -19,8 +19,8 @@ use watchman::pdu::ClockResponse;
 use watchman::pdu::ClockSpec;
 use watchman::pdu::QueryRequestCommon;
 use watchman::pdu::SyncTimeout;
-use watchman::{CanonicalPath, Connector};
 use watchman::protocol::{Encoding, ProtocolState};
+use watchman::{CanonicalPath, Connector};
 
 #[test]
 fn linux_phase1_typed_watch_scenario_clock_parses() {

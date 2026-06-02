@@ -61,7 +61,11 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
     let root = temp_root("asserted-states");
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
-    let _ = state.handle_request_for_session(&mut session, &[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch"), json!(root.clone())],
+        "/tmp/sock",
+    );
     let _ = state.handle_request_for_session(
         &mut session,
         &[
@@ -71,16 +75,18 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
         ],
         "/tmp/sock",
     );
-    let subscribe = state.handle_request_for_session(
-        &mut session,
-        &[
-            json!("subscribe"),
-            json!(root.clone()),
-            json!("sub_states"),
-            json!({"fields": ["name"]}),
-        ],
-        "/tmp/sock",
-    ).envelopes();
+    let subscribe = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root.clone()),
+                json!("sub_states"),
+                json!({"fields": ["name"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
     let asserted = subscribe[0]["asserted-states"].as_array().unwrap();
     assert!(asserted.is_empty());
 
@@ -90,31 +96,37 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
         &[json!("watch"), json!(other_root.clone())],
         "/tmp/sock",
     );
-    let other_subscribe = state.handle_request_for_session(
-        &mut session,
-        &[
-            json!("subscribe"),
-            json!(other_root.clone()),
-            json!("sub_states_other"),
-            json!({"fields": ["name"]}),
-        ],
-        "/tmp/sock",
-    ).envelopes();
+    let other_subscribe = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(other_root.clone()),
+                json!("sub_states_other"),
+                json!({"fields": ["name"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
     let other_asserted = other_subscribe[0]["asserted-states"].as_array().unwrap();
     assert!(other_asserted.is_empty());
 
-    let asserted_states = state.handle_request_for_session(
-        &mut session,
-        &[json!("debug-get-asserted-states"), json!(root.clone())],
-        "/tmp/sock",
-    ).envelopes();
+    let asserted_states = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("debug-get-asserted-states"), json!(root.clone())],
+            "/tmp/sock",
+        )
+        .envelopes();
     assert_eq!(asserted_states[0]["states"], json!(["busy"]));
 
-    let left = state.handle_request_for_session(
-        &mut session,
-        &[json!("state-leave"), json!(root), json!({"name":"busy"})],
-        "/tmp/sock",
-    ).envelopes();
+    let left = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("state-leave"), json!(root), json!({"name":"busy"})],
+            "/tmp/sock",
+        )
+        .envelopes();
     assert_eq!(left[0]["state-leave"], json!("busy"));
 }
 

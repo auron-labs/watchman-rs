@@ -21,6 +21,8 @@ watchman audit /path/to/repo
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `--socket=PATH` | unset | Connect to this Unix socket instead of using `WATCHMAN_SOCK` or CLI discovery. |
+| `--watchman-cli-path=PATH` | unset | Use this `watchman` binary for `get-sockname` fallback discovery. |
 | `--settle_period=<ms>` | unset | Wait this many milliseconds for filesystem notifications to settle. |
 | `--settle_timeout=<ms>` | unset | Fail if the settle period is not reached before this timeout. |
 | `--sync_timeout=<secs>` | `120` | Seconds to wait for the Watchman query result. |
@@ -28,6 +30,7 @@ watchman audit /path/to/repo
 ### Behavior
 
 - Resolves the target root through `watchman::Connector`.
+- Connection precedence is `--socket`, then `WATCHMAN_SOCK`, then `watchman --output-encoding bser-v2 get-sockname`.
 - Skips `.watchman-cookie-*` entries when comparing filesystem state.
 - Prints a diff between Watchman results and the filesystem.
 
@@ -44,6 +47,13 @@ Defined in `crates/watchman/src/rage/mod.rs`.
 ```sh
 watchman rage
 ```
+
+### Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--socket=PATH` | unset | Connect to this Unix socket instead of using `WATCHMAN_SOCK` or CLI discovery. |
+| `--watchman-cli-path=PATH` | unset | Use this `watchman` binary for `get-sockname` fallback discovery. |
 
 `rage` collects diagnostic output and waits for the helper commands to finish. It shells out to `watchman`, including `get-sockname`, `debug-status`, `debug-get-subscriptions`, and `debug-get-asserted-states`.
 

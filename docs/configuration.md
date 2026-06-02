@@ -13,9 +13,10 @@
 | `--logfile=PATH` | no | Write daemon logs to this file. |
 | `--statefile=PATH` | no | Restore and persist protocol state from this file. |
 | `--pidfile=PATH` | no | Write the daemon PID through a process lock file. |
-| `--named-pipe-path=PATH` | parsed, but not consumed elsewhere in `src/` | Do not rely on this as documented behavior. |
+| `--named-pipe-path=PATH` | rejected | The current build supports Unix domain sockets only; use `--unix-listener-path` instead. |
 
 If `--unix-listener-path` is missing, argument parsing fails with `missing --unix-listener-path`.
+If `--named-pipe-path` is provided, argument parsing fails with `--named-pipe-path is not supported in this build; use --unix-listener-path instead`.
 
 ### Global and local Watchman config
 
@@ -38,6 +39,11 @@ Config files must be valid JSON objects. If a file parses to anything else, star
 ```sh
 watchman --output-encoding bser-v2 get-sockname
 ```
+
+`watchman audit` and `watchman rage` add per-command overrides:
+
+- `--socket=PATH` overrides `WATCHMAN_SOCK`.
+- `--watchman-cli-path=PATH` overrides the fallback CLI path without changing `PATH`.
 
 ### Test-only / support environment variables
 
@@ -109,5 +115,5 @@ watchman --output-encoding bser-v2 get-sockname
 - `crates/watchman/src/config.rs` — load and merge config.
 - `crates/watchman/src/root.rs` — root admission, GC timers, idle reaping.
 - `crates/watchman/src/daemon.rs` — startup arguments and persisted state paths.
-- `crates/watchman/src/client.rs` — connector discovery via `WATCHMAN_SOCK` or `watchman` CLI.
+- `crates/watchman/src/client.rs` — Unix socket connector discovery via `WATCHMAN_SOCK` or `watchman` CLI.
 - `crates/watchman/src/audit.rs` — uses `ignore_dirs` while comparing Watchman state with the filesystem.

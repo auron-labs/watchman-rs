@@ -29,6 +29,25 @@ use crate::trigger::TriggerRegistry;
 use crate::view::QueryableView;
 use crate::watcher::WatcherOutcome;
 
+fn watched_root_resolution_error(request: &[serde_json::Value]) -> String {
+    let path = request_path(request)
+        .map(|path| format!(" for `{path}`"))
+        .unwrap_or_default();
+    let root_files = config::Configuration::global()
+        .and_then(|config| config.compute_root_files())
+        .map(|computed| computed.root_files)
+        .unwrap_or_else(|_| {
+            config::DEFAULT_ROOT_FILES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        });
+    let listed = root_files.join(", ");
+    format!(
+        "unable to resolve watched root{path}; watch the root first, or run watch-project on a directory containing one of the configured root markers ({listed}). Creating a .watchmanconfig file at the repository root is the simplest option"
+    )
+}
+
 pub const COMMAND_CLOCK: &str = "clock";
 pub const COMMAND_GET_SOCKNAME: &str = "get-sockname";
 pub const COMMAND_GET_PID: &str = "get-pid";
@@ -294,7 +313,7 @@ impl ProtocolState {
         if cmd == COMMAND_SUBSCRIBE {
             let Some(root) = self.resolve_root(request) else {
                 return SessionResponse::immediate(vec![command_error(
-                    "unable to resolve watched root",
+                    &watched_root_resolution_error(request),
                 )]);
             };
             if request.get(3).is_some_and(query_requests_scm) {
@@ -353,7 +372,7 @@ impl ProtocolState {
         if cmd == COMMAND_FLUSH_SUBSCRIPTIONS {
             let Some(root) = self.resolve_root(request) else {
                 return SessionResponse::immediate(vec![command_error(
-                    "unable to resolve watched root",
+                    &watched_root_resolution_error(request),
                 )]);
             };
             if !request.get(2).is_none_or(|value| value.is_object()) {
@@ -413,7 +432,7 @@ impl ProtocolState {
         if cmd == COMMAND_STATE_ENTER || cmd == COMMAND_STATE_LEAVE {
             let Some(root) = self.resolve_root(request) else {
                 return SessionResponse::immediate(vec![command_error(
-                    "unable to resolve watched root",
+                    &watched_root_resolution_error(request),
                 )]);
             };
             let Some(name) = request
@@ -590,7 +609,7 @@ impl ProtocolState {
         };
 
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
 
         if let Err(err) = root.root.sync_from_backend() {
@@ -618,7 +637,7 @@ impl ProtocolState {
         }
 
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         if let Err(err) = root.root.sync_from_backend() {
             return command_error(&format!("failed to process watcher events: {err}"));
@@ -686,7 +705,7 @@ impl ProtocolState {
 
     fn handle_query(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         if let Err(err) = root.root.sync_from_backend() {
             return command_error(&format!("failed to process watcher events: {err}"));
@@ -720,7 +739,7 @@ impl ProtocolState {
         }
 
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         if let Err(err) = root.root.sync_from_backend() {
             return command_error(&format!("failed to process watcher events: {err}"));
@@ -744,7 +763,7 @@ impl ProtocolState {
 
     fn handle_scm_query(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         if let Err(err) = root.root.sync_from_backend() {
             return command_error(&format!("failed to process watcher events: {err}"));
@@ -782,7 +801,7 @@ impl ProtocolState {
         }
 
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         json!({
             "version": "<version>",
@@ -862,7 +881,7 @@ impl ProtocolState {
 
     fn handle_trigger(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         let Some(raw_trigger) = request.get(2) else {
             return command_error("expected trigger definition as third argument");
@@ -899,7 +918,7 @@ impl ProtocolState {
 
     fn handle_trigger_del(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         let Some(name) = request.get(2).and_then(|value| value.as_str()) else {
             return command_error("expected 2nd parameter to be trigger name");
@@ -921,7 +940,7 @@ impl ProtocolState {
             Some(root) => root,
             None => {
                 let Some(path) = request_path(request) else {
-                    return command_error("unable to resolve watched root");
+                    return command_error(&watched_root_resolution_error(request));
                 };
                 return command_error(&format!(
                     "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: directory {path} is not watched"
@@ -968,7 +987,7 @@ impl ProtocolState {
 
     fn handle_debug_root_status(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
 
         let options = request.get(2).and_then(Value::as_object);
@@ -1014,7 +1033,7 @@ impl ProtocolState {
             return command_error("wrong number of arguments for 'debug-recrawl'");
         }
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         root.root.mark_debug_recrawl();
         json!({"version":"<version>", "recrawl": true})
@@ -1025,7 +1044,7 @@ impl ProtocolState {
             return command_error("wrong number of arguments for 'debug-show-cursors'");
         }
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         json!({"version":"<version>", "cursors": root.root.view().named_cursors()})
     }
@@ -1035,7 +1054,7 @@ impl ProtocolState {
             return command_error("wrong number of arguments for 'debug-ageout'");
         }
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         let Some(min_age) = request.get(2).and_then(Value::as_i64) else {
             return command_error("third argument to 'debug-ageout' must be an integer");
@@ -1066,7 +1085,7 @@ impl ProtocolState {
             return command_error("wrong number of arguments for 'debug-set-parallel-crawl'");
         }
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         let Some(enabled) = request.get(2).and_then(Value::as_bool) else {
             return command_error("third argument to 'debug-set-parallel-crawl' must be a boolean");
@@ -1100,7 +1119,7 @@ impl ProtocolState {
         request: &[serde_json::Value],
     ) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         let root_name = root.root.canonical_path().display().to_string();
         json!({
@@ -1116,7 +1135,7 @@ impl ProtocolState {
         request: &[serde_json::Value],
     ) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         json!({
             "version":"<version>",
@@ -1138,7 +1157,7 @@ impl ProtocolState {
 
     fn handle_debug_watcher_info(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         debug_cmds::watcher_info(&root.root)
     }
@@ -1148,7 +1167,7 @@ impl ProtocolState {
         request: &[serde_json::Value],
     ) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         };
         root.root.view().clear_watcher_debug_info();
         json!({"version":"<version>"})
@@ -1163,7 +1182,7 @@ impl ProtocolState {
             return command_error(&format!("wrong number of arguments for '{command}'"));
         }
         if self.resolve_root(request).is_none() {
-            return command_error("unable to resolve watched root");
+            return command_error(&watched_root_resolution_error(request));
         }
         debug_cmds::cache_stats_response()
     }

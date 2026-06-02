@@ -15,9 +15,9 @@ use std::thread;
 
 use watchman::fields::NameOnly;
 use watchman::pdu::QueryRequestCommon;
-use watchman::{CanonicalPath, Connector};
 use watchman::protocol::{Encoding, ProtocolState};
 use watchman::watcher::WatcherOutcome;
+use watchman::{CanonicalPath, Connector};
 
 #[tokio::test]
 async fn rust_daemon_phase7_watch_project_preserves_identity_and_resolution_shape() {

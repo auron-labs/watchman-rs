@@ -32,6 +32,8 @@ You can override discovery with:
 - `Connector::watchman_cli_path(...)`
 - `Connector::unix_domain_socket(...)`
 
+The current public transport implementation is Unix domain sockets only.
+
 ### Common `Client` methods
 
 The crate exposes ergonomic wrappers around the main Watchman commands, including:
@@ -94,5 +96,5 @@ Public API from `crates/serde_bser/src/lib.rs`:
 
 ## Notes
 
-- `watchman` includes named-pipe plumbing in the crate, but the documented daemon startup path is still `--unix-listener-path`; `--named-pipe-path` is parsed but not wired into daemon startup.
+- `watchman` currently rejects `--named-pipe-path` and supports Unix domain socket startup via `--unix-listener-path`.
 - The public API surface is larger than listed here; this page covers the entry points most useful for application integration.
