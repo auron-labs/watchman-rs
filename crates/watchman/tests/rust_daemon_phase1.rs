@@ -25,7 +25,7 @@ use watchman::{CanonicalPath, Connector};
 #[test]
 fn linux_phase1_typed_watch_scenario_clock_parses() {
     let parsed: ClockResponse = serde_json::from_value(serde_json::json!({
-        "version": "<version>",
+        "version": env!("CARGO_PKG_VERSION"),
         "clock": "c:1:2"
     }))
     .expect("typed clock response should parse");
@@ -35,7 +35,7 @@ fn linux_phase1_typed_watch_scenario_clock_parses() {
 #[test]
 fn linux_phase1_watch_payload_shape_is_stable_for_clients() {
     let payload = serde_json::json!({
-        "version": "<version>",
+        "version": env!("CARGO_PKG_VERSION"),
         "watch": "/tmp/root",
         "watcher": "inotify"
     });
@@ -49,7 +49,7 @@ fn linux_phase1_watch_payload_shape_is_stable_for_clients() {
 #[test]
 fn macos_phase1_watch_payload_shape_is_stable_for_clients() {
     let payload = serde_json::json!({
-        "version": "<version>",
+        "version": env!("CARGO_PKG_VERSION"),
         "watch": "/tmp/root",
         "watcher": "fsevents"
     });
@@ -146,11 +146,11 @@ fn expected_watcher() -> &'static str {
 }
 
 fn spawn_server(
-    sock: &PathBuf,
+    sock: &Path,
     mut state: ProtocolState,
     _expected_requests: usize,
 ) -> thread::JoinHandle<()> {
-    let sock = sock.clone();
+    let sock = sock.to_path_buf();
     thread::spawn(move || {
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();

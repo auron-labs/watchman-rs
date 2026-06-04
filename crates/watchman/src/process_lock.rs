@@ -20,6 +20,7 @@ impl ProcessLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(pidfile)?;
 
         let result = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

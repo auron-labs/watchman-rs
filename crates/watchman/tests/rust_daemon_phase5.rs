@@ -925,11 +925,11 @@ async fn rust_daemon_phase5_timestamp_since_contract() {
 }
 
 fn spawn_server(
-    sock: &PathBuf,
+    sock: &Path,
     mut state: ProtocolState,
     expected_requests: usize,
 ) -> thread::JoinHandle<()> {
-    let sock = sock.clone();
+    let sock = sock.to_path_buf();
     thread::spawn(move || {
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
@@ -950,11 +950,11 @@ fn spawn_server(
 }
 
 fn spawn_shared_server(
-    sock: &PathBuf,
+    sock: &Path,
     state: Arc<Mutex<ProtocolState>>,
     expected_requests: usize,
 ) -> thread::JoinHandle<()> {
-    let sock = sock.clone();
+    let sock = sock.to_path_buf();
     thread::spawn(move || {
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();

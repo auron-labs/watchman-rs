@@ -566,6 +566,7 @@ fn encode_bser_v1(value: &impl serde::Serialize) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use std::io::{Cursor, Error, ErrorKind, Read};
 
@@ -673,7 +674,7 @@ mod tests {
     #[test]
     fn writes_bser_v1_responses_with_v1_header() {
         let mut output = Vec::new();
-        let expected = json!({"version": "<version>", "pid": 1});
+        let expected = json!({"version": crate::PACKAGE_VERSION, "pid": 1});
         write_envelope(&mut output, Encoding::BserV1, &expected).unwrap();
         assert_eq!(&output[..3], &[0, 1, super::BSER_INT32]);
 

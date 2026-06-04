@@ -106,8 +106,8 @@ async fn rust_daemon_phase4_null_since_is_fresh_instance() {
     server.join().unwrap();
 }
 
-fn spawn_server(sock: &PathBuf, expected_requests: usize) -> thread::JoinHandle<()> {
-    let sock = sock.clone();
+fn spawn_server(sock: &Path, expected_requests: usize) -> thread::JoinHandle<()> {
+    let sock = sock.to_path_buf();
     thread::spawn(move || {
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
@@ -188,7 +188,7 @@ async fn rust_daemon_phase4_subscribe_and_asserted_states_contract() {
         .await
         .unwrap();
 
-    let _ = client
+    client
         .state_enter(&resolved, "busy", SyncTimeout::DisableCookie, None)
         .await
         .unwrap();

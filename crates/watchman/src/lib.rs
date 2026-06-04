@@ -5,8 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-pub mod audit;
 pub mod args;
+pub mod audit;
 mod client;
 pub mod config;
 pub mod cookie_sync;
@@ -18,14 +18,14 @@ pub mod fields;
 pub mod fs_detect;
 pub mod logging;
 mod named_pipe;
+pub mod pdu;
 pub mod persistence;
 pub mod poison;
-pub mod pdu;
 pub mod process_lock;
 pub mod protocol;
 pub mod query;
-pub mod root;
 pub mod rage;
+pub mod root;
 pub mod saved_state;
 pub mod scm;
 pub mod session;
@@ -39,6 +39,12 @@ pub mod view;
 pub mod watcher;
 pub mod watcher_fsevents;
 pub mod watcher_linux;
+
+pub(crate) const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub(crate) fn package_buildinfo() -> &'static str {
+    option_env!("WATCHMAN_BUILDINFO").unwrap_or(PACKAGE_VERSION)
+}
 
 pub use client::{CanonicalPath, Client, ConnectionLost, Connector, Error, ResolvedRoot};
 pub use client::{Subscription, SubscriptionData, Value};

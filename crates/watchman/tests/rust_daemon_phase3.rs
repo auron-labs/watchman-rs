@@ -68,8 +68,8 @@ async fn rust_daemon_phase3_resolve_root_and_clock() {
     server.join().unwrap();
 }
 
-fn spawn_server(sock: &PathBuf, expected_requests: usize) -> thread::JoinHandle<()> {
-    let sock = sock.clone();
+fn spawn_server(sock: &Path, expected_requests: usize) -> thread::JoinHandle<()> {
+    let sock = sock.to_path_buf();
     thread::spawn(move || {
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();

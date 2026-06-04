@@ -204,14 +204,14 @@ pub async fn audit_repo(
                 let metadata = match entry.metadata() {
                     Ok(metadata) => metadata,
                     Err(err) => {
-                        if err.io_error().map(|e| e.kind() == ErrorKind::NotFound) != Some(true) {
-                            if !silent {
-                                eprintln!(
-                                    "error fetching metadata for {}: {}",
-                                    entry_path.display(),
-                                    err
-                                );
-                            }
+                        if err.io_error().map(|e| e.kind() == ErrorKind::NotFound) != Some(true)
+                            && !silent
+                        {
+                            eprintln!(
+                                "error fetching metadata for {}: {}",
+                                entry_path.display(),
+                                err
+                            );
                         }
                         continue;
                     }
@@ -537,6 +537,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn audit_run_uses_connector_get_sockname_discovery() {
         let _lock = crate::test_support::env_lock().lock().unwrap();
         let root = temp_path("audit-root");
@@ -574,6 +575,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn audit_run_explicit_socket_overrides_watchman_sock() {
         let _lock = crate::test_support::env_lock().lock().unwrap();
         let root = temp_path("audit-explicit-socket-root");

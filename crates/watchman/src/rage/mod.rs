@@ -14,6 +14,11 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::CanonicalPath;
+use crate::Client;
+use crate::Connector;
+use crate::ResolvedRoot;
+use crate::prelude::GetConfigRequest;
 use anyhow::Result;
 use duct::Expression;
 use structopt::StructOpt;
@@ -22,11 +27,6 @@ use sysinfo::System;
 use tabular::Table;
 #[cfg(target_os = "linux")]
 use tabular::row;
-use crate::CanonicalPath;
-use crate::Client;
-use crate::Connector;
-use crate::ResolvedRoot;
-use crate::prelude::GetConfigRequest;
 
 #[cfg(feature = "fb")]
 mod facebook;
@@ -186,7 +186,11 @@ impl WatchmanRage {
         writeln!(
             self.stream,
             "CLI version (current watchman --no-spawn -V): {}",
-            RageExpression::new(duct::cmd!(cli, "--no-spawn", "-V"), "current watchman --no-spawn -V").read()
+            RageExpression::new(
+                duct::cmd!(cli, "--no-spawn", "-V"),
+                "current watchman --no-spawn -V"
+            )
+            .read()
         )?;
         Ok(())
     }
@@ -674,6 +678,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn rage_service_info_uses_connector_discovery_and_watch_list() {
         let _lock = crate::test_support::env_lock().lock().unwrap();
         let sock = temp_path("rage.sock");
@@ -703,13 +708,17 @@ mod tests {
         let lines = logged_args.lines().collect::<Vec<_>>();
         assert_eq!(
             lines,
-            vec!["--output-encoding bser-v2 get-sockname", "--pretty debug-status"]
+            vec![
+                "--output-encoding bser-v2 get-sockname",
+                "--pretty debug-status"
+            ]
         );
 
         server.join().unwrap();
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn rage_service_info_explicit_socket_overrides_watchman_sock() {
         let _lock = crate::test_support::env_lock().lock().unwrap();
         let sock = temp_path("rage-explicit.sock");
@@ -815,7 +824,9 @@ mod tests {
 
     fn prepend_path(bin_dir: &Path) -> OsString {
         let mut paths = vec![bin_dir.to_path_buf()];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
         std::env::join_paths(paths).unwrap()
     }
 

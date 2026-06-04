@@ -19,6 +19,7 @@ use watchman::protocol::{Encoding, ProtocolState};
 use watchman::{CanonicalPath, Connector};
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn rust_daemon_phase8_connector_discovery_and_request_parity() {
     let _lock = env_lock().lock().unwrap();
     let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
@@ -58,6 +59,7 @@ async fn rust_daemon_phase8_connector_discovery_and_request_parity() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn rust_daemon_phase8_watchman_sock_precedence_over_cli_discovery() {
     let _lock = env_lock().lock().unwrap();
 
@@ -157,11 +159,11 @@ fn write_bad_discovery_cli(cli: &Path) {
 }
 
 fn spawn_server(
-    sock: &PathBuf,
+    sock: &Path,
     mut state: ProtocolState,
     expected_requests: usize,
 ) -> thread::JoinHandle<()> {
-    let sock = sock.clone();
+    let sock = sock.to_path_buf();
     thread::spawn(move || {
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();

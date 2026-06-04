@@ -150,7 +150,11 @@ fn version_with_capability_negotiation_surface() {
     );
 
     assert_eq!(responses.len(), 1);
-    assert_eq!(responses[0]["version"], "<version>");
+    assert_eq!(responses[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        responses[0]["buildinfo"],
+        option_env!("WATCHMAN_BUILDINFO").unwrap_or(env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(responses[0]["capabilities"]["cmd-get-pid"], true);
     assert_eq!(
         responses[0]["capabilities"]["cmd-unknown-capability"],
@@ -389,7 +393,7 @@ fn poll_runtime_activity_runs_age_out_on_configured_cadence() {
     assert!(
         view.snapshot_files()
             .iter()
-            .any(|record| record.path == std::path::PathBuf::from("deleted.txt") && !record.exists)
+            .any(|record| record.path == std::path::Path::new("deleted.txt") && !record.exists)
     );
     assert_eq!(view.named_cursor("stale"), Some(0));
 
@@ -401,7 +405,7 @@ fn poll_runtime_activity_runs_age_out_on_configured_cadence() {
         !view
             .snapshot_files()
             .iter()
-            .any(|record| record.path == std::path::PathBuf::from("deleted.txt"))
+            .any(|record| record.path == std::path::Path::new("deleted.txt"))
     );
     assert_eq!(view.named_cursor("stale"), None);
 }
@@ -918,7 +922,7 @@ fn phase11_debug_commands_report_and_mutate_root_state() {
         &[json!("debug-watcher-info-clear"), json!(root)],
         "/tmp/sock",
     );
-    assert_eq!(clear[0]["version"], "<version>");
+    assert_eq!(clear[0]["version"], env!("CARGO_PKG_VERSION"));
 
     for command in ["debug-contenthash", "debug-symlink-target-cache"] {
         let stats = state.handle_request(&[json!(command), json!(root)], "/tmp/sock");

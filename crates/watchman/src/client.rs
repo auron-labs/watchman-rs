@@ -855,7 +855,7 @@ impl Client {
             .await?;
         Ok(response
             .files
-            .unwrap_or_else(Vec::new)
+            .unwrap_or_default()
             .into_iter()
             .map(|f| f.name.into_inner())
             .collect())
@@ -1026,12 +1026,12 @@ mod tests {
     #[test]
     fn request_expects_disconnect_for_shutdown_server() {
         let mut shutdown_request = vec![];
-        serde_bser::ser::serialize(&mut shutdown_request, &["shutdown-server"])
+        serde_bser::ser::serialize(&mut shutdown_request, ["shutdown-server"])
             .expect("serialize shutdown request");
         assert!(request_expects_disconnect(&shutdown_request));
 
         let mut version_request = vec![];
-        serde_bser::ser::serialize(&mut version_request, &["version"])
+        serde_bser::ser::serialize(&mut version_request, ["version"])
             .expect("serialize version request");
         assert!(!request_expects_disconnect(&version_request));
     }

@@ -340,7 +340,7 @@ pub struct RootResolution {
     pub relative_path: Option<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RootRegistry {
     roots: BTreeMap<PathBuf, Arc<WatchedRoot>>,
     next_root_number: u64,
@@ -484,15 +484,6 @@ impl RootRegistry {
             .filter(|(root, _)| path.starts_with(root))
             .max_by_key(|(root, _)| root.components().count())
             .map(|(root, watched)| (Arc::clone(watched), relative_path(root, path)))
-    }
-}
-
-impl Default for RootRegistry {
-    fn default() -> Self {
-        Self {
-            roots: BTreeMap::new(),
-            next_root_number: 0,
-        }
     }
 }
 

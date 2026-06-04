@@ -18,6 +18,8 @@ Run the checks that match CI:
 ```sh
 mise exec -- cargo build --workspace
 mise exec -- cargo test --workspace
+mise exec -- cargo fmt --check
+mise exec -- cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## Pull Requests

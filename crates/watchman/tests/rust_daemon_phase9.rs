@@ -20,6 +20,7 @@ use watchman::signals;
 use watchman::{CanonicalPath, Connector};
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn rust_daemon_phase9_watchman_config_file_controls_root_resolution() {
     let _lock = env_lock().lock().unwrap();
     let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", temp_path("phase9-config.json"));
@@ -57,6 +58,7 @@ async fn rust_daemon_phase9_watchman_config_file_controls_root_resolution() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn rust_daemon_phase9_sighup_reload_reaps_idle_root_without_restart() {
     let _lock = env_lock().lock().unwrap();
     signals::reset_reload_state_for_test();
@@ -109,6 +111,7 @@ async fn rust_daemon_phase9_sighup_reload_reaps_idle_root_without_restart() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn rust_daemon_phase9_local_root_config_overrides_reloaded_global_idle_reap() {
     let _lock = env_lock().lock().unwrap();
     signals::reset_reload_state_for_test();
@@ -198,11 +201,11 @@ fn env_lock() -> &'static Mutex<()> {
 }
 
 fn spawn_server(
-    sock: &PathBuf,
+    sock: &Path,
     mut state: ProtocolState,
     expected_requests: usize,
 ) -> thread::JoinHandle<()> {
-    let sock = sock.clone();
+    let sock = sock.to_path_buf();
     thread::spawn(move || {
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
@@ -223,11 +226,11 @@ fn spawn_server(
 }
 
 fn spawn_shared_server(
-    sock: &PathBuf,
+    sock: &Path,
     state: Arc<Mutex<ProtocolState>>,
     expected_requests: usize,
 ) -> thread::JoinHandle<()> {
-    let sock = sock.clone();
+    let sock = sock.to_path_buf();
     thread::spawn(move || {
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();

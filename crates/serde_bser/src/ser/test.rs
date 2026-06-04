@@ -12,6 +12,7 @@ use serde::Serialize;
 use super::serialize;
 
 #[derive(Debug, Serialize)]
+#[allow(clippy::enum_variant_names)]
 enum TestEnum {
     TestUnit,
     TestNewtype(#[serde(with = "serde_bytes")] &'static [u8]),

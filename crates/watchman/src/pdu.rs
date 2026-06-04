@@ -21,6 +21,7 @@ use crate::expr::Expr;
 #[derive(Deserialize, Debug)]
 pub struct GetVersionResponse {
     pub version: String,
+    pub buildinfo: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -175,17 +176,11 @@ pub enum SyncTimeout {
 
 impl SyncTimeout {
     fn is_default(&self) -> bool {
-        match self {
-            Self::Default => true,
-            _ => false,
-        }
+        matches!(self, Self::Default)
     }
 
     fn is_disabled(&self) -> bool {
-        match self {
-            Self::DisableCookie => true,
-            _ => false,
-        }
+        matches!(self, Self::DisableCookie)
     }
 }
 

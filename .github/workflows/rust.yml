@@ -14,6 +14,21 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust stable with lint components
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   test:
     strategy:
       matrix:
@@ -31,3 +46,16 @@ jobs:
         run: cargo build --workspace
       - name: Test workspace
         run: cargo test --workspace
+
+  parity:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Install upstream Watchman
+        run: sudo apt-get update && sudo apt-get install -y watchman
+      - name: Run Rust vs C++ parity smoke test
+        run: WATCHMAN_CPP_BIN="$(command -v watchman)" cargo test -p watchman --test cpp_smoketest -- --ignored

@@ -434,6 +434,9 @@ fn normalize_string(
     if matches!(parent_key, Some("version")) {
         return json!("<version>");
     }
+    if matches!(parent_key, Some("buildinfo")) {
+        return json!("<buildinfo>");
+    }
     if matches!(parent_key, Some("clock")) {
         return json!("<clock>");
     }
@@ -601,6 +604,7 @@ fn normalize_value_sorts_unordered_surfaces() {
             "triggers": [{"name": "z"}, {"name": "a"}],
             "sockname": paths.sock,
             "version": "2026.01.01.00",
+            "buildinfo": "abcdef123456",
             "pid": 42,
         }),
         &paths,
@@ -615,6 +619,7 @@ fn normalize_value_sorts_unordered_surfaces() {
             "triggers": [{"name": "a"}, {"name": "z"}],
             "sockname": "<sockname>",
             "version": "<version>",
+            "buildinfo": "<buildinfo>",
             "pid": "<pid>",
         })
     );

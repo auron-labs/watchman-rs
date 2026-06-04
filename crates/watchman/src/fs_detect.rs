@@ -11,7 +11,7 @@ use std::path::Path;
 pub fn detect_filesystem_type(path: &Path) -> io::Result<String> {
     #[cfg(target_os = "linux")]
     {
-        return detect_linux_filesystem_type(path);
+        detect_linux_filesystem_type(path)
     }
 
     #[cfg(not(target_os = "linux"))]

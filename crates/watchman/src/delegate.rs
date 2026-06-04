@@ -42,9 +42,9 @@ impl CppDelegate {
                 .or_else(|_| std::env::var("WATCHMAN_BINARY"))
                 .unwrap_or_else(|_| "watchman".to_string()),
             socket_path: suffixed_path(unix_listener_path, "cpp"),
-            statefile: suffixed_path(statefile.unwrap_or_else(|| unix_listener_path), "cpp-state"),
-            pidfile: suffixed_path(pidfile.unwrap_or_else(|| unix_listener_path), "cpp-pid"),
-            logfile: suffixed_path(logfile.unwrap_or_else(|| unix_listener_path), "cpp-log"),
+            statefile: suffixed_path(statefile.unwrap_or(unix_listener_path), "cpp-state"),
+            pidfile: suffixed_path(pidfile.unwrap_or(unix_listener_path), "cpp-pid"),
+            logfile: suffixed_path(logfile.unwrap_or(unix_listener_path), "cpp-log"),
             config_file: std::env::var_os("WATCHMAN_CONFIG_FILE").map(PathBuf::from),
         }
     }

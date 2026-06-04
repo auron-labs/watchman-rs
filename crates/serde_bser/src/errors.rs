@@ -33,7 +33,7 @@ pub enum Error {
     DeInvalidMagic { magic: Vec<u8> },
 
     #[error("reader error while deserializing")]
-    DeReaderError {
+    DeReader {
         #[source]
         source: anyhow::Error,
     },
@@ -53,7 +53,7 @@ pub enum Error {
 
 impl Error {
     pub fn de_reader_error(source: anyhow::Error) -> Self {
-        Self::DeReaderError { source }
+        Self::DeReader { source }
     }
 }
 

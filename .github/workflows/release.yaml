@@ -33,6 +33,10 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ needs.release-please.outputs.daemon_tag_name }}
+      - name: Compute release build metadata
+        id: buildinfo
+        run: |
+          echo "value=${{ needs.release-please.outputs.daemon_tag_name }}+$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust artifacts
@@ -49,3 +53,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          WATCHMAN_BUILDINFO: ${{ steps.buildinfo.outputs.value }}

@@ -153,7 +153,7 @@ pub fn execute_query(
     };
 
     json!({
-        "version":"<version>",
+        "version": crate::PACKAGE_VERSION,
         "is_fresh_instance": snapshot.is_fresh_instance,
         "clock": snapshot.current_clock,
         "files": files,
@@ -798,8 +798,7 @@ fn candidate_indexes(
                     &candidate_name,
                     path,
                 )
-            })
-            {
+            }) {
                 candidates.push(index);
             }
         }
@@ -1559,7 +1558,7 @@ fn file_type_matches(file_type: std::fs::FileType, expected: FileTypeTerm) -> bo
 
 fn query_parse_error(message: &str) -> Value {
     json!({
-        "version":"<version>",
+        "version": crate::PACKAGE_VERSION,
         "error": format!("watchman::QueryParseError: failed to parse query: {}", message),
     })
 }

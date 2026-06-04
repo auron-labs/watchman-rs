@@ -1020,7 +1020,7 @@ fn query_renders_sha1hex_with_null_and_error_shapes() {
     let error_file = &error_response[0]["files"].as_array().unwrap()[0];
     let hash_error = error_file["content.sha1hex"].as_object().unwrap();
     assert!(hash_error.contains_key("error"));
-    assert!(hash_error["error"].as_str().unwrap().len() > 0);
+    assert!(!hash_error["error"].as_str().unwrap().is_empty());
 
     let mut restored = std::fs::metadata(root.join("permission-denied.txt"))
         .unwrap()

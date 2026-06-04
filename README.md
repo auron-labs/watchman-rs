@@ -113,9 +113,18 @@ The CI-backed workspace commands are:
 ```sh
 mise exec -- cargo build --workspace
 mise exec -- cargo test --workspace
+mise exec -- cargo fmt --check
+mise exec -- cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Without `mise`, run the same `cargo` commands directly.
+
+For upstream Watchman parity, there is also a dedicated smoke test:
+
+```sh
+WATCHMAN_CPP_BIN="$(command -v watchman)" \
+  mise exec -- cargo test -p watchman --test cpp_smoketest -- --ignored
+```
 
 ## Documentation
 

@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -72,7 +72,7 @@ fn state_model_tracks_pending_changes_and_file_records() {
     assert!(
         initial_files
             .iter()
-            .any(|file| file.path == PathBuf::from("hello.txt"))
+            .any(|file| file.path == Path::new("hello.txt"))
     );
     assert!(view.is_settled());
 
@@ -88,7 +88,7 @@ fn state_model_tracks_pending_changes_and_file_records() {
     let changed = view
         .snapshot_files()
         .into_iter()
-        .find(|file| file.path == PathBuf::from("hello.txt"))
+        .find(|file| file.path == Path::new("hello.txt"))
         .unwrap();
     assert!(changed.exists);
     assert_eq!(changed.observed_tick, 1);
@@ -108,7 +108,7 @@ fn recrawl_rebuilds_snapshot_from_disk() {
     assert!(
         view.snapshot_files()
             .iter()
-            .any(|file| file.path == PathBuf::from("before.txt"))
+            .any(|file| file.path == Path::new("before.txt"))
     );
 
     std::fs::remove_file(root.join("before.txt")).unwrap();
@@ -116,15 +116,11 @@ fn recrawl_rebuilds_snapshot_from_disk() {
     view.mark_recrawl("recrawl-test");
 
     let files = view.snapshot_files();
-    assert!(
-        files
-            .iter()
-            .any(|file| file.path == PathBuf::from("after.txt"))
-    );
+    assert!(files.iter().any(|file| file.path == Path::new("after.txt")));
     assert!(
         !files
             .iter()
-            .any(|file| file.path == PathBuf::from("before.txt"))
+            .any(|file| file.path == Path::new("before.txt"))
     );
     assert!(view.current_clock_string().ends_with(":0"));
 }
@@ -146,7 +142,7 @@ fn escaped_parent_dir_paths_are_ignored_by_view_state() {
         !view
             .snapshot_files()
             .iter()
-            .any(|file| file.path == PathBuf::from("../evil.txt"))
+            .any(|file| file.path == Path::new("../evil.txt"))
     );
     assert!(!view.pending_changes().iter().any(|change| {
         change
@@ -172,14 +168,14 @@ fn consider_age_out_throttles_by_gc_interval() {
     assert!(
         view.snapshot_files()
             .iter()
-            .any(|entry| entry.path == PathBuf::from("deleted.txt"))
+            .any(|entry| entry.path == Path::new("deleted.txt"))
     );
 
     view.consider_age_out(0, 3600);
     assert!(
         view.snapshot_files()
             .iter()
-            .any(|entry| entry.path == PathBuf::from("deleted.txt"))
+            .any(|entry| entry.path == Path::new("deleted.txt"))
     );
 }
 
@@ -206,7 +202,7 @@ fn perform_age_out_prunes_deleted_records_and_stale_named_cursors() {
         !view
             .snapshot_files()
             .iter()
-            .any(|entry| entry.path == PathBuf::from("deleted.txt"))
+            .any(|entry| entry.path == Path::new("deleted.txt"))
     );
     assert!(view.named_cursor("stale").is_none());
     assert_eq!(view.named_cursor("fresh"), Some(deletion_tick));

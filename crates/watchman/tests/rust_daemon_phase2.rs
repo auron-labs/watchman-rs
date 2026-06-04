@@ -46,6 +46,7 @@ fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn watchman_sock_takes_precedence() {
     let _guard = env_test_lock();
     let sock = temp_path("WATCHMAN_SOCK");
@@ -58,6 +59,7 @@ async fn watchman_sock_takes_precedence() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn falls_back_to_watchman_output_encoding_get_sockname() {
     let _guard = env_test_lock();
     let fake_sock = temp_path("fallback.sock");
@@ -92,6 +94,7 @@ async fn falls_back_to_watchman_output_encoding_get_sockname() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn discovery_errors_without_sockname() {
     let _guard = env_test_lock();
     let script = temp_path("watchman-missing-sockname");
@@ -123,6 +126,7 @@ async fn discovery_errors_without_sockname() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn discovery_errors_on_malformed_cli_output() {
     let _guard = env_test_lock();
     let script = temp_path("watchman-malformed-sockname");

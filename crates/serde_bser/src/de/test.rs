@@ -45,6 +45,7 @@ struct TwoBytestrings<'a>(
 );
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
+#[allow(clippy::enum_variant_names)]
 enum BytestringVariant<'a> {
     TestUnit,
     TestNewtype(Bytestring<'a>),
@@ -61,6 +62,7 @@ enum BytestringVariant<'a> {
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
+#[allow(clippy::enum_variant_names)]
 enum StringVariant {
     TestUnit,
     TestNewtype(String),
