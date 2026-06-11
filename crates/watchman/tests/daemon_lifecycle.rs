@@ -10,14 +10,22 @@ use serde_json::json;
 #[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
+use watchman::pdu::GetSockNameResponse;
 
 mod common;
 
@@ -69,10 +77,14 @@ fn foreground_mode_writes_pid() {
     let pidfile = unique_path("foreground.pid");
     let args = Args {
         foreground: true,
+        inetd: false,
+        no_site_spawner: false,
         unix_listener_path: socket,
         named_pipe_path: None,
         logfile: None,
+        log_level: None,
         statefile: None,
+        no_save_state: false,
         pidfile: Some(pidfile.clone()),
     };
 
@@ -97,10 +109,14 @@ fn foreground_startup_does_not_autowire_cpp_delegate() {
     ));
     let args = Args {
         foreground: true,
+        inetd: false,
+        no_site_spawner: false,
         unix_listener_path: socket,
         named_pipe_path: None,
         logfile: None,
+        log_level: None,
         statefile: None,
+        no_save_state: false,
         pidfile: Some(pidfile.clone()),
     };
 
@@ -123,10 +139,14 @@ fn background_spawn_refuses_second_instance() {
     let _first = ProcessLock::try_acquire(&pidfile).expect("first lock should succeed");
     let args = Args {
         foreground: false,
+        inetd: false,
+        no_site_spawner: false,
         unix_listener_path: socket,
         named_pipe_path: None,
         logfile: None,
+        log_level: None,
         statefile: None,
+        no_save_state: false,
         pidfile: Some(pidfile),
     };
     let second = spawn_background(args);
@@ -134,6 +154,89 @@ fn background_spawn_refuses_second_instance() {
         second.is_err(),
         "background spawn should fail when pidfile already locked"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("inetd-runtime");
+    std::fs::create_dir_all(&runtime_dir).expect("runtime dir should be created");
+    let previous_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+
+    let socket = unique_path("inetd.sock");
+    let pidfile = unique_path("inetd.pid");
+    let logfile = unique_path("inetd.log");
+    let statefile = unique_path("inetd.state");
+    let discovery = watchman::daemon::discovery_file_path();
+
+    let listener = UnixListener::bind(&socket).expect("inetd listener should bind");
+    let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
+    assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
+    let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--foreground",
+            "--inetd",
+            "--unix-listener-path",
+            socket.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--logfile",
+            logfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+        ])
+        .stdin(Stdio::from(stdin_file))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("watchman inetd daemon should launch");
+
+    wait_for_file(&pidfile);
+    wait_for_file(&discovery);
+
+    let mut stream = UnixStream::connect(&socket).expect("should connect to inetd daemon socket");
+    stream
+        .write_all(b"[\"get-sockname\"]\n")
+        .expect("get-sockname write should succeed");
+    let mut response = vec![0_u8; 4096];
+    let n = stream
+        .read(&mut response)
+        .expect("get-sockname read should succeed");
+    let text = String::from_utf8_lossy(&response[..n]);
+    assert!(
+        text.contains(&format!("\"sockname\":\"{}\"", socket.display())),
+        "unexpected get-sockname response: {text}"
+    );
+
+    send_shutdown_server(&socket);
+    let status = child.wait().expect("inetd daemon should exit");
+    assert!(status.success(), "inetd daemon should exit cleanly");
+
+    assert!(
+        socket.exists(),
+        "inetd mode should not unlink the supervisor-owned socket path"
+    );
+    wait_for_absence(&discovery);
+    wait_for_absence(&pidfile);
+
+    drop(listener);
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    if let Some(value) = previous_runtime_dir {
+        std::env::set_var("XDG_RUNTIME_DIR", value);
+    } else {
+        std::env::remove_var("XDG_RUNTIME_DIR");
+    }
+    signals::reset_stop_state_for_test();
 }
 
 #[cfg(unix)]
@@ -190,6 +293,1335 @@ fn binary_can_daemonize_and_accept_requests() {
     signals::reset_stop_state_for_test();
 }
 
+#[cfg(unix)]
+#[test]
+fn binary_startup_log_level_controls_initial_logging_threshold() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("startup-log-level.sock");
+    let pidfile = unique_path("startup-log-level.pid");
+    let logfile = unique_path("startup-log-level.log");
+    let statefile = unique_path("startup-log-level.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .arg("--log-level=0")
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let logged = send_json_request(&socket, &json!(["log", "debug", "suppressed at startup"]));
+    assert_eq!(logged["logged"], json!(true));
+    let contents = std::fs::read_to_string(&logfile).unwrap_or_default();
+    assert!(!contents.contains("suppressed at startup"));
+
+    let set_level = send_json_request(&socket, &json!(["log-level", "debug"]));
+    assert_eq!(set_level["log_level"], json!("debug"));
+
+    let logged = send_json_request(&socket, &json!(["log", "debug", "enabled after update"]));
+    assert_eq!(logged["logged"], json!(true));
+    let contents = std::fs::read_to_string(&logfile).unwrap_or_default();
+    assert!(contents.contains("enabled after update"));
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_no_save_state_skips_persisting_watch_and_trigger_state() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("no-save-state.sock");
+    let pidfile = unique_path("no-save-state.pid");
+    let logfile = unique_path("no-save-state.log");
+    let statefile = unique_path("no-save-state.state");
+    let watch_root = unique_path("no-save-state-root");
+    std::fs::create_dir_all(&watch_root).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .arg("--no-save-state")
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let watch = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--sockname", socket.to_str().unwrap(), "watch"])
+        .arg(&watch_root)
+        .output()
+        .expect("watch request should run");
+    assert!(watch.status.success(), "watch request failed: {watch:?}");
+
+    let mut trigger = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["-j", "--sockname", socket.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("trigger request should start");
+    trigger
+        .stdin
+        .as_mut()
+        .expect("stdin should be piped")
+        .write_all(
+            format!(
+                "[\"trigger\",\"{}\",{{\"name\":\"persisted\",\"command\":[\"echo\",\"ok\"]}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )
+        .expect("trigger request write should succeed");
+    let trigger = trigger
+        .wait_with_output()
+        .expect("trigger request should finish");
+    assert!(
+        trigger.status.success(),
+        "trigger request failed: {trigger:?}"
+    );
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    assert!(
+        !statefile.exists(),
+        "--no-save-state daemon should not leave a statefile behind"
+    );
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_dir_all(&watch_root);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_background_startup_reports_bind_failures() {
+    let _guard = lifecycle_test_lock();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg("--unix-listener-path=/root/definitely-nope/watchman.sock")
+        .status()
+        .expect("watchman binary should launch");
+    assert!(
+        !status.success(),
+        "daemon launcher should fail when the socket cannot be bound"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_accepts_no_site_spawner_daemon_flag() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("daemon-no-site-spawner.sock");
+    let pidfile = unique_path("daemon-no-site-spawner.pid");
+    let logfile = unique_path("daemon-no-site-spawner.log");
+    let statefile = unique_path("daemon-no-site-spawner.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--foreground",
+            "-S",
+            "--unix-listener-path",
+            socket.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--logfile",
+            logfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+        ])
+        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+        .status()
+        .expect("watchman binary should launch with -S");
+    assert!(status.success(), "daemon launcher should accept -S");
+
+    assert!(
+        socket.exists(),
+        "socket should be created before test exit hook"
+    );
+    assert!(
+        pidfile.exists(),
+        "pidfile should be created before test exit hook"
+    );
+
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&pidfile);
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_version_flags_print_bare_package_version() {
+    let expected = format!("{}\n", env!("CARGO_PKG_VERSION"));
+
+    let long = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg("--version")
+        .output()
+        .expect("watchman --version should run");
+    assert!(long.status.success(), "--version failed: {long:?}");
+    assert_eq!(String::from_utf8(long.stdout).unwrap(), expected);
+
+    let short = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg("-v")
+        .output()
+        .expect("watchman -v should run");
+    assert!(short.status.success(), "-v failed: {short:?}");
+    assert_eq!(String::from_utf8(short.stdout).unwrap(), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_discovers_socket_and_proxies_get_sockname() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-get-sockname.sock");
+    let pidfile = unique_path("cli-get-sockname.pid");
+    let logfile = unique_path("cli-get-sockname.log");
+    let statefile = unique_path("cli-get-sockname.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--output-encoding", "bser-v2", "get-sockname"])
+        .output()
+        .expect("watchman cli request should run");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let response: GetSockNameResponse =
+        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
+    assert_eq!(response.sockname, Some(socket.clone()));
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_accepts_no_spawn_compat_flag() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-no-spawn.sock");
+    let pidfile = unique_path("cli-no-spawn.pid");
+    let logfile = unique_path("cli-no-spawn.log");
+    let statefile = unique_path("cli-no-spawn.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--no-spawn", "--output-encoding", "bser-v2", "get-sockname"])
+        .output()
+        .expect("watchman cli request should run");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let response: GetSockNameResponse =
+        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
+    assert_eq!(response.sockname, Some(socket.clone()));
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_uses_client_mode_query_when_no_spawn_has_no_daemon() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("cli-client-mode-runtime");
+    let root = unique_path("cli-client-mode-root");
+    std::fs::create_dir_all(root.join("nested")).expect("test root should be created");
+    std::fs::create_dir_all(&runtime_dir).expect("runtime dir should be created");
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").expect("config should be written");
+    std::fs::write(root.join("nested/existing.txt"), b"existing\n")
+        .expect("fixture file should be written");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env_remove("WATCHMAN_SOCK")
+        .args(["-j", "--no-spawn"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("watchman cli request should run");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin should be piped")
+        .write_all(format!(r#"["query","{}",{{"fields":["name"]}}]"#, root.display()).as_bytes())
+        .expect("json request write should succeed");
+    let output = child
+        .wait_with_output()
+        .expect("watchman cli request should finish");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cli output should be json");
+    let files = response["files"]
+        .as_array()
+        .expect("query response should include files")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        files.contains(&"nested/existing.txt"),
+        "client mode query should crawl the working tree: {response:?}"
+    );
+
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_no_local_disables_client_mode_query() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("cli-no-local-runtime");
+    let root = unique_path("cli-no-local-root");
+    std::fs::create_dir_all(&root).expect("test root should be created");
+    std::fs::create_dir_all(&runtime_dir).expect("runtime dir should be created");
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").expect("config should be written");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env_remove("WATCHMAN_SOCK")
+        .args(["-j", "--no-spawn", "--no-local"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("watchman cli request should run");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin should be piped")
+        .write_all(format!(r#"["query","{}",{{"fields":["name"]}}]"#, root.display()).as_bytes())
+        .expect("json request write should succeed");
+    let output = child
+        .wait_with_output()
+        .expect("watchman cli request should finish");
+    assert!(
+        !output.status.success(),
+        "--no-local should disable client mode fallback when no daemon is available: {output:?}"
+    );
+
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_accepts_json_command_stdin() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-json-command.sock");
+    let pidfile = unique_path("cli-json-command.pid");
+    let logfile = unique_path("cli-json-command.log");
+    let statefile = unique_path("cli-json-command.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["-j", "--sockname", socket.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("watchman json-command request should start");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin should be piped")
+        .write_all(br#"["get-sockname"]"#)
+        .expect("stdin request write should succeed");
+    let output = child
+        .wait_with_output()
+        .expect("watchman json-command request should finish");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cli output should be json");
+    assert_eq!(response["sockname"], socket.display().to_string());
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_accepts_named_pipe_path_for_compatibility() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-named-pipe-compat.sock");
+    let pidfile = unique_path("cli-named-pipe-compat.pid");
+    let logfile = unique_path("cli-named-pipe-compat.log");
+    let statefile = unique_path("cli-named-pipe-compat.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--named-pipe-path",
+            "\\\\.\\pipe\\watchman-test",
+            "--sockname",
+            socket.to_str().unwrap(),
+            "get-sockname",
+        ])
+        .output()
+        .expect("watchman cli request should run");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cli output should be json");
+    assert_eq!(response["sockname"], socket.display().to_string());
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_server_encoding_json_is_independent_of_output_encoding() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-server-encoding-json.sock");
+    let pidfile = unique_path("cli-server-encoding-json.pid");
+    let logfile = unique_path("cli-server-encoding-json.log");
+    let statefile = unique_path("cli-server-encoding-json.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--server-encoding",
+            "json",
+            "--output-encoding",
+            "bser-v2",
+            "--sockname",
+            socket.to_str().unwrap(),
+            "get-sockname",
+        ])
+        .output()
+        .expect("watchman cli request should run");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+    assert!(
+        output.stdout.starts_with(&[0, 2]),
+        "expected bser-v2 CLI output framing, got {:?}",
+        output.stdout.get(..8).unwrap_or(&output.stdout)
+    );
+
+    let response: serde_json::Value =
+        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
+    assert_eq!(response["sockname"], socket.display().to_string());
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_accepts_bser_json_command_stdin_and_defaults_output_to_bser() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-json-command-bser.sock");
+    let pidfile = unique_path("cli-json-command-bser.pid");
+    let logfile = unique_path("cli-json-command-bser.log");
+    let statefile = unique_path("cli-json-command-bser.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let request = serde_bser::ser::serialize(Vec::new(), &vec![json!("get-sockname")])
+        .expect("bser request should serialize");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["-j", "--sockname", socket.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("watchman bser json-command request should start");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin should be piped")
+        .write_all(&request)
+        .expect("bser stdin request write should succeed");
+    let output = child
+        .wait_with_output()
+        .expect("watchman bser json-command request should finish");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+    assert!(
+        output.stdout.starts_with(&[0, 2]),
+        "expected implicit bser-v2 output framing for bser-v2 stdin, got {:?}",
+        output.stdout.get(..8).unwrap_or(&output.stdout)
+    );
+
+    let response: serde_json::Value =
+        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
+    assert_eq!(response["sockname"], socket.display().to_string());
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_no_pretty_overrides_pretty() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-no-pretty.sock");
+    let pidfile = unique_path("cli-no-pretty.pid");
+    let logfile = unique_path("cli-no-pretty.log");
+    let statefile = unique_path("cli-no-pretty.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--pretty",
+            "--no-pretty",
+            "--sockname",
+            socket.to_str().unwrap(),
+            "get-sockname",
+        ])
+        .output()
+        .expect("watchman cli request should run");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let stdout = String::from_utf8(output.stdout).expect("cli output should be UTF-8");
+    assert!(
+        !stdout.contains("\n  "),
+        "expected compact JSON output after --no-pretty override, got: {stdout}"
+    );
+    let response: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("cli output should be valid JSON");
+    assert_eq!(response["sockname"], socket.display().to_string());
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_persistent_waits_for_server_close() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-persistent.sock");
+    let pidfile = unique_path("cli-persistent.pid");
+    let logfile = unique_path("cli-persistent.log");
+    let statefile = unique_path("cli-persistent.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--persistent",
+            "--sockname",
+            socket.to_str().unwrap(),
+            "get-sockname",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("watchman persistent request should start");
+
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        child
+            .try_wait()
+            .expect("persistent child wait should succeed")
+            .is_none(),
+        "persistent request should remain attached until the server closes the socket"
+    );
+
+    send_shutdown_server(&socket);
+    let output = child
+        .wait_with_output()
+        .expect("watchman persistent request should finish after shutdown");
+    assert!(
+        !output.status.success(),
+        "persistent cli request should report EOF after shutdown: {output:?}"
+    );
+
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cli output should be json");
+    assert_eq!(response["sockname"], socket.display().to_string());
+
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_auto_spawns_daemon_when_discovery_is_missing() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("cli-auto-spawn-runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    let previous_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    let previous_watchman_sock = std::env::var_os("WATCHMAN_SOCK");
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+    std::env::remove_var("WATCHMAN_SOCK");
+
+    let discovery = watchman::daemon::discovery_file_path();
+    let socket = watchman::daemon::default_socket_path();
+    let _ = std::fs::remove_file(&discovery);
+    let _ = std::fs::remove_file(&socket);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--output-encoding", "bser-v2", "get-sockname"])
+        .output()
+        .expect("watchman cli request should auto-spawn");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let response: GetSockNameResponse =
+        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
+    assert_eq!(response.sockname, Some(socket.clone()));
+    wait_for_socket(&socket);
+    wait_for_file(&discovery);
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&discovery);
+
+    if let Some(value) = previous_runtime_dir {
+        std::env::set_var("XDG_RUNTIME_DIR", value);
+    } else {
+        std::env::remove_var("XDG_RUNTIME_DIR");
+    }
+    if let Some(value) = previous_watchman_sock {
+        std::env::set_var("WATCHMAN_SOCK", value);
+    } else {
+        std::env::remove_var("WATCHMAN_SOCK");
+    }
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_explicit_sockname_auto_spawns_daemon() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("cli-explicit-spawn-runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let socket = runtime_dir.join("watchman-explicit.sock");
+    let pidfile = runtime_dir.join("watchman-explicit.pid");
+    let logfile = runtime_dir.join("watchman-explicit.log");
+    let statefile = runtime_dir.join("watchman-explicit.state");
+
+    let previous_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    let previous_watchman_sock = std::env::var_os("WATCHMAN_SOCK");
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+    std::env::remove_var("WATCHMAN_SOCK");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--sockname",
+            socket.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--logfile",
+            logfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+            "--output-encoding",
+            "bser-v2",
+            "get-sockname",
+        ])
+        .output()
+        .expect("watchman cli request should auto-spawn with explicit sockname");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let response: GetSockNameResponse =
+        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
+    assert_eq!(response.sockname, Some(socket.clone()));
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    if let Some(value) = previous_runtime_dir {
+        std::env::set_var("XDG_RUNTIME_DIR", value);
+    } else {
+        std::env::remove_var("XDG_RUNTIME_DIR");
+    }
+    if let Some(value) = previous_watchman_sock {
+        std::env::set_var("WATCHMAN_SOCK", value);
+    } else {
+        std::env::remove_var("WATCHMAN_SOCK");
+    }
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_no_spawn_uses_default_socket_when_discovery_is_missing() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("cli-no-spawn-default-runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    let previous_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    let previous_watchman_sock = std::env::var_os("WATCHMAN_SOCK");
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+    std::env::remove_var("WATCHMAN_SOCK");
+
+    let discovery = watchman::daemon::discovery_file_path();
+    let socket = watchman::daemon::default_socket_path();
+    let pidfile = unique_path("cli-no-spawn-default.pid");
+    let logfile = unique_path("cli-no-spawn-default.log");
+    let statefile = unique_path("cli-no-spawn-default.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+    wait_for_file(&discovery);
+    std::fs::remove_file(&discovery).expect("discovery file should be removable");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--no-spawn", "--output-encoding", "bser-v2", "get-sockname"])
+        .output()
+        .expect("watchman cli request should run without spawning");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+
+    let response: GetSockNameResponse =
+        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
+    assert_eq!(response.sockname, Some(socket.clone()));
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    if let Some(value) = previous_runtime_dir {
+        std::env::set_var("XDG_RUNTIME_DIR", value);
+    } else {
+        std::env::remove_var("XDG_RUNTIME_DIR");
+    }
+    if let Some(value) = previous_watchman_sock {
+        std::env::set_var("WATCHMAN_SOCK", value);
+    } else {
+        std::env::remove_var("WATCHMAN_SOCK");
+    }
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_rejects_bser_v1_output_encoding() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-bser-v1.sock");
+    let pidfile = unique_path("cli-bser-v1.pid");
+    let logfile = unique_path("cli-bser-v1.log");
+    let statefile = unique_path("cli-bser-v1.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--output-encoding", "bser-v1", "get-sockname"])
+        .output()
+        .expect("watchman cli request should run");
+    assert!(
+        !output.status.success(),
+        "cli request unexpectedly succeeded: {output:?}"
+    );
+    assert_eq!(output.status.code(), Some(64));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Invalid encoding 'bser-v1', use one of json, bser or bser-v2"),
+        "unexpected stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_accepts_upstream_bser_output_encoding_alias() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-bser-alias.sock");
+    let pidfile = unique_path("cli-bser-alias.pid");
+    let logfile = unique_path("cli-bser-alias.log");
+    let statefile = unique_path("cli-bser-alias.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--output-encoding", "bser", "get-sockname"])
+        .output()
+        .expect("watchman cli request should run");
+    assert!(output.status.success(), "cli request failed: {output:?}");
+    assert!(
+        output.stdout.starts_with(&[0, 1]),
+        "expected bser alias to use v1 framing, got: {:?}",
+        output.stdout.get(..8).unwrap_or(&output.stdout)
+    );
+
+    let response = decode_bser_v1_response(&output.stdout);
+    assert_eq!(response["sockname"], socket.display().to_string());
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_prints_multiple_json_envelopes() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-multi-envelope.sock");
+    let pidfile = unique_path("cli-multi-envelope.pid");
+    let logfile = unique_path("cli-multi-envelope.log");
+    let statefile = unique_path("cli-multi-envelope.state");
+    let root = unique_path("cli-multi-envelope-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let watch_output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--sockname",
+            socket.to_str().unwrap(),
+            "watch-project",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("watch-project cli request should run");
+    assert!(
+        watch_output.status.success(),
+        "watch-project cli request failed: {watch_output:?}"
+    );
+
+    let subscribe_output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--sockname",
+            socket.to_str().unwrap(),
+            "subscribe",
+            root.to_str().unwrap(),
+            "cli-sub",
+            "{\"fields\":[\"name\"]}",
+        ])
+        .output()
+        .expect("subscribe cli request should run");
+    assert!(
+        subscribe_output.status.success(),
+        "subscribe cli request failed: {subscribe_output:?}"
+    );
+
+    let lines = String::from_utf8(subscribe_output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "expected subscribe ack and unilateral");
+    assert_eq!(lines[0]["subscribe"], "cli-sub");
+    assert_eq!(lines[1]["subscription"], "cli-sub");
+    assert_eq!(lines[1]["unilateral"], true);
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    let _ = std::fs::remove_dir_all(&root);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_accepts_split_style_sockname_alias_for_daemon_startup() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-sockname-alias.sock");
+    let pidfile = unique_path("cli-sockname-alias.pid");
+    let logfile = unique_path("cli-sockname-alias.log");
+    let statefile = unique_path("cli-sockname-alias.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--foreground",
+            "--sockname",
+            socket.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--logfile",
+            logfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+        ])
+        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+        .status()
+        .expect("watchman binary should launch with split-style sockname args");
+    assert!(
+        status.success(),
+        "daemon launcher should accept split-style sockname args"
+    );
+
+    assert!(
+        socket.exists(),
+        "socket should be created before test exit hook"
+    );
+    assert!(
+        pidfile.exists(),
+        "pidfile should be created before test exit hook"
+    );
+
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&pidfile);
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_accepts_upstream_short_daemon_aliases_for_startup() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-short-alias.sock");
+    let pidfile = unique_path("cli-short-alias.pid");
+    let logfile = unique_path("cli-short-alias.log");
+    let statefile = unique_path("cli-short-alias.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "-f",
+            "-u",
+            socket.to_str().unwrap(),
+            "-o",
+            logfile.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+        ])
+        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+        .status()
+        .expect("watchman binary should launch with short daemon aliases");
+    assert!(
+        status.success(),
+        "daemon launcher should accept upstream short daemon aliases"
+    );
+
+    assert!(
+        socket.exists(),
+        "socket should be created before test exit hook"
+    );
+    assert!(
+        pidfile.exists(),
+        "pidfile should be created before test exit hook"
+    );
+
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&pidfile);
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_accepts_named_pipe_path_for_compatibility_on_unix_startup() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("cli-named-pipe-startup.sock");
+    let pidfile = unique_path("cli-named-pipe-startup.pid");
+    let logfile = unique_path("cli-named-pipe-startup.log");
+    let statefile = unique_path("cli-named-pipe-startup.state");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--foreground",
+            "--unix-listener-path",
+            socket.to_str().unwrap(),
+            "--named-pipe-path",
+            "\\\\.\\pipe\\watchman-test",
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--logfile",
+            logfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+        ])
+        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+        .status()
+        .expect("watchman binary should launch with named-pipe compatibility flag");
+    assert!(
+        status.success(),
+        "daemon launcher should accept named-pipe compatibility flag"
+    );
+
+    assert!(
+        socket.exists(),
+        "socket should be created before test exit hook"
+    );
+    assert!(
+        pidfile.exists(),
+        "pidfile should be created before test exit hook"
+    );
+
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&pidfile);
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_accepts_bare_sockname_alias_for_daemon_startup() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("cli-bare-sockname-runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let socket = runtime_dir.join("watchman.sock");
+    let discovery = runtime_dir.join(format!("watchman-{}.sockname", unsafe { libc::geteuid() }));
+
+    let previous_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--sockname={}", socket.display()))
+        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+        .status()
+        .expect("watchman binary should launch with bare sockname alias");
+    assert!(
+        status.success(),
+        "daemon launcher should accept bare sockname alias"
+    );
+
+    wait_for_socket(&socket);
+    wait_for_file(&discovery);
+    let published = std::fs::read_to_string(&discovery).expect("discovery file should be readable");
+    assert_eq!(published.trim(), socket.display().to_string());
+
+    if let Some(value) = previous_runtime_dir {
+        std::env::set_var("XDG_RUNTIME_DIR", value);
+    } else {
+        std::env::remove_var("XDG_RUNTIME_DIR");
+    }
+
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&discovery);
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_bare_sockname_alias_reconnects_to_running_daemon_with_same_spawn_flags() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("cli-bare-sockname-reconnect-runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let socket = runtime_dir.join("watchman.sock");
+    let pidfile = runtime_dir.join("watchman.pid");
+    let logfile = runtime_dir.join("watchman.log");
+    let statefile = runtime_dir.join("watchman.state");
+
+    let previous_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+
+    let first = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--sockname",
+            socket.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--logfile",
+            logfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("watchman should launch or connect");
+    assert!(first.status.success(), "first invocation failed: {first:?}");
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+
+    let second = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--sockname",
+            socket.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--logfile",
+            logfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("watchman should reconnect when daemon already running");
+    assert!(
+        second.status.success(),
+        "second invocation should reconnect instead of failing: {second:?}"
+    );
+    assert!(
+        second.stdout.is_empty(),
+        "null command should not emit stdout: {:?}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    if let Some(value) = previous_runtime_dir {
+        std::env::set_var("XDG_RUNTIME_DIR", value);
+    } else {
+        std::env::remove_var("XDG_RUNTIME_DIR");
+    }
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
 #[test]
 fn sigterm_and_sigint_share_stop_state() {
     let _guard = lifecycle_test_lock();
@@ -213,10 +1645,14 @@ fn shutdown_server_cleans_runtime_artifacts() {
     let pidfile = unique_path("shutdown.pid");
     let args = Args {
         foreground: true,
+        inetd: false,
+        no_site_spawner: false,
         unix_listener_path: socket.clone(),
         named_pipe_path: None,
         logfile: None,
+        log_level: None,
         statefile: None,
+        no_save_state: false,
         pidfile: Some(pidfile.clone()),
     };
 
@@ -244,10 +1680,14 @@ fn sigterm_allows_socket_rebind() {
     let pidfile = unique_path("sigterm.pid");
     let args = Args {
         foreground: true,
+        inetd: false,
+        no_site_spawner: false,
         unix_listener_path: socket.clone(),
         named_pipe_path: None,
         logfile: None,
+        log_level: None,
         statefile: None,
+        no_save_state: false,
         pidfile: Some(pidfile.clone()),
     };
 
@@ -265,10 +1705,14 @@ fn sigterm_allows_socket_rebind() {
 
     let second_args = Args {
         foreground: true,
+        inetd: false,
+        no_site_spawner: false,
         unix_listener_path: socket.clone(),
         named_pipe_path: None,
         logfile: None,
+        log_level: None,
         statefile: None,
+        no_save_state: false,
         pidfile: Some(pidfile.clone()),
     };
     std::env::set_var("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
@@ -289,10 +1733,14 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
     let pidfile = unique_path("bser-v1.pid");
     let args = Args {
         foreground: true,
+        inetd: false,
+        no_site_spawner: false,
         unix_listener_path: socket.clone(),
         named_pipe_path: None,
         logfile: None,
+        log_level: None,
         statefile: None,
+        no_save_state: false,
         pidfile: Some(pidfile.clone()),
     };
 
@@ -366,10 +1814,14 @@ fn sighup_does_not_stop_foreground_daemon() {
 
     let args = Args {
         foreground: true,
+        inetd: false,
+        no_site_spawner: false,
         unix_listener_path: socket.clone(),
         named_pipe_path: None,
         logfile: None,
+        log_level: None,
         statefile: None,
+        no_save_state: false,
         pidfile: Some(pidfile.clone()),
     };
 
@@ -455,6 +1907,22 @@ fn send_shutdown_server(path: &std::path::Path) {
         let text = String::from_utf8_lossy(&response[..n]);
         assert!(text.contains("\"shutdown-server\""));
     }
+}
+
+#[cfg(unix)]
+fn send_json_request(path: &std::path::Path, request: &serde_json::Value) -> serde_json::Value {
+    let mut stream = UnixStream::connect(path).expect("should connect to daemon socket");
+    let mut payload = serde_json::to_vec(request).expect("request should serialize");
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .expect("request write should succeed");
+
+    let mut response = vec![0_u8; 4096];
+    let n = stream
+        .read(&mut response)
+        .expect("request read should succeed");
+    serde_json::from_slice(&response[..n]).expect("response should be valid json")
 }
 
 #[cfg(unix)]

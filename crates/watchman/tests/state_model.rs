@@ -98,6 +98,67 @@ fn state_model_tracks_pending_changes_and_file_records() {
 }
 
 #[test]
+fn state_model_touches_parent_directory_on_child_create() {
+    let root = temp_root("parent-touch");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(root.join("a/existing.txt"), b"existing").unwrap();
+
+    let view = InMemoryView::new_pending(root.clone(), "test", 1);
+    view.mark_ready();
+
+    let initial_parent = view
+        .snapshot_files()
+        .into_iter()
+        .find(|file| file.path == Path::new("a"))
+        .unwrap();
+    assert_eq!(initial_parent.observed_tick, 0);
+
+    view.apply_watcher_outcome(&WatcherOutcome::ApplyEvents(vec![FileChange {
+        path: root.join("a/new.txt"),
+        kind: FileChangeKind::Create,
+    }]));
+
+    let parent = view
+        .snapshot_files()
+        .into_iter()
+        .find(|file| file.path == Path::new("a"))
+        .unwrap();
+    assert!(parent.exists);
+    assert_eq!(parent.observed_tick, 1);
+
+    let pending = view.pending_changes();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].path, root.join("a/new.txt"));
+}
+
+#[test]
+fn state_model_materializes_descendants_when_directory_is_created() {
+    let root = temp_root("dir-create");
+    std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+    std::fs::write(root.join("a/b/c/f1"), b"f1").unwrap();
+
+    let view = InMemoryView::new_pending(root.clone(), "test", 1);
+    view.mark_ready();
+
+    view.mark_recrawl("clear");
+    std::fs::remove_dir_all(root.join("a")).unwrap();
+    view.mark_recrawl("empty");
+
+    std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+    std::fs::write(root.join("a/b/c/f1"), b"f1").unwrap();
+    view.apply_watcher_outcome(&WatcherOutcome::ApplyEvents(vec![FileChange {
+        path: root.join("a"),
+        kind: FileChangeKind::Create,
+    }]));
+
+    let files = view.snapshot_files();
+    assert!(files.iter().any(|file| file.path == Path::new("a")));
+    assert!(files.iter().any(|file| file.path == Path::new("a/b")));
+    assert!(files.iter().any(|file| file.path == Path::new("a/b/c")));
+    assert!(files.iter().any(|file| file.path == Path::new("a/b/c/f1")));
+}
+
+#[test]
 fn recrawl_rebuilds_snapshot_from_disk() {
     let root = temp_root("recrawl-rebuild");
     std::fs::create_dir_all(&root).unwrap();

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -17,13 +17,14 @@ use serde_json::{Value, json};
 use crate::view::InMemoryView;
 use crate::watcher::WatcherOutcome;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct TriggerEntry {
     definition: Value,
-    since: String,
+    since: Option<String>,
+    running: Option<RunningTrigger>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct TriggerRegistry {
     roots: BTreeMap<PathBuf, BTreeMap<String, TriggerEntry>>,
     pending: BTreeMap<PathBuf, PendingTriggerWork>,
@@ -33,6 +34,11 @@ pub struct TriggerRegistry {
 struct PendingTriggerWork {
     changed_paths: BTreeSet<String>,
     dirty: bool,
+}
+
+#[derive(Debug)]
+struct RunningTrigger {
+    child: Child,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,7 +63,7 @@ impl TriggerRegistry {
         &mut self,
         root: &Path,
         trigger: Value,
-        current_clock: String,
+        _current_clock: String,
     ) -> Result<(String, TriggerDisposition), String> {
         let Some(name) = trigger
             .as_object()
@@ -79,9 +85,11 @@ impl TriggerRegistry {
                 name.clone(),
                 TriggerEntry {
                     definition: trigger,
-                    since: current_clock,
+                    since: None,
+                    running: None,
                 },
             );
+            self.pending.entry(root.to_path_buf()).or_default().dirty = true;
         }
         Ok((name, disposition))
     }
@@ -92,9 +100,10 @@ impl TriggerRegistry {
         };
 
         for entry in triggers.values_mut() {
+            reap_finished_trigger(entry)?;
             let previous_since = entry.since.clone();
-            let current_clock = run_trigger(root, &view, &entry.definition, &previous_since)?;
-            entry.since = current_clock;
+            let current_clock = run_trigger(root, &view, entry, &previous_since)?;
+            entry.since = Some(current_clock);
         }
 
         Ok(())
@@ -146,6 +155,7 @@ impl TriggerRegistry {
         }
 
         for entry in triggers.values_mut() {
+            reap_finished_trigger(entry)?;
             let previous_since = entry.since.clone();
             if !pending.dirty
                 && !pending.changed_paths.is_empty()
@@ -154,8 +164,8 @@ impl TriggerRegistry {
                 entry.since = query_clock_without_spawning(&view, &previous_since);
                 continue;
             }
-            let current_clock = run_trigger(root, &view, &entry.definition, &previous_since)?;
-            entry.since = current_clock;
+            let current_clock = run_trigger(root, &view, entry, &previous_since)?;
+            entry.since = Some(current_clock);
         }
         Ok(())
     }
@@ -217,6 +227,22 @@ impl TriggerRegistry {
         self.pending
             .get(root)
             .is_some_and(|pending| pending.dirty || !pending.changed_paths.is_empty())
+    }
+
+    pub fn has_running(&self, root: &Path) -> bool {
+        self.roots
+            .get(root)
+            .is_some_and(|triggers| triggers.values().any(|entry| entry.running.is_some()))
+    }
+
+    pub fn reap_finished(&mut self, root: &Path) -> Result<(), String> {
+        let Some(triggers) = self.roots.get_mut(root) else {
+            return Ok(());
+        };
+        for entry in triggers.values_mut() {
+            reap_finished_trigger(entry)?;
+        }
+        Ok(())
     }
 }
 
@@ -317,9 +343,10 @@ fn normalize_relative_path(path: &Path) -> Option<String> {
 fn run_trigger(
     root: &Path,
     view: &Arc<InMemoryView>,
-    definition: &Value,
-    since: &str,
+    entry: &mut TriggerEntry,
+    since: &Option<String>,
 ) -> Result<String, String> {
+    let definition = &entry.definition;
     let name_query = build_trigger_query(definition, since, &[Value::String("name".to_string())]);
     let name_result = crate::query::execute_query(Arc::clone(view), &name_query, None, &[], None);
     let current_clock = name_result
@@ -332,33 +359,89 @@ fn run_trigger(
         return Ok(current_clock);
     }
 
-    if let Err(err) = spawn_trigger_command(root, definition, since, &current_clock, &files, view) {
-        let trigger_name = definition
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("<unknown>");
-        eprintln!("trigger {root:?}:{trigger_name} failed: {err}");
+    if let Some(running) = entry.running.as_mut() {
+        if running
+            .child
+            .try_wait()
+            .map_err(|err| format!("failed to poll running trigger: {err}"))?
+            .is_none()
+        {
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+        entry.running = None;
+    }
+
+    match spawn_trigger_command(root, definition, since, &current_clock, &files, view) {
+        Ok(child) => entry.running = Some(RunningTrigger { child }),
+        Err(err) => {
+            let trigger_name = definition
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>");
+            eprintln!("trigger {root:?}:{trigger_name} failed: {err}");
+        }
     }
     Ok(current_clock)
 }
 
-fn query_clock_without_spawning(view: &Arc<InMemoryView>, since: &str) -> String {
+fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<(), String> {
+    let Some(running) = entry.running.as_mut() else {
+        return Ok(());
+    };
+    let Some(status) = running
+        .child
+        .try_wait()
+        .map_err(|err| format!("failed to poll running trigger: {err}"))?
+    else {
+        return Ok(());
+    };
+    if !status.success() {
+        let trigger_name = entry
+            .definition
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>");
+        eprintln!(
+            "trigger {:?}:{} failed with status {status}",
+            "<root>", trigger_name
+        );
+    }
+    entry.running = None;
+    Ok(())
+}
+
+fn query_clock_without_spawning(
+    view: &Arc<InMemoryView>,
+    since: &Option<String>,
+) -> Option<String> {
     let query = json!({
         "fields": ["name"],
-        "since": since,
     });
+    let query = if let Some(since) = since {
+        let mut query = query;
+        query
+            .as_object_mut()
+            .unwrap()
+            .insert("since".to_string(), Value::String(since.clone()));
+        query
+    } else {
+        query
+    };
     let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None);
     result
         .get("clock")
         .and_then(Value::as_str)
-        .unwrap_or(since)
-        .to_string()
+        .map(str::to_string)
+        .or_else(|| since.clone())
 }
 
-fn build_trigger_query(definition: &Value, since: &str, fields: &[Value]) -> Value {
+fn build_trigger_query(definition: &Value, since: &Option<String>, fields: &[Value]) -> Value {
     let mut query = serde_json::Map::new();
     query.insert("fields".to_string(), Value::Array(fields.to_vec()));
-    query.insert("since".to_string(), Value::String(since.to_string()));
+    if let Some(since) = since {
+        query.insert("since".to_string(), Value::String(since.clone()));
+    }
     if let Some(relative_root) = definition.get("relative_root") {
         query.insert("relative_root".to_string(), relative_root.clone());
     }
@@ -385,11 +468,11 @@ fn extract_file_names(result: &Value) -> Result<Vec<String>, String> {
 fn spawn_trigger_command(
     root: &Path,
     definition: &Value,
-    since: &str,
+    since: &Option<String>,
     current_clock: &str,
     files: &[String],
     view: &Arc<InMemoryView>,
-) -> Result<(), String> {
+) -> Result<Child, String> {
     let command = definition
         .get("command")
         .and_then(Value::as_array)
@@ -440,12 +523,16 @@ fn spawn_trigger_command(
         child.env("WATCHMAN_SOCK", sock);
     }
     child.env("WATCHMAN_TRIGGER", trigger_name);
-    child.env("WATCHMAN_SINCE", since);
     child.env("WATCHMAN_CLOCK", current_clock);
     child.env(
         "WATCHMAN_FILES_OVERFLOW",
         if overflow { "true" } else { "false" },
     );
+    if let Some(since) = since {
+        child.env("WATCHMAN_SINCE", since);
+    } else {
+        child.env_remove("WATCHMAN_SINCE");
+    }
     if let Some(relative_root) = definition.get("relative_root").and_then(Value::as_str) {
         child.env("WATCHMAN_RELATIVE_ROOT", root.join(relative_root));
     }
@@ -459,7 +546,7 @@ fn spawn_trigger_command(
     }
 
     let stdin_payload = build_stdin_payload(definition, &stdin_files, since, view)?;
-    let status = if let Some(payload) = stdin_payload {
+    if let Some(payload) = stdin_payload {
         child.stdin(Stdio::piped());
         let mut child = child
             .spawn()
@@ -469,19 +556,12 @@ fn spawn_trigger_command(
                 .write_all(&payload)
                 .map_err(|err| format!("failed to write trigger stdin: {err}"))?;
         }
-        child
-            .wait()
-            .map_err(|err| format!("failed to wait on trigger command: {err}"))?
+        Ok(child)
     } else {
         child.stdin(Stdio::null());
         child
-            .status()
-            .map_err(|err| format!("failed to spawn trigger command: {err}"))?
-    };
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("trigger command exited with status {status}"))
+            .spawn()
+            .map_err(|err| format!("failed to spawn trigger command: {err}"))
     }
 }
 
@@ -509,7 +589,7 @@ fn resolve_working_dir(root: &Path, definition: &Value) -> Result<PathBuf, Strin
 fn build_stdin_payload(
     definition: &Value,
     files: &[String],
-    since: &str,
+    since: &Option<String>,
     view: &Arc<InMemoryView>,
 ) -> Result<Option<Vec<u8>>, String> {
     let stdin = definition.get("stdin");
@@ -540,7 +620,7 @@ fn build_stdin_payload(
 fn render_structured_stdin(
     definition: &Value,
     fields: &[Value],
-    since: &str,
+    since: &Option<String>,
     view: &Arc<InMemoryView>,
 ) -> Result<Vec<u8>, String> {
     let query = build_trigger_query(definition, since, fields);

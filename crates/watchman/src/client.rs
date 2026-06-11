@@ -346,8 +346,7 @@ pub(crate) trait ReadWriteStream:
 {
 }
 
-#[cfg(unix)]
-impl ReadWriteStream for UnixStream {}
+impl<T> ReadWriteStream for T where T: AsyncRead + AsyncWrite + std::marker::Unpin + Send {}
 
 struct SendRequest {
     buf: Vec<u8>,
@@ -449,7 +448,9 @@ impl ClientTask {
                 pdu = self.reader.next().fuse() => {
                     match pdu {
                         Some(pdu) => self.process_pdu(pdu?).await?,
-                        None if self.expecting_disconnect && !self.waiting_response => return Ok(()),
+                        None if !self.waiting_response && self.request_queue.is_empty() => {
+                            return Ok(())
+                        }
                         None => return Err(TaskError::Eof),
                     }
                 }
@@ -950,6 +951,7 @@ mod tests {
     use futures::stream::TryStreamExt;
     use serde::Deserialize;
     use serde::Serialize;
+    use tokio::io::duplex;
     use tokio_util::io::StreamReader;
 
     use super::*;
@@ -1034,5 +1036,54 @@ mod tests {
         serde_bser::ser::serialize(&mut version_request, ["version"])
             .expect("serialize version request");
         assert!(!request_expects_disconnect(&version_request));
+    }
+
+    #[tokio::test]
+    async fn client_task_exits_cleanly_when_idle_connection_closes_after_client_drop() {
+        let (stream, peer) = duplex(64);
+        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
+        let (reader, writer) = tokio::io::split(stream);
+        let (request_tx, request_rx) = tokio::sync::mpsc::channel(1);
+
+        let mut task = ClientTask {
+            writer,
+            reader: FramedRead::new(reader, BserSplitter),
+            request_rx,
+            request_queue: VecDeque::new(),
+            waiting_response: false,
+            expecting_disconnect: false,
+            subscriptions: HashMap::new(),
+        };
+
+        drop(request_tx);
+        drop(peer);
+
+        task.run().await.expect(
+            "idle EOF after all client handles are dropped should be treated as a clean shutdown",
+        );
+    }
+
+    #[tokio::test]
+    async fn client_task_exits_cleanly_when_idle_server_closes_connection() {
+        let (stream, peer) = duplex(64);
+        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
+        let (reader, writer) = tokio::io::split(stream);
+        let (_request_tx, request_rx) = tokio::sync::mpsc::channel(1);
+
+        let mut task = ClientTask {
+            writer,
+            reader: FramedRead::new(reader, BserSplitter),
+            request_rx,
+            request_queue: VecDeque::new(),
+            waiting_response: false,
+            expecting_disconnect: false,
+            subscriptions: HashMap::new(),
+        };
+
+        drop(peer);
+
+        task.run().await.expect(
+            "idle EOF after the server closes a completed connection should be treated as clean",
+        );
     }
 }

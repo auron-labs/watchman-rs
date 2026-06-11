@@ -184,6 +184,89 @@ fn watch_deletion_clears_triggers_for_rewatched_roots() {
 }
 
 #[test]
+fn trigger_executes_for_existing_matching_files_immediately_after_registration() {
+    let root = temp_root("trigger-existing-files");
+    let output = root.join("trigger-output.txt");
+    let script = write_trigger_script(&root, &output);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), b"fn main() {}\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let registered = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name":"existing-rs",
+                "command":[script.to_string_lossy().to_string()],
+                "append_files": true,
+                "stdin": "NAME_PER_LINE",
+                "expression": ["suffix", "rs"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(registered[0]["disposition"], "created");
+
+    assert!(poll_until_settled(&mut state).is_empty());
+
+    assert_trigger_output_contains(&output, "src/lib.rs");
+    assert_trigger_output_contains(&output, "WATCHMAN_SINCE_IS_SET=");
+    assert_trigger_output_lacks(&output, "WATCHMAN_SINCE_IS_SET=true");
+}
+
+#[test]
+fn replacing_trigger_re_evaluates_the_whole_tree() {
+    let root = temp_root("trigger-replace-whole-tree");
+    let output = root.join("trigger-output.txt");
+    let script = write_trigger_script(&root, &output);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), b"fn main() {}\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let created = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name":"replace-me",
+                "command":[script.to_string_lossy().to_string()],
+                "append_files": true,
+                "stdin": "NAME_PER_LINE",
+                "expression": ["suffix", "txt"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(created[0]["disposition"], "created");
+    assert!(poll_until_settled(&mut state).is_empty());
+    assert!(!output.exists());
+
+    let replaced = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name":"replace-me",
+                "command":[script.to_string_lossy().to_string()],
+                "append_files": true,
+                "stdin": "NAME_PER_LINE",
+                "expression": ["suffix", "rs"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(replaced[0]["disposition"], "replaced");
+
+    assert!(poll_until_settled(&mut state).is_empty());
+    assert_trigger_output_contains(&output, "src/lib.rs");
+}
+
+#[test]
 fn trigger_executes_for_matching_changes_without_cpp_delegate() {
     let root = temp_root("trigger-exec-live");
     let output = root.join("trigger-output.txt");
@@ -481,6 +564,77 @@ fn multiple_watcher_outcomes_batch_into_single_trigger_execution_pass() {
 }
 
 #[test]
+fn overlapping_trigger_runs_replace_the_inflight_process_with_latest_match() {
+    let root = temp_root("trigger-overlap-replace");
+    let output = root.join("trigger-output.log");
+    let script = root.join("sleepy-trigger.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf 'start args=%s\\n' \"$*\" >> \"{}\"\nsleep 1\nprintf 'end args=%s\\n' \"$*\" >> \"{}\"\n",
+            output.display(),
+            output.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+    }
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let _ = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name":"overlap",
+                "command":[script.to_string_lossy().to_string()],
+                "append_files": true,
+                "stdin": "NAME_PER_LINE",
+                "expression": ["suffix", "txt"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    let first = root.join("src/one.txt");
+    std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+    std::fs::write(&first, b"one\n").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: first,
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+
+    assert_trigger_output_contains_while_polling(&mut state, &output, "start args=src/one.txt");
+
+    let second = root.join("src/two.txt");
+    std::fs::write(&second, b"two\n").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: second,
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+
+    assert_trigger_output_contains_while_polling(&mut state, &output, "end args=src/two.txt");
+    let contents = std::fs::read_to_string(&output).unwrap();
+    assert!(contents.contains("start args=src/one.txt"));
+    assert!(contents.contains("start args=src/two.txt"));
+    assert!(contents.contains("end args=src/two.txt"));
+    assert!(!contents.contains("end args=src/one.txt"));
+}
+
+#[test]
 fn query_and_subscription_return_saved_state_compatible_shapes() {
     if !tool_available("git") {
         return;
@@ -600,7 +754,7 @@ fn saved_state_requests_preserve_existing_validation_errors() {
     let failed = state.handle_request(&[json!("query"), json!(root), fail_if_missing], "/tmp/sock");
     assert_eq!(
         failed[0]["error"],
-        "The merge base changed but no corresponding saved state was found for the new merge base"
+        "watchman::QueryExecError: query failed: The merge base changed but no corresponding saved state was found for the new merge base. fail_if_no_saved_state was set in the query so treating this as an error"
     );
 
     let escaping_project = json!({
@@ -739,7 +893,8 @@ fn write_trigger_script(root: &std::path::Path, output: &std::path::Path) -> std
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\" >> \"{}\"\nprintf 'WATCHMAN_ROOT=%s\\n' \"${{WATCHMAN_ROOT}}\" >> \"{}\"\nprintf 'WATCHMAN_SOCK=%s\\n' \"${{WATCHMAN_SOCK}}\" >> \"{}\"\nprintf 'WATCHMAN_TRIGGER=%s\\n' \"${{WATCHMAN_TRIGGER}}\" >> \"{}\"\nprintf 'WATCHMAN_RELATIVE_ROOT=%s\\n' \"${{WATCHMAN_RELATIVE_ROOT}}\" >> \"{}\"\nprintf 'WATCHMAN_FILES_OVERFLOW=%s\\n' \"${{WATCHMAN_FILES_OVERFLOW}}\" >> \"{}\"\nprintf 'WATCHMAN_CLOCK=%s\\n' \"${{WATCHMAN_CLOCK}}\" >> \"{}\"\nprintf 'WATCHMAN_SINCE=%s\\n' \"${{WATCHMAN_SINCE}}\" >> \"{}\"\nprintf 'args=%s\\n' \"$*\" >> \"{}\"\ncat >> \"{}\"\n",
+            "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\" >> \"{}\"\nprintf 'WATCHMAN_ROOT=%s\\n' \"${{WATCHMAN_ROOT}}\" >> \"{}\"\nprintf 'WATCHMAN_SOCK=%s\\n' \"${{WATCHMAN_SOCK}}\" >> \"{}\"\nprintf 'WATCHMAN_TRIGGER=%s\\n' \"${{WATCHMAN_TRIGGER}}\" >> \"{}\"\nprintf 'WATCHMAN_RELATIVE_ROOT=%s\\n' \"${{WATCHMAN_RELATIVE_ROOT}}\" >> \"{}\"\nprintf 'WATCHMAN_FILES_OVERFLOW=%s\\n' \"${{WATCHMAN_FILES_OVERFLOW}}\" >> \"{}\"\nprintf 'WATCHMAN_CLOCK=%s\\n' \"${{WATCHMAN_CLOCK}}\" >> \"{}\"\nprintf 'WATCHMAN_SINCE=%s\\n' \"${{WATCHMAN_SINCE}}\" >> \"{}\"\nprintf 'WATCHMAN_SINCE_IS_SET=%s\\n' \"${{WATCHMAN_SINCE+true}}\" >> \"{}\"\nprintf 'args=%s\\n' \"$*\" >> \"{}\"\ncat >> \"{}\"\n",
+            output.display(),
             output.display(),
             output.display(),
             output.display(),
@@ -785,6 +940,42 @@ fn assert_trigger_output_contains(path: &std::path::Path, needle: &str) {
     }
 
     panic!("trigger output {} did not contain {needle}", path.display());
+}
+
+fn assert_trigger_output_contains_while_polling(
+    state: &mut ProtocolState,
+    path: &std::path::Path,
+    needle: &str,
+) {
+    for _ in 0..400 {
+        let _ = state.poll_runtime_activity();
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            if contents.contains(needle) {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    panic!("trigger output {} did not contain {needle}", path.display());
+}
+
+fn assert_trigger_output_lacks(path: &std::path::Path, needle: &str) {
+    for _ in 0..100 {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            if !contents.contains(needle) {
+                return;
+            }
+        } else {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    panic!(
+        "trigger output {} unexpectedly contained {needle}",
+        path.display()
+    );
 }
 
 fn poll_until_settled(state: &mut ProtocolState) -> Vec<String> {

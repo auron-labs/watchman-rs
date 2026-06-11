@@ -105,3 +105,107 @@ fn is_safe_relative_path(path: &Path) -> bool {
             .components()
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved_state_config(config: Value) -> serde_json::Map<String, Value> {
+        serde_json::from_value(json!({
+            "storage": "local",
+            "config": config,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn lookup_local_saved_state_rejects_non_object_config() {
+        let err = match lookup_local_saved_state(
+            Path::new("/tmp"),
+            &saved_state_config(json!("bad")),
+            "deadbeef",
+        ) {
+            Ok(_) => panic!("expected config error"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "saved state config must be an object");
+    }
+
+    #[test]
+    fn lookup_local_saved_state_rejects_non_string_or_relative_path_fields() {
+        let non_string_path = match lookup_local_saved_state(
+            Path::new("/tmp"),
+            &saved_state_config(json!({
+                "project": "demo",
+                "local-storage-path": 42,
+            })),
+            "deadbeef",
+        ) {
+            Ok(_) => panic!("expected path type error"),
+            Err(err) => err,
+        };
+        assert_eq!(non_string_path, "'local-storage-path' must be a string");
+
+        let relative_path = match lookup_local_saved_state(
+            Path::new("/tmp"),
+            &saved_state_config(json!({
+                "project": "demo",
+                "local-storage-path": "relative/cache",
+            })),
+            "deadbeef",
+        ) {
+            Ok(_) => panic!("expected absolute-path error"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            relative_path,
+            "'local-storage-path' must be an absolute path"
+        );
+
+        let non_string_project = match lookup_local_saved_state(
+            Path::new("/tmp"),
+            &saved_state_config(json!({
+                "project": 7,
+                "local-storage-path": "/tmp/cache",
+            })),
+            "deadbeef",
+        ) {
+            Ok(_) => panic!("expected project type error"),
+            Err(err) => err,
+        };
+        assert_eq!(non_string_project, "'project' must be a string");
+    }
+
+    #[test]
+    fn lookup_local_saved_state_rejects_invalid_optional_fields() {
+        let bad_metadata = match lookup_local_saved_state(
+            Path::new("/tmp"),
+            &saved_state_config(json!({
+                "project": "demo",
+                "local-storage-path": "/tmp/cache",
+                "project-metadata": 7,
+            })),
+            "deadbeef",
+        ) {
+            Ok(_) => panic!("expected metadata type error"),
+            Err(err) => err,
+        };
+        assert_eq!(bad_metadata, "'project-metadata' must be a string");
+
+        for invalid in [json!(0), json!(-1), json!("ten")] {
+            let err = match lookup_local_saved_state(
+                Path::new("/tmp"),
+                &saved_state_config(json!({
+                    "project": "demo",
+                    "local-storage-path": "/tmp/cache",
+                    "max-commits": invalid,
+                })),
+                "deadbeef",
+            ) {
+                Ok(_) => panic!("expected max-commits error"),
+                Err(err) => err,
+            };
+            assert_eq!(err, "'max-commits' must be a positive integer");
+        }
+    }
+}

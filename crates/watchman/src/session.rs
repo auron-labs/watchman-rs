@@ -53,6 +53,12 @@ impl ClientSession {
         &mut self.subscriptions
     }
 
+    pub fn replace_subscriptions(&mut self, subscriptions: SubscriptionRegistry) {
+        self.seen_subscriptions
+            .retain(|name| subscriptions.subscriptions.contains_key(name));
+        self.subscriptions = subscriptions;
+    }
+
     pub fn remove_subscriptions_for_root(&mut self, root: &str) {
         let removed = self
             .subscriptions

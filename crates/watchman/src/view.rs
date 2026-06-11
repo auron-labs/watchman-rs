@@ -318,28 +318,45 @@ impl InMemoryView {
                 continue;
             };
 
-            let entry = state.files.entry(path.clone()).or_insert(FileRecord {
-                path,
-                exists: false,
-                created_tick: tick,
-                observed_tick: tick,
-                created_timestamp: now_unix_seconds(),
-                observed_timestamp: now_unix_seconds(),
-            });
+            let observed_timestamp = now_unix_seconds();
+            let should_materialize_descendants = {
+                let entry = state.files.entry(path.clone()).or_insert(FileRecord {
+                    path: path.clone(),
+                    exists: false,
+                    created_tick: tick,
+                    observed_tick: tick,
+                    created_timestamp: observed_timestamp,
+                    observed_timestamp,
+                });
 
-            entry.observed_tick = tick;
-            entry.observed_timestamp = now_unix_seconds();
-            match change.kind {
-                FileChangeKind::Create | FileChangeKind::Modify => {
-                    if !entry.exists {
-                        entry.created_tick = tick;
-                        entry.created_timestamp = entry.observed_timestamp;
+                entry.observed_tick = tick;
+                entry.observed_timestamp = observed_timestamp;
+                match change.kind {
+                    FileChangeKind::Create | FileChangeKind::Modify => {
+                        if !entry.exists {
+                            entry.created_tick = tick;
+                            entry.created_timestamp = entry.observed_timestamp;
+                        }
+                        entry.exists = true;
+                        true
                     }
-                    entry.exists = true;
+                    FileChangeKind::Delete => {
+                        entry.exists = false;
+                        false
+                    }
                 }
-                FileChangeKind::Delete => {
-                    entry.exists = false;
-                }
+            };
+            if should_materialize_descendants {
+                materialize_directory_descendants(
+                    &mut state.files,
+                    &self.root_path,
+                    &path,
+                    tick,
+                    observed_timestamp,
+                );
+            }
+            if matches!(change.kind, FileChangeKind::Create | FileChangeKind::Delete) {
+                touch_parent_directory(&mut state.files, &self.root_path, &path, tick);
             }
             state.pending.push(change.clone());
         }
@@ -350,6 +367,69 @@ impl InMemoryView {
                 sync.notify_cookie(&cookie);
             }
         }
+    }
+}
+
+fn touch_parent_directory(
+    files: &mut BTreeMap<PathBuf, FileRecord>,
+    root_path: &Path,
+    path: &Path,
+    tick: u64,
+) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if parent.as_os_str().is_empty() {
+        return;
+    }
+
+    let observed_timestamp = timestamp_for_path(&root_path.join(parent));
+    let entry = files.entry(parent.to_path_buf()).or_insert(FileRecord {
+        path: parent.to_path_buf(),
+        exists: true,
+        created_tick: tick,
+        observed_tick: tick,
+        created_timestamp: observed_timestamp,
+        observed_timestamp,
+    });
+    entry.exists = true;
+    entry.observed_tick = tick;
+    entry.observed_timestamp = observed_timestamp;
+}
+
+fn materialize_directory_descendants(
+    files: &mut BTreeMap<PathBuf, FileRecord>,
+    root_path: &Path,
+    path: &Path,
+    tick: u64,
+    observed_timestamp: i64,
+) {
+    let absolute = root_path.join(path);
+    let Ok(metadata) = std::fs::symlink_metadata(&absolute) else {
+        return;
+    };
+    if !metadata.is_dir() {
+        return;
+    }
+
+    let mut discovered = BTreeMap::new();
+    crawl_directory(root_path, &absolute, &mut discovered);
+    for descendant in discovered.into_keys() {
+        let entry = files.entry(descendant.clone()).or_insert(FileRecord {
+            path: descendant,
+            exists: false,
+            created_tick: tick,
+            observed_tick: tick,
+            created_timestamp: observed_timestamp,
+            observed_timestamp,
+        });
+        if !entry.exists {
+            entry.created_tick = tick;
+            entry.created_timestamp = observed_timestamp;
+        }
+        entry.exists = true;
+        entry.observed_tick = tick;
+        entry.observed_timestamp = observed_timestamp;
     }
 }
 

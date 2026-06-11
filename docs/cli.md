@@ -1,6 +1,6 @@
 # CLI reference
 
-The `watchman` binary now carries both the daemon entrypoint and the currently implemented diagnostic subcommands.
+The `watchman` binary carries the daemon entrypoint, diagnostic subcommands, and a compatibility request mode for direct Watchman socket commands.
 
 ## `watchman`
 
@@ -8,6 +8,30 @@ The binary in `crates/watchman/src/main.rs` exposes two diagnostic subcommands i
 
 - `audit`
 - `rage`
+
+It also accepts direct request-style invocations such as:
+
+```sh
+watchman --output-encoding bser get-sockname
+watchman --server-encoding json --output-encoding bser-v2 get-sockname
+watchman --no-spawn --output-encoding bser get-sockname
+watchman --sockname=/tmp/watchman-rs.sock
+watchman --pretty debug-status
+watchman --pretty --no-pretty get-sockname
+watchman --named-pipe-path \\\\.\\pipe\\watchman-test get-sockname
+watchman --sockname=/tmp/watchman-rs.sock debug-get-subscriptions /path/to/repo
+watchman -U /tmp/watchman-rs.sock get-sockname
+printf '["get-sockname"]\n' | watchman -j --sockname=/tmp/watchman-rs.sock
+printf '<bser request>' | watchman -j --sockname=/tmp/watchman-rs.sock
+printf '["query","/path/to/repo",{"fields":["name"]}]\\n' | watchman -j --no-spawn
+```
+
+Daemon startup also supports upstream-style inherited-listener mode:
+
+```sh
+watchman --foreground --inetd --unix-listener-path=/tmp/watchman.sock
+watchman -f -u /tmp/watchman.sock -o /tmp/watchman.log --log-level=0
+```
 
 ## `watchman audit`
 
@@ -60,3 +84,19 @@ watchman rage
 ## Notes
 
 - If the first argument is not `audit` or `rage`, `watchman` falls back to the daemon startup parser in `crates/watchman/src/args.rs`.
+- In compatibility request mode, the client resolves sockets in this order: `--sockname`, `WATCHMAN_SOCK`, published discovery file, then background auto-spawn unless `--no-spawn` is present.
+- Invoking `watchman` with no command now follows the upstream null-command behavior: it connects to the daemon, spawning it if needed, and exits successfully without printing a response.
+- The upstream short aliases `-U` / `-u` / `-o` / `-f` are accepted for compatibility alongside `--sockname`, `--unix-listener-path`, `--logfile`, and `--foreground`.
+- `--log-level=0|1|2` is accepted for daemon startup compatibility and currently maps to `off`, `error`, and `debug`.
+- `--named-pipe-path` is accepted as a compatibility flag on Unix and ignored by the current Unix-domain transport implementation.
+- When `--sockname` or `--unix-listener-path` is supplied to a compatibility request and no daemon is reachable there, the CLI now also auto-spawns against that explicit socket path unless `--no-spawn` is present.
+- When `--no-spawn` is set and no daemon is reachable, the CLI matches upstream by trying local client mode for the supported subset (`query`, `find`, `version`, `list-capabilities`, `get-sockname`) unless `--no-local` is also present.
+- `--inetd` adopts an inherited listening socket on stdin instead of binding its own Unix listener, matching the upstream inherited-listener mode used by socket activation supervisors.
+- `--output-encoding=bser` matches upstream CLI behavior and uses legacy BSER v1 framing.
+- `--output-encoding=bser-v2` uses explicit BSER v2 framing.
+- `--output-encoding=bser-v1` is rejected in compatibility request mode, matching the upstream CLI.
+- `--server-encoding=json|bser|bser-v2` controls the CLI<->daemon wire format independently of stdout encoding.
+- Positional compatibility request arguments stay stringly typed like upstream; use `-j` / `--json-command` for structured JSON payloads such as query objects.
+- `-j` and `--json-command` accept a single JSON array or BSER request on stdin instead of parsing positional argv request arguments.
+- BSER `-j` input preserves the incoming BSER framing version on stdout unless `--output-encoding` explicitly selects something else.
+- `--no-pretty` is accepted and overrides `--pretty`, forcing compact JSON output.

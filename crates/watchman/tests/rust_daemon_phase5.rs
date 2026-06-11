@@ -907,7 +907,7 @@ async fn rust_daemon_phase5_timestamp_since_contract() {
             .any(|entry| entry == "tracked.txt")
     );
 
-    let raw_error = query_raw_on_stream(
+    let timestamp_since = query_raw_on_stream(
         &mut stream,
         vec![
             serde_json::json!("query"),
@@ -918,8 +918,14 @@ async fn rust_daemon_phase5_timestamp_since_contract() {
             }),
         ],
     );
-    let error_text = raw_error[0]["error"].as_str().unwrap();
-    assert!(error_text.contains("stat-backed since fields are unavailable until Phase 6"));
+    assert!(
+        timestamp_since[0]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "tracked.txt")
+    );
+    assert!(timestamp_since[0].get("error").is_none());
 
     server.join().unwrap();
 }

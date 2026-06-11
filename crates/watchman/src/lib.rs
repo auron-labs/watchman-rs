@@ -41,10 +41,10 @@ pub mod watcher_fsevents;
 pub mod watcher_linux;
 
 pub(crate) const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-pub(crate) fn package_buildinfo() -> &'static str {
-    option_env!("WATCHMAN_BUILDINFO").unwrap_or(PACKAGE_VERSION)
-}
+pub const BUILDINFO: &str = match option_env!("WATCHMAN_BUILDINFO") {
+    Some(buildinfo) => buildinfo,
+    None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
 
 pub use client::{CanonicalPath, Client, ConnectionLost, Connector, Error, ResolvedRoot};
 pub use client::{Subscription, SubscriptionData, Value};

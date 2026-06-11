@@ -64,7 +64,8 @@ impl CppDelegate {
 
     pub fn request(&self, request: &[Value]) -> io::Result<Vec<Value>> {
         let mut stream = self.connect()?;
-        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+        crate::daemon::set_unix_stream_read_timeout(&stream, Some(Duration::from_millis(50)))
+            .map_err(io::Error::other)?;
         let mut payload = serde_json::to_vec(request)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         payload.push(b'\n');
@@ -153,10 +154,7 @@ impl CppDelegate {
         let mut command = Command::new(&self.binary);
         command
             .arg("--foreground")
-            .arg(format!(
-                "--unix-listener-path={}",
-                self.socket_path.display()
-            ))
+            .arg(format!("--sockname={}", self.socket_path.display()))
             .arg(format!("--statefile={}", self.statefile.display()))
             .arg(format!("--pidfile={}", self.pidfile.display()))
             .arg(format!("--logfile={}", self.logfile.display()))
@@ -178,4 +176,78 @@ fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
         .and_then(|name| name.to_str())
         .unwrap_or("watchman");
     path.with_file_name(format!("{}.{}", file_name, suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CppDelegate;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "watchman-delegate-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn wait_for_file(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {}", path.display());
+    }
+
+    #[test]
+    fn cpp_delegate_spawn_uses_cpp_sockname_flag() {
+        let dir = unique_temp_dir("spawn-flags");
+        let log_path = dir.join("captured-args.txt");
+        let binary_path = dir.join("fake-watchman.sh");
+        fs::write(
+            &binary_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\n' \"$@\" > \"{}\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&binary_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&binary_path, perms).unwrap();
+
+        let delegate = CppDelegate {
+            binary: binary_path.display().to_string(),
+            socket_path: dir.join("sock"),
+            statefile: dir.join("state"),
+            pidfile: dir.join("pid"),
+            logfile: dir.join("delegate.log"),
+            config_file: None,
+        };
+
+        delegate.spawn().unwrap();
+        wait_for_file(&log_path);
+
+        let args = fs::read_to_string(&log_path).unwrap();
+        assert!(args.contains("--foreground\n"), "unexpected args: {args}");
+        assert!(
+            args.contains(&format!("--sockname={}\n", delegate.socket_path.display())),
+            "unexpected args: {args}"
+        );
+        assert!(
+            !args.contains("--unix-listener-path="),
+            "unexpected args: {args}"
+        );
+    }
 }

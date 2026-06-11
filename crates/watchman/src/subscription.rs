@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::Value;
 use serde_json::json;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,6 +21,7 @@ pub enum SubscriptionAction {
 #[derive(Clone, Debug)]
 pub struct SubscriptionEntry {
     pub root: String,
+    pub query: Value,
     pub since_clock: String,
     pub deferred: bool,
     pub dropped: bool,
@@ -29,7 +31,7 @@ pub struct SubscriptionEntry {
     pub defer_vcs: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SubscriptionRegistry {
     pub subscriptions: BTreeMap<String, SubscriptionEntry>,
 }
@@ -39,6 +41,7 @@ impl SubscriptionRegistry {
         &mut self,
         name: &str,
         root: String,
+        query: Value,
         clock: String,
         defer: BTreeSet<String>,
         drop: BTreeSet<String>,
@@ -51,6 +54,7 @@ impl SubscriptionRegistry {
             name.to_string(),
             SubscriptionEntry {
                 root,
+                query,
                 since_clock: clock,
                 deferred: false,
                 dropped: false,
@@ -84,31 +88,47 @@ impl SubscriptionRegistry {
         }
     }
 
-    pub fn apply_policy(
+    pub fn set_since_clock(&mut self, name: &str, clock: &str) {
+        if let Some(sub) = self.subscriptions.get_mut(name) {
+            sub.since_clock = clock.to_string();
+        }
+    }
+
+    pub fn recompute_policies_for_root(
         &mut self,
-        name: &str,
+        root: &str,
         asserted_states: &BTreeSet<String>,
         current_clock: &str,
     ) {
-        let Some(sub) = self.subscriptions.get_mut(name) else {
-            return;
-        };
-        if sub.drop.iter().any(|state| asserted_states.contains(state)) {
-            sub.since_clock = current_clock.to_string();
-            sub.dropped = true;
-            sub.deferred = false;
-            return;
-        }
-        if sub
-            .defer
-            .iter()
-            .any(|state| asserted_states.contains(state))
-            || sub.defer_vcs
+        for sub in self
+            .subscriptions
+            .values_mut()
+            .filter(|entry| entry.root == root)
         {
-            sub.deferred = true;
-            return;
+            let should_drop = sub.drop.iter().any(|state| asserted_states.contains(state));
+            let should_defer = !should_drop
+                && (sub
+                    .defer
+                    .iter()
+                    .any(|state| asserted_states.contains(state))
+                    || sub.defer_vcs);
+
+            if should_drop {
+                if !sub.dropped {
+                    sub.since_clock = current_clock.to_string();
+                }
+                sub.dropped = true;
+                sub.deferred = false;
+                continue;
+            }
+
+            if sub.dropped {
+                sub.since_clock = current_clock.to_string();
+            }
+
+            sub.dropped = false;
+            sub.deferred = should_defer;
         }
-        sub.deferred = false;
     }
 
     pub fn flush_summary(
@@ -131,15 +151,11 @@ impl SubscriptionRegistry {
                     }
                 }
                 let was_dropped = sub.dropped;
-                if !was_dropped {
-                    if sub.deferred {
-                        synced.push(name.clone());
-                    } else {
-                        no_sync_needed.push(name.clone());
-                    }
+                if !was_dropped && sub.deferred {
+                    synced.push(name.clone());
+                } else if !was_dropped {
+                    no_sync_needed.push(name.clone());
                 }
-                sub.deferred = false;
-                sub.dropped = false;
                 was_dropped.then(|| name.clone())
             })
             .collect();

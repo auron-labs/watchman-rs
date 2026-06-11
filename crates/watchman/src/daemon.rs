@@ -17,6 +17,8 @@ use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
+use std::os::fd::FromRawFd;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +36,42 @@ const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2
 
 #[cfg(unix)]
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+fn apply_socket_timeout(
+    result: std::io::Result<()>,
+    operation: &str,
+) -> anyhow::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::Unsupported
+            ) =>
+        {
+            let _ = operation;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+pub fn set_unix_stream_read_timeout(
+    stream: &std::os::unix::net::UnixStream,
+    duration: Option<std::time::Duration>,
+) -> anyhow::Result<()> {
+    apply_socket_timeout(stream.set_read_timeout(duration), "read")
+}
+
+#[cfg(unix)]
+pub fn set_unix_stream_write_timeout(
+    stream: &std::os::unix::net::UnixStream,
+    duration: Option<std::time::Duration>,
+) -> anyhow::Result<()> {
+    apply_socket_timeout(stream.set_write_timeout(duration), "write")
+}
 
 #[cfg(unix)]
 struct SessionCleanup {
@@ -60,11 +98,12 @@ impl Drop for SessionCleanup {
 pub fn run_foreground(args: Args) -> anyhow::Result<()> {
     let _process_lock = acquire_lock(&args)?;
     publish_pid(&args, _process_lock.as_ref())?;
-    serve(args)
+    serve(args, None)
 }
 
 pub fn spawn_background(args: Args) -> anyhow::Result<()> {
     let process_lock = acquire_lock(&args)?;
+    let (mut parent_pipe, mut child_fd) = startup_status_pipe()?;
 
     unsafe {
         let first = libc::fork();
@@ -72,15 +111,29 @@ pub fn spawn_background(args: Args) -> anyhow::Result<()> {
             return Err(std::io::Error::last_os_error()).context("first fork failed");
         }
         if first > 0 {
+            drop(child_fd);
+            wait_for_startup_status(&mut parent_pipe, first)?;
             return Ok(());
         }
 
+        drop(parent_pipe);
+
         if libc::setsid() == -1 {
+            let err = std::io::Error::last_os_error();
+            let _ = write_startup_status(
+                &mut child_fd,
+                Err(anyhow::Error::new(err).context("setsid failed")),
+            );
             return Err(std::io::Error::last_os_error()).context("setsid failed");
         }
 
         let second = libc::fork();
         if second < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = write_startup_status(
+                &mut child_fd,
+                Err(anyhow::Error::new(err).context("second fork failed")),
+            );
             return Err(std::io::Error::last_os_error()).context("second fork failed");
         }
         if second > 0 {
@@ -88,10 +141,16 @@ pub fn spawn_background(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    std::env::set_current_dir("/").context("failed to chdir to root")?;
-    detach_stdio_to_dev_null()?;
-    publish_pid(&args, process_lock.as_ref())?;
-    serve(args)
+    let result = (|| -> anyhow::Result<()> {
+        std::env::set_current_dir("/").context("failed to chdir to root")?;
+        detach_stdio_to_dev_null()?;
+        publish_pid(&args, process_lock.as_ref())?;
+        serve(args, Some(&mut child_fd))
+    })();
+    if let Err(err) = &result {
+        let _ = write_startup_status(&mut child_fd, Err(anyhow!(err.to_string())));
+    }
+    result
 }
 
 fn acquire_lock(args: &Args) -> anyhow::Result<Option<ProcessLock>> {
@@ -112,16 +171,64 @@ fn publish_pid(args: &Args, process_lock: Option<&ProcessLock>) -> anyhow::Resul
 }
 
 #[cfg(unix)]
-fn serve(args: Args) -> anyhow::Result<()> {
+pub fn discovery_file_path() -> std::path::PathBuf {
+    let base = runtime_dir();
+    base.join(format!("watchman-{}.sockname", unsafe { libc::geteuid() }))
+}
+
+#[cfg(unix)]
+pub fn default_socket_path() -> std::path::PathBuf {
+    runtime_dir().join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
+}
+
+#[cfg(unix)]
+fn runtime_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(unix)]
+pub fn read_discovery_socket_path() -> anyhow::Result<std::path::PathBuf> {
+    let contents = std::fs::read_to_string(discovery_file_path())?;
+    let sockname = contents.trim();
+    if sockname.is_empty() {
+        anyhow::bail!("watchman discovery file is empty");
+    }
+    Ok(std::path::PathBuf::from(sockname))
+}
+
+#[cfg(unix)]
+fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
     signals::install_signal_handlers();
-    logging::initialize(args.logfile.as_deref())?;
-    let _ = std::fs::remove_file(&args.unix_listener_path);
-    let listener = UnixListener::bind(&args.unix_listener_path)?;
+    logging::initialize(
+        args.logfile.as_deref(),
+        args.log_level.unwrap_or(logging::LogLevel::Err),
+    )?;
+    let owns_socket_path = !args.inetd;
+    if owns_socket_path {
+        let _ = std::fs::remove_file(&args.unix_listener_path);
+    }
+    let listener = if args.inetd {
+        inherited_inetd_listener()?
+    } else {
+        UnixListener::bind(&args.unix_listener_path)?
+    };
     listener.set_nonblocking(true)?;
-    let (state, warnings) = ProtocolState::restore_from_statefile(args.statefile.clone())?;
+    let statefile = if args.no_save_state {
+        None
+    } else {
+        args.statefile.clone()
+    };
+    let (state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
     let state = Arc::new(Mutex::new(state));
     for warning in warnings {
         eprintln!("{warning}");
+    }
+
+    publish_discovery_socket_path(&args.unix_listener_path)?;
+    if let Some(pipe) = startup_status {
+        write_startup_status(pipe, Ok(()))?;
     }
 
     if std::env::var_os("WATCHMAN_RUST_EXIT_AFTER_BIND").is_some() {
@@ -162,7 +269,76 @@ fn serve(args: Args) -> anyhow::Result<()> {
         .unwrap_or_else(|err| err.into_inner())
         .persist_and_sync()?;
     drop(listener);
-    cleanup_runtime_artifacts(&socket_path, pidfile_path.as_deref());
+    cleanup_runtime_artifacts(&socket_path, pidfile_path.as_deref(), owns_socket_path);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn inherited_inetd_listener() -> anyhow::Result<UnixListener> {
+    let fd = unsafe { libc::dup(libc::STDIN_FILENO) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to dup inetd listener fd");
+    }
+    let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    Ok(listener)
+}
+
+#[cfg(unix)]
+fn startup_status_pipe() -> anyhow::Result<(std::fs::File, std::fs::File)> {
+    let mut fds = [0; 2];
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error()).context("pipe failed");
+        }
+        Ok((
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn write_startup_status(
+    pipe: &mut std::fs::File,
+    result: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match result {
+        Ok(()) => pipe.write_all(b"ok\n")?,
+        Err(err) => pipe.write_all(format!("err:{err}\n").as_bytes())?,
+    }
+    pipe.flush()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_for_startup_status(pipe: &mut std::fs::File, child_pid: libc::pid_t) -> anyhow::Result<()> {
+    let mut status = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(pipe), &mut status)?;
+    unsafe {
+        let _ = libc::waitpid(child_pid, std::ptr::null_mut(), 0);
+    }
+    match status.trim() {
+        "ok" => Ok(()),
+        "" => Err(anyhow!(
+            "background daemon exited before reporting startup status"
+        )),
+        message => {
+            if let Some(err) = message.strip_prefix("err:") {
+                Err(anyhow!(err.to_string()))
+            } else {
+                Err(anyhow!(format!("unexpected startup status: {message}")))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn publish_discovery_socket_path(socket_path: &std::path::Path) -> anyhow::Result<()> {
+    let discovery_path = discovery_file_path();
+    if let Some(parent) = discovery_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(discovery_path, socket_path.display().to_string())?;
     Ok(())
 }
 
@@ -172,7 +348,7 @@ fn handle_client(
     state: Arc<Mutex<ProtocolState>>,
     sockname: &str,
 ) -> anyhow::Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_millis(50)))?;
+    set_unix_stream_read_timeout(&stream, Some(std::time::Duration::from_millis(50)))?;
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let _cleanup = SessionCleanup {
         state: Arc::clone(&state),
@@ -192,6 +368,7 @@ fn handle_client(
                 for error in state.poll_runtime_activity() {
                     eprintln!("{error}");
                 }
+                state.drain_daemon_session_unilateral(session_id, &mut session);
                 drop(state);
                 for envelope in session.poll_unilateral() {
                     write_envelope(&mut stream, session_encoding, &envelope)?;
@@ -232,6 +409,7 @@ fn handle_client(
             for error in state.poll_runtime_activity() {
                 eprintln!("{error}");
             }
+            state.drain_daemon_session_unilateral(session_id, &mut session);
         }
         for envelope in session.poll_unilateral() {
             write_envelope(&mut stream, encoding, &envelope)?;
@@ -273,10 +451,12 @@ fn serve(_args: Args) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn proxy_connection(client: UnixStream, delegated: UnixStream) -> anyhow::Result<()> {
-    client.set_read_timeout(Some(PROXY_IO_TIMEOUT))?;
-    client.set_write_timeout(Some(PROXY_IO_TIMEOUT))?;
-    delegated.set_read_timeout(Some(PROXY_IO_TIMEOUT))?;
-    delegated.set_write_timeout(Some(PROXY_IO_TIMEOUT))?;
+    set_unix_stream_read_timeout(&client, Some(PROXY_IO_TIMEOUT))?;
+    set_unix_stream_write_timeout(&client, Some(PROXY_IO_TIMEOUT))?;
+    set_unix_stream_read_timeout(&delegated, Some(PROXY_IO_TIMEOUT))?;
+    set_unix_stream_write_timeout(&delegated, Some(PROXY_IO_TIMEOUT))?;
+    client.set_nonblocking(true)?;
+    delegated.set_nonblocking(true)?;
 
     let mut client_reader = client.try_clone()?;
     let mut client_writer = client;
@@ -304,6 +484,18 @@ fn proxy_connection(client: UnixStream, delegated: UnixStream) -> anyhow::Result
 }
 
 #[cfg(unix)]
+fn is_graceful_proxy_disconnect(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::NotConnected
+    )
+}
+
+#[cfg(unix)]
 fn proxy_stream(
     reader: &mut UnixStream,
     writer: &mut UnixStream,
@@ -318,8 +510,10 @@ fn proxy_stream(
             Ok(0) => return Ok(()),
             Ok(read) => write_proxy_chunk(writer, &buffer[..read], done)?,
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             }
+            Err(err) if is_graceful_proxy_disconnect(&err) => return Ok(()),
             Err(_err) if done.load(Ordering::Relaxed) => return Ok(()),
             Err(err) => return Err(err),
         }
@@ -345,8 +539,10 @@ fn write_proxy_chunk(
             }
             Ok(written) => buffer = &buffer[written..],
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             }
+            Err(err) if is_graceful_proxy_disconnect(&err) => return Ok(()),
             Err(_err) if done.load(Ordering::Relaxed) => return Ok(()),
             Err(err) => return Err(err),
         }
@@ -801,7 +997,7 @@ mod tests {
         let result = rx
             .recv_timeout(Duration::from_secs(1))
             .expect("proxy connection should exit after peer close");
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
 
         drop(delegated_peer);
         thread.join().unwrap();
@@ -825,7 +1021,7 @@ mod tests {
         let result = rx
             .recv_timeout(Duration::from_secs(1))
             .expect("proxy connection should exit after delegated peer close");
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
 
         drop(client_peer);
         thread.join().unwrap();
@@ -837,8 +1033,16 @@ mod tests {
 pub(crate) fn cleanup_runtime_artifacts(
     socket_path: &std::path::Path,
     pidfile_path: Option<&std::path::Path>,
+    remove_socket_path: bool,
 ) {
-    let _ = std::fs::remove_file(socket_path);
+    if remove_socket_path {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    if let Ok(published) = std::fs::read_to_string(discovery_file_path()) {
+        if published.trim() == socket_path.to_string_lossy() {
+            let _ = std::fs::remove_file(discovery_file_path());
+        }
+    }
     if let Some(pidfile) = pidfile_path {
         let _ = std::fs::remove_file(pidfile);
     }

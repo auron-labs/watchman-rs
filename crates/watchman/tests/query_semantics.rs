@@ -16,18 +16,14 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::symlink;
 
 #[test]
-fn query_since_null_returns_initial_file_index() {
+fn query_without_since_returns_initial_file_index() {
     let root = temp_root("query-since");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
     let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({"fields": ["name"], "since": null}),
-        ],
+        &[json!("query"), json!(root), json!({"fields": ["name"]})],
         "/tmp/sock",
     );
 
@@ -175,7 +171,106 @@ fn query_rejects_unknown_field_name_with_parse_error() {
     );
 
     let error = response[0]["error"].as_str().unwrap();
-    assert!(error.contains("failed to parse query: unknown field"));
+    assert!(error.contains("failed to parse query: unknown field name"));
+}
+
+#[test]
+fn query_supports_atime_fields_and_exists_term() {
+    let root = temp_root("query-atime-fields");
+    std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name", "atime", "atime_ms", "atime_us", "atime_ns", "atime_f"],
+                "expression": "exists"
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    let files = response[0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    let file = files[0].as_object().unwrap();
+    assert_eq!(file["name"], json!("tracked.txt"));
+    for key in ["atime", "atime_ms", "atime_us", "atime_ns"] {
+        assert!(
+            file[key].is_i64() || file[key].is_u64(),
+            "expected {key} to be integer-like, got {}",
+            file[key]
+        );
+    }
+    assert!(
+        file["atime_f"].is_f64(),
+        "expected atime_f to be floating point"
+    );
+}
+
+#[test]
+fn query_wildmatch_multislash_matches_repeated_separators() {
+    let root = temp_root("query-wildmatch-multislash");
+    std::fs::create_dir_all(root.join("foo/bar")).unwrap();
+    std::fs::write(root.join("foo/bar/baz.txt"), b"tracked").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let match_response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "expression": ["match", "foo////bar//baz.txt", "wholename"]
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(match_response[0]["files"], json!(["foo/bar/baz.txt"]));
+
+    let glob_response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "glob": ["foo////bar//baz.txt"]
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(glob_response[0]["files"], json!(["foo/bar/baz.txt"]));
+}
+
+#[test]
+#[cfg(unix)]
+fn query_size_field_reports_symlink_length() {
+    let root = temp_root("query-symlink-size");
+    std::fs::write(root.join("target.txt"), b"tracked").unwrap();
+    symlink("target.txt", root.join("link.txt")).unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name", "size", "type"],
+                "path": [{"path": "link.txt", "depth": 0}],
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    let file = response[0]["files"][0].as_object().unwrap();
+    assert_eq!(file["name"], json!("link.txt"));
+    assert_eq!(file["type"], json!("l"));
+    assert_eq!(file["size"], json!(10));
 }
 
 #[test]
@@ -247,7 +342,7 @@ fn stale_generation_since_returns_full_snapshot() {
 }
 
 #[test]
-fn watch_project_query_scopes_results_to_relative_root() {
+fn watch_project_requires_returned_watch_root_for_follow_up_query() {
     let root = temp_root("query-watch-project");
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::fs::create_dir_all(root.join("nested")).unwrap();
@@ -262,11 +357,26 @@ fn watch_project_query_scopes_results_to_relative_root() {
     assert_eq!(watched[0]["watch"], json!(root.clone()));
     assert_eq!(watched[0]["relative_path"], json!("nested"));
 
-    let response = state.handle_request(
+    let nested_query = state.handle_request(
         &[
             json!("query"),
             json!(root.join("nested")),
-            json!({"fields": ["name"], "since": null}),
+            json!({"fields": ["name"]}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        nested_query[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("watchman::RootResolveError: failed to resolve root: unable to resolve root")
+    );
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "relative_root": "nested"}),
         ],
         "/tmp/sock",
     );
@@ -561,7 +671,7 @@ fn query_rejects_non_string_since_without_saved_state_flow() {
         response[0]["error"]
             .as_str()
             .unwrap()
-            .contains("failed to parse query: since must be a string, integer, or null")
+            .contains("failed to parse query: invalid value for 'since'")
     );
 }
 
@@ -601,10 +711,40 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
             .unwrap()
             .contains("failed to parse query: sync_timeout must be an integer value >= 0")
     );
+
+    let bad_lock_timeout = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "lock_timeout": -1}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        bad_lock_timeout[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse query: lock_timeout must be an integer value >= 0")
+    );
+
+    let bad_always_include_directories = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "always_include_directories": 1}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        bad_always_include_directories[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse query: always_include_directories must be a boolean")
+    );
 }
 
 #[test]
-fn query_supports_match_pcre_dirname_and_iname_terms() {
+fn query_supports_match_pcre_dirname_and_casefolded_name_terms() {
     let root = temp_root("query-phase5-term-surface");
     std::fs::create_dir_all(root.join("src/inner")).unwrap();
     std::fs::create_dir_all(root.join("other")).unwrap();
@@ -647,7 +787,7 @@ fn query_supports_match_pcre_dirname_and_iname_terms() {
             json!(root.clone()),
             json!({
                 "fields": ["name"],
-                "expression": ["dirname", "src", ["ge", 1]],
+                "expression": ["dirname", "src", ["depth", "ge", 1]],
             }),
         ],
         "/tmp/sock",
@@ -657,12 +797,250 @@ fn query_supports_match_pcre_dirname_and_iname_terms() {
     let iname = state.handle_request(
         &[
             json!("query"),
-            json!(root),
+            json!(root.clone()),
             json!({"fields": ["name"], "expression": ["iname", "helper.txt"]}),
         ],
         "/tmp/sock",
     );
     assert_eq!(iname[0]["files"], json!(["src/inner/helper.TXT"]));
+
+    let imatch = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "expression": ["imatch", "*.txt", "basename"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(imatch[0]["files"], json!(["src/inner/helper.TXT"]));
+
+    let idirname = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "expression": ["idirname", "SRC", ["depth", "ge", 1]],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(idirname[0]["files"], json!(["src/inner/helper.TXT"]));
+
+    let suffix_set = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "expression": ["suffix", ["rs", "txt"]],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        suffix_set[0]["files"],
+        json!(["src/inner/helper.TXT", "src/main.rs"])
+    );
+
+    let name_array = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "expression": ["name", ["src/main.rs", "other/readme.md"], "wholename"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        name_array[0]["files"],
+        json!(["other/readme.md", "src/main.rs"])
+    );
+}
+
+#[test]
+fn query_expression_case_sensitivity_and_match_flags_follow_upstream_contract() {
+    let root = temp_root("query-expression-case-and-flags");
+    std::fs::create_dir_all(root.join("src/inner")).unwrap();
+    std::fs::write(root.join(".hidden.RS"), b"hidden").unwrap();
+    std::fs::write(root.join("HelloFile"), b"x").unwrap();
+    std::fs::write(root.join("escape*star.h"), b"x").unwrap();
+    std::fs::write(root.join("src/inner/helper.TXT"), b"helper").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let match_case_insensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "case_sensitive": false,
+                "expression": ["match", "hello*", "basename"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(match_case_insensitive[0]["files"], json!(["HelloFile"]));
+
+    let match_dotfiles = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "case_sensitive": false,
+                "expression": ["match", "*.rs", "basename", {"includedotfiles": true}],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(match_dotfiles[0]["files"], json!([".hidden.RS"]));
+
+    let match_noescape = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "expression": ["match", "escape\\*star.h", "basename", {"noescape": false}],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(match_noescape[0]["files"], json!(["escape*star.h"]));
+
+    let name_case_insensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "case_sensitive": false,
+                "expression": ["name", "SRC/INNER/HELPER.TXT", "wholename"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        name_case_insensitive[0]["files"],
+        json!(["src/inner/helper.TXT"])
+    );
+
+    let pcre_case_insensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "case_sensitive": false,
+                "expression": ["pcre", "helper\\.txt$", "basename"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        pcre_case_insensitive[0]["files"],
+        json!(["src/inner/helper.TXT"])
+    );
+
+    let dirname_case_insensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "case_sensitive": false,
+                "expression": ["dirname", "SRC", ["depth", "ge", 1]],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        dirname_case_insensitive[0]["files"],
+        json!(["src/inner/helper.TXT"])
+    );
+}
+
+#[test]
+fn query_supports_boolean_expression_combinators() {
+    let root = temp_root("query-boolean-expression-combinators");
+    std::fs::create_dir_all(root.join("src/inner")).unwrap();
+    std::fs::write(root.join("HelloFile"), b"x").unwrap();
+    std::fs::write(root.join("hello.c"), b"x").unwrap();
+    std::fs::write(root.join("src/inner/helper.TXT"), b"helper").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let path = json!([
+        {"path": "HelloFile", "depth": 0},
+        {"path": "hello.c", "depth": 0},
+        {"path": "src/inner/helper.TXT", "depth": 0},
+    ]);
+
+    let allof_anyof_not = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "path": path.clone(),
+                "expression": [
+                    "allof",
+                    ["type", "f"],
+                    [
+                        "anyof",
+                        ["name", "HelloFile"],
+                        ["imatch", "*.txt", "basename"]
+                    ],
+                    ["not", ["name", "hello.c"]]
+                ],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        allof_anyof_not[0]["files"],
+        json!(["HelloFile", "src/inner/helper.TXT"])
+    );
+
+    let true_expression = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "path": path.clone(),
+                "expression": "true",
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        true_expression[0]["files"],
+        json!(["HelloFile", "hello.c", "src/inner/helper.TXT"])
+    );
+
+    let false_expression = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "path": path,
+                "expression": "false",
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(false_expression[0]["files"], json!([]));
 }
 
 #[test]
@@ -771,24 +1149,44 @@ fn query_since_numeric_timestamp_is_inclusive() {
 }
 
 #[test]
-fn query_rejects_unsupported_stat_backed_since_fields() {
-    let root = temp_root("query-phase5-unsupported-since-fields");
+fn query_supports_stat_backed_since_expression_fields() {
+    let root = temp_root("query-stat-backed-since-fields");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
     for field in ["mtime", "ctime"] {
-        let response = state.handle_request(
+        let matching = state.handle_request(
             &[
                 json!("query"),
                 json!(root.clone()),
-                json!({"fields": ["name"], "expression": ["since", 123, field]}),
+                json!({"fields": ["name"], "expression": ["since", 0, field]}),
             ],
             "/tmp/sock",
         );
-        let message = response[0]["error"].as_str().unwrap();
+        assert_eq!(matching[0]["files"], json!(["tracked.txt"]));
+
+        let non_matching = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"fields": ["name"], "expression": ["since", i64::MAX, field]}),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(non_matching[0]["files"], json!([]));
+
+        let invalid = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"fields": ["name"], "expression": ["since", "c:1:1", field]}),
+            ],
+            "/tmp/sock",
+        );
+        let message = invalid[0]["error"].as_str().unwrap();
         assert!(message.contains("failed to parse query:"));
-        assert!(message.contains("stat-backed since fields"));
+        assert!(message.contains("requires a timestamp value"));
     }
 }
 
@@ -802,7 +1200,7 @@ fn query_defaults_fields_and_renders_scalar_stat_fields() {
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
     let default_fields_response = state.handle_request(
-        &[json!("query"), json!(root.clone()), json!({"since": null})],
+        &[json!("query"), json!(root.clone()), json!({})],
         "/tmp/sock",
     );
 
@@ -904,7 +1302,6 @@ fn query_renders_symlink_target_for_links_and_null_for_non_links() {
             json!(root),
             json!({
                 "fields": ["name", "symlink_target"],
-                "since": null,
             }),
         ],
         "/tmp/sock",
@@ -981,7 +1378,6 @@ fn query_renders_sha1hex_with_null_and_error_shapes() {
             json!({
                 "fields": ["name", "content.sha1hex"],
                 "expression": ["name", "dir-only"],
-                "since": null,
             }),
         ],
         "/tmp/sock",
@@ -1011,7 +1407,6 @@ fn query_renders_sha1hex_with_null_and_error_shapes() {
             json!({
                 "fields": ["name", "content.sha1hex"],
                 "expression": ["name", "permission-denied.txt"],
-                "since": null,
             }),
         ],
         "/tmp/sock",

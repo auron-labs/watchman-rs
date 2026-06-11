@@ -36,24 +36,64 @@ fn drop_action_fast_forwards_since_and_suppresses_delivery() {
 fn flush_subscriptions_bypasses_defer_and_reports_dropped() {
     let root = temp_root("flush-subscriptions");
     let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let _ = state.handle_request(
-        &[
-            json!("subscribe"),
-            json!(root),
-            json!("sub_flush"),
-            json!({"fields": ["name"], "defer": ["state"]}),
-        ],
+    let mut session = ClientSession::default();
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch"), json!(root.clone())],
         "/tmp/sock",
     );
+    let subscribe = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root.clone()),
+                json!("sub_flush"),
+                json!({"fields": ["name"], "defer": ["state"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    let initial_clock = subscribe[1]["clock"].as_str().unwrap().to_string();
 
-    state.apply_subscription_action_for_test("sub_flush", SubscriptionAction::Drop, "c:1:9");
-    let flushed = state.handle_request(
-        &[json!("flush-subscriptions"), json!(root.clone())],
-        "/tmp/sock",
-    );
-    let dropped = flushed[0]["dropped"].as_array().unwrap();
-    assert!(dropped.iter().any(|v| v == "sub_flush"));
+    let _ = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("state-enter"),
+                json!(root),
+                json!({"name": "state", "metadata": "meta!"}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        watchman::watcher::WatcherOutcome::ApplyEvents(vec![watchman::watcher::FileChange {
+            path: root.join("changed.txt"),
+            kind: watchman::watcher::FileChangeKind::Create,
+        }]),
+    ));
+
+    let flushed = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("flush-subscriptions"),
+                json!(root.clone()),
+                json!({"sync_timeout": 0}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(flushed.len(), 2);
+    assert_eq!(flushed[0]["subscription"], "sub_flush");
+    assert_eq!(flushed[0]["files"], json!(["changed.txt"]));
+    assert_eq!(flushed[0]["since"], json!(initial_clock));
+    assert_eq!(flushed[1]["synced"], json!(["sub_flush"]));
+    assert_eq!(flushed[1]["no_sync_needed"], json!([]));
+    assert_eq!(flushed[1]["dropped"], json!([]));
 }
 
 #[test]
@@ -88,7 +128,7 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
         )
         .envelopes();
     let asserted = subscribe[0]["asserted-states"].as_array().unwrap();
-    assert!(asserted.is_empty());
+    assert_eq!(asserted, &vec![json!("busy")]);
 
     let other_root = temp_root("asserted-states-other");
     let _ = state.handle_request_for_session(
@@ -120,6 +160,38 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
         .envelopes();
     assert_eq!(asserted_states[0]["states"], json!(["busy"]));
 
+    let defer_root = temp_root("asserted-states-defer");
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch"), json!(defer_root.clone())],
+        "/tmp/sock",
+    );
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[
+            json!("subscribe"),
+            json!(defer_root.clone()),
+            json!("sub_defer"),
+            json!({"fields": ["name"], "defer": ["busy"]}),
+        ],
+        "/tmp/sock",
+    );
+    let entered = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("state-enter"),
+                json!(defer_root.clone()),
+                json!({"name":"busy","metadata":"enter-meta"}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(entered[0]["state-enter"], json!("busy"));
+    assert_eq!(entered[1]["subscription"], json!("sub_defer"));
+    assert_eq!(entered[1]["state-enter"], json!("busy"));
+    assert_eq!(entered[1]["metadata"], json!("enter-meta"));
+
     let left = state
         .handle_request_for_session(
             &mut session,
@@ -128,6 +200,22 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
         )
         .envelopes();
     assert_eq!(left[0]["state-leave"], json!("busy"));
+
+    let defer_left = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("state-leave"),
+                json!(defer_root),
+                json!({"name":"busy","metadata":"leave-meta"}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(defer_left[0]["state-leave"], json!("busy"));
+    assert_eq!(defer_left[1]["subscription"], json!("sub_defer"));
+    assert_eq!(defer_left[1]["state-leave"], json!("busy"));
+    assert_eq!(defer_left[1]["metadata"], json!("leave-meta"));
 }
 
 #[test]
@@ -226,7 +314,7 @@ fn flush_validates_sync_timeout_and_subscription_selection() {
         &[
             json!("flush-subscriptions"),
             json!(root),
-            json!({"subscriptions": ["missing"]}),
+            json!({"subscriptions": ["missing"], "sync_timeout": 0}),
         ],
         "/tmp/sock",
     );
@@ -234,7 +322,7 @@ fn flush_validates_sync_timeout_and_subscription_selection() {
         unknown_subscription[0]["error"]
             .as_str()
             .unwrap()
-            .contains("does not exist")
+            .contains("this client does not have a subscription named")
     );
 }
 

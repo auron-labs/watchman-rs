@@ -411,6 +411,20 @@ impl RootRegistry {
             }))
     }
 
+    pub fn resolve_exact(&self, path: impl AsRef<Path>) -> std::io::Result<Option<RootResolution>> {
+        let canonical = canonicalize_path(path.as_ref())?;
+        Ok(self.roots.get(&canonical).and_then(|root| {
+            if root.is_canceled() {
+                None
+            } else {
+                Some(RootResolution {
+                    root: Arc::clone(root),
+                    relative_path: None,
+                })
+            }
+        }))
+    }
+
     pub fn list_roots(&self) -> Vec<PathBuf> {
         self.roots
             .values()

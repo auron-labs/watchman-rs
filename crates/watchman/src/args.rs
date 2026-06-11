@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use structopt::StructOpt;
@@ -13,12 +14,33 @@ use crate::audit::AuditCmd;
 use crate::rage::RageCmd;
 
 pub const FOREGROUND: &str = "--foreground";
+pub const FOREGROUND_SHORT: &str = "-f";
+pub const INETD: &str = "--inetd";
 pub const NO_SPAWN: &str = "--no-spawn";
+pub const NO_LOCAL: &str = "--no-local";
+pub const NO_SITE_SPAWNER: &str = "--no-site-spawner";
+pub const NO_SITE_SPAWNER_SHORT: &str = "-S";
+pub const SOCKNAME: &str = "--sockname";
+pub const SOCKNAME_SHORT: &str = "-U";
 pub const UNIX_LISTENER_PATH: &str = "--unix-listener-path";
+pub const UNIX_LISTENER_PATH_SHORT: &str = "-u";
 pub const NAMED_PIPE_PATH: &str = "--named-pipe-path";
 pub const LOGFILE: &str = "--logfile";
+pub const LOGFILE_SHORT: &str = "-o";
+pub const STARTUP_LOG_LEVEL: &str = "--log-level";
 pub const STATEFILE: &str = "--statefile";
 pub const PIDFILE: &str = "--pidfile";
+pub const NO_SAVE_STATE: &str = "--no-save-state";
+pub const NO_SAVE_STATE_SHORT: &str = "-n";
+
+const OUTPUT_ENCODING: &str = "--output-encoding";
+const SERVER_ENCODING: &str = "--server-encoding";
+const PRETTY: &str = "--pretty";
+const NO_PRETTY: &str = "--no-pretty";
+const PERSISTENT: &str = "--persistent";
+const PERSISTENT_SHORT: &str = "-p";
+const JSON_COMMAND: &str = "--json-command";
+const JSON_COMMAND_SHORT: &str = "-j";
 
 #[derive(Debug)]
 pub enum Command {
@@ -30,6 +52,44 @@ pub enum Command {
 pub enum Invocation {
     Daemon(Args),
     Command(Command),
+    Request(RequestCommand),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestOutputEncoding {
+    Json,
+    Bser,
+    BserV2,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestServerEncoding {
+    Json,
+    Bser,
+    BserV2,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestCommand {
+    pub command: String,
+    pub args: Vec<String>,
+    pub json_stdin: bool,
+    pub sockname: Option<PathBuf>,
+    pub named_pipe_path: Option<PathBuf>,
+    pub logfile: Option<PathBuf>,
+    pub log_level: Option<crate::logging::LogLevel>,
+    pub statefile: Option<PathBuf>,
+    pub no_save_state: bool,
+    pub pidfile: Option<PathBuf>,
+    pub no_site_spawner: bool,
+    pub server_encoding: RequestServerEncoding,
+    pub server_encoding_explicit: bool,
+    pub output_encoding: RequestOutputEncoding,
+    pub output_encoding_explicit: bool,
+    pub pretty: bool,
+    pub persistent: bool,
+    pub no_spawn: bool,
+    pub no_local: bool,
 }
 
 #[derive(StructOpt, Debug)]
@@ -52,23 +112,38 @@ enum CliCommand {
 
 #[derive(Clone, Debug, Default, StructOpt)]
 struct DaemonArgs {
-    #[structopt(long = "foreground")]
+    #[structopt(short = "f", long = "foreground")]
     foreground: bool,
+
+    #[structopt(long = "inetd")]
+    inetd: bool,
+
+    #[structopt(short = "S", long = "no-site-spawner")]
+    no_site_spawner: bool,
 
     #[structopt(long = "no-spawn", hidden = true)]
     no_spawn: bool,
 
-    #[structopt(long = "unix-listener-path", parse(from_os_str))]
+    #[structopt(short = "U", long = "sockname", parse(from_os_str))]
+    sockname: Option<PathBuf>,
+
+    #[structopt(short = "u", long = "unix-listener-path", parse(from_os_str))]
     unix_listener_path: Option<PathBuf>,
 
     #[structopt(long = "named-pipe-path", parse(from_os_str))]
     named_pipe_path: Option<PathBuf>,
 
-    #[structopt(long = "logfile", parse(from_os_str))]
+    #[structopt(short = "o", long = "logfile", parse(from_os_str))]
     logfile: Option<PathBuf>,
+
+    #[structopt(long = "log-level")]
+    log_level: Option<u8>,
 
     #[structopt(long = "statefile", parse(from_os_str))]
     statefile: Option<PathBuf>,
+
+    #[structopt(short = "n", long = "no-save-state")]
+    no_save_state: bool,
 
     #[structopt(long = "pidfile", parse(from_os_str))]
     pidfile: Option<PathBuf>,
@@ -95,7 +170,13 @@ impl Cli {
                     CliCommand::Rage(cmd) => Command::Rage(cmd),
                 }))
             }
-            None => Ok(Invocation::Daemon(self.daemon.try_into()?)),
+            None => {
+                if self.daemon.foreground || self.daemon.inetd {
+                    Ok(Invocation::Daemon(self.daemon.try_into()?))
+                } else {
+                    Ok(Invocation::Request(self.daemon.into_null_request()?))
+                }
+            }
         }
     }
 }
@@ -103,12 +184,51 @@ impl Cli {
 impl DaemonArgs {
     fn has_any(&self) -> bool {
         self.foreground
+            || self.inetd
+            || self.no_site_spawner
             || self.no_spawn
+            || self.sockname.is_some()
             || self.unix_listener_path.is_some()
             || self.named_pipe_path.is_some()
             || self.logfile.is_some()
+            || self.log_level.is_some()
             || self.statefile.is_some()
+            || self.no_save_state
             || self.pidfile.is_some()
+    }
+
+    fn into_null_request(self) -> anyhow::Result<RequestCommand> {
+        let sockname = match (self.sockname, self.unix_listener_path) {
+            (Some(sockname), Some(unix_listener_path)) if sockname != unix_listener_path => {
+                anyhow::bail!(
+                    "--sockname and --unix-listener-path must point to the same path when both are provided"
+                )
+            }
+            (Some(sockname), _) => Some(sockname),
+            (None, unix_listener_path) => unix_listener_path,
+        };
+
+        Ok(RequestCommand {
+            command: String::new(),
+            args: Vec::new(),
+            json_stdin: false,
+            sockname,
+            named_pipe_path: self.named_pipe_path,
+            logfile: self.logfile,
+            log_level: parse_startup_log_level(self.log_level)?,
+            statefile: self.statefile,
+            no_save_state: self.no_save_state,
+            pidfile: self.pidfile,
+            no_site_spawner: self.no_site_spawner,
+            server_encoding: RequestServerEncoding::Bser,
+            server_encoding_explicit: false,
+            output_encoding: RequestOutputEncoding::Json,
+            output_encoding_explicit: false,
+            pretty: false,
+            persistent: false,
+            no_spawn: self.no_spawn,
+            no_local: false,
+        })
     }
 }
 
@@ -116,17 +236,28 @@ impl TryFrom<DaemonArgs> for Args {
     type Error = anyhow::Error;
 
     fn try_from(args: DaemonArgs) -> Result<Self, Self::Error> {
-        validate_named_pipe_path(args.named_pipe_path.as_ref())?;
-        let unix_listener_path = args
-            .unix_listener_path
-            .ok_or_else(|| anyhow::anyhow!("missing --unix-listener-path"))?;
+        let unix_listener_path = match (args.sockname, args.unix_listener_path, args.inetd) {
+            (Some(sockname), Some(unix_listener_path), _) if sockname != unix_listener_path => {
+                anyhow::bail!(
+                    "--sockname and --unix-listener-path must point to the same path when both are provided"
+                )
+            }
+            (Some(sockname), _, _) => sockname,
+            (_, Some(unix_listener_path), _) => unix_listener_path,
+            (None, None, true) => default_socket_path(),
+            (None, None, false) => anyhow::bail!("missing --unix-listener-path/--sockname"),
+        };
 
         Ok(Self {
             foreground: args.foreground,
+            inetd: args.inetd,
+            no_site_spawner: args.no_site_spawner,
             unix_listener_path,
             named_pipe_path: args.named_pipe_path,
             logfile: args.logfile,
+            log_level: parse_startup_log_level(args.log_level)?,
             statefile: args.statefile,
+            no_save_state: args.no_save_state,
             pidfile: args.pidfile,
         })
     }
@@ -135,10 +266,14 @@ impl TryFrom<DaemonArgs> for Args {
 #[derive(Clone, Debug)]
 pub struct Args {
     pub foreground: bool,
+    pub inetd: bool,
+    pub no_site_spawner: bool,
     pub unix_listener_path: PathBuf,
     pub named_pipe_path: Option<PathBuf>,
     pub logfile: Option<PathBuf>,
+    pub log_level: Option<crate::logging::LogLevel>,
     pub statefile: Option<PathBuf>,
+    pub no_save_state: bool,
     pub pidfile: Option<PathBuf>,
 }
 
@@ -149,28 +284,83 @@ impl Args {
     {
         let _bin = argv.next();
         let mut foreground = false;
+        let mut inetd = false;
+        let mut no_site_spawner = false;
         let mut no_spawn = false;
         let mut unix_listener_path = None;
         let mut named_pipe_path = None;
         let mut logfile = None;
+        let mut log_level = None;
         let mut statefile = None;
+        let mut no_save_state = false;
         let mut pidfile = None;
 
-        for arg in argv {
-            if arg == FOREGROUND {
+        while let Some(arg) = argv.next() {
+            if arg == FOREGROUND || arg == FOREGROUND_SHORT {
                 foreground = true;
+                continue;
+            }
+            if arg == INETD {
+                inetd = true;
+                continue;
+            }
+            if arg == NO_SITE_SPAWNER || arg == NO_SITE_SPAWNER_SHORT {
+                no_site_spawner = true;
                 continue;
             }
             if arg == NO_SPAWN {
                 no_spawn = true;
                 continue;
             }
-            if let Some(v) = arg.strip_prefix("--unix-listener-path=") {
+            if arg == NO_SAVE_STATE || arg == NO_SAVE_STATE_SHORT {
+                no_save_state = true;
+                continue;
+            }
+            if arg == UNIX_LISTENER_PATH || arg == UNIX_LISTENER_PATH_SHORT {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --unix-listener-path"))?;
+                unix_listener_path = Some(PathBuf::from(value));
+            } else if arg == SOCKNAME || arg == SOCKNAME_SHORT {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --sockname"))?;
+                unix_listener_path = Some(PathBuf::from(value));
+            } else if arg == NAMED_PIPE_PATH {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --named-pipe-path"))?;
+                named_pipe_path = Some(PathBuf::from(value));
+            } else if arg == LOGFILE || arg == LOGFILE_SHORT {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --logfile"))?;
+                logfile = Some(PathBuf::from(value));
+            } else if arg == STARTUP_LOG_LEVEL {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --log-level"))?;
+                log_level = Some(parse_startup_log_level_value(&value)?);
+            } else if arg == STATEFILE {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --statefile"))?;
+                statefile = Some(PathBuf::from(value));
+            } else if arg == PIDFILE {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --pidfile"))?;
+                pidfile = Some(PathBuf::from(value));
+            } else if let Some(v) = arg.strip_prefix("--unix-listener-path=") {
+                unix_listener_path = Some(PathBuf::from(v));
+            } else if let Some(v) = arg.strip_prefix("--sockname=") {
                 unix_listener_path = Some(PathBuf::from(v));
             } else if let Some(v) = arg.strip_prefix("--named-pipe-path=") {
                 named_pipe_path = Some(PathBuf::from(v));
             } else if let Some(v) = arg.strip_prefix("--logfile=") {
                 logfile = Some(PathBuf::from(v));
+            } else if let Some(v) = arg.strip_prefix("--log-level=") {
+                log_level = Some(parse_startup_log_level_value(v)?);
             } else if let Some(v) = arg.strip_prefix("--statefile=") {
                 statefile = Some(PathBuf::from(v));
             } else if let Some(v) = arg.strip_prefix("--pidfile=") {
@@ -180,28 +370,436 @@ impl Args {
             }
         }
 
-        validate_named_pipe_path(named_pipe_path.as_ref())?;
-        let unix_listener_path =
-            unix_listener_path.ok_or_else(|| anyhow::anyhow!("missing --unix-listener-path"))?;
+        let unix_listener_path = match (unix_listener_path, inetd) {
+            (Some(unix_listener_path), _) => unix_listener_path,
+            (None, true) => default_socket_path(),
+            (None, false) => anyhow::bail!("missing --unix-listener-path/--sockname"),
+        };
         let _ = no_spawn;
         Ok(Self {
             foreground,
+            inetd,
+            no_site_spawner,
             unix_listener_path,
             named_pipe_path,
             logfile,
+            log_level,
             statefile,
+            no_save_state,
             pidfile,
         })
     }
 }
 
-fn validate_named_pipe_path(named_pipe_path: Option<&PathBuf>) -> anyhow::Result<()> {
-    if named_pipe_path.is_some() {
-        anyhow::bail!(
-            "--named-pipe-path is not supported in this build; use --unix-listener-path instead"
-        );
+pub fn parse_compat_invocation<I, T>(iter: I) -> Option<anyhow::Result<Invocation>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let argv = iter.into_iter().map(Into::into).collect::<Vec<_>>();
+    if argv.len() <= 1 {
+        return None;
     }
-    Ok(())
+
+    let mut positionals = Vec::new();
+    let mut saw_daemon_flag = false;
+    let mut server_encoding = RequestServerEncoding::Bser;
+    let mut server_encoding_explicit = false;
+    let mut output_encoding = RequestOutputEncoding::Json;
+    let mut output_encoding_explicit = false;
+    let mut pretty = false;
+    let mut persistent = false;
+    let mut no_spawn = false;
+    let mut no_local = false;
+    let mut json_stdin = false;
+    let mut sockname = None;
+    let mut named_pipe_path = None;
+    let mut logfile = None;
+    let mut log_level = None;
+    let mut statefile = None;
+    let mut no_save_state = false;
+    let mut pidfile = None;
+    let mut no_site_spawner = false;
+    let mut index = 1;
+
+    while index < argv.len() {
+        let arg = argv[index].to_string_lossy().into_owned();
+
+        if arg == PRETTY {
+            pretty = true;
+            index += 1;
+            continue;
+        }
+        if arg == NO_PRETTY {
+            pretty = false;
+            index += 1;
+            continue;
+        }
+        if arg == PERSISTENT || arg == PERSISTENT_SHORT {
+            persistent = true;
+            index += 1;
+            continue;
+        }
+        if arg == NO_SPAWN {
+            no_spawn = true;
+            index += 1;
+            continue;
+        }
+        if arg == NO_SITE_SPAWNER || arg == NO_SITE_SPAWNER_SHORT {
+            no_site_spawner = true;
+            index += 1;
+            continue;
+        }
+        if arg == NO_LOCAL {
+            no_local = true;
+            index += 1;
+            continue;
+        }
+        if arg == NO_SAVE_STATE || arg == NO_SAVE_STATE_SHORT {
+            no_save_state = true;
+            index += 1;
+            continue;
+        }
+        if arg == JSON_COMMAND || arg == JSON_COMMAND_SHORT {
+            json_stdin = true;
+            index += 1;
+            continue;
+        }
+        if arg == OUTPUT_ENCODING {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!("missing value for --output-encoding")));
+            };
+            match parse_output_encoding(&value.to_string_lossy()) {
+                Ok(parsed) => {
+                    output_encoding = parsed;
+                    output_encoding_explicit = true;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+            index += 2;
+            continue;
+        }
+        if arg == SERVER_ENCODING {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!("missing value for --server-encoding")));
+            };
+            match parse_server_encoding(&value.to_string_lossy()) {
+                Ok(parsed) => {
+                    server_encoding = parsed;
+                    server_encoding_explicit = true;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--output-encoding=") {
+            match parse_output_encoding(value) {
+                Ok(parsed) => {
+                    output_encoding = parsed;
+                    output_encoding_explicit = true;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--server-encoding=") {
+            match parse_server_encoding(value) {
+                Ok(parsed) => {
+                    server_encoding = parsed;
+                    server_encoding_explicit = true;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+            index += 1;
+            continue;
+        }
+        if arg == SOCKNAME || arg == SOCKNAME_SHORT {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!("missing value for --sockname")));
+            };
+            sockname = Some(PathBuf::from(value));
+            index += 2;
+            continue;
+        }
+        if arg == NAMED_PIPE_PATH {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!("missing value for --named-pipe-path")));
+            };
+            named_pipe_path = Some(PathBuf::from(value));
+            index += 2;
+            continue;
+        }
+        if arg == UNIX_LISTENER_PATH || arg == UNIX_LISTENER_PATH_SHORT {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!(
+                    "missing value for --unix-listener-path"
+                )));
+            };
+            sockname = Some(PathBuf::from(value));
+            index += 2;
+            continue;
+        }
+        if arg == LOGFILE || arg == LOGFILE_SHORT {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!("missing value for --logfile")));
+            };
+            logfile = Some(PathBuf::from(value));
+            index += 2;
+            continue;
+        }
+        if arg == STARTUP_LOG_LEVEL {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!("missing value for --log-level")));
+            };
+            match parse_startup_log_level_value(&value.to_string_lossy()) {
+                Ok(parsed) => log_level = Some(parsed),
+                Err(err) => return Some(Err(err)),
+            }
+            index += 2;
+            continue;
+        }
+        if arg == STATEFILE {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!("missing value for --statefile")));
+            };
+            statefile = Some(PathBuf::from(value));
+            index += 2;
+            continue;
+        }
+        if arg == PIDFILE {
+            let Some(value) = argv.get(index + 1) else {
+                return Some(Err(anyhow::anyhow!("missing value for --pidfile")));
+            };
+            pidfile = Some(PathBuf::from(value));
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--sockname=") {
+            sockname = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--named-pipe-path=") {
+            named_pipe_path = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--unix-listener-path=") {
+            sockname = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--logfile=") {
+            logfile = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--log-level=") {
+            match parse_startup_log_level_value(value) {
+                Ok(parsed) => log_level = Some(parsed),
+                Err(err) => return Some(Err(err)),
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--statefile=") {
+            statefile = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--pidfile=") {
+            pidfile = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+
+        let daemon_flag_value_arg = match arg.as_str() {
+            FOREGROUND | FOREGROUND_SHORT | INETD | NO_SITE_SPAWNER | NO_SITE_SPAWNER_SHORT => {
+                Some(0)
+            }
+            UNIX_LISTENER_PATH
+            | UNIX_LISTENER_PATH_SHORT
+            | SOCKNAME
+            | SOCKNAME_SHORT
+            | NAMED_PIPE_PATH
+            | LOGFILE
+            | LOGFILE_SHORT
+            | STARTUP_LOG_LEVEL
+            | STATEFILE
+            | PIDFILE => Some(1),
+            _ if arg.starts_with("--unix-listener-path=")
+                || arg.starts_with("--sockname=")
+                || arg.starts_with("--named-pipe-path=")
+                || arg.starts_with("--logfile=")
+                || arg.starts_with("--log-level=")
+                || arg.starts_with("--statefile=")
+                || arg.starts_with("--pidfile=") =>
+            {
+                Some(0)
+            }
+            _ => None,
+        };
+        if let Some(extra_args) = daemon_flag_value_arg {
+            saw_daemon_flag = true;
+            if index + extra_args >= argv.len() {
+                return Some(Err(anyhow::anyhow!("missing value for {arg}")));
+            }
+            index += 1 + extra_args;
+            continue;
+        }
+
+        if arg.starts_with('-') && !saw_daemon_flag {
+            return None;
+        }
+
+        positionals.push(arg);
+        index += 1;
+    }
+
+    if saw_daemon_flag {
+        if !positionals.is_empty() {
+            return Some(Err(anyhow::anyhow!(
+                "daemon flags cannot be combined with command requests"
+            )));
+        }
+
+        let daemon_argv = argv
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        return Some(Args::parse(daemon_argv.into_iter()).map(Invocation::Daemon));
+    }
+
+    if positionals.is_empty() {
+        if json_stdin {
+            if pretty && output_encoding != RequestOutputEncoding::Json {
+                return Some(Err(anyhow::anyhow!(
+                    "--pretty cannot be combined with non-JSON output encoding"
+                )));
+            }
+            return Some(Ok(Invocation::Request(RequestCommand {
+                command: String::new(),
+                args: Vec::new(),
+                json_stdin: true,
+                sockname,
+                named_pipe_path,
+                logfile,
+                log_level,
+                statefile,
+                no_save_state,
+                pidfile,
+                no_site_spawner,
+                server_encoding,
+                server_encoding_explicit,
+                output_encoding,
+                output_encoding_explicit,
+                pretty,
+                persistent,
+                no_spawn,
+                no_local,
+            })));
+        }
+        return Some(Ok(Invocation::Request(RequestCommand {
+            command: String::new(),
+            args: Vec::new(),
+            json_stdin: false,
+            sockname,
+            named_pipe_path,
+            logfile,
+            log_level,
+            statefile,
+            no_save_state,
+            pidfile,
+            no_site_spawner,
+            server_encoding,
+            server_encoding_explicit,
+            output_encoding,
+            output_encoding_explicit,
+            pretty,
+            persistent,
+            no_spawn,
+            no_local,
+        })));
+    }
+    if matches!(positionals[0].as_str(), "audit" | "rage") {
+        return None;
+    }
+    if json_stdin {
+        return Some(Err(anyhow::anyhow!(
+            "--json-command cannot be combined with positional request arguments"
+        )));
+    }
+    if pretty && output_encoding != RequestOutputEncoding::Json {
+        return Some(Err(anyhow::anyhow!(
+            "--pretty cannot be combined with non-JSON output encoding"
+        )));
+    }
+
+    Some(Ok(Invocation::Request(RequestCommand {
+        command: positionals[0].clone(),
+        args: positionals[1..].to_vec(),
+        json_stdin: false,
+        sockname,
+        named_pipe_path,
+        logfile,
+        log_level,
+        statefile,
+        no_save_state,
+        pidfile,
+        no_site_spawner,
+        server_encoding,
+        server_encoding_explicit,
+        output_encoding,
+        output_encoding_explicit,
+        pretty,
+        persistent,
+        no_spawn,
+        no_local,
+    })))
+}
+
+fn parse_output_encoding(value: &str) -> anyhow::Result<RequestOutputEncoding> {
+    match value {
+        "json" => Ok(RequestOutputEncoding::Json),
+        "bser" => Ok(RequestOutputEncoding::Bser),
+        "bser-v2" => Ok(RequestOutputEncoding::BserV2),
+        _ => anyhow::bail!("Invalid encoding '{value}', use one of json, bser or bser-v2"),
+    }
+}
+
+fn parse_server_encoding(value: &str) -> anyhow::Result<RequestServerEncoding> {
+    match value {
+        "json" => Ok(RequestServerEncoding::Json),
+        "bser" => Ok(RequestServerEncoding::Bser),
+        "bser-v2" => Ok(RequestServerEncoding::BserV2),
+        _ => anyhow::bail!("Invalid encoding '{value}', use one of json, bser or bser-v2"),
+    }
+}
+
+fn parse_startup_log_level(value: Option<u8>) -> anyhow::Result<Option<crate::logging::LogLevel>> {
+    match value {
+        Some(value) => crate::logging::LogLevel::from_startup_value(value)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("invalid value for --log-level; use one of 0, 1 or 2")),
+        None => Ok(None),
+    }
+}
+
+fn parse_startup_log_level_value(value: &str) -> anyhow::Result<crate::logging::LogLevel> {
+    let parsed = value
+        .parse::<u8>()
+        .map_err(|_| anyhow::anyhow!("invalid value for --log-level; use one of 0, 1 or 2"))?;
+    crate::logging::LogLevel::from_startup_value(parsed)
+        .ok_or_else(|| anyhow::anyhow!("invalid value for --log-level; use one of 0, 1 or 2"))
+}
+
+fn default_socket_path() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
 }
 
 #[cfg(test)]
@@ -212,6 +810,9 @@ mod tests {
     use super::Cli;
     use super::Command;
     use super::Invocation;
+    use super::RequestOutputEncoding;
+    use super::RequestServerEncoding;
+    use super::parse_compat_invocation;
 
     #[test]
     fn parse_rejects_unknown_arguments() {
@@ -250,6 +851,140 @@ mod tests {
     }
 
     #[test]
+    fn parse_accepts_upstream_short_daemon_aliases() {
+        let args = Args::parse(
+            [
+                "watchman",
+                "-f",
+                "-u",
+                "/tmp/watchman.sock",
+                "-o",
+                "/tmp/watchman.log",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("short daemon aliases should parse");
+
+        assert!(args.foreground);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+    }
+
+    #[test]
+    fn parse_accepts_inetd_daemon_argument() {
+        let args = Args::parse(
+            [
+                "watchman",
+                "--foreground",
+                "--inetd",
+                "--unix-listener-path=/tmp/watchman.sock",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("inetd daemon args should parse");
+
+        assert!(args.foreground);
+        assert!(args.inetd);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+    }
+
+    #[test]
+    fn parse_accepts_no_site_spawner_daemon_argument() {
+        let args = Args::parse(
+            [
+                "watchman",
+                "--foreground",
+                "-S",
+                "--unix-listener-path=/tmp/watchman.sock",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("no-site-spawner daemon args should parse");
+
+        assert!(args.foreground);
+        assert!(args.no_site_spawner);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+    }
+
+    #[test]
+    fn parse_accepts_no_save_state_flag_and_short_alias() {
+        let long = Args::parse(
+            [
+                "watchman",
+                "--foreground",
+                "--unix-listener-path=/tmp/watchman.sock",
+                "--no-save-state",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("long no-save-state flag should parse");
+        assert!(long.no_save_state);
+
+        let short = Args::parse(
+            ["watchman", "-n", "--unix-listener-path=/tmp/watchman.sock"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .expect("short no-save-state flag should parse");
+        assert!(short.no_save_state);
+    }
+
+    #[test]
+    fn parse_accepts_sockname_alias() {
+        let args = Args::parse(
+            ["watchman", "--foreground", "--sockname=/tmp/watchman.sock"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .expect("sockname alias should parse");
+
+        assert!(args.foreground);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+    }
+
+    #[test]
+    fn parse_accepts_split_style_sockname_alias_and_value_flags() {
+        let args = Args::parse(
+            [
+                "watchman",
+                "--foreground",
+                "--sockname",
+                "/tmp/watchman.sock",
+                "--logfile",
+                "/tmp/watchman.log",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("split-style daemon flags should parse");
+
+        assert!(args.foreground);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+    }
+
+    #[test]
+    fn parse_accepts_startup_log_level() {
+        let args = Args::parse(
+            [
+                "watchman",
+                "--foreground",
+                "--unix-listener-path=/tmp/watchman.sock",
+                "--log-level=2",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("startup log level should parse");
+
+        assert_eq!(args.log_level, Some(crate::logging::LogLevel::Debug));
+    }
+
+    #[test]
     fn cli_parses_daemon_flags_without_subcommand() {
         let cli = Cli::from_iter_safe([
             "watchman",
@@ -269,6 +1004,85 @@ mod tests {
 
         assert!(args.foreground);
         assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+    }
+
+    #[test]
+    fn cli_without_command_defaults_to_null_request() {
+        let cli = Cli::from_iter_safe(["watchman"]).expect("empty cli should parse");
+
+        let Invocation::Request(request) = cli
+            .into_invocation()
+            .expect("empty cli should become a null request")
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert!(request.command.is_empty());
+        assert!(request.args.is_empty());
+    }
+
+    #[test]
+    fn cli_parses_sockname_alias_without_fallback() {
+        let cli = Cli::from_iter_safe([
+            "watchman",
+            "--foreground",
+            "--sockname",
+            "/tmp/watchman.sock",
+            "--logfile",
+            "/tmp/watchman.log",
+        ])
+        .expect("sockname alias should parse through the primary CLI parser");
+
+        let Invocation::Daemon(args) = cli
+            .into_invocation()
+            .expect("daemon invocation should work")
+        else {
+            panic!("expected daemon invocation");
+        };
+
+        assert!(args.foreground);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+    }
+
+    #[test]
+    fn cli_parses_bare_sockname_alias_as_null_request() {
+        let cli = Cli::from_iter_safe(["watchman", "--sockname", "/tmp/watchman.sock"])
+            .expect("sockname-only cli should parse");
+
+        let Invocation::Request(request) = cli
+            .into_invocation()
+            .expect("sockname-only cli should become a null request")
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert!(request.command.is_empty());
+        assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
+    }
+
+    #[test]
+    fn cli_parses_upstream_short_daemon_aliases_without_fallback() {
+        let cli = Cli::from_iter_safe([
+            "watchman",
+            "-f",
+            "-u",
+            "/tmp/watchman.sock",
+            "-o",
+            "/tmp/watchman.log",
+        ])
+        .expect("short daemon aliases should parse through the primary CLI parser");
+
+        let Invocation::Daemon(args) = cli
+            .into_invocation()
+            .expect("daemon invocation should work")
+        else {
+            panic!("expected daemon invocation");
+        };
+
+        assert!(args.foreground);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
     }
 
     #[test]
@@ -297,8 +1111,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_named_pipe_path() {
-        let err = Args::parse(
+    fn parse_accepts_named_pipe_path_for_compatibility() {
+        let args = Args::parse(
             [
                 "watchman",
                 "--unix-listener-path=/tmp/watchman.sock",
@@ -307,11 +1121,267 @@ mod tests {
             .into_iter()
             .map(str::to_string),
         )
-        .expect_err("named pipe path should be rejected explicitly");
+        .expect("named pipe path should be accepted for compatibility");
 
-        assert!(
-            err.to_string()
-                .contains("--named-pipe-path is not supported")
+        assert_eq!(
+            args.named_pipe_path,
+            Some(PathBuf::from("\\\\.\\pipe\\watchman"))
         );
+    }
+
+    #[test]
+    fn compat_parser_recognizes_request_mode() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--output-encoding", "bser-v2", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert_eq!(request.server_encoding, RequestServerEncoding::Bser);
+        assert!(!request.server_encoding_explicit);
+        assert_eq!(request.output_encoding, RequestOutputEncoding::BserV2);
+        assert!(request.output_encoding_explicit);
+        assert!(!request.pretty);
+        assert!(!request.persistent);
+        assert!(!request.no_spawn);
+        assert!(!request.no_local);
+    }
+
+    #[test]
+    fn compat_parser_accepts_upstream_bser_output_encoding_alias() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--output-encoding", "bser", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert_eq!(request.server_encoding, RequestServerEncoding::Bser);
+        assert_eq!(request.output_encoding, RequestOutputEncoding::Bser);
+        assert!(request.output_encoding_explicit);
+    }
+
+    #[test]
+    fn compat_parser_accepts_server_encoding_flag() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--server-encoding", "json", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert_eq!(request.server_encoding, RequestServerEncoding::Json);
+        assert!(request.server_encoding_explicit);
+    }
+
+    #[test]
+    fn compat_parser_rejects_bser_v1_output_encoding() {
+        let Some(Err(err)) =
+            parse_compat_invocation(["watchman", "--output-encoding", "bser-v1", "get-sockname"])
+        else {
+            panic!("expected request parse error");
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "Invalid encoding 'bser-v1', use one of json, bser or bser-v2"
+        );
+    }
+
+    #[test]
+    fn compat_parser_treats_no_spawn_as_request_flag() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--no-spawn", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert!(request.no_spawn);
+        assert!(!request.no_local);
+    }
+
+    #[test]
+    fn compat_parser_accepts_spawn_affecting_daemon_flags_for_requests() {
+        let Some(Ok(Invocation::Request(request))) = parse_compat_invocation([
+            "watchman",
+            "-S",
+            "-n",
+            "--sockname",
+            "/tmp/watchman.sock",
+            "--named-pipe-path",
+            "\\\\.\\pipe\\watchman",
+            "--logfile",
+            "/tmp/watchman.log",
+            "--statefile",
+            "/tmp/watchman.state",
+            "--pidfile",
+            "/tmp/watchman.pid",
+            "get-sockname",
+        ]) else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert!(request.no_site_spawner);
+        assert!(request.no_save_state);
+        assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
+        assert_eq!(
+            request.named_pipe_path,
+            Some(PathBuf::from("\\\\.\\pipe\\watchman"))
+        );
+        assert_eq!(request.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+        assert_eq!(
+            request.statefile,
+            Some(PathBuf::from("/tmp/watchman.state"))
+        );
+        assert_eq!(request.pidfile, Some(PathBuf::from("/tmp/watchman.pid")));
+    }
+
+    #[test]
+    fn compat_parser_accepts_startup_log_level_for_requests() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--log-level=2", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert_eq!(request.log_level, Some(crate::logging::LogLevel::Debug));
+    }
+
+    #[test]
+    fn compat_parser_accepts_upstream_short_request_aliases() {
+        let Some(Ok(Invocation::Request(request))) = parse_compat_invocation([
+            "watchman",
+            "-U",
+            "/tmp/watchman.sock",
+            "-o",
+            "/tmp/watchman.log",
+            "get-sockname",
+        ]) else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
+        assert_eq!(request.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+    }
+
+    #[test]
+    fn compat_parser_accepts_no_pretty_flag() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--no-pretty", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert!(!request.pretty);
+    }
+
+    #[test]
+    fn compat_parser_treats_no_local_as_request_flag() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--no-local", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert!(request.no_local);
+    }
+
+    #[test]
+    fn compat_parser_treats_persistent_as_request_flag() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--persistent", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert!(request.persistent);
+    }
+
+    #[test]
+    fn compat_parser_treats_short_persistent_as_request_flag() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "-p", "get-sockname"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "get-sockname");
+        assert!(request.persistent);
+    }
+
+    #[test]
+    fn compat_parser_recognizes_json_command_mode() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "-j", "--sockname", "/tmp/watchman.sock"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert!(request.json_stdin);
+        assert!(request.command.is_empty());
+        assert!(request.args.is_empty());
+        assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
+    }
+
+    #[test]
+    fn compat_parser_routes_sockname_daemon_startup() {
+        let Some(Ok(Invocation::Daemon(args))) =
+            parse_compat_invocation(["watchman", "--foreground", "--sockname=/tmp/watchman.sock"])
+        else {
+            panic!("expected daemon invocation");
+        };
+
+        assert!(args.foreground);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+    }
+
+    #[test]
+    fn compat_parser_routes_upstream_short_daemon_aliases() {
+        let Some(Ok(Invocation::Daemon(args))) =
+            parse_compat_invocation(["watchman", "-f", "-u", "/tmp/watchman.sock"])
+        else {
+            panic!("expected daemon invocation");
+        };
+
+        assert!(args.foreground);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+    }
+
+    #[test]
+    fn compat_parser_routes_split_style_sockname_daemon_startup() {
+        let Some(Ok(Invocation::Daemon(args))) = parse_compat_invocation([
+            "watchman",
+            "--foreground",
+            "--sockname",
+            "/tmp/watchman.sock",
+            "--logfile",
+            "/tmp/watchman.log",
+        ]) else {
+            panic!("expected daemon invocation");
+        };
+
+        assert!(args.foreground);
+        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+    }
+
+    #[test]
+    fn compat_parser_routes_bare_sockname_alias_to_null_request() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--sockname=/tmp/watchman.sock"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert!(request.command.is_empty());
+        assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
     }
 }

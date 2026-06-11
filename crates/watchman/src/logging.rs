@@ -18,6 +18,12 @@ pub enum LogLevel {
     Debug,
 }
 
+impl Default for LogLevel {
+    fn default() -> Self {
+        Self::Err
+    }
+}
+
 impl LogLevel {
     pub fn parse(label: &str) -> Option<Self> {
         match label {
@@ -28,11 +34,28 @@ impl LogLevel {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Err => "error",
             Self::Debug => "debug",
+        }
+    }
+
+    pub fn from_startup_value(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Off),
+            1 => Some(Self::Err),
+            2 => Some(Self::Debug),
+            _ => None,
+        }
+    }
+
+    pub fn allows(self, level: Self) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Err => matches!(level, Self::Err),
+            Self::Debug => true,
         }
     }
 }
@@ -40,9 +63,10 @@ impl LogLevel {
 #[derive(Clone, Debug, Default)]
 struct LoggingState {
     log_path: Option<PathBuf>,
+    level: LogLevel,
 }
 
-pub fn initialize(log_path: Option<&Path>) -> io::Result<()> {
+pub fn initialize(log_path: Option<&Path>, level: LogLevel) -> io::Result<()> {
     if let Some(path) = log_path {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -51,6 +75,7 @@ pub fn initialize(log_path: Option<&Path>) -> io::Result<()> {
     }
     let mut state = state().write().expect("logging state lock poisoned");
     state.log_path = log_path.map(Path::to_path_buf);
+    state.level = level;
     Ok(())
 }
 
@@ -62,8 +87,21 @@ pub fn log_path() -> Option<PathBuf> {
         .clone()
 }
 
+pub fn log_level() -> LogLevel {
+    state().read().expect("logging state lock poisoned").level
+}
+
+pub fn set_log_level(level: LogLevel) {
+    let mut state = state().write().expect("logging state lock poisoned");
+    state.level = level;
+}
+
 pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
-    let Some(path) = log_path() else {
+    let state = state().read().expect("logging state lock poisoned");
+    if !state.level.allows(level) {
+        return Ok(());
+    }
+    let Some(path) = state.log_path.clone() else {
         return Ok(());
     };
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -73,6 +111,7 @@ pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
 pub fn reset_for_test() {
     let mut state = state().write().expect("logging state lock poisoned");
     state.log_path = None;
+    state.level = LogLevel::Err;
 }
 
 fn state() -> &'static RwLock<LoggingState> {

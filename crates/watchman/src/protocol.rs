@@ -30,21 +30,9 @@ use crate::view::QueryableView;
 use crate::watcher::WatcherOutcome;
 
 fn watched_root_resolution_error(request: &[serde_json::Value]) -> String {
-    let path = request_path(request)
-        .map(|path| format!(" for `{path}`"))
-        .unwrap_or_default();
-    let root_files = config::Configuration::global()
-        .and_then(|config| config.compute_root_files())
-        .map(|computed| computed.root_files)
-        .unwrap_or_else(|_| {
-            config::DEFAULT_ROOT_FILES
-                .iter()
-                .map(|name| (*name).to_string())
-                .collect()
-        });
-    let listed = root_files.join(", ");
+    let path = request_path(request).unwrap_or("<unknown>");
     format!(
-        "unable to resolve watched root{path}; watch the root first, or run watch-project on a directory containing one of the configured root markers ({listed}). Creating a .watchmanconfig file at the repository root is the simplest option"
+        "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: directory {path} is not watched"
     )
 }
 
@@ -56,6 +44,7 @@ pub const COMMAND_FIND: &str = "find";
 pub const COMMAND_GET_CONFIG: &str = "get-config";
 pub const COMMAND_LOG: &str = "log";
 pub const COMMAND_LOG_LEVEL: &str = "log-level";
+pub const COMMAND_GLOBAL_LOG_LEVEL: &str = "global-log-level";
 pub const COMMAND_GET_LOG: &str = "get-log";
 pub const COMMAND_SHUTDOWN_SERVER: &str = "shutdown-server";
 pub const COMMAND_SUBSCRIBE: &str = "subscribe";
@@ -93,6 +82,7 @@ const MAX_SYNC_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 const SUPPORTED_CAPABILITIES: &[&str] = &[
     "bser-v2",
+    "clock-sync-timeout",
     "cmd-clock",
     "cmd-debug-poison",
     "cmd-debug-ageout",
@@ -110,35 +100,106 @@ const SUPPORTED_CAPABILITIES: &[&str] = &[
     "cmd-debug-watcher-info",
     "cmd-debug-watcher-info-clear",
     "cmd-find",
+    "cmd-flush-subscriptions",
     "cmd-get-config",
     "cmd-get-log",
     "cmd-get-pid",
     "cmd-get-sockname",
+    "cmd-global-log-level",
     "cmd-list-capabilities",
     "cmd-log",
     "cmd-log-level",
+    "cmd-query",
     "cmd-shutdown-server",
-    "cmd-subscribe",
-    "cmd-unsubscribe",
-    "cmd-flush-subscriptions",
     "cmd-since",
     "cmd-state-enter",
     "cmd-state-leave",
-    "cmd-query",
+    "cmd-subscribe",
+    "cmd-trigger",
+    "cmd-trigger-del",
+    "cmd-trigger-list",
+    "cmd-unsubscribe",
     "cmd-version",
     "cmd-watch",
     "cmd-watch-del",
     "cmd-watch-del-all",
     "cmd-watch-list",
     "cmd-watch-project",
-    "cmd-trigger",
-    "cmd-trigger-del",
-    "cmd-trigger-list",
+    "dedup_results",
+    "field-cclock",
+    "field-content.sha1hex",
+    "field-atime",
+    "field-atime_f",
+    "field-atime_ms",
+    "field-atime_ns",
+    "field-atime_us",
+    "field-ctime",
+    "field-ctime_f",
+    "field-ctime_ms",
+    "field-ctime_ns",
+    "field-ctime_us",
+    "field-dev",
+    "field-exists",
+    "field-gid",
+    "field-ino",
+    "field-mode",
+    "field-mtime",
+    "field-mtime_f",
+    "field-mtime_ms",
+    "field-mtime_ns",
+    "field-mtime_us",
+    "field-name",
+    "field-new",
+    "field-nlink",
+    "field-oclock",
+    "field-size",
+    "field-symlink_target",
+    "field-type",
+    "field-uid",
+    "glob_generator",
+    "relative_root",
     "saved-state-local",
     "scm-git",
     "scm-hg",
     "scm-since",
+    "suffix-set",
+    "term-allof",
+    "term-anyof",
+    "term-dirname",
+    "term-empty",
+    "term-exists",
+    "term-false",
+    "term-idirname",
+    "term-imatch",
+    "term-iname",
+    "term-ipcre",
+    "term-match",
+    "term-name",
+    "term-not",
+    "term-pcre",
+    "term-since",
+    "term-size",
+    "term-suffix",
+    "term-true",
+    "term-type",
+    "wildmatch",
+    "wildmatch-multislash",
 ];
+
+#[cfg(target_os = "linux")]
+const WATCHER_CAPABILITY: &str = "watcher-inotify";
+#[cfg(target_os = "linux")]
+const EXTRA_WATCHER_CAPABILITIES: &[&str] = &["watcher-eden"];
+
+#[cfg(target_os = "macos")]
+const WATCHER_CAPABILITY: &str = "watcher-fsevents";
+#[cfg(target_os = "macos")]
+const EXTRA_WATCHER_CAPABILITIES: &[&str] = &[];
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const WATCHER_CAPABILITY: &str = "watcher-unknown";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const EXTRA_WATCHER_CAPABILITIES: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
@@ -152,7 +213,10 @@ pub struct ProtocolState {
     roots: RootRegistry,
     default_session: ClientSession,
     daemon_session_roots: BTreeMap<u64, BTreeSet<String>>,
+    daemon_session_subscriptions: BTreeMap<u64, crate::subscription::SubscriptionRegistry>,
     daemon_session_asserted_states: BTreeMap<u64, BTreeMap<String, BTreeSet<String>>>,
+    daemon_session_unilateral: BTreeMap<u64, Vec<Value>>,
+    pending_subscription_roots: BTreeSet<String>,
     triggers: TriggerRegistry,
     statefile: Option<PathBuf>,
     cpp_delegate: Option<CppDelegate>,
@@ -245,7 +309,7 @@ impl ProtocolState {
         }
         if cmd == COMMAND_LIST_CAPABILITIES {
             return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION, "capabilities": SUPPORTED_CAPABILITIES}),
+                json!({"version":crate::PACKAGE_VERSION, "capabilities": capability_list()}),
             ]);
         }
         if cmd == COMMAND_VERSION {
@@ -330,24 +394,25 @@ impl ProtocolState {
                     "warning": format!("subscription name '{}' is not unique", sub)
                 })]);
             }
+            let query = request.get(3).cloned().unwrap_or_else(|| json!({}));
+            let query = inject_relative_root(&query, root.relative_path.as_deref());
             session.remember_subscription(sub);
             let (defer, drop, defer_vcs) = subscribe_policies(request.get(3));
             let _ = session.subscriptions_mut().register(
                 sub,
                 root.root.canonical_path().display().to_string(),
+                query.clone(),
                 root.root.current_clock_string(),
                 defer,
                 drop,
                 defer_vcs,
             );
-            let query = request.get(3).cloned().unwrap_or_else(|| json!({}));
-            let query = inject_relative_root(&query, root.relative_path.as_deref());
             let initial = crate::query::execute_query(root.root.view(), &query, None, &[], None);
             let immediate = vec![
                 subscribe_response(
                     sub,
                     json!(root.root.current_clock_string()),
-                    Vec::new(),
+                    root.root.asserted_states().into_iter().collect(),
                     None,
                 ),
                 unilateral_response(
@@ -355,6 +420,7 @@ impl ProtocolState {
                     root.root.canonical_path(),
                     root.root.is_fresh_instance(),
                     json!(root.root.current_clock_string()),
+                    None,
                     None,
                     initial["files"].clone(),
                 ),
@@ -370,14 +436,28 @@ impl ProtocolState {
             ]);
         }
         if cmd == COMMAND_FLUSH_SUBSCRIPTIONS {
+            if request.len() != 3 {
+                return SessionResponse::immediate(vec![command_error(
+                    "wrong number of arguments to 'flush-subscriptions'",
+                )]);
+            }
             let Some(root) = self.resolve_root(request) else {
                 return SessionResponse::immediate(vec![command_error(
                     &watched_root_resolution_error(request),
                 )]);
             };
-            if !request.get(2).is_none_or(|value| value.is_object()) {
+            if !request.get(2).is_some_and(|value| value.is_object()) {
                 return SessionResponse::immediate(vec![command_error(
                     "the third argument to 'flush-subscriptions' must be an optional object",
+                )]);
+            }
+            if request
+                .get(2)
+                .and_then(|value| value.get("sync_timeout"))
+                .is_none()
+            {
+                return SessionResponse::immediate(vec![command_error(
+                    "key 'sync_timeout' is not present in this json object",
                 )]);
             }
             let sync_timeout =
@@ -398,14 +478,16 @@ impl ProtocolState {
                 for name in selected {
                     let Some(entry) = session.subscriptions().subscriptions.get(name) else {
                         return SessionResponse::immediate(vec![command_error(&format!(
-                            "subscription '{}' does not exist",
+                            "this client does not have a subscription named '{}'",
                             name
                         ))]);
                     };
                     if entry.root != root.root.canonical_path().display().to_string() {
                         return SessionResponse::immediate(vec![command_error(&format!(
-                            "subscription '{}' is not for this root",
-                            name
+                            "subscription '{}' is on root '{}', not '{}'",
+                            name,
+                            entry.root,
+                            root.root.canonical_path().display(),
                         ))]);
                     }
                 }
@@ -416,18 +498,9 @@ impl ProtocolState {
                     return SessionResponse::immediate(vec![command_error(&err.to_string())]);
                 }
             }
-            let mut response = json!({"version":crate::PACKAGE_VERSION});
-            let summary = session.subscriptions_mut().flush_summary(
-                &root.root.canonical_path().display().to_string(),
-                selected.as_ref(),
-            );
-            if let Some(summary_obj) = summary.as_object() {
-                response
-                    .as_object_mut()
-                    .expect("flush response is an object")
-                    .extend(summary_obj.clone());
-            }
-            return SessionResponse::immediate(vec![response]);
+            let response =
+                self.handle_flush_subscriptions_for_session(session, &root, selected.as_ref());
+            return SessionResponse::immediate(response);
         }
         if cmd == COMMAND_STATE_ENTER || cmd == COMMAND_STATE_LEAVE {
             let Some(root) = self.resolve_root(request) else {
@@ -454,9 +527,24 @@ impl ProtocolState {
                 }
                 root.root.set_asserted_state(name, true);
                 session.remember_asserted_state(&root_name, name);
-                return SessionResponse::immediate(vec![
-                    json!({"version":crate::PACKAGE_VERSION,"state-enter":name}),
-                ]);
+                session.subscriptions_mut().recompute_policies_for_root(
+                    &root_name,
+                    &root.root.asserted_states(),
+                    &root.root.current_clock_string(),
+                );
+                return SessionResponse::immediate(
+                    self.state_transition_response(
+                        session,
+                        root.root.canonical_path(),
+                        &root.root.current_clock_string(),
+                        name,
+                        request
+                            .get(2)
+                            .and_then(|value| value.get("metadata"))
+                            .cloned(),
+                        true,
+                    ),
+                );
             }
             if !session.owns_asserted_state(&root_name, name) {
                 return SessionResponse::immediate(vec![command_error(&format!(
@@ -465,14 +553,32 @@ impl ProtocolState {
             }
             root.root.set_asserted_state(name, false);
             session.forget_asserted_state(&root_name, name);
-            return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION,"state-leave":name}),
-            ]);
+            session.subscriptions_mut().recompute_policies_for_root(
+                &root_name,
+                &root.root.asserted_states(),
+                &root.root.current_clock_string(),
+            );
+            return SessionResponse::immediate(
+                self.state_transition_response(
+                    session,
+                    root.root.canonical_path(),
+                    &root.root.current_clock_string(),
+                    name,
+                    request
+                        .get(2)
+                        .and_then(|value| value.get("metadata"))
+                        .cloned(),
+                    false,
+                ),
+            );
         }
         if cmd == COMMAND_TRIGGER {
             return SessionResponse::immediate(vec![self.handle_trigger(request)]);
         }
         if cmd == COMMAND_LOG_LEVEL {
+            return SessionResponse::immediate(vec![self.handle_log_level(request)]);
+        }
+        if cmd == COMMAND_GLOBAL_LOG_LEVEL {
             return SessionResponse::immediate(vec![self.handle_log_level(request)]);
         }
         if cmd == COMMAND_LOG {
@@ -612,8 +718,8 @@ impl ProtocolState {
             return command_error(&watched_root_resolution_error(request));
         };
 
-        if let Err(err) = root.root.sync_from_backend() {
-            return command_error(&format!("failed to process watcher events: {err}"));
+        if let Err(err) = self.sync_root_for_request(&root.root) {
+            return command_error(&err);
         }
         let clock = if let Some(timeout_ms) = sync_timeout.filter(|timeout| *timeout > 0) {
             if let Err(err) = root.root.sync_to_now(Duration::from_millis(timeout_ms)) {
@@ -639,8 +745,8 @@ impl ProtocolState {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
-        if let Err(err) = root.root.sync_from_backend() {
-            return command_error(&format!("failed to process watcher events: {err}"));
+        if let Err(err) = self.sync_root_for_request(&root.root) {
+            return command_error(&err);
         }
 
         let query = match build_legacy_find_query(request, 2, client_mode) {
@@ -707,8 +813,8 @@ impl ProtocolState {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
-        if let Err(err) = root.root.sync_from_backend() {
-            return command_error(&format!("failed to process watcher events: {err}"));
+        if let Err(err) = self.sync_root_for_request(&root.root) {
+            return command_error(&err);
         }
 
         let Some(query) = request.get(2) else {
@@ -741,8 +847,8 @@ impl ProtocolState {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
-        if let Err(err) = root.root.sync_from_backend() {
-            return command_error(&format!("failed to process watcher events: {err}"));
+        if let Err(err) = self.sync_root_for_request(&root.root) {
+            return command_error(&err);
         }
         let Some(clockspec) = request.get(2).and_then(Value::as_str) else {
             return command_error("expected argument 2 to be a valid clockspec");
@@ -765,12 +871,19 @@ impl ProtocolState {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
-        if let Err(err) = root.root.sync_from_backend() {
-            return command_error(&format!("failed to process watcher events: {err}"));
+        if let Err(err) = self.sync_root_for_request(&root.root) {
+            return command_error(&err);
         }
         let Some(query) = request.get(2) else {
             return command_error("expected query object as third argument");
         };
+        let scm_since_has_prior_clock = query
+            .as_object()
+            .and_then(|query| query.get("since"))
+            .and_then(Value::as_object)
+            .and_then(|since| since.get("clock"))
+            .and_then(Value::as_str)
+            .is_some();
         let query = inject_relative_root(query, root.relative_path.as_deref());
         let scm = match resolve_scm_query(
             root.root.canonical_path(),
@@ -781,13 +894,23 @@ impl ProtocolState {
             Err(err) => return command_error(&err),
         };
 
+        let mut effective_query = query.clone();
+        if let Some(clock) = scm.since_clock_override.as_ref() {
+            if let Some(query_object) = effective_query.as_object_mut() {
+                query_object.insert("since".to_string(), json!(clock));
+            }
+        }
+
         let mut response = crate::query::execute_query(
             root.root.view(),
-            &query,
+            &effective_query,
             scm.saved_state_info.clone(),
             &[],
             scm.changed_files.as_ref(),
         );
+        if scm_since_has_prior_clock {
+            response["is_fresh_instance"] = json!(false);
+        }
         response["clock"] = scm.clock;
         if let Some(saved_state_info) = scm.saved_state_info {
             response["saved-state-info"] = saved_state_info;
@@ -800,13 +923,131 @@ impl ProtocolState {
             return command_error("wrong number of arguments for 'get-config'");
         }
 
-        let Some(root) = self.resolve_root(request) else {
-            return command_error(&watched_root_resolution_error(request));
+        let Some(path) = request_path(request) else {
+            return command_error("second argument must be a string");
+        };
+        let config = match config::Configuration::for_root(std::path::Path::new(path)) {
+            Ok(config) => config,
+            Err(err) => return command_error(&format!("failed to load config: {err}")),
         };
         json!({
             "version": crate::PACKAGE_VERSION,
-            "config": root.root.local_config_object().unwrap_or_else(|| json!({})),
+            "config": config.local_object().unwrap_or_else(|| json!({})),
         })
+    }
+
+    fn handle_flush_subscriptions_for_session(
+        &self,
+        session: &mut ClientSession,
+        root: &RootResolution,
+        selected: Option<&BTreeSet<String>>,
+    ) -> Vec<serde_json::Value> {
+        let root_name = root.root.canonical_path().display().to_string();
+        let selected_names = session
+            .subscriptions()
+            .subscriptions
+            .iter()
+            .filter(|(name, entry)| {
+                entry.root == root_name && selected.is_none_or(|selected| selected.contains(*name))
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+
+        let mut synced = Vec::new();
+        let mut no_sync_needed = Vec::new();
+        let mut dropped = Vec::new();
+        let mut envelopes = Vec::new();
+
+        for name in selected_names {
+            let Some(entry) = session.subscriptions().subscriptions.get(&name).cloned() else {
+                continue;
+            };
+
+            if entry.dropped {
+                dropped.push(name);
+                continue;
+            }
+
+            let query = subscription_query_for_delivery(&entry.query, &entry.since_clock);
+            let result = crate::query::execute_query(root.root.view(), &query, None, &[], None);
+            let clock = result["clock"].clone();
+            let files = result["files"].clone();
+            let has_files = files.as_array().is_some_and(|files| !files.is_empty());
+            let current_clock = clock
+                .as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| root.root.current_clock_string());
+            session
+                .subscriptions_mut()
+                .set_since_clock(&name, &current_clock);
+
+            if has_files {
+                synced.push(name.clone());
+                envelopes.push(unilateral_response(
+                    &name,
+                    root.root.canonical_path(),
+                    false,
+                    clock,
+                    Some(json!(entry.since_clock)),
+                    None,
+                    files,
+                ));
+            } else {
+                no_sync_needed.push(name);
+            }
+        }
+
+        envelopes.push(json!({
+            "version": crate::PACKAGE_VERSION,
+            "clock": root.root.current_clock_string(),
+            "synced": synced,
+            "no_sync_needed": no_sync_needed,
+            "dropped": dropped,
+        }));
+        envelopes
+    }
+
+    fn state_transition_response(
+        &self,
+        session: &ClientSession,
+        root: &std::path::Path,
+        clock: &str,
+        name: &str,
+        metadata: Option<Value>,
+        entering: bool,
+    ) -> Vec<serde_json::Value> {
+        let mut response = if entering {
+            vec![json!({"version":crate::PACKAGE_VERSION,"state-enter":name})]
+        } else {
+            vec![json!({"version":crate::PACKAGE_VERSION,"state-leave":name})]
+        };
+
+        let root_name = root.display().to_string();
+        for (sub_name, entry) in &session.subscriptions().subscriptions {
+            if entry.root != root_name
+                || (!entry.defer.contains(name) && !entry.drop.contains(name))
+            {
+                continue;
+            }
+            let mut pdu = json!({
+                "version": crate::PACKAGE_VERSION,
+                "subscription": sub_name,
+                "root": root,
+                "clock": clock,
+                "unilateral": true,
+            });
+            if entering {
+                pdu["state-enter"] = json!(name);
+            } else {
+                pdu["state-leave"] = json!(name);
+            }
+            if let Some(metadata) = metadata.clone() {
+                pdu["metadata"] = metadata;
+            }
+            response.push(pdu);
+        }
+
+        response
     }
 
     fn handle_scm_subscribe_for_session(
@@ -847,6 +1088,7 @@ impl ProtocolState {
         let _ = session.subscriptions_mut().register(
             sub,
             root.root.canonical_path().display().to_string(),
+            query.clone(),
             root.root.current_clock_string(),
             defer,
             drop,
@@ -873,6 +1115,7 @@ impl ProtocolState {
                 root.root.canonical_path(),
                 root.root.is_fresh_instance(),
                 scm.clock,
+                None,
                 scm.saved_state_info,
                 initial_files,
             ),
@@ -1194,10 +1437,11 @@ impl ProtocolState {
         let Some(level) = request.get(1).and_then(Value::as_str) else {
             return command_error("invalid log level for 'log-level'");
         };
-        if logging::LogLevel::parse(level).is_none() {
+        let Some(level) = logging::LogLevel::parse(level) else {
             return command_error("invalid log level for 'log-level'");
-        }
-        json!({"version":crate::PACKAGE_VERSION, "log_level": level})
+        };
+        logging::set_log_level(level);
+        json!({"version":crate::PACKAGE_VERSION, "log_level": level.as_str()})
     }
 
     fn handle_log(&self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -1233,7 +1477,7 @@ impl ProtocolState {
 
     fn resolve_root(&self, request: &[serde_json::Value]) -> Option<RootResolution> {
         let path = request_path(request)?;
-        let resolved = self.roots.resolve_existing(path).ok().flatten();
+        let resolved = self.roots.resolve_exact(path).ok().flatten();
         if let Some(root) = resolved.as_ref() {
             root.root.note_client_activity();
         }
@@ -1264,6 +1508,7 @@ impl ProtocolState {
     }
 
     pub fn sync_daemon_session_subscriptions(&mut self, session_id: u64, session: &ClientSession) {
+        let subscriptions = session.subscriptions().clone();
         let roots = session
             .subscriptions()
             .subscriptions
@@ -1272,8 +1517,11 @@ impl ProtocolState {
             .collect::<BTreeSet<_>>();
         if roots.is_empty() {
             self.daemon_session_roots.remove(&session_id);
+            self.daemon_session_subscriptions.remove(&session_id);
         } else {
             self.daemon_session_roots.insert(session_id, roots);
+            self.daemon_session_subscriptions
+                .insert(session_id, subscriptions);
         }
     }
 
@@ -1293,6 +1541,8 @@ impl ProtocolState {
 
     pub fn clear_daemon_session_subscriptions(&mut self, session_id: u64) {
         self.daemon_session_roots.remove(&session_id);
+        self.daemon_session_subscriptions.remove(&session_id);
+        self.daemon_session_unilateral.remove(&session_id);
         if let Some(asserted_states) = self.daemon_session_asserted_states.remove(&session_id) {
             for (root_name, states) in asserted_states {
                 if let Ok(Some(root)) = self.roots.resolve_existing(&root_name) {
@@ -1312,6 +1562,23 @@ impl ProtocolState {
         self.prune_inactive_subscriptions(session);
         self.sync_daemon_session_subscriptions(session_id, session);
         self.sync_daemon_session_asserted_states(session_id, session);
+    }
+
+    pub fn drain_daemon_session_unilateral(
+        &mut self,
+        session_id: u64,
+        session: &mut ClientSession,
+    ) {
+        if let Some(subscriptions) = self.daemon_session_subscriptions.get(&session_id).cloned() {
+            session.replace_subscriptions(subscriptions);
+        }
+        for envelope in self
+            .daemon_session_unilateral
+            .remove(&session_id)
+            .unwrap_or_default()
+        {
+            session.queue_unilateral(envelope);
+        }
     }
 
     #[cfg(test)]
@@ -1339,6 +1606,10 @@ impl ProtocolState {
         let Some(root) = self.roots.resolve_existing(path).ok().flatten() else {
             return Ok(false);
         };
+        if !matches!(outcome, WatcherOutcome::CancelRoot) {
+            self.pending_subscription_roots
+                .insert(root.root.canonical_path().display().to_string());
+        }
         root.root.apply_watcher_outcome(outcome.clone());
         self.triggers
             .record_watcher_outcome(root.root.canonical_path(), &outcome);
@@ -1363,6 +1634,167 @@ impl ProtocolState {
         Ok(true)
     }
 
+    fn queue_live_subscription_updates_for_root(&mut self, root: &crate::root::WatchedRoot) {
+        let root_name = root.canonical_path().display().to_string();
+        let Some(_) = self.pending_subscription_roots.take(&root_name) else {
+            return;
+        };
+
+        let session_ids = self
+            .daemon_session_roots
+            .iter()
+            .filter(|(_, roots)| roots.contains(&root_name))
+            .map(|(session_id, _)| *session_id)
+            .collect::<Vec<_>>();
+
+        for session_id in session_ids {
+            let Some(registry) = self.daemon_session_subscriptions.get_mut(&session_id) else {
+                continue;
+            };
+
+            let selected_names = registry
+                .subscriptions
+                .iter()
+                .filter(|(_, entry)| entry.root == root_name)
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+
+            let mut envelopes = Vec::new();
+            for name in selected_names {
+                let Some(entry) = registry.subscriptions.get(&name).cloned() else {
+                    continue;
+                };
+                if entry.dropped || entry.deferred || entry.debug_paused {
+                    continue;
+                }
+
+                let query = subscription_query_for_delivery(&entry.query, &entry.since_clock);
+                let result = crate::query::execute_query(root.view(), &query, None, &[], None);
+                let clock = result["clock"].clone();
+                let files = result["files"].clone();
+                let current_clock = clock
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| root.current_clock_string());
+                registry.set_since_clock(&name, &current_clock);
+
+                if files.as_array().is_some_and(|files| !files.is_empty()) {
+                    envelopes.push(unilateral_response(
+                        &name,
+                        root.canonical_path(),
+                        false,
+                        clock,
+                        Some(json!(entry.since_clock)),
+                        None,
+                        files,
+                    ));
+                }
+            }
+
+            if !envelopes.is_empty() {
+                self.daemon_session_unilateral
+                    .entry(session_id)
+                    .or_default()
+                    .extend(envelopes);
+            }
+        }
+    }
+
+    fn sync_root_for_request(&mut self, root: &crate::root::WatchedRoot) -> Result<(), String> {
+        let outcomes = root
+            .sync_from_backend()
+            .map_err(|err| format!("failed to process watcher events: {err}"))?;
+        let root_path = root.canonical_path();
+        let root_name = root_path.display().to_string();
+        let mut canceled = false;
+
+        for outcome in outcomes {
+            if !matches!(outcome, WatcherOutcome::CancelRoot) {
+                self.pending_subscription_roots.insert(root_name.clone());
+            }
+            self.triggers.record_watcher_outcome(root_path, &outcome);
+            if matches!(outcome, WatcherOutcome::CancelRoot) {
+                self.triggers.remove_root(root_path);
+                canceled = true;
+            }
+        }
+
+        if canceled || root.is_canceled() {
+            self.purge_root_subscriptions(root_path);
+            self.persist_state()
+                .map_err(|err| format!("failed to persist statefile after cancel: {err}"))?;
+            self.sync_cpp_delegate().map_err(|err| {
+                format!("failed to sync delegated C++ daemon after cancel: {err}")
+            })?;
+            return Ok(());
+        }
+
+        if self.triggers.has_pending(root_path) && self.triggers.has_running(root_path) {
+            self.triggers
+                .execute_pending(root_path, root.view())
+                .map_err(|err| {
+                    format!(
+                        "trigger execution failed for {}: {err}",
+                        root_path.display()
+                    )
+                })?;
+            self.queue_live_subscription_updates_for_root(root);
+        }
+
+        Ok(())
+    }
+
+    fn cancel_root_daemon_subscriptions(&mut self, root: &std::path::Path) {
+        let root_name = root.display().to_string();
+        self.pending_subscription_roots.remove(&root_name);
+        let session_ids = self
+            .daemon_session_subscriptions
+            .iter()
+            .filter(|(_, registry)| {
+                registry
+                    .subscriptions
+                    .values()
+                    .any(|entry| entry.root == root_name)
+            })
+            .map(|(session_id, _)| *session_id)
+            .collect::<Vec<_>>();
+
+        for session_id in session_ids {
+            let Some(registry) = self.daemon_session_subscriptions.get_mut(&session_id) else {
+                continue;
+            };
+            let removed = registry
+                .subscriptions
+                .iter()
+                .filter(|(_, entry)| entry.root == root_name)
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            registry
+                .subscriptions
+                .retain(|_, entry| entry.root != root_name);
+
+            if removed.is_empty() {
+                continue;
+            }
+
+            self.daemon_session_unilateral
+                .entry(session_id)
+                .or_default()
+                .extend(removed.iter().map(|name| {
+                    json!({
+                        "version": crate::PACKAGE_VERSION,
+                        "subscription": name,
+                        "unilateral": true,
+                        "canceled": true,
+                    })
+                }));
+
+            if registry.subscriptions.is_empty() {
+                self.daemon_session_subscriptions.remove(&session_id);
+            }
+        }
+    }
+
     pub fn poll_runtime_activity(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         if signals::consume_reload_request() {
@@ -1371,10 +1803,20 @@ impl ProtocolState {
             }
         }
         for root in self.roots.active_roots() {
+            if let Err(err) = self.triggers.reap_finished(root.canonical_path()) {
+                errors.push(format!(
+                    "failed to reap trigger processes for {}: {err}",
+                    root.canonical_path().display()
+                ));
+            }
             let mut canceled_during_poll = false;
             match root.sync_from_backend() {
                 Ok(outcomes) => {
                     for outcome in outcomes {
+                        if !matches!(outcome, WatcherOutcome::CancelRoot) {
+                            self.pending_subscription_roots
+                                .insert(root.canonical_path().display().to_string());
+                        }
                         self.triggers
                             .record_watcher_outcome(root.canonical_path(), &outcome);
                         if matches!(outcome, WatcherOutcome::CancelRoot) {
@@ -1497,9 +1939,11 @@ impl ProtocolState {
             root.view().consider_age_out(gc_age, gc_interval);
 
             let settle_ready = root.poll_settle_ready(Duration::from_millis(25));
-            let test_seam_ready =
-                !root.has_backend() && self.triggers.has_pending(root.canonical_path());
-            if settle_ready || test_seam_ready {
+            let has_pending_triggers = self.triggers.has_pending(root.canonical_path());
+            let trigger_overlap_ready =
+                has_pending_triggers && self.triggers.has_running(root.canonical_path());
+            let test_seam_ready = !root.has_backend() && has_pending_triggers;
+            if settle_ready || trigger_overlap_ready || test_seam_ready {
                 if let Err(err) = self
                     .triggers
                     .execute_pending(root.canonical_path(), root.view())
@@ -1509,14 +1953,24 @@ impl ProtocolState {
                         root.canonical_path().display()
                     ));
                 }
+                self.queue_live_subscription_updates_for_root(&root);
             }
         }
         errors
     }
 
     pub fn should_proxy_saved_state_subscription(&self, request: &[serde_json::Value]) -> bool {
-        let _ = request;
-        false
+        self.cpp_delegate.is_some()
+            && request.first().and_then(Value::as_str) == Some(COMMAND_SUBSCRIBE)
+            && request.get(3).is_some_and(query_requests_scm)
+            && request
+                .get(3)
+                .and_then(Value::as_object)
+                .and_then(|query| query.get("since"))
+                .and_then(Value::as_object)
+                .and_then(|since| since.get("scm"))
+                .and_then(Value::as_object)
+                .is_some_and(|scm| scm.get("saved-state").is_some())
     }
 
     #[cfg(unix)]
@@ -1565,6 +2019,7 @@ impl ProtocolState {
     }
 
     fn purge_root_subscriptions(&mut self, root: &std::path::Path) {
+        self.cancel_root_daemon_subscriptions(root);
         let root = root.display().to_string();
         self.default_session.remove_subscriptions_for_root(&root);
         self.daemon_session_roots.retain(|_, roots| {
@@ -1593,11 +2048,80 @@ impl ProtocolState {
     }
 }
 
+pub fn handle_client_mode_request(
+    request: &[serde_json::Value],
+    sockname: &str,
+) -> Option<Vec<serde_json::Value>> {
+    let cmd = request.first().and_then(|value| value.as_str())?;
+    match cmd {
+        COMMAND_VERSION => Some(vec![version_response(request)]),
+        COMMAND_LIST_CAPABILITIES => Some(vec![json!({
+            "version": crate::PACKAGE_VERSION,
+            "capabilities": capability_list(),
+        })]),
+        COMMAND_GET_SOCKNAME => Some(vec![json!({
+            "version": crate::PACKAGE_VERSION,
+            "sockname": sockname,
+        })]),
+        COMMAND_FIND => Some(vec![handle_client_mode_find(request)]),
+        COMMAND_QUERY if !request.get(2).is_some_and(query_requests_scm) => {
+            Some(vec![handle_client_mode_query(request)])
+        }
+        _ => None,
+    }
+}
+
 fn unknown_command(cmd: &str) -> serde_json::Value {
     json!({
         "version":crate::PACKAGE_VERSION,
         "error": format!("watchman::CommandValidationError: failed to validate command: unknown command {}", cmd)
     })
+}
+
+fn handle_client_mode_find(request: &[serde_json::Value]) -> serde_json::Value {
+    if request.len() < 2 {
+        return command_error("not enough arguments for 'find'");
+    }
+
+    let Some(root) = resolve_root_for_client_mode(request) else {
+        return command_error(&watched_root_resolution_error(request));
+    };
+
+    let query = match build_legacy_find_query(request, 2, true) {
+        Ok(query) => inject_relative_root(&query, root.relative_path.as_deref()),
+        Err(err) => return query_parse_error(&err),
+    };
+
+    let response = crate::query::execute_query(root.root.view(), &query, None, &[], None);
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "clock": response["clock"].clone(),
+        "files": response["files"].clone(),
+    })
+}
+
+fn handle_client_mode_query(request: &[serde_json::Value]) -> serde_json::Value {
+    if request.len() != 3 {
+        return command_error("wrong number of arguments for 'query', expected 3");
+    }
+
+    let Some(root) = resolve_root_for_client_mode(request) else {
+        return command_error(&watched_root_resolution_error(request));
+    };
+    let Some(query) = request.get(2) else {
+        return command_error("expected query object as third argument");
+    };
+
+    let query = inject_relative_root(query, root.relative_path.as_deref());
+    crate::query::execute_query(root.root.view(), &query, None, &[], None)
+}
+
+fn resolve_root_for_client_mode(request: &[serde_json::Value]) -> Option<RootResolution> {
+    let path = request_path(request)?;
+    let mut roots = RootRegistry::default();
+    let resolution = roots.watch_project_path(path).ok()?;
+    resolution.root.mark_ready();
+    Some(resolution)
 }
 
 fn inject_relative_root(
@@ -1784,6 +2308,7 @@ struct ResolvedScmQuery {
     clock: Value,
     saved_state_info: Option<Value>,
     changed_files: Option<BTreeSet<PathBuf>>,
+    since_clock_override: Option<String>,
 }
 
 fn resolve_scm_query(
@@ -1794,12 +2319,19 @@ fn resolve_scm_query(
     let query_object = query
         .as_object()
         .ok_or_else(|| "query must be an object".to_string())?;
-    let scm = query_object
+    let since = query_object
         .get("since")
         .and_then(|since| since.as_object())
-        .and_then(|since| since.get("scm"))
+        .ok_or_else(|| "source control clock must be an object".to_string())?;
+    let scm = since
+        .get("scm")
         .and_then(|scm| scm.as_object())
         .ok_or_else(|| "source control clock must be an object".to_string())?;
+    let prior_clock = since
+        .get("clock")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let prior_mergebase = scm.get("mergebase").and_then(Value::as_str);
     let mergebase_with = scm
         .get("mergebase-with")
         .and_then(Value::as_str)
@@ -1824,7 +2356,7 @@ fn resolve_scm_query(
             .unwrap_or(false)
         {
             return Err(
-                "The merge base changed but no corresponding saved state was found for the new merge base"
+                "watchman::QueryExecError: query failed: The merge base changed but no corresponding saved state was found for the new merge base. fail_if_no_saved_state was set in the query so treating this as an error"
                     .to_string(),
             );
         } else {
@@ -1832,6 +2364,16 @@ fn resolve_scm_query(
         }
         saved_state_clock = Some(lookup.clock_saved_state);
         saved_state_info = Some(lookup.info);
+    }
+
+    let since_clock_override =
+        if saved_state_info.is_none() && prior_mergebase == Some(mergebase.as_str()) {
+            prior_clock
+        } else {
+            None
+        };
+    if since_clock_override.is_some() {
+        changed_files = None;
     }
 
     let mut scm_payload = serde_json::Map::new();
@@ -1845,6 +2387,7 @@ fn resolve_scm_query(
         clock: json!({"clock": current_clock, "scm": scm_payload}),
         saved_state_info,
         changed_files,
+        since_clock_override,
     })
 }
 
@@ -1931,6 +2474,7 @@ fn unilateral_response(
     root: &std::path::Path,
     is_fresh_instance: bool,
     clock: Value,
+    since: Option<Value>,
     saved_state_info: Option<Value>,
     files: Value,
 ) -> Value {
@@ -1943,10 +2487,19 @@ fn unilateral_response(
         "clock":clock,
         "files":files,
     });
+    if let Some(since) = since {
+        response["since"] = since;
+    }
     if let Some(saved_state_info) = saved_state_info {
         response["saved-state-info"] = saved_state_info;
     }
     response
+}
+
+fn subscription_query_for_delivery(query: &Value, since_clock: &str) -> Value {
+    let mut query = query.as_object().cloned().unwrap_or_default();
+    query.insert("since".to_string(), json!(since_clock));
+    Value::Object(query)
 }
 
 fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
@@ -1961,13 +2514,14 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let requested_capabilities = !optional.is_empty() || !required.is_empty();
 
     let mut capabilities = serde_json::Map::new();
     for name in optional.iter().chain(required.iter()) {
         if let Some(name) = name.as_str() {
             capabilities.insert(
                 name.to_string(),
-                serde_json::Value::Bool(SUPPORTED_CAPABILITIES.contains(&name)),
+                serde_json::Value::Bool(capability_supported(name)),
             );
         }
     }
@@ -1975,7 +2529,7 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
     let unsupported_required: Vec<String> = required
         .iter()
         .filter_map(|v| v.as_str())
-        .filter(|name| !SUPPORTED_CAPABILITIES.contains(name))
+        .filter(|name| !capability_supported(name))
         .map(ToOwned::to_owned)
         .collect();
 
@@ -1986,12 +2540,14 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
     );
     response.insert(
         "buildinfo".to_string(),
-        serde_json::Value::String(crate::package_buildinfo().to_string()),
+        serde_json::Value::String(crate::BUILDINFO.to_string()),
     );
-    response.insert(
-        "capabilities".to_string(),
-        serde_json::Value::Object(capabilities),
-    );
+    if requested_capabilities {
+        response.insert(
+            "capabilities".to_string(),
+            serde_json::Value::Object(capabilities),
+        );
+    }
     if !unsupported_required.is_empty() {
         response.insert(
             "error".to_string(),
@@ -2002,6 +2558,19 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
         );
     }
     serde_json::Value::Object(response)
+}
+
+fn capability_supported(name: &str) -> bool {
+    name == WATCHER_CAPABILITY
+        || EXTRA_WATCHER_CAPABILITIES.contains(&name)
+        || SUPPORTED_CAPABILITIES.contains(&name)
+}
+
+fn capability_list() -> Vec<&'static str> {
+    let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
+    capabilities.push(WATCHER_CAPABILITY);
+    capabilities.extend_from_slice(EXTRA_WATCHER_CAPABILITIES);
+    capabilities
 }
 
 fn parse_sync_timeout_option(
@@ -2046,7 +2615,10 @@ fn parse_sync_timeout_option(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::parse_sync_timeout_option;
+    use crate::delegate::CppDelegate;
     use serde_json::json;
 
     #[test]
@@ -2058,5 +2630,55 @@ mod tests {
                 .unwrap_err()
                 .contains("must be <=")
         );
+    }
+
+    #[test]
+    fn saved_state_subscribe_proxy_gate_requires_delegate_and_saved_state_scm_since() {
+        let request = vec![
+            json!("subscribe"),
+            json!("/tmp/root"),
+            json!("saved_state_sub"),
+            json!({
+                "fields": ["name"],
+                "since": {
+                    "scm": {
+                        "mergebase-with": "main",
+                        "saved-state": {
+                            "storage": "local",
+                            "config": {
+                                "project": "demo",
+                                "local-storage-path": "/tmp/cache"
+                            }
+                        }
+                    }
+                }
+            }),
+        ];
+
+        let mut state = super::ProtocolState::default();
+        assert!(!state.should_proxy_saved_state_subscription(&request));
+
+        state.cpp_delegate = Some(CppDelegate::for_rust_daemon(
+            PathBuf::from("/tmp/watchman.sock").as_path(),
+            None,
+            None,
+            None,
+        ));
+        assert!(state.should_proxy_saved_state_subscription(&request));
+
+        let non_saved_state = vec![
+            json!("subscribe"),
+            json!("/tmp/root"),
+            json!("plain_scm_sub"),
+            json!({
+                "fields": ["name"],
+                "since": {
+                    "scm": {
+                        "mergebase-with": "main"
+                    }
+                }
+            }),
+        ];
+        assert!(!state.should_proxy_saved_state_subscription(&non_saved_state));
     }
 }

@@ -45,6 +45,8 @@ enum QuerySince {
 enum SinceField {
     ObservedClock,
     CreatedClock,
+    ModifiedTime,
+    ChangedTime,
 }
 
 #[derive(Clone, Debug)]
@@ -55,12 +57,12 @@ enum QueryExpression {
     Name {
         paths: Vec<String>,
         wholename: bool,
+        case_insensitive: bool,
     },
-    IName(Vec<String>),
     Match {
         pattern: String,
         wholename: bool,
-        case_insensitive: bool,
+        options: GlobOptions,
     },
     Pcre {
         regex: PcreRegex,
@@ -125,6 +127,8 @@ struct ParsedQuery {
     suffix: Option<Vec<String>>,
     expression: Option<QueryExpression>,
     sync_timeout: Option<u64>,
+    lock_timeout: Option<u64>,
+    omit_changed_files: bool,
 }
 
 const DEFAULT_QUERY_FIELDS: [&str; 5] = ["name", "exists", "new", "size", "mode"];
@@ -144,9 +148,12 @@ pub fn execute_query(
         Err(error) => return query_parse_error(&error),
     };
     let _ = parsed.sync_timeout;
+    let _ = parsed.lock_timeout;
 
     let snapshot = view.query_snapshot(parsed.since.as_deref());
-    let files = if snapshot.is_fresh_instance && parsed.empty_on_fresh_instance {
+    let files = if parsed.omit_changed_files {
+        vec![]
+    } else if snapshot.is_fresh_instance && parsed.empty_on_fresh_instance {
         vec![]
     } else {
         render_files(&snapshot, &parsed, scm_changed_files)
@@ -183,8 +190,8 @@ fn parse_query(query: &Value, allow_scm_since: bool) -> Result<ParsedQuery, Stri
         "empty_on_fresh_instance",
     )?
     .unwrap_or(false);
-    let case_sensitive =
-        parse_bool_param(query_obj.get("case_sensitive"), "case_sensitive")?.unwrap_or(false);
+    let case_sensitive = parse_bool_param(query_obj.get("case_sensitive"), "case_sensitive")?
+        .unwrap_or(default_case_sensitivity());
     let mut dedup_results =
         parse_bool_param(query_obj.get("dedup_results"), "dedup_results")?.unwrap_or(false);
 
@@ -205,6 +212,14 @@ fn parse_query(query: &Value, allow_scm_since: bool) -> Result<ParsedQuery, Stri
         dedup_results = true;
     }
     let sync_timeout = parse_nonnegative_integer(query_obj.get("sync_timeout"), "sync_timeout")?;
+    let lock_timeout = parse_nonnegative_integer(query_obj.get("lock_timeout"), "lock_timeout")?;
+    let _always_include_directories = parse_bool_param(
+        query_obj.get("always_include_directories"),
+        "always_include_directories",
+    )?;
+    let omit_changed_files =
+        parse_bool_param(query_obj.get("omit_changed_files"), "omit_changed_files")?
+            .unwrap_or(false);
 
     Ok(ParsedQuery {
         fields,
@@ -216,8 +231,10 @@ fn parse_query(query: &Value, allow_scm_since: bool) -> Result<ParsedQuery, Stri
         glob_options,
         path: parse_path_generator(query_obj.get("path"))?,
         suffix,
-        expression: parse_expression(query_obj.get("expression"))?,
+        expression: parse_expression(query_obj.get("expression"), case_sensitive)?,
         sync_timeout,
+        lock_timeout,
+        omit_changed_files,
     })
 }
 
@@ -241,9 +258,10 @@ fn parse_fields(fields: Option<&Value>) -> Result<Vec<String>, String> {
         match field {
             "name" | "exists" | "new" | "size" | "mode" | "uid" | "gid" | "mtime" | "mtime_ms"
             | "mtime_us" | "mtime_ns" | "mtime_f" | "ctime" | "ctime_ms" | "ctime_us"
-            | "ctime_ns" | "ctime_f" | "ino" | "dev" | "nlink" | "type" | "cclock" | "oclock"
+            | "ctime_ns" | "ctime_f" | "atime" | "atime_ms" | "atime_us" | "atime_ns"
+            | "atime_f" | "ino" | "dev" | "nlink" | "type" | "cclock" | "oclock"
             | "symlink_target" | "content.sha1hex" => parsed.push(field.to_string()),
-            _ => return Err(format!("unknown field '{}'", field)),
+            _ => return Err(format!("unknown field name '{}'", field)),
         }
     }
     Ok(parsed)
@@ -251,11 +269,11 @@ fn parse_fields(fields: Option<&Value>) -> Result<Vec<String>, String> {
 
 fn parse_since(since: Option<&Value>, allow_scm_since: bool) -> Result<Option<String>, String> {
     match since {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(clock)) => Ok(Some(clock.to_string())),
         Some(Value::Number(number)) => Ok(Some(number.to_string())),
         Some(Value::Object(_)) if allow_scm_since => Ok(None),
-        Some(_) => Err("since must be a string, integer, or null".to_string()),
+        Some(_) => Err("invalid value for 'since'".to_string()),
     }
 }
 
@@ -273,6 +291,10 @@ fn parse_bool_param(value: Option<&Value>, name: &str) -> Result<Option<bool>, S
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(format!("{} must be a boolean", name)),
     }
+}
+
+fn default_case_sensitivity() -> bool {
+    !cfg!(target_os = "macos")
 }
 
 fn parse_nonnegative_integer(value: Option<&Value>, name: &str) -> Result<Option<u64>, String> {
@@ -383,14 +405,23 @@ fn parse_suffix_generator(
     Ok(Some(parsed))
 }
 
-fn parse_expression(expression: Option<&Value>) -> Result<Option<QueryExpression>, String> {
+fn parse_expression(
+    expression: Option<&Value>,
+    query_case_sensitive: bool,
+) -> Result<Option<QueryExpression>, String> {
     let Some(expression) = expression else {
         return Ok(None);
     };
-    Ok(Some(parse_expression_term(expression)?))
+    Ok(Some(parse_expression_term(
+        expression,
+        query_case_sensitive,
+    )?))
 }
 
-fn parse_expression_term(expression: &Value) -> Result<QueryExpression, String> {
+fn parse_expression_term(
+    expression: &Value,
+    query_case_sensitive: bool,
+) -> Result<QueryExpression, String> {
     if let Some(term) = expression.as_str() {
         return match term {
             "true" => Ok(QueryExpression::True),
@@ -410,20 +441,27 @@ fn parse_expression_term(expression: &Value) -> Result<QueryExpression, String> 
         .ok_or_else(|| "invalid expression".to_string())?;
 
     match operator {
-        "allof" => Ok(QueryExpression::AllOf(parse_expression_list(&terms[1..])?)),
-        "anyof" => Ok(QueryExpression::AnyOf(parse_expression_list(&terms[1..])?)),
+        "allof" => Ok(QueryExpression::AllOf(parse_expression_list(
+            &terms[1..],
+            query_case_sensitive,
+        )?)),
+        "anyof" => Ok(QueryExpression::AnyOf(parse_expression_list(
+            &terms[1..],
+            query_case_sensitive,
+        )?)),
         "not" => Ok(QueryExpression::Not(Box::new(parse_expression_term(
             terms
                 .get(1)
                 .ok_or_else(|| "invalid expression".to_string())?,
+            query_case_sensitive,
         )?))),
-        "name" => parse_name_expression(terms),
-        "iname" => parse_iname_expression(terms),
-        "match" => parse_match_expression(terms, false),
+        "name" => parse_name_expression(terms, !query_case_sensitive),
+        "iname" => parse_name_expression(terms, true),
+        "match" => parse_match_expression(terms, !query_case_sensitive),
         "imatch" => parse_match_expression(terms, true),
-        "pcre" => parse_pcre_expression(terms, false),
+        "pcre" => parse_pcre_expression(terms, !query_case_sensitive),
         "ipcre" => parse_pcre_expression(terms, true),
-        "dirname" => parse_dirname_expression(terms, false),
+        "dirname" => parse_dirname_expression(terms, !query_case_sensitive),
         "idirname" => parse_dirname_expression(terms, true),
         "type" => parse_type_expression(terms),
         "size" => parse_size_expression(terms),
@@ -435,15 +473,21 @@ fn parse_expression_term(expression: &Value) -> Result<QueryExpression, String> 
     }
 }
 
-fn parse_expression_list(terms: &[Value]) -> Result<Vec<QueryExpression>, String> {
+fn parse_expression_list(
+    terms: &[Value],
+    query_case_sensitive: bool,
+) -> Result<Vec<QueryExpression>, String> {
     let mut parsed = Vec::with_capacity(terms.len());
     for term in terms {
-        parsed.push(parse_expression_term(term)?);
+        parsed.push(parse_expression_term(term, query_case_sensitive)?);
     }
     Ok(parsed)
 }
 
-fn parse_name_expression(terms: &[Value]) -> Result<QueryExpression, String> {
+fn parse_name_expression(
+    terms: &[Value],
+    case_insensitive: bool,
+) -> Result<QueryExpression, String> {
     let names_value = terms
         .get(1)
         .ok_or_else(|| "invalid expression".to_string())?;
@@ -453,7 +497,7 @@ fn parse_name_expression(terms: &[Value]) -> Result<QueryExpression, String> {
         Some(_) => return Err("invalid expression".to_string()),
     };
     let paths = if let Some(name) = names_value.as_str() {
-        vec![name.to_string()]
+        vec![normalize_name_pattern(name, case_insensitive)]
     } else {
         names_value
             .as_array()
@@ -463,11 +507,15 @@ fn parse_name_expression(terms: &[Value]) -> Result<QueryExpression, String> {
                 value
                     .as_str()
                     .ok_or_else(|| "invalid expression".to_string())
-                    .map(str::to_string)
+                    .map(|name| normalize_name_pattern(name, case_insensitive))
             })
             .collect::<Result<Vec<_>, _>>()?
     };
-    Ok(QueryExpression::Name { paths, wholename })
+    Ok(QueryExpression::Name {
+        paths,
+        wholename,
+        case_insensitive,
+    })
 }
 
 fn parse_suffix_expression(terms: &[Value]) -> Result<QueryExpression, String> {
@@ -492,28 +540,6 @@ fn parse_suffix_expression(terms: &[Value]) -> Result<QueryExpression, String> {
     Ok(QueryExpression::Suffix(suffixes))
 }
 
-fn parse_iname_expression(terms: &[Value]) -> Result<QueryExpression, String> {
-    let names_value = terms
-        .get(1)
-        .ok_or_else(|| "invalid expression".to_string())?;
-    let paths = if let Some(name) = names_value.as_str() {
-        vec![name.to_ascii_lowercase()]
-    } else {
-        names_value
-            .as_array()
-            .ok_or_else(|| "invalid expression".to_string())?
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or_else(|| "invalid expression".to_string())
-                    .map(|name| name.to_ascii_lowercase())
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    Ok(QueryExpression::IName(paths))
-}
-
 fn parse_match_expression(
     terms: &[Value],
     case_insensitive: bool,
@@ -528,10 +554,39 @@ fn parse_match_expression(
         "wholename" => true,
         _ => return Err("invalid expression".to_string()),
     };
+    let options = parse_match_options(terms.get(3), case_insensitive)?;
+    if terms.len() > 4 {
+        return Err("invalid expression".to_string());
+    }
     Ok(QueryExpression::Match {
         pattern: pattern.to_string(),
         wholename,
-        case_insensitive,
+        options,
+    })
+}
+
+fn parse_match_options(
+    options: Option<&Value>,
+    case_insensitive: bool,
+) -> Result<GlobOptions, String> {
+    let Some(options) = options else {
+        return Ok(GlobOptions {
+            noescape: false,
+            include_dotfiles: false,
+            case_sensitive: !case_insensitive,
+        });
+    };
+    let options = options
+        .as_object()
+        .ok_or_else(|| "invalid expression".to_string())?;
+    Ok(GlobOptions {
+        noescape: parse_bool_param(options.get("noescape"), "noescape")
+            .map_err(|_| "invalid expression".to_string())?
+            .unwrap_or(false),
+        include_dotfiles: parse_bool_param(options.get("includedotfiles"), "includedotfiles")
+            .map_err(|_| "invalid expression".to_string())?
+            .unwrap_or(false),
+        case_sensitive: !case_insensitive,
     })
 }
 
@@ -572,13 +627,23 @@ fn parse_dirname_expression(
         .ok_or_else(|| "invalid expression".to_string())?;
     let depth = match terms.get(2) {
         None => RelOp::Ge(0),
-        Some(value) => parse_relop(value)?,
+        Some(value) => parse_dirname_depth(value)?,
     };
     Ok(QueryExpression::DirName {
         path: PathBuf::from(path),
         depth,
         case_insensitive,
     })
+}
+
+fn parse_dirname_depth(value: &Value) -> Result<RelOp, String> {
+    let terms = value
+        .as_array()
+        .ok_or_else(|| "invalid expression".to_string())?;
+    if terms.len() == 3 && terms[0].as_str() == Some("depth") {
+        return parse_relop_terms(&terms[1], &terms[2]);
+    }
+    Err("invalid expression".to_string())
 }
 
 fn parse_type_expression(terms: &[Value]) -> Result<QueryExpression, String> {
@@ -608,19 +673,6 @@ fn parse_size_expression(terms: &[Value]) -> Result<QueryExpression, String> {
         .transpose()?
         .ok_or_else(|| "invalid expression".to_string())?;
     Ok(QueryExpression::Size(relop))
-}
-
-fn parse_relop(value: &Value) -> Result<RelOp, String> {
-    let terms = value
-        .as_array()
-        .ok_or_else(|| "invalid expression".to_string())?;
-    if terms.len() == 2 {
-        return parse_relop_terms(&terms[0], &terms[1]);
-    }
-    if terms.len() == 3 && terms[0].as_str() == Some("depth") {
-        return parse_relop_terms(&terms[1], &terms[2]);
-    }
-    Err("invalid expression".to_string())
 }
 
 fn parse_relop_terms(op: &Value, value: &Value) -> Result<RelOp, String> {
@@ -658,11 +710,23 @@ fn parse_since_expression(terms: &[Value]) -> Result<QueryExpression, String> {
     let field = match terms.get(2).and_then(Value::as_str) {
         None | Some("oclock") => SinceField::ObservedClock,
         Some("cclock") => SinceField::CreatedClock,
-        Some("mtime") | Some("ctime") => {
-            return Err("stat-backed since fields are unavailable until Phase 6".to_string());
-        }
+        Some("mtime") => SinceField::ModifiedTime,
+        Some("ctime") => SinceField::ChangedTime,
         Some(_) => return Err("invalid expression".to_string()),
     };
+    if matches!(field, SinceField::ModifiedTime | SinceField::ChangedTime)
+        && !matches!(value, QuerySince::Timestamp(_))
+    {
+        let field_name = match field {
+            SinceField::ModifiedTime => "mtime",
+            SinceField::ChangedTime => "ctime",
+            _ => unreachable!(),
+        };
+        return Err(format!(
+            "field \"{}\" requires a timestamp value for comparison in \"since\" term",
+            field_name
+        ));
+    }
     Ok(QueryExpression::Since { value, field })
 }
 
@@ -674,7 +738,11 @@ fn render_files(
     let relative_root = query.relative_root.as_deref();
     let mut runtime = QueryRuntime::new(snapshot);
     let mut rendered = Vec::new();
-    let candidates = candidate_indexes(snapshot, query, relative_root);
+    let candidates = if scm_changed_files.is_some() {
+        (0..snapshot.files.len()).collect()
+    } else {
+        candidate_indexes(snapshot, query, relative_root)
+    };
     let mut rendered_scm_files = BTreeSet::new();
 
     for index in candidates {
@@ -727,7 +795,6 @@ fn render_files(
             let name = render_name_path(&file, relative_root);
             if name.as_os_str().is_empty()
                 || !in_relative_root(&file, relative_root)
-                || !matches_generators(&file, query, relative_root)
                 || !matches_expression(&file, snapshot, query, relative_root, &mut runtime)
             {
                 continue;
@@ -752,31 +819,6 @@ fn in_relative_root(file: &FileRecord, relative_root: Option<&Path>) -> bool {
         return true;
     };
     file.path.starts_with(relative_root)
-}
-
-fn matches_generators(
-    file: &FileRecord,
-    query: &ParsedQuery,
-    relative_root: Option<&Path>,
-) -> bool {
-    let candidate_name = render_name_path(file, relative_root);
-    if let Some(paths) = query.path.as_ref() {
-        return paths
-            .iter()
-            .any(|path| path_matches(file, &candidate_name, path));
-    }
-    if let Some(globs) = query.glob.as_ref() {
-        let candidate = candidate_name.to_string_lossy();
-        return globs
-            .iter()
-            .any(|glob| glob_matches_with_options(glob, candidate.as_ref(), query.glob_options));
-    }
-    if let Some(suffixes) = query.suffix.as_ref() {
-        return suffixes
-            .iter()
-            .any(|suffix| suffix_matches(&candidate_name, suffix));
-    }
-    true
 }
 
 fn candidate_indexes(
@@ -908,26 +950,8 @@ fn evaluate_expression(
         QueryExpression::True => true,
         QueryExpression::False => false,
         QueryExpression::Exists => file.exists,
-        QueryExpression::Name { paths, wholename } => {
-            let candidate = if *wholename {
-                render_name_path(file, relative_root)
-            } else {
-                file.path
-                    .file_name()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| file.path.clone())
-            };
-            let candidate = candidate.to_string_lossy();
-            paths.iter().any(|path| path == candidate.as_ref())
-        }
-        QueryExpression::IName(paths) => file
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.to_ascii_lowercase())
-            .is_some_and(|candidate| paths.iter().any(|path| path == &candidate)),
-        QueryExpression::Match {
-            pattern,
+        QueryExpression::Name {
+            paths,
             wholename,
             case_insensitive,
         } => {
@@ -939,15 +963,24 @@ fn evaluate_expression(
                     .map(PathBuf::from)
                     .unwrap_or_else(|| file.path.clone())
             };
-            let candidate = candidate.to_string_lossy().to_string();
-            if *case_insensitive {
-                glob_matches(
-                    &pattern.to_ascii_lowercase(),
-                    &candidate.to_ascii_lowercase(),
-                )
+            let candidate = normalize_name_pattern(&candidate.to_string_lossy(), *case_insensitive);
+            paths.iter().any(|path| path == &candidate)
+        }
+        QueryExpression::Match {
+            pattern,
+            wholename,
+            options,
+        } => {
+            let candidate = if *wholename {
+                render_name_path(file, relative_root)
             } else {
-                glob_matches(pattern, &candidate)
-            }
+                file.path
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| file.path.clone())
+            };
+            let candidate = candidate.to_string_lossy().to_string();
+            glob_matches_with_options(pattern, &candidate, *options)
         }
         QueryExpression::Pcre { regex, wholename } => {
             let candidate = if *wholename {
@@ -1004,6 +1037,7 @@ fn evaluate_expression(
                     let file_tick = match field {
                         SinceField::ObservedClock => file.observed_tick,
                         SinceField::CreatedClock => file.created_tick,
+                        SinceField::ModifiedTime | SinceField::ChangedTime => return false,
                     };
                     if snapshot.is_fresh_instance {
                         file.exists
@@ -1013,13 +1047,18 @@ fn evaluate_expression(
                 }
                 Some(ParsedClock::NamedCursor(_)) | None => file.exists,
             },
-            QuerySince::Timestamp(timestamp) => {
-                let file_timestamp = match field {
-                    SinceField::ObservedClock => file.observed_timestamp,
-                    SinceField::CreatedClock => file.created_timestamp,
-                };
-                file.exists && file_timestamp >= *timestamp
-            }
+            QuerySince::Timestamp(timestamp) => match field {
+                SinceField::ObservedClock => file.exists && file.observed_timestamp >= *timestamp,
+                SinceField::CreatedClock => file.exists && file.created_timestamp >= *timestamp,
+                SinceField::ModifiedTime => runtime
+                    .metadata_for(file)
+                    .map(|metadata| metadata.mtime())
+                    .is_some_and(|mtime| mtime >= *timestamp),
+                SinceField::ChangedTime => runtime
+                    .metadata_for(file)
+                    .map(|metadata| metadata.ctime())
+                    .is_some_and(|ctime| ctime >= *timestamp),
+            },
         },
         QueryExpression::AllOf(terms) => terms
             .iter()
@@ -1058,7 +1097,10 @@ fn render_file(
                 "size" => Some(
                     runtime
                         .metadata_for(file)
-                        .filter(|metadata| metadata.file_type().is_file())
+                        .filter(|metadata| {
+                            let file_type = metadata.file_type();
+                            file_type.is_file() || file_type.is_symlink()
+                        })
                         .map_or(Value::Null, |metadata| json!(metadata.len())),
                 ),
                 "mode" => Some(
@@ -1110,6 +1152,23 @@ fn render_file(
                     1_000_000_000,
                 )),
                 "ctime_f" => Some(render_time_float(runtime.metadata_for(file), "c")),
+                "atime" => Some(
+                    runtime
+                        .metadata_for(file)
+                        .map_or(Value::Null, |metadata| json!(metadata.atime())),
+                ),
+                "atime_ms" => Some(render_time_scaled(runtime.metadata_for(file), "a", 1_000)),
+                "atime_us" => Some(render_time_scaled(
+                    runtime.metadata_for(file),
+                    "a",
+                    1_000_000,
+                )),
+                "atime_ns" => Some(render_time_scaled(
+                    runtime.metadata_for(file),
+                    "a",
+                    1_000_000_000,
+                )),
+                "atime_f" => Some(render_time_float(runtime.metadata_for(file), "a")),
                 "ino" => Some(
                     runtime
                         .metadata_for(file)
@@ -1193,17 +1252,27 @@ fn suffix_matches(path: &Path, suffix: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(suffix))
 }
 
-fn glob_matches(pattern: &str, candidate: &str) -> bool {
-    glob_match_bytes(pattern.as_bytes(), candidate.as_bytes())
+fn normalize_name_pattern(value: &str, case_insensitive: bool) -> String {
+    let normalized = value.replace('\\', "/");
+    if case_insensitive {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
 }
 
 fn glob_matches_with_options(pattern: &str, candidate: &str, options: GlobOptions) -> bool {
-    if !options.include_dotfiles && candidate.starts_with('.') && !pattern.starts_with('.') {
+    let normalized_pattern = normalize_path_separators(pattern);
+    let normalized_candidate = normalize_path_separators(candidate);
+    if !options.include_dotfiles
+        && normalized_candidate.starts_with('.')
+        && !normalized_pattern.starts_with('.')
+    {
         return false;
     }
 
     let mut regex = String::from("^");
-    let bytes = pattern.as_bytes();
+    let bytes = normalized_pattern.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -1247,8 +1316,25 @@ fn glob_matches_with_options(pattern: &str, candidate: &str, options: GlobOption
     builder
         .build(&regex)
         .ok()
-        .and_then(|compiled| compiled.is_match(candidate.as_bytes()).ok())
+        .and_then(|compiled| compiled.is_match(normalized_candidate.as_bytes()).ok())
         .unwrap_or(false)
+}
+
+fn normalize_path_separators(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut last_was_slash = false;
+    for ch in value.chars() {
+        if ch == '/' {
+            if !last_was_slash {
+                normalized.push(ch);
+            }
+            last_was_slash = true;
+        } else {
+            normalized.push(ch);
+            last_was_slash = false;
+        }
+    }
+    normalized
 }
 
 fn push_regex_literal(regex: &mut String, ch: char) {
@@ -1261,29 +1347,12 @@ fn push_regex_literal(regex: &mut String, ch: char) {
     }
 }
 
-fn glob_match_bytes(pattern: &[u8], candidate: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return candidate.is_empty();
-    }
-    if pattern.starts_with(b"**") {
-        return glob_match_bytes(&pattern[2..], candidate)
-            || (!candidate.is_empty() && glob_match_bytes(pattern, &candidate[1..]));
-    }
-    if pattern[0] == b'*' {
-        return glob_match_bytes(&pattern[1..], candidate)
-            || (!candidate.is_empty()
-                && candidate[0] != b'/'
-                && glob_match_bytes(pattern, &candidate[1..]));
-    }
-    if pattern[0] == b'?' {
-        return !candidate.is_empty()
-            && candidate[0] != b'/'
-            && glob_match_bytes(&pattern[1..], &candidate[1..]);
-    }
-
-    !candidate.is_empty()
-        && pattern[0] == candidate[0]
-        && glob_match_bytes(&pattern[1..], &candidate[1..])
+fn format_sha1hex_error(path: &Path, err: &std::io::Error) -> Value {
+    let message = match err.kind() {
+        std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
+        _ => err.to_string(),
+    };
+    json!({"error": format!("w_stm_open {}: {}", path.display(), message)})
 }
 
 impl PcreRegex {
@@ -1387,7 +1456,7 @@ impl<'a> QueryRuntime<'a> {
                     {
                         Value::Null
                     }
-                    Err(err) => json!({"error": err.to_string()}),
+                    Err(err) => format_sha1hex_error(&full, &err),
                 },
                 Err(err)
                     if err.kind() == std::io::ErrorKind::NotFound
@@ -1395,7 +1464,7 @@ impl<'a> QueryRuntime<'a> {
                 {
                     Value::Null
                 }
-                Err(err) => json!({"error": err.to_string()}),
+                Err(err) => format_sha1hex_error(&full, &err),
             };
             self.sha1hex_cache.insert(path, value);
         }
@@ -1429,6 +1498,7 @@ fn render_time_scaled(metadata: Option<&std::fs::Metadata>, kind: &str, scale: i
     let (secs, nanos) = match kind {
         "m" => (metadata.mtime(), metadata.mtime_nsec()),
         "c" => (metadata.ctime(), metadata.ctime_nsec()),
+        "a" => (metadata.atime(), metadata.atime_nsec()),
         _ => return Value::Null,
     };
     json!(secs.saturating_mul(scale) + nanos.saturating_mul(scale) / 1_000_000_000)
@@ -1441,6 +1511,7 @@ fn render_time_float(metadata: Option<&std::fs::Metadata>, kind: &str) -> Value 
     let (secs, nanos) = match kind {
         "m" => (metadata.mtime(), metadata.mtime_nsec()),
         "c" => (metadata.ctime(), metadata.ctime_nsec()),
+        "a" => (metadata.atime(), metadata.atime_nsec()),
         _ => return Value::Null,
     };
     json!(secs as f64 + (nanos as f64 * 1e-9))

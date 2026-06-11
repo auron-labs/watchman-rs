@@ -197,7 +197,7 @@ async fn rust_daemon_phase4_subscribe_and_asserted_states_contract() {
         .subscribe::<NameOnly>(&resolved, SubscribeRequest::default())
         .await
         .unwrap();
-    assert!(setup.asserted_states.is_empty());
+    assert_eq!(setup.asserted_states, vec!["busy".to_string()]);
 
     let evt = sub.next().await.unwrap();
     match evt {

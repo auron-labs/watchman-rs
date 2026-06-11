@@ -6,6 +6,7 @@
  */
 
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::fs;
 use std::time::Duration;
 
@@ -68,7 +69,7 @@ fn unknown_command_surface() {
 }
 
 #[test]
-fn unwatched_root_errors_suggest_watch_project_and_root_markers() {
+fn unwatched_root_errors_match_upstream_root_resolve_shape() {
     let _guard = protocol_surface_test_lock();
     let root = unique_temp_root("watchman-unwatched-root-surface");
     let _ = std::fs::remove_dir_all(&root);
@@ -81,9 +82,14 @@ fn unwatched_root_errors_suggest_watch_project_and_root_markers() {
     );
 
     let err = responses[0]["error"].as_str().unwrap();
-    assert!(err.contains(root.to_string_lossy().as_ref()));
-    assert!(err.contains("watch-project"));
-    assert!(err.contains(".watchmanconfig"));
+    assert_eq!(
+        err,
+        format!(
+            "watchman::RootResolveError: failed to resolve root: unable to resolve root {}: failed to resolve root: directory {} is not watched",
+            root.display(),
+            root.display()
+        )
+    );
 }
 
 #[test]
@@ -151,10 +157,7 @@ fn version_with_capability_negotiation_surface() {
 
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(
-        responses[0]["buildinfo"],
-        option_env!("WATCHMAN_BUILDINFO").unwrap_or(env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(responses[0]["buildinfo"], watchman::BUILDINFO);
     assert_eq!(responses[0]["capabilities"]["cmd-get-pid"], true);
     assert_eq!(
         responses[0]["capabilities"]["cmd-unknown-capability"],
@@ -162,6 +165,18 @@ fn version_with_capability_negotiation_surface() {
     );
     let err = responses[0]["error"].as_str().unwrap();
     assert!(err.contains("client required capabilities ["));
+}
+
+#[test]
+fn version_without_capability_queries_omits_capabilities_but_keeps_buildinfo() {
+    let _guard = protocol_surface_test_lock();
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(&[json!("version")], "/tmp/sock");
+
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(responses[0]["buildinfo"], watchman::BUILDINFO);
+    assert!(responses[0].get("capabilities").is_none());
 }
 
 #[test]
@@ -173,6 +188,7 @@ fn list_capabilities_phase2_slice() {
     let caps = responses[0]["capabilities"].as_array().unwrap();
     let expected = vec![
         "bser-v2",
+        "clock-sync-timeout",
         "cmd-clock",
         "cmd-debug-ageout",
         "cmd-debug-contenthash",
@@ -192,6 +208,7 @@ fn list_capabilities_phase2_slice() {
         "cmd-find",
         "cmd-flush-subscriptions",
         "cmd-get-config",
+        "cmd-global-log-level",
         "cmd-get-log",
         "cmd-get-pid",
         "cmd-get-sockname",
@@ -214,19 +231,28 @@ fn list_capabilities_phase2_slice() {
         "cmd-watch-del-all",
         "cmd-watch-list",
         "cmd-watch-project",
+        "dedup_results",
+        "field-name",
+        "field-size",
+        "glob_generator",
+        "relative_root",
         "saved-state-local",
         "scm-git",
         "scm-hg",
         "scm-since",
+        "suffix-set",
+        "term-match",
+        "term-pcre",
+        "term-suffix",
+        expected_watcher_capability(),
     ];
-    assert_eq!(caps.len(), expected.len());
     for cap in expected {
         assert!(caps.iter().any(|v| v == cap));
     }
 }
 
 #[test]
-fn list_capabilities_exposes_phase10_commands_without_global_log_level() {
+fn list_capabilities_exposes_phase10_commands_with_global_log_level() {
     let _guard = protocol_surface_test_lock();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
@@ -235,13 +261,105 @@ fn list_capabilities_exposes_phase10_commands_without_global_log_level() {
     for capability in [
         "cmd-find",
         "cmd-get-config",
+        "cmd-global-log-level",
         "cmd-get-log",
         "cmd-log",
         "cmd-log-level",
     ] {
         assert!(caps.iter().any(|value| value == capability));
     }
-    assert!(!caps.iter().any(|value| value == "cmd-global-log-level"));
+}
+
+#[test]
+fn global_log_level_matches_upstream_surface() {
+    let _guard = protocol_surface_test_lock();
+    watchman::logging::reset_for_test();
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(&[json!("global-log-level"), json!("off")], "/tmp/sock");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["log_level"], "off");
+    assert_eq!(
+        watchman::logging::log_level(),
+        watchman::logging::LogLevel::Off
+    );
+}
+
+#[test]
+fn list_capabilities_reports_supported_query_features() {
+    let _guard = protocol_surface_test_lock();
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
+    let caps = responses[0]["capabilities"].as_array().unwrap();
+
+    for capability in [
+        "clock-sync-timeout",
+        "dedup_results",
+        "wildmatch",
+        "glob_generator",
+        "relative_root",
+        "suffix-set",
+    ] {
+        assert!(caps.iter().any(|value| value == capability));
+    }
+}
+
+#[test]
+fn version_reports_term_field_and_watcher_capabilities() {
+    let _guard = protocol_surface_test_lock();
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(
+        &[
+            json!("version"),
+            json!({
+                "optional": [
+                    "term-match",
+                    "term-pcre",
+                    "term-exists",
+                    "field-name",
+                    "field-size",
+                    "field-atime",
+                    expected_watcher_capability()
+                ]
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    assert_eq!(responses.len(), 1);
+    for capability in [
+        "term-match",
+        "term-pcre",
+        "term-exists",
+        "field-name",
+        "field-size",
+        "field-atime",
+        expected_watcher_capability(),
+    ] {
+        assert_eq!(responses[0]["capabilities"][capability], true);
+    }
+}
+
+#[test]
+fn list_capabilities_matches_upstream_host_set_except_intentional_scope_downs() {
+    let _guard = protocol_surface_test_lock();
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
+    let actual = responses[0]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect::<BTreeSet<_>>();
+    let expected = upstream_expected_capabilities_for_host();
+    let missing = expected
+        .difference(&actual)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+
+    assert_eq!(
+        missing,
+        intentional_missing_upstream_capabilities_for_host()
+    );
 }
 
 #[test]
@@ -311,7 +429,7 @@ fn log_commands_validate_and_write_to_the_configured_logfile() {
     let _guard = protocol_surface_test_lock();
     watchman::logging::reset_for_test();
     let log_path = unique_temp_root("watchman-log-surface");
-    watchman::logging::initialize(Some(&log_path)).unwrap();
+    watchman::logging::initialize(Some(&log_path), watchman::logging::LogLevel::Err).unwrap();
 
     let mut state = ProtocolState::default();
 
@@ -333,6 +451,10 @@ fn log_commands_validate_and_write_to_the_configured_logfile() {
 
     let set_level = state.handle_request(&[json!("log-level"), json!("debug")], "/tmp/sock");
     assert_eq!(set_level[0]["log_level"], "debug");
+    assert_eq!(
+        watchman::logging::log_level(),
+        watchman::logging::LogLevel::Debug
+    );
 
     let get_log = state.handle_request(&[json!("get-log")], "/tmp/sock");
     assert_eq!(get_log[0]["log"], json!(log_path.display().to_string()));
@@ -344,6 +466,21 @@ fn log_commands_validate_and_write_to_the_configured_logfile() {
     assert_eq!(logged[0]["logged"], true);
     let contents = std::fs::read_to_string(&log_path).unwrap();
     assert!(contents.contains("phase10 test line"));
+
+    let off = state.handle_request(&[json!("log-level"), json!("off")], "/tmp/sock");
+    assert_eq!(off[0]["log_level"], "off");
+    assert_eq!(
+        watchman::logging::log_level(),
+        watchman::logging::LogLevel::Off
+    );
+
+    let logged_while_off = state.handle_request(
+        &[json!("log"), json!("debug"), json!("suppressed line")],
+        "/tmp/sock",
+    );
+    assert_eq!(logged_while_off[0]["logged"], true);
+    let contents = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!contents.contains("suppressed line"));
 }
 
 #[test]
@@ -760,6 +897,36 @@ fn watch_project_query_clock_and_watch_list_reflect_live_watcher_mutations() {
     std::fs::remove_file(created).unwrap();
 }
 
+#[test]
+fn watcher_identity_is_consistent_across_watch_and_debug_surfaces() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("watchman-protocol-watcher-identity");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let watch = state.handle_request(&[json!("watch-project"), json!(root.clone())], "/tmp/sock");
+    assert_eq!(watch.len(), 1);
+    assert_eq!(watch[0]["watcher"], json!(expected_watcher_name()));
+
+    let root_status = state.handle_request(
+        &[json!("debug-root-status"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        root_status[0]["root_status"]["watcher"],
+        json!(expected_watcher_name())
+    );
+
+    let watcher_info =
+        state.handle_request(&[json!("debug-watcher-info"), json!(root)], "/tmp/sock");
+    assert_eq!(
+        watcher_info[0]["watcher-debug-info"]["watcher"],
+        json!(expected_watcher_name())
+    );
+}
+
 fn wait_until(mut retries: usize, mut predicate: impl FnMut() -> bool) {
     while retries > 0 {
         if predicate() {
@@ -793,6 +960,171 @@ fn expected_watcher_name() -> &'static str {
     {
         "inotify"
     }
+}
+
+fn expected_watcher_capability() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "watcher-fsevents"
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "watcher-inotify"
+    }
+}
+
+fn upstream_expected_capabilities_for_host() -> BTreeSet<String> {
+    let mut expected = BTreeSet::from([
+        "bser-v2".to_string(),
+        "clock-sync-timeout".to_string(),
+        "cmd-clock".to_string(),
+        "cmd-debug-ageout".to_string(),
+        "cmd-debug-contenthash".to_string(),
+        "cmd-debug-drop-privs".to_string(),
+        "cmd-debug-get-asserted-states".to_string(),
+        "cmd-debug-get-subscriptions".to_string(),
+        "cmd-debug-poison".to_string(),
+        "cmd-debug-recrawl".to_string(),
+        "cmd-debug-root-status".to_string(),
+        "cmd-debug-set-parallel-crawl".to_string(),
+        "cmd-debug-set-subscriptions-paused".to_string(),
+        "cmd-debug-show-cursors".to_string(),
+        "cmd-debug-status".to_string(),
+        "cmd-debug-symlink-target-cache".to_string(),
+        "cmd-debug-watcher-info".to_string(),
+        "cmd-debug-watcher-info-clear".to_string(),
+        "cmd-find".to_string(),
+        "cmd-flush-subscriptions".to_string(),
+        "cmd-get-config".to_string(),
+        "cmd-get-log".to_string(),
+        "cmd-get-pid".to_string(),
+        "cmd-get-sockname".to_string(),
+        "cmd-global-log-level".to_string(),
+        "cmd-list-capabilities".to_string(),
+        "cmd-log".to_string(),
+        "cmd-log-level".to_string(),
+        "cmd-query".to_string(),
+        "cmd-shutdown-server".to_string(),
+        "cmd-since".to_string(),
+        "cmd-state-enter".to_string(),
+        "cmd-state-leave".to_string(),
+        "cmd-subscribe".to_string(),
+        "cmd-trigger".to_string(),
+        "cmd-trigger-del".to_string(),
+        "cmd-trigger-list".to_string(),
+        "cmd-unsubscribe".to_string(),
+        "cmd-version".to_string(),
+        "cmd-watch".to_string(),
+        "cmd-watch-del".to_string(),
+        "cmd-watch-del-all".to_string(),
+        "cmd-watch-list".to_string(),
+        "cmd-watch-project".to_string(),
+        "dedup_results".to_string(),
+        "field-atime".to_string(),
+        "field-atime_f".to_string(),
+        "field-atime_ms".to_string(),
+        "field-atime_ns".to_string(),
+        "field-atime_us".to_string(),
+        "field-cclock".to_string(),
+        "field-content.sha1hex".to_string(),
+        "field-ctime".to_string(),
+        "field-ctime_f".to_string(),
+        "field-ctime_ms".to_string(),
+        "field-ctime_ns".to_string(),
+        "field-ctime_us".to_string(),
+        "field-dev".to_string(),
+        "field-exists".to_string(),
+        "field-gid".to_string(),
+        "field-ino".to_string(),
+        "field-mode".to_string(),
+        "field-mtime".to_string(),
+        "field-mtime_f".to_string(),
+        "field-mtime_ms".to_string(),
+        "field-mtime_ns".to_string(),
+        "field-mtime_us".to_string(),
+        "field-name".to_string(),
+        "field-new".to_string(),
+        "field-nlink".to_string(),
+        "field-oclock".to_string(),
+        "field-size".to_string(),
+        "field-symlink_target".to_string(),
+        "field-type".to_string(),
+        "field-uid".to_string(),
+        "glob_generator".to_string(),
+        "relative_root".to_string(),
+        "saved-state-local".to_string(),
+        "scm-git".to_string(),
+        "scm-hg".to_string(),
+        "scm-since".to_string(),
+        "suffix-set".to_string(),
+        "term-allof".to_string(),
+        "term-anyof".to_string(),
+        "term-dirname".to_string(),
+        "term-empty".to_string(),
+        "term-exists".to_string(),
+        "term-false".to_string(),
+        "term-idirname".to_string(),
+        "term-imatch".to_string(),
+        "term-iname".to_string(),
+        "term-ipcre".to_string(),
+        "term-match".to_string(),
+        "term-name".to_string(),
+        "term-not".to_string(),
+        "term-pcre".to_string(),
+        "term-since".to_string(),
+        "term-size".to_string(),
+        "term-suffix".to_string(),
+        "term-true".to_string(),
+        "term-type".to_string(),
+        "watcher-eden".to_string(),
+        "wildmatch".to_string(),
+        "wildmatch-multislash".to_string(),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    {
+        expected.insert("watcher-fsevents".to_string());
+        expected.insert("watcher-kqueue".to_string());
+        expected.insert("watcher-kqueue+fsevents".to_string());
+        expected.insert("cmd-debug-kqueue-and-fsevents-recrawl".to_string());
+        expected.insert("cmd-debug-fsevents-inject-drop".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        expected.insert("watcher-inotify".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        expected.insert("watcher-win32".to_string());
+    }
+
+    expected
+}
+
+fn intentional_missing_upstream_capabilities_for_host() -> BTreeSet<String> {
+    let missing = BTreeSet::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut missing = missing;
+        missing.insert("watcher-kqueue".to_string());
+        missing.insert("watcher-kqueue+fsevents".to_string());
+        missing.insert("cmd-debug-kqueue-and-fsevents-recrawl".to_string());
+        missing.insert("cmd-debug-fsevents-inject-drop".to_string());
+        return missing;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut missing = missing;
+        missing.insert("watcher-win32".to_string());
+        return missing;
+    }
+
+    missing
 }
 
 fn protocol_surface_test_lock() -> std::sync::MutexGuard<'static, ()> {
