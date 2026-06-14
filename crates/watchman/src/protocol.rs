@@ -295,9 +295,7 @@ impl ProtocolState {
         }
 
         if cmd == COMMAND_GET_SOCKNAME {
-            return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION,"sockname":sockname}),
-            ]);
+            return SessionResponse::immediate(vec![get_sockname_response(sockname)]);
         }
         if cmd == COMMAND_GET_PID {
             return SessionResponse::immediate(vec![
@@ -2059,16 +2057,21 @@ pub fn handle_client_mode_request(
             "version": crate::PACKAGE_VERSION,
             "capabilities": capability_list(),
         })]),
-        COMMAND_GET_SOCKNAME => Some(vec![json!({
-            "version": crate::PACKAGE_VERSION,
-            "sockname": sockname,
-        })]),
+        COMMAND_GET_SOCKNAME => Some(vec![get_sockname_response(sockname)]),
         COMMAND_FIND => Some(vec![handle_client_mode_find(request)]),
         COMMAND_QUERY if !request.get(2).is_some_and(query_requests_scm) => {
             Some(vec![handle_client_mode_query(request)])
         }
         _ => None,
     }
+}
+
+fn get_sockname_response(sockname: &str) -> serde_json::Value {
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "sockname": sockname,
+        "unix_domain": sockname,
+    })
 }
 
 fn unknown_command(cmd: &str) -> serde_json::Value {
@@ -2617,6 +2620,7 @@ fn parse_sync_timeout_option(
 mod tests {
     use std::path::PathBuf;
 
+    use super::handle_client_mode_request;
     use super::parse_sync_timeout_option;
     use crate::delegate::CppDelegate;
     use serde_json::json;
@@ -2680,5 +2684,20 @@ mod tests {
             }),
         ];
         assert!(!state.should_proxy_saved_state_subscription(&non_saved_state));
+    }
+
+    #[test]
+    fn client_mode_get_sockname_matches_unix_response_shape() {
+        let responses =
+            handle_client_mode_request(&[json!("get-sockname")], "/tmp/watchman.sock").unwrap();
+
+        assert_eq!(
+            responses,
+            vec![json!({
+                "version": crate::PACKAGE_VERSION,
+                "sockname": "/tmp/watchman.sock",
+                "unix_domain": "/tmp/watchman.sock",
+            })]
+        );
     }
 }

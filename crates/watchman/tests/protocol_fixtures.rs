@@ -91,6 +91,7 @@ fn replays_bser_transport_fixtures() {
                 "v1 payload should not silently decode as v2 frame"
             );
             assert!(fixture.normalized_response.contains_key("sockname"));
+            assert!(fixture.normalized_response.contains_key("unix_domain"));
             continue;
         }
 
@@ -109,8 +110,10 @@ fn replays_bser_transport_fixtures() {
         let json_value = serde_json::to_value(decoded).expect("convert decoded value");
         let object = json_value.as_object().expect("decoded bser object");
         assert!(object.contains_key("sockname"));
+        assert!(object.contains_key("unix_domain"));
         assert!(object.contains_key("version"));
         assert!(fixture.normalized_response.contains_key("sockname"));
+        assert!(fixture.normalized_response.contains_key("unix_domain"));
     }
 }
 

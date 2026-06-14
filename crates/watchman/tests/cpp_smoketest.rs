@@ -17,8 +17,8 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -148,8 +148,7 @@ async fn cpp_and_rust_daemons_match_on_watcher_runtime_scenario() {
         .map(PathBuf::from)
         .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
 
-    let rust_snapshot =
-        run_watcher_runtime_scenario(Implementation::Rust { bin: rust_bin }).await;
+    let rust_snapshot = run_watcher_runtime_scenario(Implementation::Rust { bin: rust_bin }).await;
     let cpp_snapshot = run_watcher_runtime_scenario(Implementation::Cpp {
         bin: PathBuf::from(cpp_bin),
     })
@@ -917,7 +916,11 @@ async fn run_capability_surface_scenario(implementation: Implementation) -> serd
 
     let shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     daemon.wait(Duration::from_secs(5));
 
@@ -970,11 +973,8 @@ async fn run_watcher_runtime_scenario(implementation: Implementation) -> serde_j
             .expect("watch-project response should contain watch path"),
     );
 
-    let root_status = request_json(
-        &client,
-        vec![json!("debug-root-status"), json!(watch_root)],
-    )
-    .await;
+    let root_status =
+        request_json(&client, vec![json!("debug-root-status"), json!(watch_root)]).await;
     let watcher_info = request_json(
         &client,
         vec![json!("debug-watcher-info"), json!(watch_root)],
@@ -3524,9 +3524,6 @@ fn normalize_value(
         serde_json::Value::Object(map) => {
             let mut normalized = serde_json::Map::with_capacity(map.len());
             for (key, value) in map {
-                if key == "unix_domain" {
-                    continue;
-                }
                 let mut child = normalize_value(value, Some(&key), paths);
                 if key == "debug" {
                     strip_cookie_debug_noise(&mut child);
@@ -3560,45 +3557,28 @@ fn normalize_value(
                 .collect(),
         ),
         serde_json::Value::String(text) => normalize_string(text, parent_key, paths),
-        serde_json::Value::Number(number) => {
-            match parent_key {
-                Some("pid") => json!("<pid>"),
-                Some(
-                    "uid"
-                    | "gid"
-                    | "mode"
-                    | "mtime"
-                    | "mtime_ms"
-                    | "mtime_us"
-                    | "mtime_ns"
-                    | "ctime"
-                    | "ctime_ms"
-                    | "ctime_us"
-                    | "ctime_ns"
-                    | "atime"
-                    | "atime_ms"
-                    | "atime_us"
-                    | "atime_ns"
-                    | "ino"
-                    | "dev"
-                    | "nlink",
-                ) => {
-                    if number.is_i64() || number.is_u64() {
-                        json!("<int>")
-                    } else {
-                        json!("<nonint>")
-                    }
+        serde_json::Value::Number(number) => match parent_key {
+            Some("pid") => json!("<pid>"),
+            Some(
+                "uid" | "gid" | "mode" | "mtime" | "mtime_ms" | "mtime_us" | "mtime_ns" | "ctime"
+                | "ctime_ms" | "ctime_us" | "ctime_ns" | "atime" | "atime_ms" | "atime_us"
+                | "atime_ns" | "ino" | "dev" | "nlink",
+            ) => {
+                if number.is_i64() || number.is_u64() {
+                    json!("<int>")
+                } else {
+                    json!("<nonint>")
                 }
-                Some("mtime_f" | "ctime_f" | "atime_f") => {
-                    if number.is_f64() {
-                        json!("<float>")
-                    } else {
-                        json!("<nonfloat>")
-                    }
-                }
-                _ => serde_json::Value::Number(number),
             }
-        }
+            Some("mtime_f" | "ctime_f" | "atime_f") => {
+                if number.is_f64() {
+                    json!("<float>")
+                } else {
+                    json!("<nonfloat>")
+                }
+            }
+            _ => serde_json::Value::Number(number),
+        },
         other => other,
     }
 }

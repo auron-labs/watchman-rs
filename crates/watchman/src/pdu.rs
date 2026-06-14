@@ -33,6 +33,7 @@ pub struct WatchListResponse {
 #[derive(Deserialize, Debug)]
 pub struct GetSockNameResponse {
     pub version: String,
+    pub unix_domain: Option<PathBuf>,
     pub sockname: Option<PathBuf>,
     pub error: Option<String>,
 }

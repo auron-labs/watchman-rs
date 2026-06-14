@@ -528,6 +528,7 @@ fn binary_cli_request_mode_discovers_socket_and_proxies_get_sockname() {
     let response: GetSockNameResponse =
         serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
     assert_eq!(response.sockname, Some(socket.clone()));
+    assert_eq!(response.unix_domain, Some(socket.clone()));
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -571,6 +572,7 @@ fn binary_cli_request_mode_accepts_no_spawn_compat_flag() {
     let response: GetSockNameResponse =
         serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
     assert_eq!(response.sockname, Some(socket.clone()));
+    assert_eq!(response.unix_domain, Some(socket.clone()));
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);

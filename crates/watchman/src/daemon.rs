@@ -38,10 +38,7 @@ const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(unix)]
-fn apply_socket_timeout(
-    result: std::io::Result<()>,
-    operation: &str,
-) -> anyhow::Result<()> {
+fn apply_socket_timeout(result: std::io::Result<()>, operation: &str) -> anyhow::Result<()> {
     match result {
         Ok(()) => Ok(()),
         Err(err)

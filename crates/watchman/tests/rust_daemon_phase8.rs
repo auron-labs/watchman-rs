@@ -46,6 +46,7 @@ async fn rust_daemon_phase8_connector_discovery_and_request_parity() {
 
     let sockname: GetSockNameResponse = client.generic_request(&["get-sockname"]).await.unwrap();
     assert_eq!(sockname.sockname, Some(sock.clone()));
+    assert_eq!(sockname.unix_domain, Some(sock.clone()));
 
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(root.join("nested")).unwrap())
@@ -84,6 +85,7 @@ async fn rust_daemon_phase8_watchman_sock_precedence_over_cli_discovery() {
         .unwrap();
     let sockname: GetSockNameResponse = client.generic_request(&["get-sockname"]).await.unwrap();
     assert_eq!(sockname.sockname, Some(sock.clone()));
+    assert_eq!(sockname.unix_domain, Some(sock.clone()));
 
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(root.join("nested")).unwrap())
@@ -131,7 +133,7 @@ fn env_lock() -> &'static Mutex<()> {
 fn write_discovery_cli(cli: &Path, sock: &Path) {
     let payload = serde_bser::ser::serialize(
         Vec::new(),
-        serde_json::json!({"version":"<version>","sockname": sock}),
+        serde_json::json!({"version":"<version>","sockname": "/tmp/legacy.sock", "unix_domain": sock}),
     )
     .unwrap();
     fs::write(

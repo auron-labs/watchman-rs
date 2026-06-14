@@ -225,11 +225,13 @@ impl Connector {
                 });
             }
 
-            info.sockname.ok_or_else(|| Error::MissingField {
-                fieldname: "sockname",
-                command: "get-sockname".into(),
-                response: debug,
-            })
+            info.unix_domain
+                .or(info.sockname)
+                .ok_or_else(|| Error::MissingField {
+                    fieldname: "sockname",
+                    command: "get-sockname".into(),
+                    response: debug,
+                })
         }
     }
 
@@ -1023,6 +1025,72 @@ mod tests {
         fn assert_bounds<T: std::error::Error + Sync + Send + 'static>() {}
         assert_bounds::<Error>();
         assert_bounds::<TaskError>();
+    }
+
+    #[tokio::test]
+    async fn resolve_unix_domain_path_prefers_unix_domain_field() {
+        let unique = format!(
+            "watchman-client-discovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("watchman-discovery");
+        let args_log = dir.join("args.log");
+        let payload = serde_bser::ser::serialize(
+            Vec::new(),
+            serde_json::json!({
+                "version": "<version>",
+                "sockname": "/tmp/legacy.sock",
+                "unix_domain": "/tmp/preferred.sock",
+            }),
+        )
+        .unwrap();
+        let mut payload_hex = String::with_capacity(payload.len() * 2);
+        for byte in &payload {
+            use std::fmt::Write;
+
+            let _ = write!(&mut payload_hex, "{byte:02x}");
+        }
+
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\n' \"$*\" > \"{}\"\npython3 - <<'PY'\nimport sys\nsys.stdout.buffer.write(bytes.fromhex('{}'))\nPY\n",
+                args_log.display(),
+                payload_hex,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let path = Connector::new()
+            .watchman_cli_path(&script)
+            .resolve_unix_domain_path()
+            .await
+            .unwrap();
+
+        assert_eq!(path, PathBuf::from("/tmp/preferred.sock"));
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap().trim(),
+            "--output-encoding bser-v2 get-sockname"
+        );
+
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&args_log);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
