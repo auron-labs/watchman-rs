@@ -141,7 +141,7 @@ pub fn execute_query(
     cookie_files: &[PathBuf],
     scm_changed_files: Option<&BTreeSet<PathBuf>>,
 ) -> serde_json::Value {
-    let parsed = match parse_query(
+    let mut parsed = match parse_query(
         query,
         view.case_sensitive(),
         saved_state_info.is_some() || scm_changed_files.is_some(),
@@ -153,6 +153,9 @@ pub fn execute_query(
     let _ = parsed.lock_timeout;
 
     let mut snapshot = view.query_snapshot(query_since_clock(&parsed.since));
+    if let Err(error) = resolve_relative_root(&snapshot, &mut parsed) {
+        return query_exec_error(&error);
+    }
     if matches!(parsed.since, Some(QuerySince::Timestamp(_))) {
         snapshot.is_fresh_instance = false;
         snapshot.since_tick = None;
@@ -296,8 +299,28 @@ fn parse_since(since: Option<&Value>, allow_scm_since: bool) -> Result<Option<Qu
 fn parse_relative_root(relative_root: Option<&Value>) -> Result<Option<PathBuf>, String> {
     match relative_root {
         None => Ok(None),
-        Some(Value::String(path)) => Ok(Some(PathBuf::from(path.replace('\\', "/")))),
+        Some(Value::String(path)) => Ok(normalize_relative_root(path)),
         Some(_) => Err("'relative_root' must be a string".to_string()),
+    }
+}
+
+fn normalize_relative_root(path: &str) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in Path::new(&path.replace('\\', "/")).components() {
+        match component {
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+
+    if normalized.as_os_str().is_empty() {
+        None
+    } else {
+        Some(normalized)
     }
 }
 
@@ -440,6 +463,10 @@ fn parse_expression_term(
             "false" => Ok(QueryExpression::False),
             "exists" => Ok(QueryExpression::Exists),
             "empty" => Ok(QueryExpression::Empty),
+            "name" | "iname" | "match" | "imatch" | "pcre" | "ipcre" | "dirname" | "idirname"
+            | "type" | "size" | "suffix" | "since" | "allof" | "anyof" | "not" => {
+                Err(format!("Expected array for '{}' term", term))
+            }
             unknown => Err(format!("unknown expression term '{}'", unknown)),
         };
     }
@@ -500,25 +527,45 @@ fn parse_name_expression(
     terms: &[Value],
     case_insensitive: bool,
 ) -> Result<QueryExpression, String> {
+    let which = if case_insensitive { "iname" } else { "name" };
+    if !(2..=3).contains(&terms.len()) {
+        return Err(format!("Invalid number of arguments for '{}' term", which));
+    }
+
     let names_value = terms
         .get(1)
-        .ok_or_else(|| "invalid expression".to_string())?;
+        .ok_or_else(|| format!("Invalid number of arguments for '{}' term", which))?;
     let wholename = match terms.get(2).and_then(Value::as_str) {
         None | Some("basename") => false,
         Some("wholename") => true,
-        Some(_) => return Err("invalid expression".to_string()),
+        Some(scope) => {
+            return Err(format!(
+                "Invalid scope '{}' for {} expression",
+                scope, which
+            ));
+        }
     };
     let paths = if let Some(name) = names_value.as_str() {
         vec![normalize_name_pattern(name, case_insensitive)]
     } else {
         names_value
             .as_array()
-            .ok_or_else(|| "invalid expression".to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "Argument 2 to '{}' must be either a string or an array of string",
+                    which
+                )
+            })?
             .iter()
             .map(|value| {
                 value
                     .as_str()
-                    .ok_or_else(|| "invalid expression".to_string())
+                    .ok_or_else(|| {
+                        format!(
+                            "Argument 2 to '{}' must be either a string or an array of string",
+                            which
+                        )
+                    })
                     .map(|name| normalize_name_pattern(name, case_insensitive))
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -766,7 +813,6 @@ fn render_files(
             continue;
         }
         if !in_relative_root(file, relative_root)
-            || !matches_since_boundary(file, snapshot, query.since.as_ref())
             || !matches_expression(file, snapshot, query, relative_root, &mut runtime)
         {
             continue;
@@ -843,6 +889,15 @@ fn candidate_indexes(
     let mut generated = false;
     let mut candidates = Vec::new();
 
+    if since_is_generator(snapshot, query.since.as_ref()) {
+        generated = true;
+        for (index, file) in snapshot.files.iter().enumerate() {
+            if matches_since_boundary(file, snapshot, query.since.as_ref()) {
+                candidates.push(index);
+            }
+        }
+    }
+
     if let Some(paths) = query.path.as_ref() {
         generated = true;
         for path in paths {
@@ -903,6 +958,29 @@ fn candidate_indexes(
     } else {
         candidates
     }
+}
+
+fn since_is_generator(snapshot: &QuerySnapshot, since: Option<&QuerySince>) -> bool {
+    match since {
+        Some(QuerySince::Timestamp(_)) => true,
+        Some(QuerySince::Clock(_)) => !snapshot.is_fresh_instance,
+        None => false,
+    }
+}
+
+fn resolve_relative_root(snapshot: &QuerySnapshot, query: &mut ParsedQuery) -> Result<(), String> {
+    let Some(relative_root) = query.relative_root.as_ref() else {
+        return Ok(());
+    };
+
+    if query.glob.is_some() && !snapshot.root_path.join(relative_root).is_dir() {
+        return Err(format!(
+            "glob_generator could not resolve {}, check your relative_root parameter!",
+            relative_root.display()
+        ));
+    }
+
+    Ok(())
 }
 
 fn matches_since_boundary(
@@ -1685,5 +1763,12 @@ fn query_parse_error(message: &str) -> Value {
     json!({
         "version": crate::PACKAGE_VERSION,
         "error": format!("watchman::QueryParseError: failed to parse query: {}", message),
+    })
+}
+
+fn query_exec_error(message: &str) -> Value {
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "error": format!("watchman::QueryExecError: query failed: {}", message),
     })
 }

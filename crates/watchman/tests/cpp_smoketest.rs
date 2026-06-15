@@ -1100,6 +1100,7 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
     fs::create_dir_all(paths.root.join("includes/second")).unwrap();
     fs::create_dir_all(paths.root.join("Hello")).unwrap();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
+    fs::create_dir_all(paths.root.join("scoped")).unwrap();
     fs::create_dir_all(paths.root.join("src/inner")).unwrap();
     fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
     fs::write(paths.root.join("includes/second/bar.h"), b"bar\n").unwrap();
@@ -1114,6 +1115,7 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
     fs::write(paths.root.join("hashed.txt"), b"watchman").unwrap();
     fs::write(paths.root.join("nested/nonempty.txt"), b"nonempty\n").unwrap();
     fs::write(paths.root.join("permission-denied.txt"), b"forbidden").unwrap();
+    fs::write(paths.root.join("scoped/keep.txt"), b"keep\n").unwrap();
     symlink("src/main.rs", paths.root.join("src-link")).unwrap();
 
     let mut daemon = spawn_daemon(&implementation, &paths);
@@ -1802,6 +1804,82 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
         request_json(&client, vec![json!("clock"), json!(watch_root), json!({})]).await;
     let initial_clock_value = initial_clock["clock"].clone();
 
+    fs::write(paths.root.join("changed-outside.txt"), b"changed\n").unwrap();
+    wait_for_name_in_query(&client, &watch_root, "changed-outside.txt").await;
+
+    let since_plus_path = request_json(
+        &client,
+        vec![
+            json!("query"),
+            json!(watch_root),
+            json!({
+                "fields": ["name"],
+                "since": initial_clock_value.clone(),
+                "path": [{"path": "scoped/keep.txt", "depth": 0}],
+                "sync_timeout": 60000,
+            }),
+        ],
+    )
+    .await;
+
+    fs::write(paths.root.join("src/fresh.rs"), b"fresh\n").unwrap();
+    wait_for_name_in_query(&client, &watch_root, "src/fresh.rs").await;
+
+    let since_plus_glob = request_json(
+        &client,
+        vec![
+            json!("query"),
+            json!(watch_root),
+            json!({
+                "fields": ["name"],
+                "since": initial_clock_value.clone(),
+                "glob": ["**/*.rs"],
+                "sync_timeout": 60000,
+            }),
+        ],
+    )
+    .await;
+
+    let invalid_relative_root = request_json(
+        &client,
+        vec![
+            json!("query"),
+            json!(watch_root),
+            json!({
+                "fields": ["name"],
+                "glob": ["*/*.h"],
+                "relative_root": "bogus",
+            }),
+        ],
+    )
+    .await;
+
+    let malformed_name_expression = request_json(
+        &client,
+        vec![
+            json!("query"),
+            json!(watch_root),
+            json!({
+                "fields": ["name"],
+                "expression": "name",
+            }),
+        ],
+    )
+    .await;
+
+    let malformed_name_arity = request_json(
+        &client,
+        vec![
+            json!("query"),
+            json!(watch_root),
+            json!({
+                "fields": ["name"],
+                "expression": ["name", "one", "two", "three"],
+            }),
+        ],
+    )
+    .await;
+
     let delete_clock =
         request_json(&client, vec![json!("clock"), json!(watch_root), json!({})]).await;
     let delete_clock_value = delete_clock["clock"].clone();
@@ -1931,6 +2009,11 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
             "invalid_lock_timeout": invalid_lock_timeout,
             "invalid_always_include_directories": invalid_always_include_directories,
             "initial_clock": initial_clock,
+            "since_plus_path": since_plus_path,
+            "since_plus_glob": since_plus_glob,
+            "invalid_relative_root": invalid_relative_root,
+            "malformed_name_expression": malformed_name_expression,
+            "malformed_name_arity": malformed_name_arity,
             "deleted_sha1": deleted_sha1,
             "directory_sha1": directory_sha1,
             "unreadable_sha1": unreadable_sha1,

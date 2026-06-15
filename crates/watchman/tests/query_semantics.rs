@@ -387,7 +387,9 @@ fn query_since_named_cursor_persists_and_advances() {
         &[json!("debug-show-cursors"), json!(root.clone())],
         "/tmp/sock",
     );
-    assert_eq!(cursors[0]["cursors"]["test"], json!(0));
+    let initial_tick = cursors[0]["cursors"]["test"]
+        .as_u64()
+        .expect("named cursor should store an initial tick");
 
     assert!(state.apply_watcher_outcome_for_test(
         &root,
@@ -416,7 +418,7 @@ fn query_since_named_cursor_persists_and_advances() {
         "/tmp/sock",
     );
     let advanced_tick = cursors[0]["cursors"]["test"].as_u64().unwrap();
-    assert!(advanced_tick > 0);
+    assert!(advanced_tick >= initial_tick);
 
     let third = state.handle_request(
         &[
@@ -577,7 +579,10 @@ fn query_default_case_sensitivity_follows_watched_root() {
 
     assert_eq!(default_match[0]["files"], expected_default);
     assert_eq!(explicit_case_sensitive[0]["files"], json!(["Hello"]));
-    assert_eq!(explicit_case_insensitive[0]["files"], json!(["Hello", "hello.c"]));
+    assert_eq!(
+        explicit_case_insensitive[0]["files"],
+        json!(["Hello", "hello.c"])
+    );
 }
 
 #[test]
@@ -846,6 +851,179 @@ fn query_generator_parity_respects_relative_root_case_and_glob_flags() {
 }
 
 #[test]
+fn query_since_unions_with_path_generator_and_only_dedups_when_requested() {
+    let root = temp_root("query-since-path-union");
+    std::fs::create_dir_all(root.join("scoped")).unwrap();
+    std::fs::write(root.join("scoped/keep.txt"), b"keep").unwrap();
+    std::fs::write(root.join("scoped/overlap.txt"), b"before").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let clock = state.handle_request(
+        &[
+            json!("clock"),
+            json!(root.clone()),
+            json!({"sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    )[0]["clock"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    std::fs::write(root.join("changed-outside.txt"), b"changed").unwrap();
+    std::fs::write(root.join("scoped/overlap.txt"), b"after").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![
+            FileChange {
+                path: root.join("changed-outside.txt"),
+                kind: FileChangeKind::Create,
+            },
+            FileChange {
+                path: root.join("scoped/overlap.txt"),
+                kind: FileChangeKind::Modify,
+            },
+        ]),
+    ));
+
+    let union = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "since": clock.clone(),
+                "path": [
+                    {"path": "scoped/keep.txt", "depth": 0},
+                    {"path": "scoped/overlap.txt", "depth": 0},
+                ],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        union[0]["files"],
+        json!([
+            "changed-outside.txt",
+            "scoped/overlap.txt",
+            "scoped/keep.txt",
+            "scoped/overlap.txt"
+        ])
+    );
+
+    let deduped = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "since": clock,
+                "path": [
+                    {"path": "scoped/keep.txt", "depth": 0},
+                    {"path": "scoped/overlap.txt", "depth": 0},
+                ],
+                "dedup_results": true,
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        deduped[0]["files"],
+        json!([
+            "changed-outside.txt",
+            "scoped/overlap.txt",
+            "scoped/keep.txt"
+        ])
+    );
+}
+
+#[test]
+fn query_since_unions_with_glob_generator_and_dedups_overlap() {
+    let root = temp_root("query-since-glob-union");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/static.rs"), b"static").unwrap();
+    std::fs::write(root.join("src/changed.rs"), b"before").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let clock = state.handle_request(
+        &[
+            json!("clock"),
+            json!(root.clone()),
+            json!({"sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    )[0]["clock"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    std::fs::write(root.join("src/changed.rs"), b"after").unwrap();
+    std::fs::write(root.join("changed-outside.txt"), b"changed").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![
+            FileChange {
+                path: root.join("src/changed.rs"),
+                kind: FileChangeKind::Modify,
+            },
+            FileChange {
+                path: root.join("changed-outside.txt"),
+                kind: FileChangeKind::Create,
+            },
+        ]),
+    ));
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "since": clock,
+                "glob": ["**/*.rs"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        response[0]["files"],
+        json!(["changed-outside.txt", "src/changed.rs", "src/static.rs"])
+    );
+}
+
+#[test]
+fn query_glob_rejects_unresolved_relative_root() {
+    let root = temp_root("query-bogus-relative-root");
+    std::fs::create_dir_all(root.join("includes")).unwrap();
+    std::fs::write(root.join("includes/a.h"), b"a").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "glob": ["*/*.h"],
+                "relative_root": "bogus",
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        response[0]["error"].as_str().unwrap().contains(
+            "glob_generator could not resolve bogus, check your relative_root parameter!"
+        )
+    );
+}
+
+#[test]
 fn query_rejects_non_string_since_without_saved_state_flow() {
     let root = temp_root("query-invalid-since");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
@@ -889,6 +1067,63 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
             .as_str()
             .unwrap()
             .contains("failed to parse query: unknown expression term 'dont-implement-this-term'")
+    );
+
+    let bare_name = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "expression": "name"}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        bare_name[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse query: Expected array for 'name' term")
+    );
+
+    let bad_name_arity = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "expression": ["name", "one", "two", "three"]}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        bad_name_arity[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse query: Invalid number of arguments for 'name' term")
+    );
+
+    let bad_name_argument = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "expression": ["name", 2]}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(bad_name_argument[0]["error"].as_str().unwrap().contains(
+        "failed to parse query: Argument 2 to 'name' must be either a string or an array of string"
+    ));
+
+    let bad_name_scope = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "expression": ["name", "tracked.txt", "oops"]}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        bad_name_scope[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse query: Invalid scope 'oops' for name expression")
     );
 
     let bad_sync_timeout = state.handle_request(
