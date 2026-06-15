@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet},
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -133,6 +134,7 @@ struct ParsedQuery {
 }
 
 const DEFAULT_QUERY_FIELDS: [&str; 5] = ["name", "exists", "new", "size", "mode"];
+const DEFAULT_QUERY_LOCK_TIMEOUT_MS: u64 = 60_000;
 
 pub fn execute_query(
     view: Arc<InMemoryView>,
@@ -140,6 +142,7 @@ pub fn execute_query(
     saved_state_info: Option<Value>,
     cookie_files: &[PathBuf],
     scm_changed_files: Option<&BTreeSet<PathBuf>>,
+    scm_always_include_directories_supported: bool,
 ) -> serde_json::Value {
     let mut parsed = match parse_query(
         query,
@@ -150,9 +153,15 @@ pub fn execute_query(
         Err(error) => return query_parse_error(&error),
     };
     let _ = parsed.sync_timeout;
-    let _ = parsed.lock_timeout;
+    let lock_timeout = parsed.lock_timeout.unwrap_or(DEFAULT_QUERY_LOCK_TIMEOUT_MS);
 
-    let mut snapshot = view.query_snapshot(query_since_clock(&parsed.since));
+    let mut snapshot = match view.query_snapshot_with_timeout(
+        query_since_clock(&parsed.since),
+        Duration::from_millis(lock_timeout),
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return query_exec_error(&error),
+    };
     if let Err(error) = resolve_relative_root(&snapshot, &mut parsed) {
         return query_exec_error(&error);
     }
@@ -165,7 +174,12 @@ pub fn execute_query(
     } else if snapshot.is_fresh_instance && parsed.empty_on_fresh_instance {
         vec![]
     } else {
-        render_files(&snapshot, &parsed, scm_changed_files)
+        render_files(
+            &snapshot,
+            &parsed,
+            scm_changed_files,
+            scm_always_include_directories_supported,
+        )
     };
 
     json!({
@@ -793,12 +807,14 @@ fn render_files(
     snapshot: &QuerySnapshot,
     query: &ParsedQuery,
     scm_changed_files: Option<&BTreeSet<PathBuf>>,
+    scm_always_include_directories_supported: bool,
 ) -> Vec<Value> {
     let relative_root = query.relative_root.as_deref();
     let mut runtime = QueryRuntime::new(snapshot);
     let mut rendered = Vec::new();
-    let scm_changed_files =
-        scm_changed_files.map(|paths| effective_scm_changed_files(paths, query));
+    let scm_changed_files = scm_changed_files.map(|paths| {
+        effective_scm_changed_files(paths, query, scm_always_include_directories_supported)
+    });
     let candidates = if scm_changed_files.is_some() {
         (0..snapshot.files.len()).collect()
     } else {
@@ -1606,8 +1622,9 @@ fn query_since_clock(since: &Option<QuerySince>) -> Option<&str> {
 fn effective_scm_changed_files(
     changed_files: &BTreeSet<PathBuf>,
     query: &ParsedQuery,
+    always_include_directories_supported: bool,
 ) -> BTreeSet<PathBuf> {
-    if !query.always_include_directories {
+    if !query.always_include_directories || !always_include_directories_supported {
         return changed_files.clone();
     }
 

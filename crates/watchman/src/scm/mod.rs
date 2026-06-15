@@ -21,6 +21,7 @@ pub struct ScmQueryResult {
     pub mergebase_with: String,
     pub mergebase: String,
     pub changed_files: BTreeSet<PathBuf>,
+    pub always_include_directories_supported: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,6 +62,7 @@ pub fn query_changed_files(
         mergebase_with: mergebase_with.to_string(),
         mergebase,
         changed_files,
+        always_include_directories_supported: matches!(repo.kind, ScmKind::Mercurial),
     })
 }
 

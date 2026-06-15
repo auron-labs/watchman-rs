@@ -82,7 +82,7 @@ fn git_scm_query_includes_working_copy_changes() {
 }
 
 #[test]
-fn git_scm_query_always_include_directories_adds_changed_parent_dirs() {
+fn git_scm_query_does_not_expand_directories_for_always_include_directories() {
     if !tool_available("git") {
         return;
     }
@@ -126,10 +126,7 @@ fn git_scm_query_always_include_directories_adds_changed_parent_dirs() {
 
     assert_eq!(
         response[0]["files"],
-        json!([
-            {"name": "adir", "type": "d"},
-            {"name": "adir/file", "type": "f"},
-        ])
+        json!([{"name": "adir/file", "type": "f"}])
     );
 }
 

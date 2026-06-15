@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::cookie_sync::CookieSync;
 use crate::state::{ClockState, ParsedClock, RecrawlInfo, parse_clock};
@@ -219,18 +221,44 @@ impl InMemoryView {
 
     pub fn query_snapshot(&self, since: Option<&str>) -> QuerySnapshot {
         let mut state = self.state.lock().expect("state lock poisoned");
-        let clock = state.clock.clone();
-        let last_age_out_tick = state.last_age_out_tick;
-        let since_boundary =
-            resolve_since_boundary_mut(&clock, last_age_out_tick, &mut state.cursors, since);
-        QuerySnapshot {
-            root_path: self.root_path.clone(),
-            current_clock: state.clock.current_clock_string(),
-            clock_prefix: state.clock.clock_prefix(),
-            is_fresh_instance: since_boundary.is_fresh_instance,
-            since_tick: since_boundary.tick,
-            files: state.files.values().cloned().collect(),
+        self.build_query_snapshot(&mut state, since)
+    }
+
+    pub fn query_snapshot_with_timeout(
+        &self,
+        since: Option<&str>,
+        timeout: Duration,
+    ) -> Result<QuerySnapshot, String> {
+        let start = Instant::now();
+        loop {
+            match self.state.try_lock() {
+                Ok(mut state) => return Ok(self.build_query_snapshot(&mut state, since)),
+                Err(TryLockError::WouldBlock) => {
+                    if start.elapsed() >= timeout {
+                        return Err(format!(
+                            "timed out waiting for view lock after {} ms",
+                            timeout.as_millis()
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(TryLockError::Poisoned(err)) => {
+                    let mut state = err.into_inner();
+                    return Ok(self.build_query_snapshot(&mut state, since));
+                }
+            }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn hold_query_lock_for_test(
+        &self,
+        ready: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        let _state = self.state.lock().expect("state lock poisoned");
+        let _ = ready.send(());
+        let _ = release.recv();
     }
 
     pub fn sync_clock_string(&self) -> String {
@@ -261,6 +289,21 @@ impl InMemoryView {
             .values()
             .cloned()
             .collect()
+    }
+
+    fn build_query_snapshot(&self, state: &mut ViewState, since: Option<&str>) -> QuerySnapshot {
+        let clock = state.clock.clone();
+        let last_age_out_tick = state.last_age_out_tick;
+        let since_boundary =
+            resolve_since_boundary_mut(&clock, last_age_out_tick, &mut state.cursors, since);
+        QuerySnapshot {
+            root_path: self.root_path.clone(),
+            current_clock: state.clock.current_clock_string(),
+            clock_prefix: state.clock.clock_prefix(),
+            is_fresh_instance: since_boundary.is_fresh_instance,
+            since_tick: since_boundary.tick,
+            files: state.files.values().cloned().collect(),
+        }
     }
 
     pub fn pending_changes(&self) -> Vec<FileChange> {

@@ -79,6 +79,10 @@ pub const COMMAND_DEBUG_WATCHER_INFO_CLEAR: &str = "debug-watcher-info-clear";
 pub const COMMAND_DEBUG_CONTENTHASH: &str = "debug-contenthash";
 pub const COMMAND_DEBUG_SYMLINK_TARGET_CACHE: &str = "debug-symlink-target-cache";
 const MAX_SYNC_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+const DEFAULT_SINCE_FIELDS: &[&str] = &[
+    "name", "exists", "new", "size", "mode", "uid", "gid", "ino", "dev", "nlink", "cclock",
+    "oclock", "ctime", "mtime",
+];
 
 const SUPPORTED_CAPABILITIES: &[&str] = &[
     "bser-v2",
@@ -405,7 +409,8 @@ impl ProtocolState {
                 drop,
                 defer_vcs,
             );
-            let initial = crate::query::execute_query(root.root.view(), &query, None, &[], None);
+            let initial =
+                crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
             let immediate = vec![
                 subscribe_response(
                     sub,
@@ -767,7 +772,7 @@ impl ProtocolState {
         }
 
         let response =
-            crate::query::execute_query(root.root.view(), &query, None, &cookie_files, None);
+            crate::query::execute_query(root.root.view(), &query, None, &cookie_files, None, false);
         json!({
             "version": crate::PACKAGE_VERSION,
             "clock": response["clock"].clone(),
@@ -834,7 +839,7 @@ impl ProtocolState {
             cookie_files = sync.cookie_file_names;
         }
 
-        crate::query::execute_query(root.root.view(), &query, None, &cookie_files, None)
+        crate::query::execute_query(root.root.view(), &query, None, &cookie_files, None, false)
     }
 
     fn handle_since(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -852,17 +857,29 @@ impl ProtocolState {
             return command_error("expected argument 2 to be a valid clockspec");
         };
 
-        let mut query = serde_json::Map::new();
-        query.insert("fields".to_string(), json!(["name"]));
+        let mut query = match build_legacy_find_query(request, 3, false) {
+            Ok(query) => query
+                .as_object()
+                .cloned()
+                .expect("legacy find query should be an object"),
+            Err(err) => return query_parse_error(&err),
+        };
+        query.insert("fields".to_string(), json!(DEFAULT_SINCE_FIELDS));
         query.insert("since".to_string(), json!(clockspec));
-        if let Some(extra) = request.get(3).and_then(Value::as_object) {
-            for (key, value) in extra {
-                query.insert(key.clone(), value.clone());
-            }
-        }
 
         let query = inject_relative_root(&Value::Object(query), root.relative_path.as_deref());
-        crate::query::execute_query(root.root.view(), &query, None, &[], None)
+        let sync = match root.root.sync_to_now(Duration::from_millis(60_000)) {
+            Ok(sync) => sync,
+            Err(err) => return command_error(&err.to_string()),
+        };
+        crate::query::execute_query(
+            root.root.view(),
+            &query,
+            None,
+            &sync.cookie_file_names,
+            None,
+            false,
+        )
     }
 
     fn handle_scm_query(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -905,6 +922,7 @@ impl ProtocolState {
             scm.saved_state_info.clone(),
             &[],
             scm.changed_files.as_ref(),
+            scm.always_include_directories_supported,
         );
         if scm_since_has_prior_clock {
             response["is_fresh_instance"] = json!(false);
@@ -967,7 +985,8 @@ impl ProtocolState {
             }
 
             let query = subscription_query_for_delivery(&entry.query, &entry.since_clock);
-            let result = crate::query::execute_query(root.root.view(), &query, None, &[], None);
+            let result =
+                crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
             let clock = result["clock"].clone();
             let files = result["files"].clone();
             let has_files = files.as_array().is_some_and(|files| !files.is_empty());
@@ -1098,6 +1117,7 @@ impl ProtocolState {
             scm.saved_state_info.clone(),
             &[],
             scm.changed_files.as_ref(),
+            scm.always_include_directories_supported,
         );
         let initial_files = initial.get("files").cloned().unwrap_or_else(|| json!([]));
 
@@ -1667,7 +1687,8 @@ impl ProtocolState {
                 }
 
                 let query = subscription_query_for_delivery(&entry.query, &entry.since_clock);
-                let result = crate::query::execute_query(root.view(), &query, None, &[], None);
+                let result =
+                    crate::query::execute_query(root.view(), &query, None, &[], None, false);
                 let clock = result["clock"].clone();
                 let files = result["files"].clone();
                 let current_clock = clock
@@ -2095,7 +2116,7 @@ fn handle_client_mode_find(request: &[serde_json::Value]) -> serde_json::Value {
         Err(err) => return query_parse_error(&err),
     };
 
-    let response = crate::query::execute_query(root.root.view(), &query, None, &[], None);
+    let response = crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
     json!({
         "version": crate::PACKAGE_VERSION,
         "clock": response["clock"].clone(),
@@ -2116,7 +2137,7 @@ fn handle_client_mode_query(request: &[serde_json::Value]) -> serde_json::Value 
     };
 
     let query = inject_relative_root(query, root.relative_path.as_deref());
-    crate::query::execute_query(root.root.view(), &query, None, &[], None)
+    crate::query::execute_query(root.root.view(), &query, None, &[], None, false)
 }
 
 fn resolve_root_for_client_mode(request: &[serde_json::Value]) -> Option<RootResolution> {
@@ -2312,6 +2333,7 @@ struct ResolvedScmQuery {
     saved_state_info: Option<Value>,
     changed_files: Option<BTreeSet<PathBuf>>,
     since_clock_override: Option<String>,
+    always_include_directories_supported: bool,
 }
 
 fn resolve_scm_query(
@@ -2343,6 +2365,7 @@ fn resolve_scm_query(
         mergebase_with,
         mergebase,
         changed_files,
+        always_include_directories_supported,
     } = crate::scm::query_changed_files(watched_root, mergebase_with)?;
     let mut changed_files = Some(changed_files);
 
@@ -2391,6 +2414,7 @@ fn resolve_scm_query(
         saved_state_info,
         changed_files,
         since_clock_override,
+        always_include_directories_supported,
     })
 }
 

@@ -220,6 +220,92 @@ async fn cpp_and_rust_daemons_match_on_query_semantics_scenario() {
 
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
+async fn cpp_and_rust_daemons_match_on_since_command_surface_scenario() {
+    let _guard = cpp_parity_test_lock();
+    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
+        return;
+    };
+
+    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
+        .map(PathBuf::from)
+        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
+
+    let rust_snapshot =
+        run_since_command_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
+    let cpp_snapshot = run_since_command_surface_scenario(Implementation::Cpp {
+        bin: PathBuf::from(cpp_bin),
+    })
+    .await;
+
+    assert_eq!(
+        rust_snapshot,
+        cpp_snapshot,
+        "normalized since-command snapshots differed\nRust: {}\nC++: {}",
+        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
+        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
+async fn cpp_and_rust_daemons_match_on_query_debug_cookie_surface_scenario() {
+    let _guard = cpp_parity_test_lock();
+    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
+        return;
+    };
+
+    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
+        .map(PathBuf::from)
+        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
+
+    let rust_snapshot =
+        run_query_debug_cookie_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
+    let cpp_snapshot = run_query_debug_cookie_surface_scenario(Implementation::Cpp {
+        bin: PathBuf::from(cpp_bin),
+    })
+    .await;
+
+    assert_eq!(
+        rust_snapshot,
+        cpp_snapshot,
+        "normalized query-debug snapshots differed\nRust: {}\nC++: {}",
+        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
+        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
+async fn cpp_and_rust_daemons_match_on_git_always_include_directories_scope_scenario() {
+    let _guard = cpp_parity_test_lock();
+    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
+        return;
+    };
+
+    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
+        .map(PathBuf::from)
+        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
+
+    let rust_snapshot = run_git_always_include_directories_scope_scenario(Implementation::Rust {
+        bin: rust_bin,
+    })
+    .await;
+    let cpp_snapshot = run_git_always_include_directories_scope_scenario(Implementation::Cpp {
+        bin: PathBuf::from(cpp_bin),
+    })
+    .await;
+
+    assert_eq!(
+        rust_snapshot,
+        cpp_snapshot,
+        "normalized SCM always_include_directories snapshots differed\nRust: {}\nC++: {}",
+        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
+        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_cli_request_scenario() {
     let _guard = cpp_parity_test_lock();
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
@@ -1804,8 +1890,25 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
         request_json(&client, vec![json!("clock"), json!(watch_root), json!({})]).await;
     let initial_clock_value = initial_clock["clock"].clone();
 
+    let since_null_clock = request_json(
+        &client,
+        vec![json!("since"), json!(watch_root), json!("c:0:0:0:0")],
+    )
+    .await;
+
     fs::write(paths.root.join("changed-outside.txt"), b"changed\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "changed-outside.txt").await;
+
+    let since_pattern = request_json(
+        &client,
+        vec![
+            json!("since"),
+            json!(watch_root),
+            initial_clock_value.clone(),
+            json!("*.txt"),
+        ],
+    )
+    .await;
 
     let since_plus_path = request_json(
         &client,
@@ -1840,45 +1943,35 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
     )
     .await;
 
-    let invalid_relative_root = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
-            json!({
-                "fields": ["name"],
-                "glob": ["*/*.h"],
-                "relative_root": "bogus",
-            }),
-        ],
-    )
-    .await;
+    let invalid_relative_root = run_cli_json_command(
+        implementation.bin(),
+        &["-j", "--sockname", paths.sock.to_str().unwrap()],
+        format!(
+            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"glob\":[\"*/*.h\"],\"relative_root\":\"bogus\"}}]",
+            watch_root.display()
+        )
+        .as_bytes(),
+    );
 
-    let malformed_name_expression = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
-            json!({
-                "fields": ["name"],
-                "expression": "name",
-            }),
-        ],
-    )
-    .await;
+    let malformed_name_expression = run_cli_json_command(
+        implementation.bin(),
+        &["-j", "--sockname", paths.sock.to_str().unwrap()],
+        format!(
+            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"expression\":\"name\"}}]",
+            watch_root.display()
+        )
+        .as_bytes(),
+    );
 
-    let malformed_name_arity = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
-            json!({
-                "fields": ["name"],
-                "expression": ["name", "one", "two", "three"],
-            }),
-        ],
-    )
-    .await;
+    let malformed_name_arity = run_cli_json_command(
+        implementation.bin(),
+        &["-j", "--sockname", paths.sock.to_str().unwrap()],
+        format!(
+            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"expression\":[\"name\",\"one\",\"two\",\"three\"]}}]",
+            watch_root.display()
+        )
+        .as_bytes(),
+    );
 
     let delete_clock =
         request_json(&client, vec![json!("clock"), json!(watch_root), json!({})]).await;
@@ -2009,6 +2102,8 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
             "invalid_lock_timeout": invalid_lock_timeout,
             "invalid_always_include_directories": invalid_always_include_directories,
             "initial_clock": initial_clock,
+            "since_null_clock": since_null_clock,
+            "since_pattern": since_pattern,
             "since_plus_path": since_plus_path,
             "since_plus_glob": since_plus_glob,
             "invalid_relative_root": invalid_relative_root,
@@ -2018,6 +2113,196 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
             "directory_sha1": directory_sha1,
             "unreadable_sha1": unreadable_sha1,
             "since_query": since_query,
+            "shutdown_server": shutdown,
+        }),
+        &paths,
+    )
+}
+
+async fn run_since_command_surface_scenario(implementation: Implementation) -> serde_json::Value {
+    let paths = scenario_paths(&format!("since-surface-{}", implementation.name()));
+    fs::create_dir_all(&paths.root).unwrap();
+    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    fs::write(paths.root.join("changed.txt"), b"before\n").unwrap();
+    fs::write(paths.root.join("changed.rs"), b"before\n").unwrap();
+
+    let mut daemon = spawn_daemon(&implementation, &paths);
+    wait_for_socket(&mut daemon, &paths.sock);
+
+    let client = Connector::new()
+        .unix_domain_socket(&paths.sock)
+        .connect()
+        .await
+        .unwrap();
+    let watch_project = request_json(
+        &client,
+        vec![json!("watch-project"), json!(paths.root.clone())],
+    )
+    .await;
+    let watch_root = PathBuf::from(watch_project["watch"].as_str().unwrap());
+
+    let initial_clock =
+        request_json(&client, vec![json!("clock"), json!(watch_root.clone()), json!({})]).await;
+    let initial_clock_value = initial_clock["clock"].clone();
+
+    fs::write(paths.root.join("changed.txt"), b"after\n").unwrap();
+    fs::write(paths.root.join("changed.rs"), b"after\n").unwrap();
+    wait_for_name_in_query(&client, &watch_root, "changed.txt").await;
+    wait_for_name_in_query(&client, &watch_root, "changed.rs").await;
+
+    let since_null_clock = request_json(
+        &client,
+        vec![json!("since"), json!(watch_root.clone()), json!("c:0:0:0:0")],
+    )
+    .await;
+    let since_pattern = request_json(
+        &client,
+        vec![
+            json!("since"),
+            json!(watch_root.clone()),
+            initial_clock_value,
+            json!("*.txt"),
+        ],
+    )
+    .await;
+
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
+    );
+    daemon.wait(Duration::from_secs(5));
+
+    normalize_snapshot(
+        json!({
+            "watch_project": watch_project,
+            "since_null_clock": since_null_clock,
+            "since_pattern": since_pattern,
+            "shutdown_server": shutdown,
+        }),
+        &paths,
+    )
+}
+
+async fn run_query_debug_cookie_surface_scenario(
+    implementation: Implementation,
+) -> serde_json::Value {
+    let paths = scenario_paths(&format!("query-debug-{}", implementation.name()));
+    fs::create_dir_all(&paths.root).unwrap();
+    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    fs::write(paths.root.join("tracked.txt"), b"tracked\n").unwrap();
+
+    let mut daemon = spawn_daemon(&implementation, &paths);
+    wait_for_socket(&mut daemon, &paths.sock);
+
+    let client = Connector::new()
+        .unix_domain_socket(&paths.sock)
+        .connect()
+        .await
+        .unwrap();
+    let watch_project = request_json(
+        &client,
+        vec![json!("watch-project"), json!(paths.root.clone())],
+    )
+    .await;
+    let watch_root = PathBuf::from(watch_project["watch"].as_str().unwrap());
+
+    let query_default = request_json(
+        &client,
+        vec![
+            json!("query"),
+            json!(watch_root.clone()),
+            json!({"fields": ["name"]}),
+        ],
+    )
+    .await;
+    let query_sync_disabled = request_json(
+        &client,
+        vec![
+            json!("query"),
+            json!(watch_root.clone()),
+            json!({"fields": ["name"], "sync_timeout": 0}),
+        ],
+    )
+    .await;
+
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
+    );
+    daemon.wait(Duration::from_secs(5));
+
+    normalize_snapshot(
+        json!({
+            "watch_project": watch_project,
+            "query_default": query_default,
+            "query_sync_disabled": query_sync_disabled,
+            "shutdown_server": shutdown,
+        }),
+        &paths,
+    )
+}
+
+async fn run_git_always_include_directories_scope_scenario(
+    implementation: Implementation,
+) -> serde_json::Value {
+    let paths = scenario_paths(&format!("git-always-include-{}", implementation.name()));
+    fs::create_dir_all(&paths.root).unwrap();
+
+    init_git_repo(&paths.root);
+    fs::write(paths.root.join("base.txt"), b"base\n").unwrap();
+    git_run(&paths.root, &["add", "."]);
+    git_run(&paths.root, &["commit", "-m", "base"]);
+    git_run(&paths.root, &["checkout", "-b", "feature"]);
+    fs::create_dir_all(paths.root.join("adir")).unwrap();
+    fs::write(paths.root.join("adir/file"), b"changed\n").unwrap();
+    git_run(&paths.root, &["add", "."]);
+    git_run(&paths.root, &["commit", "-m", "add nested file"]);
+
+    let mut daemon = spawn_daemon(&implementation, &paths);
+    wait_for_socket(&mut daemon, &paths.sock);
+
+    let response = run_cli_json_command(
+        implementation.bin(),
+        &["-j", "--sockname", paths.sock.to_str().unwrap()],
+        serde_json::to_vec(&json!([
+            "query",
+            paths.root,
+            {
+                "expression": [
+                    "anyof",
+                    ["match", "adir", "basename"],
+                    ["dirname", "adir"],
+                ],
+                "fields": ["name", "type"],
+                "since": {"scm": {"mergebase-with": "main"}},
+                "always_include_directories": true,
+            }
+        ]))
+        .unwrap()
+        .as_slice(),
+    );
+
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
+    );
+    daemon.wait(Duration::from_secs(5));
+
+    normalize_snapshot(
+        json!({
+            "response": response,
             "shutdown_server": shutdown,
         }),
         &paths,
@@ -2631,6 +2916,27 @@ async fn run_scm_saved_state_scenario(implementation: Implementation) -> serde_j
         .as_bytes(),
     );
 
+    let always_include_directories_git = run_cli_json_command(
+        implementation.bin(),
+        &["-j", "--sockname", paths.sock.to_str().unwrap()],
+        serde_json::to_vec(&json!([
+            "query",
+            watch_root,
+            {
+                "expression": [
+                    "anyof",
+                    ["match", "a", "basename"],
+                    ["dirname", "a"],
+                ],
+                "fields": ["name", "type"],
+                "since": {"scm": {"mergebase-with": "main"}},
+                "always_include_directories": true,
+            }
+        ]))
+        .unwrap()
+        .as_slice(),
+    );
+
     fs::write(paths.root.join("working.txt"), b"working\n").unwrap();
     let fat_clock_followup = run_cli_json_command(
         implementation.bin(),
@@ -2782,6 +3088,7 @@ async fn run_scm_saved_state_scenario(implementation: Implementation) -> serde_j
         json!({
             "watch_project": watch_project,
             "scm_query": scm_query,
+            "always_include_directories_git": always_include_directories_git,
             "fat_clock_followup": fat_clock_followup,
             "fat_clock_mergebase_change": fat_clock_mergebase_change,
             "saved_state_hit": saved_state_hit,
@@ -3608,9 +3915,6 @@ fn normalize_value(
             let mut normalized = serde_json::Map::with_capacity(map.len());
             for (key, value) in map {
                 let mut child = normalize_value(value, Some(&key), paths);
-                if key == "debug" {
-                    strip_cookie_debug_noise(&mut child);
-                }
                 if key == "capabilities" {
                     normalize_capabilities(&mut child);
                 }
@@ -3849,13 +4153,6 @@ fn sort_files_array(value: &mut serde_json::Value) {
             .unwrap_or_default()
             .cmp(file_name(right).unwrap_or_default())
     });
-}
-
-fn strip_cookie_debug_noise(value: &mut serde_json::Value) {
-    let Some(debug) = value.as_object_mut() else {
-        return;
-    };
-    debug.remove("cookie_files");
 }
 
 fn file_name(value: &serde_json::Value) -> Option<&str> {
