@@ -2257,9 +2257,6 @@ async fn run_git_always_include_directories_scope_scenario(
     fs::create_dir_all(&paths.root).unwrap();
 
     init_git_repo(&paths.root);
-    fs::write(paths.root.join("base.txt"), b"base\n").unwrap();
-    git_run(&paths.root, &["add", "."]);
-    git_run(&paths.root, &["commit", "-m", "base"]);
     git_run(&paths.root, &["checkout", "-b", "feature"]);
     fs::create_dir_all(paths.root.join("adir")).unwrap();
     fs::write(paths.root.join("adir/file"), b"changed\n").unwrap();
@@ -2269,12 +2266,25 @@ async fn run_git_always_include_directories_scope_scenario(
     let mut daemon = spawn_daemon(&implementation, &paths);
     wait_for_socket(&mut daemon, &paths.sock);
 
+    let watch_project = run_cli_json_request(
+        implementation.bin(),
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "watch-project",
+            paths.root.to_str().unwrap(),
+        ],
+    );
+    let watch_root = watch_project["watch"]
+        .as_str()
+        .expect("watch-project response should contain watch path");
+
     let response = run_cli_json_command(
         implementation.bin(),
         &["-j", "--sockname", paths.sock.to_str().unwrap()],
         serde_json::to_vec(&json!([
             "query",
-            paths.root,
+            watch_root,
             {
                 "expression": [
                     "anyof",
@@ -2283,6 +2293,7 @@ async fn run_git_always_include_directories_scope_scenario(
                 ],
                 "fields": ["name", "type"],
                 "since": {"scm": {"mergebase-with": "main"}},
+                "sync_timeout": 0,
                 "always_include_directories": true,
             }
         ]))
@@ -2302,6 +2313,7 @@ async fn run_git_always_include_directories_scope_scenario(
 
     normalize_snapshot(
         json!({
+            "watch_project": watch_project,
             "response": response,
             "shutdown_server": shutdown,
         }),

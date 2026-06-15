@@ -2,6 +2,7 @@
 
 - Rust workspace with 2 default members: `crates/watchman` (`watchman` daemon plus Rust client API and diagnostic subcommands) and `crates/serde_bser`.
 - `mise.toml` pins the repo to Rust `stable`; prefer `mise exec -- cargo ...` if you need the repo toolchain explicitly.
+- Preserve the ambient Rust compiler cache configuration when running Rust commands. If `RUSTC_WRAPPER` is set, keep it; do not clear it with `env RUSTC_WRAPPER=`. In this workspace, prefer using `sccache` when available.
 
 ## Verified Commands
 
