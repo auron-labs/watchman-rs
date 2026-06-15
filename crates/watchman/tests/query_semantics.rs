@@ -322,6 +322,46 @@ fn query_since_tick_returns_changed_files_and_requested_metadata() {
 }
 
 #[test]
+fn query_since_timestamp_is_inclusive_and_not_fresh() {
+    let root = temp_root("query-since-timestamp");
+    std::fs::write(root.join("tracked.txt"), b"before").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    std::fs::write(root.join("tracked.txt"), b"after").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: root.join("tracked.txt"),
+            kind: FileChangeKind::Modify,
+        }]),
+    ));
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name", "new"],
+                "since": timestamp,
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    assert_eq!(response[0]["is_fresh_instance"], json!(false));
+    assert_eq!(
+        response[0]["files"],
+        json!([{"name": "tracked.txt", "new": false}])
+    );
+}
+
+#[test]
 fn query_since_named_cursor_persists_and_advances() {
     let root = temp_root("query-named-cursor");
     std::fs::write(root.join("before.txt"), b"before").unwrap();
@@ -490,6 +530,57 @@ fn query_supports_generators_and_expression_filters() {
         "/tmp/sock",
     );
     assert_eq!(named[0]["files"], json!(["tracked.txt"]));
+}
+
+#[test]
+fn query_default_case_sensitivity_follows_watched_root() {
+    let insensitive_root = temp_root("query-case-sensitive-root-false");
+    std::fs::write(
+        insensitive_root.join(".watchmanconfig"),
+        b"{\"case_sensitive\": false}\n",
+    )
+    .unwrap();
+    std::fs::write(insensitive_root.join("Hello"), b"hello").unwrap();
+    std::fs::write(insensitive_root.join("hello.c"), b"hello.c").unwrap();
+
+    let sensitive_root = temp_root("query-case-sensitive-root-true");
+    std::fs::write(
+        sensitive_root.join(".watchmanconfig"),
+        b"{\"case_sensitive\": true}\n",
+    )
+    .unwrap();
+    std::fs::write(sensitive_root.join("Hello"), b"hello").unwrap();
+    std::fs::write(sensitive_root.join("hello.c"), b"hello.c").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(
+        &[json!("watch"), json!(insensitive_root.clone())],
+        "/tmp/sock",
+    );
+    let _ = state.handle_request(
+        &[json!("watch"), json!(sensitive_root.clone())],
+        "/tmp/sock",
+    );
+
+    let insensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(insensitive_root),
+            json!({"fields": ["name"], "glob": ["Hello*"]}),
+        ],
+        "/tmp/sock",
+    );
+    let sensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(sensitive_root),
+            json!({"fields": ["name"], "glob": ["Hello*"]}),
+        ],
+        "/tmp/sock",
+    );
+
+    assert_eq!(insensitive[0]["files"], json!(["Hello", "hello.c"]));
+    assert_eq!(sensitive[0]["files"], json!(["Hello"]));
 }
 
 #[test]

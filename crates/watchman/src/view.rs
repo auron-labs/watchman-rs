@@ -69,6 +69,7 @@ impl Default for ViewState {
 pub struct InMemoryView {
     name: String,
     root_path: PathBuf,
+    case_sensitive: bool,
     ready: Mutex<bool>,
     ready_cv: Condvar,
     state: Mutex<ViewState>,
@@ -88,10 +89,19 @@ impl InMemoryView {
         Self {
             name: name.into(),
             root_path: root_path.into(),
+            case_sensitive: default_case_sensitivity(),
             ready: Mutex::new(false),
             ready_cv: Condvar::new(),
             state: Mutex::new(state),
         }
+    }
+
+    pub fn case_sensitive(&self) -> bool {
+        self.case_sensitive
+    }
+
+    pub fn set_case_sensitive(&mut self, case_sensitive: bool) {
+        self.case_sensitive = case_sensitive;
     }
 
     pub fn mark_ready(&self) {
@@ -211,12 +221,8 @@ impl InMemoryView {
         let mut state = self.state.lock().expect("state lock poisoned");
         let clock = state.clock.clone();
         let last_age_out_tick = state.last_age_out_tick;
-        let since_boundary = resolve_since_boundary_mut(
-            &clock,
-            last_age_out_tick,
-            &mut state.cursors,
-            since,
-        );
+        let since_boundary =
+            resolve_since_boundary_mut(&clock, last_age_out_tick, &mut state.cursors, since);
         QuerySnapshot {
             root_path: self.root_path.clone(),
             current_clock: state.clock.current_clock_string(),
@@ -572,6 +578,10 @@ fn timestamp_for_path(path: &Path) -> i64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_else(now_unix_seconds)
+}
+
+fn default_case_sensitivity() -> bool {
+    !cfg!(target_os = "macos")
 }
 
 fn relative_change_path(root: &Path, path: &Path) -> Option<PathBuf> {
