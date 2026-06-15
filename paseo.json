@@ -1,0 +1,5 @@
+{
+  "worktree": {
+    "setup": "rsync -avx --delete \"$PASEO_SOURCE_CHECKOUT_PATH/.planning/\" \"$PASEO_WORKTREE_PATH/.planning/\""
+  }
+}
