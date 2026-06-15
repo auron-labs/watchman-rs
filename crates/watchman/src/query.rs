@@ -831,17 +831,17 @@ fn candidate_indexes(
 
     if let Some(paths) = query.path.as_ref() {
         generated = true;
-        for (index, file) in snapshot.files.iter().enumerate() {
-            let candidate_name = render_name_path(file, relative_root);
-            if paths.iter().any(|path| {
-                path_matches_for_generator(
+        for path in paths {
+            for (index, file) in snapshot.files.iter().enumerate() {
+                let candidate_name = render_name_path(file, relative_root);
+                if path_matches_for_generator(
                     snapshot.root_path.as_path(),
                     file,
                     &candidate_name,
                     path,
-                )
-            }) {
-                candidates.push(index);
+                ) {
+                    candidates.push(index);
+                }
             }
         }
     }
@@ -902,13 +902,11 @@ fn matches_since_boundary(
     if snapshot.is_fresh_instance {
         return file.exists;
     }
-
-    match parse_clock(since) {
-        Some(ParsedClock::Current { tick, .. }) | Some(ParsedClock::Legacy { tick, .. }) => {
-            file.observed_tick > tick
-        }
-        Some(ParsedClock::NamedCursor(_)) | None => file.exists,
-    }
+    let Some(tick) = snapshot.since_tick else {
+        return file.exists;
+    };
+    let _ = since;
+    file.observed_tick > tick
 }
 
 fn path_matches_for_generator(
@@ -1482,12 +1480,9 @@ fn render_new_field(file: &FileRecord, snapshot: &QuerySnapshot, since: Option<&
     }
     match since {
         None => true,
-        Some(clock) => match parse_clock(clock) {
-            Some(ParsedClock::Current { tick, .. }) | Some(ParsedClock::Legacy { tick, .. }) => {
-                file.created_tick > tick
-            }
-            Some(ParsedClock::NamedCursor(_)) | None => true,
-        },
+        Some(_) => snapshot
+            .since_tick
+            .is_none_or(|tick| file.created_tick > tick),
     }
 }
 

@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
 use crate::cookie_sync::CookieSync;
-use crate::state::{ClockState, RecrawlInfo};
+use crate::state::{ClockState, ParsedClock, RecrawlInfo, parse_clock};
 use crate::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
 pub trait QueryableView: Send + Sync {
@@ -38,6 +38,7 @@ pub struct QuerySnapshot {
     pub current_clock: String,
     pub clock_prefix: String,
     pub is_fresh_instance: bool,
+    pub since_tick: Option<u64>,
     pub files: Vec<FileRecord>,
 }
 
@@ -201,20 +202,27 @@ impl InMemoryView {
     }
 
     pub fn query_is_fresh_instance(&self, since: Option<&str>) -> bool {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .clock
-            .query_is_fresh_instance(since)
+        let state = self.state.lock().expect("state lock poisoned");
+        resolve_since_boundary(&state.clock, state.last_age_out_tick, &state.cursors, since)
+            .is_fresh_instance
     }
 
     pub fn query_snapshot(&self, since: Option<&str>) -> QuerySnapshot {
-        let state = self.state.lock().expect("state lock poisoned");
+        let mut state = self.state.lock().expect("state lock poisoned");
+        let clock = state.clock.clone();
+        let last_age_out_tick = state.last_age_out_tick;
+        let since_boundary = resolve_since_boundary_mut(
+            &clock,
+            last_age_out_tick,
+            &mut state.cursors,
+            since,
+        );
         QuerySnapshot {
             root_path: self.root_path.clone(),
             current_clock: state.clock.current_clock_string(),
             clock_prefix: state.clock.clock_prefix(),
-            is_fresh_instance: state.clock.query_is_fresh_instance(since),
+            is_fresh_instance: since_boundary.is_fresh_instance,
+            since_tick: since_boundary.tick,
             files: state.files.values().cloned().collect(),
         }
     }
@@ -472,6 +480,56 @@ impl QueryableView for InMemoryView {
             .clock
             .recrawl_info()
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SinceBoundary {
+    tick: Option<u64>,
+    is_fresh_instance: bool,
+}
+
+fn resolve_since_boundary(
+    clock: &ClockState,
+    last_age_out_tick: u64,
+    cursors: &BTreeMap<String, u64>,
+    since: Option<&str>,
+) -> SinceBoundary {
+    let named_cursor_tick = since.and_then(parse_clock).and_then(|parsed| match parsed {
+        ParsedClock::NamedCursor(name) => cursors.get(&name).copied(),
+        _ => None,
+    });
+    let (tick, is_fresh_instance) =
+        clock.resolve_since_boundary(since, last_age_out_tick, named_cursor_tick);
+    SinceBoundary {
+        tick,
+        is_fresh_instance,
+    }
+}
+
+fn resolve_since_boundary_mut(
+    clock: &ClockState,
+    last_age_out_tick: u64,
+    cursors: &mut BTreeMap<String, u64>,
+    since: Option<&str>,
+) -> SinceBoundary {
+    let Some(since) = since else {
+        return SinceBoundary {
+            tick: None,
+            is_fresh_instance: true,
+        };
+    };
+
+    if let Some(ParsedClock::NamedCursor(name)) = parse_clock(since) {
+        let previous = cursors.insert(name, clock.tick());
+        let (tick, is_fresh_instance) =
+            clock.resolve_since_boundary(Some(since), last_age_out_tick, previous);
+        return SinceBoundary {
+            tick,
+            is_fresh_instance,
+        };
+    }
+
+    resolve_since_boundary(clock, last_age_out_tick, cursors, Some(since))
 }
 
 fn crawl_directory(root: &Path, path: &Path, files: &mut BTreeMap<PathBuf, ()>) {

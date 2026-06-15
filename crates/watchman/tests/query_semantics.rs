@@ -322,6 +322,74 @@ fn query_since_tick_returns_changed_files_and_requested_metadata() {
 }
 
 #[test]
+fn query_since_named_cursor_persists_and_advances() {
+    let root = temp_root("query-named-cursor");
+    std::fs::write(root.join("before.txt"), b"before").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let first = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name", "new"], "since": "n:test"}),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(first[0]["is_fresh_instance"], true);
+    assert_eq!(
+        first[0]["files"],
+        json!([{"name": "before.txt", "new": true}])
+    );
+
+    let cursors = state.handle_request(
+        &[json!("debug-show-cursors"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert_eq!(cursors[0]["cursors"]["test"], json!(0));
+
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: root.join("after.txt"),
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+
+    let second = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name", "new"], "since": "n:test"}),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(second[0]["is_fresh_instance"], false);
+    assert_eq!(
+        second[0]["files"],
+        json!([{"name": "after.txt", "new": true}])
+    );
+
+    let cursors = state.handle_request(
+        &[json!("debug-show-cursors"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    let advanced_tick = cursors[0]["cursors"]["test"].as_u64().unwrap();
+    assert!(advanced_tick > 0);
+
+    let third = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "since": "n:test"}),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(third[0]["is_fresh_instance"], false);
+    assert_eq!(third[0]["files"], json!([]));
+}
+
+#[test]
 fn stale_generation_since_returns_full_snapshot() {
     let root = temp_root("query-stale-generation");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
@@ -490,6 +558,44 @@ fn query_generator_parity_validation_and_dedup_behaviors() {
     assert_eq!(
         dedup_overlap[0]["files"],
         json!(["includes/a.h", "includes/second/bar.h"])
+    );
+
+    let path_duplicates = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "path": ["includes", {"path": "includes/a.h", "depth": 0}],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        path_duplicates[0]["files"],
+        json!([
+            "includes/a.h",
+            "includes/second",
+            "includes/second/bar.h",
+            "includes/a.h"
+        ])
+    );
+
+    let dedup_path_duplicates = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "path": ["includes", {"path": "includes/a.h", "depth": 0}],
+                "dedup_results": true,
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        dedup_path_duplicates[0]["files"],
+        json!(["includes/a.h", "includes/second", "includes/second/bar.h"])
     );
 
     let empty_glob = state.handle_request(
