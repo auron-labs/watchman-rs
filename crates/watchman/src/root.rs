@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Configuration, default_global_config_path};
 use crate::cookie_sync::{CookieSync, SyncResult};
-use crate::fs_detect::detect_filesystem_type;
+use crate::fs_detect::{detect_case_sensitivity, detect_filesystem_type};
 use crate::view::{InMemoryView, QueryableView};
 use crate::watcher::{WatcherBackendRuntime, WatcherOutcome, attach_watcher_backend};
 
@@ -620,6 +620,6 @@ fn get_int_with_legacy_fallback(
     }
 }
 
-fn query_case_sensitivity_for_root(_path: &Path, config: &Configuration) -> io::Result<bool> {
-    config.get_bool("case_sensitive", !cfg!(target_os = "macos"))
+fn query_case_sensitivity_for_root(path: &Path, _config: &Configuration) -> io::Result<bool> {
+    detect_case_sensitivity(path)
 }

@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 use serde_json::json;
+use watchman::fs_detect::detect_case_sensitivity;
 use watchman::protocol::ProtocolState;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
@@ -534,53 +535,49 @@ fn query_supports_generators_and_expression_filters() {
 
 #[test]
 fn query_default_case_sensitivity_follows_watched_root() {
-    let insensitive_root = temp_root("query-case-sensitive-root-false");
-    std::fs::write(
-        insensitive_root.join(".watchmanconfig"),
-        b"{\"case_sensitive\": false}\n",
-    )
-    .unwrap();
-    std::fs::write(insensitive_root.join("Hello"), b"hello").unwrap();
-    std::fs::write(insensitive_root.join("hello.c"), b"hello.c").unwrap();
+    let root = temp_root("query-case-sensitive-root");
+    std::fs::write(root.join("Hello"), b"hello").unwrap();
+    std::fs::write(root.join("hello.c"), b"hello.c").unwrap();
 
-    let sensitive_root = temp_root("query-case-sensitive-root-true");
-    std::fs::write(
-        sensitive_root.join(".watchmanconfig"),
-        b"{\"case_sensitive\": true}\n",
-    )
-    .unwrap();
-    std::fs::write(sensitive_root.join("Hello"), b"hello").unwrap();
-    std::fs::write(sensitive_root.join("hello.c"), b"hello.c").unwrap();
+    let expected_case_sensitive = expected_root_case_sensitivity(&root);
 
     let mut state = ProtocolState::default();
-    let _ = state.handle_request(
-        &[json!("watch"), json!(insensitive_root.clone())],
-        "/tmp/sock",
-    );
-    let _ = state.handle_request(
-        &[json!("watch"), json!(sensitive_root.clone())],
-        "/tmp/sock",
-    );
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
-    let insensitive = state.handle_request(
+    let default_match = state.handle_request(
         &[
             json!("query"),
-            json!(insensitive_root),
+            json!(root.clone()),
             json!({"fields": ["name"], "glob": ["Hello*"]}),
         ],
         "/tmp/sock",
     );
-    let sensitive = state.handle_request(
+    let explicit_case_sensitive = state.handle_request(
         &[
             json!("query"),
-            json!(sensitive_root),
-            json!({"fields": ["name"], "glob": ["Hello*"]}),
+            json!(root.clone()),
+            json!({"fields": ["name"], "glob": ["Hello*"], "case_sensitive": true}),
+        ],
+        "/tmp/sock",
+    );
+    let explicit_case_insensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "glob": ["Hello*"], "case_sensitive": false}),
         ],
         "/tmp/sock",
     );
 
-    assert_eq!(insensitive[0]["files"], json!(["Hello", "hello.c"]));
-    assert_eq!(sensitive[0]["files"], json!(["Hello"]));
+    let expected_default = if expected_case_sensitive {
+        json!(["Hello"])
+    } else {
+        json!(["Hello", "hello.c"])
+    };
+
+    assert_eq!(default_match[0]["files"], expected_default);
+    assert_eq!(explicit_case_sensitive[0]["files"], json!(["Hello"]));
+    assert_eq!(explicit_case_insensitive[0]["files"], json!(["Hello", "hello.c"]));
 }
 
 #[test]
@@ -1646,4 +1643,29 @@ fn temp_root(name: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
+}
+
+fn expected_root_case_sensitivity(root: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let canonical = std::fs::canonicalize(root).unwrap();
+        let path = CString::new(canonical.as_os_str().as_bytes()).unwrap();
+        let result = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        assert_ne!(result, -1, "pathconf(_PC_CASE_SENSITIVE) should succeed");
+        result != 0
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = root;
+        false
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        detect_case_sensitivity(root).unwrap()
+    }
 }
