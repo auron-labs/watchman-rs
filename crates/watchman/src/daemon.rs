@@ -13,6 +13,7 @@ use crate::session::ClientSession;
 use crate::signals;
 use anyhow::Context;
 use anyhow::anyhow;
+use serde_json::json;
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -374,7 +375,14 @@ fn handle_client(
             }
             ReadRequestResult::Closed => break,
         };
-        let (encoding, request) = decode_request(&buf)?;
+        let (encoding, request) = match decode_request(&buf) {
+            Ok(decoded) => decoded,
+            Err(DecodeRequestError::Validation { encoding, message }) => {
+                write_envelope(&mut stream, encoding, &command_error_response(&message))?;
+                break;
+            }
+            Err(DecodeRequestError::Decode(err)) => return Err(err),
+        };
         session_encoding = encoding;
         let should_proxy = {
             let state = state.lock().unwrap_or_else(|err| err.into_inner());
@@ -547,24 +555,54 @@ fn write_proxy_chunk(
     Ok(())
 }
 
-fn decode_request(data: &[u8]) -> anyhow::Result<(Encoding, Vec<serde_json::Value>)> {
+fn decode_request(data: &[u8]) -> Result<(Encoding, Vec<serde_json::Value>), DecodeRequestError> {
     if data.starts_with(&[0, 1]) {
-        let normalized = normalize_bser_request(data)?;
-        let v = decode_bser_request(&normalized)?;
-        return Ok((Encoding::BserV1, v));
+        let normalized = normalize_bser_request(data).map_err(DecodeRequestError::Decode)?;
+        let value = decode_bser_value(&normalized).map_err(DecodeRequestError::Decode)?;
+        return validate_request_value(Encoding::BserV1, value);
     }
     if data.starts_with(&[0, 2]) {
-        let v = decode_bser_request(data)?;
-        return Ok((Encoding::BserV2, v));
+        let value = decode_bser_value(data).map_err(DecodeRequestError::Decode)?;
+        return validate_request_value(Encoding::BserV2, value);
     }
-    let text = std::str::from_utf8(data)?.trim();
-    let v: Vec<serde_json::Value> = serde_json::from_str(text)?;
-    Ok((Encoding::Json, v))
+    let text = std::str::from_utf8(data)
+        .map_err(anyhow::Error::from)
+        .map_err(DecodeRequestError::Decode)?
+        .trim();
+    let value = serde_json::from_str(text)
+        .map_err(anyhow::Error::from)
+        .map_err(DecodeRequestError::Decode)?;
+    validate_request_value(Encoding::Json, value)
 }
 
-fn decode_bser_request(data: &[u8]) -> anyhow::Result<Vec<serde_json::Value>> {
-    let request: Vec<serde_bser::value::Value> = serde_bser::from_slice(data)?;
-    request.into_iter().map(bser_value_to_json).collect()
+fn decode_bser_value(data: &[u8]) -> anyhow::Result<serde_json::Value> {
+    let request: serde_bser::value::Value = serde_bser::from_slice(data)?;
+    bser_value_to_json(request)
+}
+
+fn validate_request_value(
+    encoding: Encoding,
+    value: serde_json::Value,
+) -> Result<(Encoding, Vec<serde_json::Value>), DecodeRequestError> {
+    let serde_json::Value::Array(request) = value else {
+        return Err(DecodeRequestError::Validation {
+            encoding,
+            message: "invalid command (expected an array with some elements!)".to_string(),
+        });
+    };
+    if request.is_empty() {
+        return Err(DecodeRequestError::Validation {
+            encoding,
+            message: "invalid command (expected an array with some elements!)".to_string(),
+        });
+    }
+    if !request[0].is_string() {
+        return Err(DecodeRequestError::Validation {
+            encoding,
+            message: "invalid command: expected element 0 to be the command name".to_string(),
+        });
+    }
+    Ok((encoding, request))
 }
 
 fn bser_value_to_json(value: serde_bser::value::Value) -> anyhow::Result<serde_json::Value> {
@@ -758,6 +796,19 @@ fn encode_bser_v1(value: &impl serde::Serialize) -> anyhow::Result<Vec<u8>> {
     Ok(v1)
 }
 
+fn command_error_response(message: &str) -> serde_json::Value {
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "error": format!("watchman::CommandValidationError: failed to validate command: {message}")
+    })
+}
+
+#[derive(Debug)]
+enum DecodeRequestError {
+    Validation { encoding: Encoding, message: String },
+    Decode(anyhow::Error),
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
@@ -807,6 +858,79 @@ mod tests {
 
         assert!(matches!(encoding, super::Encoding::BserV1));
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn rejects_non_array_json_requests_with_upstream_validation_message() {
+        let err = decode_request(br#"{"command":"version"}"#).unwrap_err();
+
+        match err {
+            super::DecodeRequestError::Validation { encoding, message } => {
+                assert!(matches!(encoding, Encoding::Json));
+                assert_eq!(
+                    message,
+                    "invalid command (expected an array with some elements!)"
+                );
+            }
+            super::DecodeRequestError::Decode(err) => {
+                panic!("expected validation error, got decode error: {err}")
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_empty_array_requests_with_upstream_validation_message() {
+        let err = decode_request(br#"[]"#).unwrap_err();
+
+        match err {
+            super::DecodeRequestError::Validation { encoding, message } => {
+                assert!(matches!(encoding, Encoding::Json));
+                assert_eq!(
+                    message,
+                    "invalid command (expected an array with some elements!)"
+                );
+            }
+            super::DecodeRequestError::Decode(err) => {
+                panic!("expected validation error, got decode error: {err}")
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_command_name_with_upstream_validation_message() {
+        let err = decode_request(br#"[1, "version"]"#).unwrap_err();
+
+        match err {
+            super::DecodeRequestError::Validation { encoding, message } => {
+                assert!(matches!(encoding, Encoding::Json));
+                assert_eq!(
+                    message,
+                    "invalid command: expected element 0 to be the command name"
+                );
+            }
+            super::DecodeRequestError::Decode(err) => {
+                panic!("expected validation error, got decode error: {err}")
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_non_array_bser_v1_requests_with_upstream_validation_message() {
+        let frame = encode_bser_v1(&json!({"command":"version"})).unwrap();
+        let err = decode_request(&frame).unwrap_err();
+
+        match err {
+            super::DecodeRequestError::Validation { encoding, message } => {
+                assert!(matches!(encoding, Encoding::BserV1));
+                assert_eq!(
+                    message,
+                    "invalid command (expected an array with some elements!)"
+                );
+            }
+            super::DecodeRequestError::Decode(err) => {
+                panic!("expected validation error, got decode error: {err}")
+            }
+        }
     }
 
     #[test]
