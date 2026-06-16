@@ -21,6 +21,40 @@ pub fn detect_filesystem_type(path: &Path) -> io::Result<String> {
     }
 }
 
+pub fn detect_case_sensitivity(path: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let canonical = std::fs::canonicalize(path)?;
+        let path = CString::new(canonical.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "root path contains interior null byte",
+            )
+        })?;
+
+        let result = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(result != 0)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = path;
+        Ok(false)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = path;
+        Ok(true)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn detect_linux_filesystem_type(path: &Path) -> io::Result<String> {
     let canonical = std::fs::canonicalize(path)?;

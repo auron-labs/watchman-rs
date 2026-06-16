@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet},
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -117,7 +118,7 @@ enum RelOp {
 #[derive(Clone, Debug)]
 struct ParsedQuery {
     fields: Vec<String>,
-    since: Option<String>,
+    since: Option<QuerySince>,
     relative_root: Option<PathBuf>,
     empty_on_fresh_instance: bool,
     dedup_results: bool,
@@ -128,10 +129,12 @@ struct ParsedQuery {
     expression: Option<QueryExpression>,
     sync_timeout: Option<u64>,
     lock_timeout: Option<u64>,
+    always_include_directories: bool,
     omit_changed_files: bool,
 }
 
 const DEFAULT_QUERY_FIELDS: [&str; 5] = ["name", "exists", "new", "size", "mode"];
+const DEFAULT_QUERY_LOCK_TIMEOUT_MS: u64 = 60_000;
 
 pub fn execute_query(
     view: Arc<InMemoryView>,
@@ -139,24 +142,44 @@ pub fn execute_query(
     saved_state_info: Option<Value>,
     cookie_files: &[PathBuf],
     scm_changed_files: Option<&BTreeSet<PathBuf>>,
+    scm_always_include_directories_supported: bool,
 ) -> serde_json::Value {
-    let parsed = match parse_query(
+    let mut parsed = match parse_query(
         query,
+        view.case_sensitive(),
         saved_state_info.is_some() || scm_changed_files.is_some(),
     ) {
         Ok(parsed) => parsed,
         Err(error) => return query_parse_error(&error),
     };
     let _ = parsed.sync_timeout;
-    let _ = parsed.lock_timeout;
+    let lock_timeout = parsed.lock_timeout.unwrap_or(DEFAULT_QUERY_LOCK_TIMEOUT_MS);
 
-    let snapshot = view.query_snapshot(parsed.since.as_deref());
+    let mut snapshot = match view.query_snapshot_with_timeout(
+        query_since_clock(&parsed.since),
+        Duration::from_millis(lock_timeout),
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return query_exec_error(&error),
+    };
+    if let Err(error) = resolve_relative_root(&snapshot, &mut parsed) {
+        return query_exec_error(&error);
+    }
+    if matches!(parsed.since, Some(QuerySince::Timestamp(_))) {
+        snapshot.is_fresh_instance = false;
+        snapshot.since_tick = None;
+    }
     let files = if parsed.omit_changed_files {
         vec![]
     } else if snapshot.is_fresh_instance && parsed.empty_on_fresh_instance {
         vec![]
     } else {
-        render_files(&snapshot, &parsed, scm_changed_files)
+        render_files(
+            &snapshot,
+            &parsed,
+            scm_changed_files,
+            scm_always_include_directories_supported,
+        )
     };
 
     json!({
@@ -177,7 +200,11 @@ pub fn parse_query_sync_timeout(query: &Value) -> Result<Option<u64>, String> {
     parse_nonnegative_integer(query_obj.get("sync_timeout"), "sync_timeout")
 }
 
-fn parse_query(query: &Value, allow_scm_since: bool) -> Result<ParsedQuery, String> {
+fn parse_query(
+    query: &Value,
+    default_case_sensitive: bool,
+    allow_scm_since: bool,
+) -> Result<ParsedQuery, String> {
     let query_obj = query
         .as_object()
         .ok_or_else(|| "query must be an object".to_string())?;
@@ -191,7 +218,7 @@ fn parse_query(query: &Value, allow_scm_since: bool) -> Result<ParsedQuery, Stri
     )?
     .unwrap_or(false);
     let case_sensitive = parse_bool_param(query_obj.get("case_sensitive"), "case_sensitive")?
-        .unwrap_or(default_case_sensitivity());
+        .unwrap_or(default_case_sensitive);
     let mut dedup_results =
         parse_bool_param(query_obj.get("dedup_results"), "dedup_results")?.unwrap_or(false);
 
@@ -213,10 +240,11 @@ fn parse_query(query: &Value, allow_scm_since: bool) -> Result<ParsedQuery, Stri
     }
     let sync_timeout = parse_nonnegative_integer(query_obj.get("sync_timeout"), "sync_timeout")?;
     let lock_timeout = parse_nonnegative_integer(query_obj.get("lock_timeout"), "lock_timeout")?;
-    let _always_include_directories = parse_bool_param(
+    let always_include_directories = parse_bool_param(
         query_obj.get("always_include_directories"),
         "always_include_directories",
-    )?;
+    )?
+    .unwrap_or(false);
     let omit_changed_files =
         parse_bool_param(query_obj.get("omit_changed_files"), "omit_changed_files")?
             .unwrap_or(false);
@@ -234,6 +262,7 @@ fn parse_query(query: &Value, allow_scm_since: bool) -> Result<ParsedQuery, Stri
         expression: parse_expression(query_obj.get("expression"), case_sensitive)?,
         sync_timeout,
         lock_timeout,
+        always_include_directories,
         omit_changed_files,
     })
 }
@@ -267,11 +296,15 @@ fn parse_fields(fields: Option<&Value>) -> Result<Vec<String>, String> {
     Ok(parsed)
 }
 
-fn parse_since(since: Option<&Value>, allow_scm_since: bool) -> Result<Option<String>, String> {
+fn parse_since(since: Option<&Value>, allow_scm_since: bool) -> Result<Option<QuerySince>, String> {
     match since {
         None => Ok(None),
-        Some(Value::String(clock)) => Ok(Some(clock.to_string())),
-        Some(Value::Number(number)) => Ok(Some(number.to_string())),
+        Some(Value::String(clock)) => Ok(Some(QuerySince::Clock(clock.to_string()))),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(QuerySince::Timestamp)
+            .map(Some)
+            .ok_or_else(|| "invalid value for 'since'".to_string()),
         Some(Value::Object(_)) if allow_scm_since => Ok(None),
         Some(_) => Err("invalid value for 'since'".to_string()),
     }
@@ -280,8 +313,28 @@ fn parse_since(since: Option<&Value>, allow_scm_since: bool) -> Result<Option<St
 fn parse_relative_root(relative_root: Option<&Value>) -> Result<Option<PathBuf>, String> {
     match relative_root {
         None => Ok(None),
-        Some(Value::String(path)) => Ok(Some(PathBuf::from(path.replace('\\', "/")))),
+        Some(Value::String(path)) => Ok(normalize_relative_root(path)),
         Some(_) => Err("'relative_root' must be a string".to_string()),
+    }
+}
+
+fn normalize_relative_root(path: &str) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in Path::new(&path.replace('\\', "/")).components() {
+        match component {
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+
+    if normalized.as_os_str().is_empty() {
+        None
+    } else {
+        Some(normalized)
     }
 }
 
@@ -291,10 +344,6 @@ fn parse_bool_param(value: Option<&Value>, name: &str) -> Result<Option<bool>, S
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(format!("{} must be a boolean", name)),
     }
-}
-
-fn default_case_sensitivity() -> bool {
-    !cfg!(target_os = "macos")
 }
 
 fn parse_nonnegative_integer(value: Option<&Value>, name: &str) -> Result<Option<u64>, String> {
@@ -428,6 +477,10 @@ fn parse_expression_term(
             "false" => Ok(QueryExpression::False),
             "exists" => Ok(QueryExpression::Exists),
             "empty" => Ok(QueryExpression::Empty),
+            "name" | "iname" | "match" | "imatch" | "pcre" | "ipcre" | "dirname" | "idirname"
+            | "type" | "size" | "suffix" | "since" | "allof" | "anyof" | "not" => {
+                Err(format!("Expected array for '{}' term", term))
+            }
             unknown => Err(format!("unknown expression term '{}'", unknown)),
         };
     }
@@ -488,25 +541,45 @@ fn parse_name_expression(
     terms: &[Value],
     case_insensitive: bool,
 ) -> Result<QueryExpression, String> {
+    let which = if case_insensitive { "iname" } else { "name" };
+    if !(2..=3).contains(&terms.len()) {
+        return Err(format!("Invalid number of arguments for '{}' term", which));
+    }
+
     let names_value = terms
         .get(1)
-        .ok_or_else(|| "invalid expression".to_string())?;
+        .ok_or_else(|| format!("Invalid number of arguments for '{}' term", which))?;
     let wholename = match terms.get(2).and_then(Value::as_str) {
         None | Some("basename") => false,
         Some("wholename") => true,
-        Some(_) => return Err("invalid expression".to_string()),
+        Some(scope) => {
+            return Err(format!(
+                "Invalid scope '{}' for {} expression",
+                scope, which
+            ));
+        }
     };
     let paths = if let Some(name) = names_value.as_str() {
         vec![normalize_name_pattern(name, case_insensitive)]
     } else {
         names_value
             .as_array()
-            .ok_or_else(|| "invalid expression".to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "Argument 2 to '{}' must be either a string or an array of string",
+                    which
+                )
+            })?
             .iter()
             .map(|value| {
                 value
                     .as_str()
-                    .ok_or_else(|| "invalid expression".to_string())
+                    .ok_or_else(|| {
+                        format!(
+                            "Argument 2 to '{}' must be either a string or an array of string",
+                            which
+                        )
+                    })
                     .map(|name| normalize_name_pattern(name, case_insensitive))
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -734,10 +807,14 @@ fn render_files(
     snapshot: &QuerySnapshot,
     query: &ParsedQuery,
     scm_changed_files: Option<&BTreeSet<PathBuf>>,
+    scm_always_include_directories_supported: bool,
 ) -> Vec<Value> {
     let relative_root = query.relative_root.as_deref();
     let mut runtime = QueryRuntime::new(snapshot);
     let mut rendered = Vec::new();
+    let scm_changed_files = scm_changed_files.map(|paths| {
+        effective_scm_changed_files(paths, query, scm_always_include_directories_supported)
+    });
     let candidates = if scm_changed_files.is_some() {
         (0..snapshot.files.len()).collect()
     } else {
@@ -752,12 +829,11 @@ fn render_files(
             continue;
         }
         if !in_relative_root(file, relative_root)
-            || !matches_since_boundary(file, snapshot, query.since.as_deref())
             || !matches_expression(file, snapshot, query, relative_root, &mut runtime)
         {
             continue;
         }
-        if let Some(scm_changed_files) = scm_changed_files {
+        if let Some(scm_changed_files) = scm_changed_files.as_ref() {
             if !scm_changed_files.contains(&file.path) {
                 continue;
             }
@@ -768,13 +844,13 @@ fn render_files(
             &query.fields,
             relative_root,
             &snapshot.clock_prefix,
-            query.since.as_deref(),
+            query.since.as_ref(),
             snapshot,
             &mut runtime,
         ));
     }
 
-    if let Some(scm_changed_files) = scm_changed_files {
+    if let Some(scm_changed_files) = scm_changed_files.as_ref() {
         for path in scm_changed_files {
             if rendered_scm_files.contains(path) {
                 continue;
@@ -804,7 +880,7 @@ fn render_files(
                 &query.fields,
                 relative_root,
                 &snapshot.clock_prefix,
-                query.since.as_deref(),
+                query.since.as_ref(),
                 snapshot,
                 &mut runtime,
             ));
@@ -829,19 +905,28 @@ fn candidate_indexes(
     let mut generated = false;
     let mut candidates = Vec::new();
 
-    if let Some(paths) = query.path.as_ref() {
+    if since_is_generator(snapshot, query.since.as_ref()) {
         generated = true;
         for (index, file) in snapshot.files.iter().enumerate() {
-            let candidate_name = render_name_path(file, relative_root);
-            if paths.iter().any(|path| {
-                path_matches_for_generator(
+            if matches_since_boundary(file, snapshot, query.since.as_ref()) {
+                candidates.push(index);
+            }
+        }
+    }
+
+    if let Some(paths) = query.path.as_ref() {
+        generated = true;
+        for path in paths {
+            for (index, file) in snapshot.files.iter().enumerate() {
+                let candidate_name = render_name_path(file, relative_root);
+                if path_matches_for_generator(
                     snapshot.root_path.as_path(),
                     file,
                     &candidate_name,
                     path,
-                )
-            }) {
-                candidates.push(index);
+                ) {
+                    candidates.push(index);
+                }
             }
         }
     }
@@ -891,23 +976,48 @@ fn candidate_indexes(
     }
 }
 
+fn since_is_generator(snapshot: &QuerySnapshot, since: Option<&QuerySince>) -> bool {
+    match since {
+        Some(QuerySince::Timestamp(_)) => true,
+        Some(QuerySince::Clock(_)) => !snapshot.is_fresh_instance,
+        None => false,
+    }
+}
+
+fn resolve_relative_root(snapshot: &QuerySnapshot, query: &mut ParsedQuery) -> Result<(), String> {
+    let Some(relative_root) = query.relative_root.as_ref() else {
+        return Ok(());
+    };
+
+    if query.glob.is_some() && !snapshot.root_path.join(relative_root).is_dir() {
+        return Err(format!(
+            "glob_generator could not resolve {}, check your relative_root parameter!",
+            relative_root.display()
+        ));
+    }
+
+    Ok(())
+}
+
 fn matches_since_boundary(
     file: &FileRecord,
     snapshot: &QuerySnapshot,
-    since: Option<&str>,
+    since: Option<&QuerySince>,
 ) -> bool {
     let Some(since) = since else {
         return file.exists;
     };
-    if snapshot.is_fresh_instance {
-        return file.exists;
-    }
-
-    match parse_clock(since) {
-        Some(ParsedClock::Current { tick, .. }) | Some(ParsedClock::Legacy { tick, .. }) => {
+    match since {
+        QuerySince::Clock(_) => {
+            if snapshot.is_fresh_instance {
+                return file.exists;
+            }
+            let Some(tick) = snapshot.since_tick else {
+                return file.exists;
+            };
             file.observed_tick > tick
         }
-        Some(ParsedClock::NamedCursor(_)) | None => file.exists,
+        QuerySince::Timestamp(timestamp) => file.observed_timestamp >= *timestamp,
     }
 }
 
@@ -1077,7 +1187,7 @@ fn render_file(
     requested_fields: &[String],
     relative_root: Option<&Path>,
     clock_prefix: &str,
-    query_since: Option<&str>,
+    query_since: Option<&QuerySince>,
     snapshot: &QuerySnapshot,
     runtime: &mut QueryRuntime<'_>,
 ) -> Value {
@@ -1093,7 +1203,12 @@ fn render_file(
             let field_value = match field.as_str() {
                 "name" => Some(json!(name)),
                 "exists" => Some(json!(file.exists)),
-                "new" => Some(json!(render_new_field(file, snapshot, query_since))),
+                "new" => Some(json!(render_new_field(
+                    file,
+                    snapshot,
+                    query_since,
+                    runtime
+                ))),
                 "size" => Some(
                     runtime
                         .metadata_for(file)
@@ -1476,19 +1591,53 @@ enum LazyField {
     Ready(Value),
 }
 
-fn render_new_field(file: &FileRecord, snapshot: &QuerySnapshot, since: Option<&str>) -> bool {
+fn render_new_field(
+    file: &FileRecord,
+    snapshot: &QuerySnapshot,
+    since: Option<&QuerySince>,
+    runtime: &mut QueryRuntime<'_>,
+) -> bool {
     if snapshot.is_fresh_instance {
         return true;
     }
     match since {
         None => true,
-        Some(clock) => match parse_clock(clock) {
-            Some(ParsedClock::Current { tick, .. }) | Some(ParsedClock::Legacy { tick, .. }) => {
-                file.created_tick > tick
-            }
-            Some(ParsedClock::NamedCursor(_)) | None => true,
-        },
+        Some(QuerySince::Clock(_)) => snapshot
+            .since_tick
+            .is_none_or(|tick| file.created_tick > tick),
+        Some(QuerySince::Timestamp(timestamp)) => runtime
+            .metadata_for(file)
+            .map(|metadata| *timestamp > metadata.ctime())
+            .unwrap_or(false),
     }
+}
+
+fn query_since_clock(since: &Option<QuerySince>) -> Option<&str> {
+    match since {
+        Some(QuerySince::Clock(clock)) => Some(clock.as_str()),
+        Some(QuerySince::Timestamp(_)) | None => None,
+    }
+}
+
+fn effective_scm_changed_files(
+    changed_files: &BTreeSet<PathBuf>,
+    query: &ParsedQuery,
+    always_include_directories_supported: bool,
+) -> BTreeSet<PathBuf> {
+    if !query.always_include_directories || !always_include_directories_supported {
+        return changed_files.clone();
+    }
+
+    let mut expanded = changed_files.clone();
+    for path in changed_files {
+        for parent in path.ancestors().skip(1) {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            expanded.insert(parent.to_path_buf());
+        }
+    }
+    expanded
 }
 
 fn render_time_scaled(metadata: Option<&std::fs::Metadata>, kind: &str, scale: i64) -> Value {
@@ -1631,5 +1780,12 @@ fn query_parse_error(message: &str) -> Value {
     json!({
         "version": crate::PACKAGE_VERSION,
         "error": format!("watchman::QueryParseError: failed to parse query: {}", message),
+    })
+}
+
+fn query_exec_error(message: &str) -> Value {
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "error": format!("watchman::QueryExecError: query failed: {}", message),
     })
 }

@@ -348,7 +348,8 @@ fn run_trigger(
 ) -> Result<String, String> {
     let definition = &entry.definition;
     let name_query = build_trigger_query(definition, since, &[Value::String("name".to_string())]);
-    let name_result = crate::query::execute_query(Arc::clone(view), &name_query, None, &[], None);
+    let name_result =
+        crate::query::execute_query(Arc::clone(view), &name_query, None, &[], None, false);
     let current_clock = name_result
         .get("clock")
         .and_then(Value::as_str)
@@ -428,7 +429,7 @@ fn query_clock_without_spawning(
     } else {
         query
     };
-    let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None);
+    let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None, false);
     result
         .get("clock")
         .and_then(Value::as_str)
@@ -624,7 +625,7 @@ fn render_structured_stdin(
     view: &Arc<InMemoryView>,
 ) -> Result<Vec<u8>, String> {
     let query = build_trigger_query(definition, since, fields);
-    let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None);
+    let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None, false);
     let mut files = result
         .get("files")
         .cloned()

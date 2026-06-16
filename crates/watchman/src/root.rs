@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Configuration, default_global_config_path};
 use crate::cookie_sync::{CookieSync, SyncResult};
-use crate::fs_detect::detect_filesystem_type;
+use crate::fs_detect::{detect_case_sensitivity, detect_filesystem_type};
 use crate::view::{InMemoryView, QueryableView};
 use crate::watcher::{WatcherBackendRuntime, WatcherOutcome, attach_watcher_backend};
 
@@ -54,16 +54,16 @@ impl WatchedRoot {
         watcher: impl Into<String>,
         root_number: u64,
         config: Configuration,
+        case_sensitive: bool,
     ) -> Self {
         let watcher = watcher.into();
+        let mut view =
+            InMemoryView::new_pending(canonical_path.clone(), watcher.clone(), root_number);
+        view.set_case_sensitive(case_sensitive);
         Self {
             canonical_path: canonical_path.clone(),
             config,
-            view: Arc::new(InMemoryView::new_pending(
-                canonical_path.clone(),
-                watcher.clone(),
-                root_number,
-            )),
+            view: Arc::new(view),
             cookie_sync: CookieSync::new(canonical_path.clone()),
             watcher,
             backend: Mutex::new(None),
@@ -459,11 +459,13 @@ impl RootRegistry {
         if let Some(existing) = self.roots.get(&canonical) {
             if existing.is_canceled() {
                 let config = Configuration::for_root(&canonical)?;
+                let case_sensitive = query_case_sensitivity_for_root(&canonical, &config)?;
                 let root = Arc::new(WatchedRoot::new(
                     canonical.clone(),
                     watcher,
                     self.allocate_root_number(),
                     config,
+                    case_sensitive,
                 ));
                 self.roots.insert(canonical, Arc::clone(&root));
                 return Ok(root);
@@ -472,11 +474,13 @@ impl RootRegistry {
         }
 
         let config = Configuration::for_root(&canonical)?;
+        let case_sensitive = query_case_sensitivity_for_root(&canonical, &config)?;
         let root = Arc::new(WatchedRoot::new(
             canonical.clone(),
             watcher,
             self.allocate_root_number(),
             config,
+            case_sensitive,
         ));
         self.roots.insert(canonical, Arc::clone(&root));
         Ok(root)
@@ -614,4 +618,8 @@ fn get_int_with_legacy_fallback(
     } else {
         config.get_int(legacy, default)
     }
+}
+
+fn query_case_sensitivity_for_root(path: &Path, _config: &Configuration) -> io::Result<bool> {
+    detect_case_sensitivity(path)
 }

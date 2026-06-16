@@ -82,6 +82,55 @@ fn git_scm_query_includes_working_copy_changes() {
 }
 
 #[test]
+fn git_scm_query_does_not_expand_directories_for_always_include_directories() {
+    if !tool_available("git") {
+        return;
+    }
+    let root = temp_root("git-query-always-include-directories");
+    run(&root, "git", &["init", "-b", "main"]);
+    run(
+        &root,
+        "git",
+        &["config", "user.email", "watchman@example.com"],
+    );
+    run(&root, "git", &["config", "user.name", "Watchman Test"]);
+    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
+    run(&root, "git", &["add", "."]);
+    run(&root, "git", &["commit", "-m", "base"]);
+    run(&root, "git", &["checkout", "-b", "feature"]);
+    std::fs::create_dir_all(root.join("adir")).unwrap();
+    std::fs::write(root.join("adir/file"), b"changed\n").unwrap();
+    run(&root, "git", &["add", "."]);
+    run(&root, "git", &["commit", "-m", "add nested file"]);
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "expression": [
+                    "anyof",
+                    ["match", "adir", "basename"],
+                    ["dirname", "adir"],
+                ],
+                "fields": ["name", "type"],
+                "since": {"scm": {"mergebase-with": "main"}},
+                "always_include_directories": true,
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    assert_eq!(
+        response[0]["files"],
+        json!([{"name": "adir/file", "type": "f"}])
+    );
+}
+
+#[test]
 fn git_scm_query_uses_prior_fat_clock_for_incremental_followups_when_mergebase_is_unchanged() {
     if !tool_available("git") {
         return;

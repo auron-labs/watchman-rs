@@ -7,6 +7,10 @@
 
 use serde_json::Value;
 use serde_json::json;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+use watchman::fs_detect::detect_case_sensitivity;
 use watchman::protocol::ProtocolState;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
@@ -322,6 +326,116 @@ fn query_since_tick_returns_changed_files_and_requested_metadata() {
 }
 
 #[test]
+fn query_since_timestamp_is_inclusive_and_not_fresh() {
+    let root = temp_root("query-since-timestamp");
+    std::fs::write(root.join("tracked.txt"), b"before").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    std::fs::write(root.join("tracked.txt"), b"after").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: root.join("tracked.txt"),
+            kind: FileChangeKind::Modify,
+        }]),
+    ));
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name", "new"],
+                "since": timestamp,
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    assert_eq!(response[0]["is_fresh_instance"], json!(false));
+    assert_eq!(
+        response[0]["files"],
+        json!([{"name": "tracked.txt", "new": false}])
+    );
+}
+
+#[test]
+fn query_since_named_cursor_persists_and_advances() {
+    let root = temp_root("query-named-cursor");
+    std::fs::write(root.join("before.txt"), b"before").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let first = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name", "new"], "since": "n:test"}),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(first[0]["is_fresh_instance"], true);
+    assert_eq!(
+        first[0]["files"],
+        json!([{"name": "before.txt", "new": true}])
+    );
+
+    let cursors = state.handle_request(
+        &[json!("debug-show-cursors"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    let initial_tick = cursors[0]["cursors"]["test"]
+        .as_u64()
+        .expect("named cursor should store an initial tick");
+
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: root.join("after.txt"),
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+
+    let second = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name", "new"], "since": "n:test"}),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(second[0]["is_fresh_instance"], false);
+    assert_eq!(
+        second[0]["files"],
+        json!([{"name": "after.txt", "new": true}])
+    );
+
+    let cursors = state.handle_request(
+        &[json!("debug-show-cursors"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    let advanced_tick = cursors[0]["cursors"]["test"].as_u64().unwrap();
+    assert!(advanced_tick >= initial_tick);
+
+    let third = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "since": "n:test"}),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(third[0]["is_fresh_instance"], false);
+    assert_eq!(third[0]["files"], json!([]));
+}
+
+#[test]
 fn stale_generation_since_returns_full_snapshot() {
     let root = temp_root("query-stale-generation");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
@@ -425,6 +539,56 @@ fn query_supports_generators_and_expression_filters() {
 }
 
 #[test]
+fn query_default_case_sensitivity_follows_watched_root() {
+    let root = temp_root("query-case-sensitive-root");
+    std::fs::write(root.join("Hello"), b"hello").unwrap();
+    std::fs::write(root.join("hello.c"), b"hello.c").unwrap();
+
+    let expected_case_sensitive = expected_root_case_sensitivity(&root);
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let default_match = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "glob": ["Hello*"]}),
+        ],
+        "/tmp/sock",
+    );
+    let explicit_case_sensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "glob": ["Hello*"], "case_sensitive": true}),
+        ],
+        "/tmp/sock",
+    );
+    let explicit_case_insensitive = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "glob": ["Hello*"], "case_sensitive": false}),
+        ],
+        "/tmp/sock",
+    );
+
+    let expected_default = if expected_case_sensitive {
+        json!(["Hello"])
+    } else {
+        json!(["Hello", "hello.c"])
+    };
+
+    assert_eq!(default_match[0]["files"], expected_default);
+    assert_eq!(explicit_case_sensitive[0]["files"], json!(["Hello"]));
+    assert_eq!(
+        explicit_case_insensitive[0]["files"],
+        json!(["Hello", "hello.c"])
+    );
+}
+
+#[test]
 fn query_generator_parity_validation_and_dedup_behaviors() {
     let root = temp_root("query-phase6-generator-parity");
     std::fs::create_dir_all(root.join("includes/second")).unwrap();
@@ -490,6 +654,44 @@ fn query_generator_parity_validation_and_dedup_behaviors() {
     assert_eq!(
         dedup_overlap[0]["files"],
         json!(["includes/a.h", "includes/second/bar.h"])
+    );
+
+    let path_duplicates = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "path": ["includes", {"path": "includes/a.h", "depth": 0}],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        path_duplicates[0]["files"],
+        json!([
+            "includes/a.h",
+            "includes/second",
+            "includes/second/bar.h",
+            "includes/a.h"
+        ])
+    );
+
+    let dedup_path_duplicates = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "path": ["includes", {"path": "includes/a.h", "depth": 0}],
+                "dedup_results": true,
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        dedup_path_duplicates[0]["files"],
+        json!(["includes/a.h", "includes/second", "includes/second/bar.h"])
     );
 
     let empty_glob = state.handle_request(
@@ -652,6 +854,179 @@ fn query_generator_parity_respects_relative_root_case_and_glob_flags() {
 }
 
 #[test]
+fn query_since_unions_with_path_generator_and_only_dedups_when_requested() {
+    let root = temp_root("query-since-path-union");
+    std::fs::create_dir_all(root.join("scoped")).unwrap();
+    std::fs::write(root.join("scoped/keep.txt"), b"keep").unwrap();
+    std::fs::write(root.join("scoped/overlap.txt"), b"before").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let clock = state.handle_request(
+        &[
+            json!("clock"),
+            json!(root.clone()),
+            json!({"sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    )[0]["clock"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    std::fs::write(root.join("changed-outside.txt"), b"changed").unwrap();
+    std::fs::write(root.join("scoped/overlap.txt"), b"after").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![
+            FileChange {
+                path: root.join("changed-outside.txt"),
+                kind: FileChangeKind::Create,
+            },
+            FileChange {
+                path: root.join("scoped/overlap.txt"),
+                kind: FileChangeKind::Modify,
+            },
+        ]),
+    ));
+
+    let union = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({
+                "fields": ["name"],
+                "since": clock.clone(),
+                "path": [
+                    {"path": "scoped/keep.txt", "depth": 0},
+                    {"path": "scoped/overlap.txt", "depth": 0},
+                ],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        union[0]["files"],
+        json!([
+            "changed-outside.txt",
+            "scoped/overlap.txt",
+            "scoped/keep.txt",
+            "scoped/overlap.txt"
+        ])
+    );
+
+    let deduped = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "since": clock,
+                "path": [
+                    {"path": "scoped/keep.txt", "depth": 0},
+                    {"path": "scoped/overlap.txt", "depth": 0},
+                ],
+                "dedup_results": true,
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        deduped[0]["files"],
+        json!([
+            "changed-outside.txt",
+            "scoped/overlap.txt",
+            "scoped/keep.txt"
+        ])
+    );
+}
+
+#[test]
+fn query_since_unions_with_glob_generator_and_dedups_overlap() {
+    let root = temp_root("query-since-glob-union");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/static.rs"), b"static").unwrap();
+    std::fs::write(root.join("src/changed.rs"), b"before").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let clock = state.handle_request(
+        &[
+            json!("clock"),
+            json!(root.clone()),
+            json!({"sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    )[0]["clock"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    std::fs::write(root.join("src/changed.rs"), b"after").unwrap();
+    std::fs::write(root.join("changed-outside.txt"), b"changed").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![
+            FileChange {
+                path: root.join("src/changed.rs"),
+                kind: FileChangeKind::Modify,
+            },
+            FileChange {
+                path: root.join("changed-outside.txt"),
+                kind: FileChangeKind::Create,
+            },
+        ]),
+    ));
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "since": clock,
+                "glob": ["**/*.rs"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        response[0]["files"],
+        json!(["changed-outside.txt", "src/changed.rs", "src/static.rs"])
+    );
+}
+
+#[test]
+fn query_glob_rejects_unresolved_relative_root() {
+    let root = temp_root("query-bogus-relative-root");
+    std::fs::create_dir_all(root.join("includes")).unwrap();
+    std::fs::write(root.join("includes/a.h"), b"a").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "fields": ["name"],
+                "glob": ["*/*.h"],
+                "relative_root": "bogus",
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        response[0]["error"].as_str().unwrap().contains(
+            "glob_generator could not resolve bogus, check your relative_root parameter!"
+        )
+    );
+}
+
+#[test]
 fn query_rejects_non_string_since_without_saved_state_flow() {
     let root = temp_root("query-invalid-since");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
@@ -695,6 +1070,63 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
             .as_str()
             .unwrap()
             .contains("failed to parse query: unknown expression term 'dont-implement-this-term'")
+    );
+
+    let bare_name = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "expression": "name"}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        bare_name[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse query: Expected array for 'name' term")
+    );
+
+    let bad_name_arity = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "expression": ["name", "one", "two", "three"]}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        bad_name_arity[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse query: Invalid number of arguments for 'name' term")
+    );
+
+    let bad_name_argument = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "expression": ["name", 2]}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(bad_name_argument[0]["error"].as_str().unwrap().contains(
+        "failed to parse query: Argument 2 to 'name' must be either a string or an array of string"
+    ));
+
+    let bad_name_scope = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "expression": ["name", "tracked.txt", "oops"]}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        bad_name_scope[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to parse query: Invalid scope 'oops' for name expression")
     );
 
     let bad_sync_timeout = state.handle_request(
@@ -861,6 +1293,94 @@ fn query_supports_match_pcre_dirname_and_casefolded_name_terms() {
         name_array[0]["files"],
         json!(["other/readme.md", "src/main.rs"])
     );
+}
+
+#[test]
+fn query_lock_timeout_controls_snapshot_lock_waits() {
+    let root = temp_root("query-lock-timeout");
+    std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let root_resolution = state
+        .roots_for_test()
+        .resolve_existing(&root)
+        .unwrap()
+        .unwrap();
+    let view = root_resolution.root.view();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let blocked_view = view.clone();
+    let blocker =
+        thread::spawn(move || blocked_view.hold_query_lock_for_test(ready_tx, release_rx));
+    ready_rx.recv().unwrap();
+
+    let zero_timeout = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "lock_timeout": 0, "sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        zero_timeout[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("timed out waiting for view lock after 0 ms")
+    );
+
+    let short_timeout = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"], "lock_timeout": 10, "sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        short_timeout[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("timed out waiting for view lock after 10 ms")
+    );
+
+    release_tx.send(()).unwrap();
+    blocker.join().unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let blocked_view = view.clone();
+    let blocker =
+        thread::spawn(move || blocked_view.hold_query_lock_for_test(ready_tx, release_rx));
+    ready_rx.recv().unwrap();
+
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        release_tx.send(()).unwrap();
+    });
+    let start = Instant::now();
+    let default_timeout = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        default_timeout[0].get("error").is_none(),
+        "{default_timeout:?}"
+    );
+    assert_eq!(default_timeout[0]["files"], json!(["tracked.txt"]));
+    assert!(
+        start.elapsed() >= Duration::from_millis(20),
+        "default query should wait for the held snapshot lock"
+    );
+
+    releaser.join().unwrap();
+    blocker.join().unwrap();
 }
 
 #[test]
@@ -1425,9 +1945,10 @@ fn query_renders_sha1hex_with_null_and_error_shapes() {
 }
 
 #[test]
-fn since_command_returns_fresh_instance_results_for_null_clock() {
+fn since_command_returns_default_object_fields_for_null_clock() {
     let root = temp_root("since-command");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+    let metadata = std::fs::metadata(root.join("tracked.txt")).unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
@@ -1437,7 +1958,63 @@ fn since_command_returns_fresh_instance_results_for_null_clock() {
     );
 
     assert_eq!(response[0]["is_fresh_instance"], json!(true));
-    assert_eq!(response[0]["files"], json!(["tracked.txt"]));
+    let files = response[0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    let file = files[0].as_object().unwrap();
+    assert_eq!(file["name"], json!("tracked.txt"));
+    assert_eq!(file["exists"], json!(true));
+    assert_eq!(file["new"], json!(true));
+    assert_eq!(file["size"], json!(metadata.len()));
+    assert_eq!(file["mode"], json!(metadata.mode()));
+    for key in ["uid", "gid", "ino", "dev", "nlink", "cclock", "oclock", "ctime", "mtime"] {
+        assert!(
+            file.get(key).is_some(),
+            "expected default since field {key} to be present"
+        );
+    }
+}
+
+#[test]
+fn since_command_filters_with_optional_patterns_argument() {
+    let root = temp_root("since-command-patterns");
+    std::fs::write(root.join("changed.rs"), b"before").unwrap();
+    std::fs::write(root.join("changed.txt"), b"before").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let clock =
+        state.handle_request(&[json!("clock"), json!(root.clone())], "/tmp/sock")[0]["clock"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    std::fs::write(root.join("changed.rs"), b"after").unwrap();
+    std::fs::write(root.join("changed.txt"), b"after").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![
+            FileChange {
+                path: root.join("changed.rs"),
+                kind: FileChangeKind::Modify,
+            },
+            FileChange {
+                path: root.join("changed.txt"),
+                kind: FileChangeKind::Modify,
+            },
+        ]),
+    ));
+
+    let response = state.handle_request(
+        &[json!("since"), json!(root), json!(clock), json!("*.rs")],
+        "/tmp/sock",
+    );
+
+    let files = response[0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    let file = files[0].as_object().unwrap();
+    assert_eq!(file["name"], json!("changed.rs"));
+    assert_eq!(file["exists"], json!(true));
+    assert_eq!(file["new"], json!(false));
 }
 
 fn temp_root(name: &str) -> std::path::PathBuf {
@@ -1449,4 +2026,29 @@ fn temp_root(name: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
+}
+
+fn expected_root_case_sensitivity(root: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let canonical = std::fs::canonicalize(root).unwrap();
+        let path = CString::new(canonical.as_os_str().as_bytes()).unwrap();
+        let result = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        assert_ne!(result, -1, "pathconf(_PC_CASE_SENSITIVE) should succeed");
+        result != 0
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = root;
+        false
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        detect_case_sensitivity(root).unwrap()
+    }
 }

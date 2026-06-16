@@ -103,6 +103,54 @@ impl ClockState {
         }
     }
 
+    pub fn resolve_since_boundary(
+        &self,
+        since: Option<&str>,
+        last_age_out_tick: u64,
+        named_cursor_tick: Option<u64>,
+    ) -> (Option<u64>, bool) {
+        let Some(since) = since else {
+            return (None, true);
+        };
+
+        if since == self.current_clock_string() {
+            return (Some(self.tick), false);
+        }
+
+        match parse_clock(since) {
+            Some(ParsedClock::Current {
+                start_time,
+                pid,
+                root_number,
+                tick,
+            }) => {
+                let same_root = start_time == self.identity.start_time
+                    && pid == self.identity.pid
+                    && root_number == self.identity.root_number;
+                if !same_root {
+                    return (Some(0), true);
+                }
+
+                let is_fresh_instance = self.fresh_instance || tick < last_age_out_tick;
+                (
+                    Some(if is_fresh_instance { 0 } else { tick }),
+                    is_fresh_instance,
+                )
+            }
+            Some(ParsedClock::Legacy { .. }) => (Some(0), true),
+            Some(ParsedClock::NamedCursor(_)) => {
+                let tick = named_cursor_tick.unwrap_or(0);
+                let is_fresh_instance =
+                    named_cursor_tick.is_none() || self.fresh_instance || tick < last_age_out_tick;
+                (
+                    Some(if is_fresh_instance { 0 } else { tick }),
+                    is_fresh_instance,
+                )
+            }
+            None => (None, true),
+        }
+    }
+
     pub fn advance_tick(&mut self) -> u64 {
         self.tick += 1;
         self.fresh_instance = false;
