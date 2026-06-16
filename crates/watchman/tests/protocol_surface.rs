@@ -70,6 +70,30 @@ fn unknown_command_surface() {
 }
 
 #[test]
+fn empty_request_surface_matches_upstream_invalid_command_shape() {
+    let _guard = protocol_surface_test_lock();
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(&[], "/tmp/sock");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses[0]["error"],
+        "watchman::CommandValidationError: failed to validate command: invalid command (expected an array with some elements!)"
+    );
+}
+
+#[test]
+fn non_string_command_surface_matches_upstream_invalid_command_shape() {
+    let _guard = protocol_surface_test_lock();
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(&[json!({"not":"a command"})], "/tmp/sock");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses[0]["error"],
+        "watchman::CommandValidationError: failed to validate command: invalid command: expected element 0 to be the command name"
+    );
+}
+
+#[test]
 fn unwatched_root_errors_match_upstream_root_resolve_shape() {
     let _guard = protocol_surface_test_lock();
     let root = unique_temp_root("watchman-unwatched-root-surface");
@@ -166,6 +190,26 @@ fn version_with_capability_negotiation_surface() {
     );
     let err = responses[0]["error"].as_str().unwrap();
     assert!(err.contains("client required capabilities ["));
+}
+
+#[test]
+fn version_required_capability_error_matches_upstream_spacing() {
+    let _guard = protocol_surface_test_lock();
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(
+        &[
+            json!("version"),
+            json!({
+                "required": ["cmd-unknown-capability-a", "cmd-unknown-capability-b"]
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    assert_eq!(
+        responses[0]["error"],
+        "client required capabilities [cmd-unknown-capability-a, cmd-unknown-capability-b] not supported by this server"
+    );
 }
 
 #[test]

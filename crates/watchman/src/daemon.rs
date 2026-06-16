@@ -13,6 +13,7 @@ use crate::session::ClientSession;
 use crate::signals;
 use anyhow::Context;
 use anyhow::anyhow;
+use serde_json::json;
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -374,7 +375,13 @@ fn handle_client(
             }
             ReadRequestResult::Closed => break,
         };
-        let (encoding, request) = decode_request(&buf)?;
+        let (encoding, request) = match decode_and_validate_request(&buf) {
+            Ok((encoding, request)) => (encoding, request),
+            Err((encoding, error)) => {
+                write_envelope(&mut stream, encoding, &error)?;
+                continue;
+            }
+        };
         session_encoding = encoding;
         let should_proxy = {
             let state = state.lock().unwrap_or_else(|err| err.into_inner());
@@ -547,7 +554,7 @@ fn write_proxy_chunk(
     Ok(())
 }
 
-fn decode_request(data: &[u8]) -> anyhow::Result<(Encoding, Vec<serde_json::Value>)> {
+fn decode_request(data: &[u8]) -> anyhow::Result<(Encoding, serde_json::Value)> {
     if data.starts_with(&[0, 1]) {
         let normalized = normalize_bser_request(data)?;
         let v = decode_bser_request(&normalized)?;
@@ -558,13 +565,49 @@ fn decode_request(data: &[u8]) -> anyhow::Result<(Encoding, Vec<serde_json::Valu
         return Ok((Encoding::BserV2, v));
     }
     let text = std::str::from_utf8(data)?.trim();
-    let v: Vec<serde_json::Value> = serde_json::from_str(text)?;
+    let v = serde_json::from_str(text)?;
     Ok((Encoding::Json, v))
 }
 
-fn decode_bser_request(data: &[u8]) -> anyhow::Result<Vec<serde_json::Value>> {
-    let request: Vec<serde_bser::value::Value> = serde_bser::from_slice(data)?;
-    request.into_iter().map(bser_value_to_json).collect()
+fn response_encoding_for_request_bytes(data: &[u8]) -> Encoding {
+    match data.get(..2) {
+        Some([0, 1]) => Encoding::BserV1,
+        Some([0, 2]) => Encoding::BserV2,
+        _ => Encoding::Json,
+    }
+}
+
+fn malformed_request_error(data: &[u8], err: &anyhow::Error) -> serde_json::Value {
+    let message = match response_encoding_for_request_bytes(data) {
+        Encoding::Json => format!("invalid json: {err}"),
+        Encoding::BserV1 | Encoding::BserV2 => format!("invalid bser: {err}"),
+    };
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "error": message,
+    })
+}
+
+fn decode_and_validate_request(
+    data: &[u8],
+) -> Result<(Encoding, Vec<serde_json::Value>), (Encoding, serde_json::Value)> {
+    let (encoding, request) = match decode_request(data) {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            let encoding = response_encoding_for_request_bytes(data);
+            return Err((encoding, malformed_request_error(data, &err)));
+        }
+    };
+
+    match crate::protocol::parse_untyped_request(request) {
+        Ok(request) => Ok((encoding, request)),
+        Err(error) => Err((encoding, error)),
+    }
+}
+
+fn decode_bser_request(data: &[u8]) -> anyhow::Result<serde_json::Value> {
+    let request: serde_bser::value::Value = serde_bser::from_slice(data)?;
+    bser_value_to_json(request)
 }
 
 fn bser_value_to_json(value: serde_bser::value::Value) -> anyhow::Result<serde_json::Value> {
@@ -773,9 +816,9 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use super::{
-        Encoding, SessionCleanup, bser_value_to_json, decode_request, encode_bser_v1,
-        normalize_bser_request, parse_bser_request_len, proxy_connection, read_request,
-        try_split_request, write_envelope,
+        Encoding, SessionCleanup, bser_value_to_json, decode_and_validate_request, decode_request,
+        encode_bser_v1, malformed_request_error, normalize_bser_request, parse_bser_request_len,
+        proxy_connection, read_request, try_split_request, write_envelope,
     };
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
@@ -806,7 +849,32 @@ mod tests {
         let (encoding, decoded) = decode_request(&frame).unwrap();
 
         assert!(matches!(encoding, super::Encoding::BserV1));
-        assert_eq!(decoded, request);
+        assert_eq!(decoded, json!(request));
+    }
+
+    #[test]
+    fn decode_request_preserves_non_array_json_for_shape_validation() {
+        let (encoding, decoded) = decode_request(br#"{"not":"an array"}"#).unwrap();
+
+        assert!(matches!(encoding, super::Encoding::Json));
+        let err = crate::protocol::parse_untyped_request(decoded).unwrap_err();
+        assert_eq!(
+            err["error"],
+            "watchman::CommandValidationError: failed to validate command: invalid command (expected an array with some elements!)"
+        );
+    }
+
+    #[test]
+    fn malformed_request_error_uses_structured_json_shape() {
+        let err = decode_request(br#"{"#).unwrap_err();
+        let response = malformed_request_error(br#"{"#, &err);
+        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|msg| msg.starts_with("invalid json:")),
+            "unexpected error response: {response}"
+        );
     }
 
     #[test]
@@ -924,6 +992,33 @@ mod tests {
                 .lock()
                 .unwrap()
                 .has_daemon_subscription_root_for_test(&root)
+        );
+    }
+
+    #[test]
+    fn decode_and_validate_request_returns_error_envelope_for_malformed_json() {
+        let (encoding, response) = decode_and_validate_request(br#"{"#).unwrap_err();
+        assert!(matches!(encoding, Encoding::Json));
+        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|msg| msg.starts_with("invalid json:")),
+            "unexpected response: {response}"
+        );
+    }
+
+    #[test]
+    fn decode_and_validate_request_returns_error_envelope_for_malformed_bser() {
+        let bad_bser = [0, 2, 0, 0, 0, 0, 0xff];
+        let (encoding, response) = decode_and_validate_request(&bad_bser).unwrap_err();
+        assert!(matches!(encoding, Encoding::BserV2));
+        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|msg| msg.starts_with("invalid bser:")),
+            "unexpected response: {response}"
         );
     }
 

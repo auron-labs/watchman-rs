@@ -273,8 +273,9 @@ impl ProtocolState {
         sockname: &str,
         client_mode: bool,
     ) -> SessionResponse {
-        let Some(cmd) = request.first().and_then(|v| v.as_str()) else {
-            return SessionResponse::immediate(vec![unknown_command("<non-string>")]);
+        let cmd = match validate_request_slice(request) {
+            Ok(cmd) => cmd,
+            Err(err) => return SessionResponse::immediate(vec![err]),
         };
 
         if cmd == COMMAND_DEBUG_POISON {
@@ -2050,7 +2051,10 @@ pub fn handle_client_mode_request(
     request: &[serde_json::Value],
     sockname: &str,
 ) -> Option<Vec<serde_json::Value>> {
-    let cmd = request.first().and_then(|value| value.as_str())?;
+    let cmd = match validate_request_slice(request) {
+        Ok(cmd) => cmd,
+        Err(err) => return Some(vec![err]),
+    };
     match cmd {
         COMMAND_VERSION => Some(vec![version_response(request)]),
         COMMAND_LIST_CAPABILITIES => Some(vec![json!({
@@ -2078,6 +2082,41 @@ fn unknown_command(cmd: &str) -> serde_json::Value {
     json!({
         "version":crate::PACKAGE_VERSION,
         "error": format!("watchman::CommandValidationError: failed to validate command: unknown command {}", cmd)
+    })
+}
+
+pub fn parse_untyped_request(
+    request: serde_json::Value,
+) -> Result<Vec<serde_json::Value>, serde_json::Value> {
+    let serde_json::Value::Array(request) = request else {
+        return Err(command_validation_error(
+            "invalid command (expected an array with some elements!)",
+        ));
+    };
+
+    validate_request_slice(&request).map_err(|err| err.clone())?;
+    Ok(request)
+}
+
+fn validate_request_slice(request: &[serde_json::Value]) -> Result<&str, serde_json::Value> {
+    if request.is_empty() {
+        return Err(command_validation_error(
+            "invalid command (expected an array with some elements!)",
+        ));
+    }
+
+    request
+        .first()
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| {
+            command_validation_error("invalid command: expected element 0 to be the command name")
+        })
+}
+
+fn command_validation_error(message: &str) -> serde_json::Value {
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "error": format!("watchman::CommandValidationError: failed to validate command: {message}")
     })
 }
 
@@ -2556,7 +2595,7 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
             "error".to_string(),
             serde_json::Value::String(format!(
                 "client required capabilities [{}] not supported by this server",
-                unsupported_required.join(",")
+                unsupported_required.join(", ")
             )),
         );
     }
