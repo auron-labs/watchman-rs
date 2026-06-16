@@ -277,8 +277,9 @@ impl ProtocolState {
         sockname: &str,
         client_mode: bool,
     ) -> SessionResponse {
-        let Some(cmd) = request.first().and_then(|v| v.as_str()) else {
-            return SessionResponse::immediate(vec![unknown_command("<non-string>")]);
+        let cmd = match validate_request_slice(request) {
+            Ok(cmd) => cmd,
+            Err(err) => return SessionResponse::immediate(vec![err]),
         };
 
         if cmd == COMMAND_DEBUG_POISON {
@@ -390,11 +391,11 @@ impl ProtocolState {
                 .and_then(|v| v.as_str())
                 .unwrap_or("subscription");
             if session.has_seen_subscription(sub) {
-                return SessionResponse::immediate(vec![json!({
-                    "version":crate::PACKAGE_VERSION,
-                    "subscribe": sub,
-                    "warning": format!("subscription name '{}' is not unique", sub)
-                })]);
+                return SessionResponse::immediate(vec![subscribe_duplicate_warning_response(
+                    sub,
+                    json!(root.root.current_clock_string()),
+                    root.root.asserted_states().into_iter().collect(),
+                )]);
             }
             let query = request.get(3).cloned().unwrap_or_else(|| json!({}));
             let query = inject_relative_root(&query, root.relative_path.as_deref());
@@ -1083,11 +1084,11 @@ impl ProtocolState {
             .and_then(|v| v.as_str())
             .unwrap_or("subscription");
         if session.has_seen_subscription(sub) {
-            return SessionResponse::immediate(vec![json!({
-                "version":crate::PACKAGE_VERSION,
-                "subscribe": sub,
-                "warning": format!("subscription name '{}' is not unique", sub)
-            })]);
+            return SessionResponse::immediate(vec![subscribe_duplicate_warning_response(
+                sub,
+                scm.clock.clone(),
+                root.root.asserted_states().into_iter().collect(),
+            )]);
         }
 
         session.remember_subscription(sub);
@@ -2065,7 +2066,10 @@ pub fn handle_client_mode_request(
     request: &[serde_json::Value],
     sockname: &str,
 ) -> Option<Vec<serde_json::Value>> {
-    let cmd = request.first().and_then(|value| value.as_str())?;
+    let cmd = match validate_request_slice(request) {
+        Ok(cmd) => cmd,
+        Err(err) => return Some(vec![err]),
+    };
     match cmd {
         COMMAND_VERSION => Some(vec![version_response(request)]),
         COMMAND_LIST_CAPABILITIES => Some(vec![json!({
@@ -2093,6 +2097,41 @@ fn unknown_command(cmd: &str) -> serde_json::Value {
     json!({
         "version":crate::PACKAGE_VERSION,
         "error": format!("watchman::CommandValidationError: failed to validate command: unknown command {}", cmd)
+    })
+}
+
+pub fn parse_untyped_request(
+    request: serde_json::Value,
+) -> Result<Vec<serde_json::Value>, serde_json::Value> {
+    let serde_json::Value::Array(request) = request else {
+        return Err(command_validation_error(
+            "invalid command (expected an array with some elements!)",
+        ));
+    };
+
+    validate_request_slice(&request).map_err(|err| err.clone())?;
+    Ok(request)
+}
+
+fn validate_request_slice(request: &[serde_json::Value]) -> Result<&str, serde_json::Value> {
+    if request.is_empty() {
+        return Err(command_validation_error(
+            "invalid command (expected an array with some elements!)",
+        ));
+    }
+
+    request
+        .first()
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| {
+            command_validation_error("invalid command: expected element 0 to be the command name")
+        })
+}
+
+fn command_validation_error(message: &str) -> serde_json::Value {
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "error": format!("watchman::CommandValidationError: failed to validate command: {message}")
     })
 }
 
@@ -2490,6 +2529,16 @@ fn subscribe_response(
     response
 }
 
+fn subscribe_duplicate_warning_response(
+    name: &str,
+    clock: Value,
+    asserted_states: Vec<String>,
+) -> Value {
+    let mut response = subscribe_response(name, clock, asserted_states, None);
+    response["warning"] = json!(format!("subscription name '{}' is not unique", name));
+    response
+}
+
 fn unilateral_response(
     name: &str,
     root: &std::path::Path,
@@ -2506,8 +2555,10 @@ fn unilateral_response(
         "unilateral":true,
         "is_fresh_instance":is_fresh_instance,
         "clock":clock,
-        "files":files,
     });
+    if !files.as_array().is_some_and(Vec::is_empty) {
+        response["files"] = files;
+    }
     if let Some(since) = since {
         response["since"] = since;
     }
@@ -2574,7 +2625,7 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
             "error".to_string(),
             serde_json::Value::String(format!(
                 "client required capabilities [{}] not supported by this server",
-                unsupported_required.join(",")
+                unsupported_required.join(", ")
             )),
         );
     }

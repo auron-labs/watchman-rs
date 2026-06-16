@@ -207,6 +207,28 @@ impl Connector {
                     stderr: "".to_string(),
                 })?;
 
+            if !output.status.success() {
+                #[cfg(unix)]
+                let reason = format!(
+                    "`watchman get-sockname` returned error code {} when called as user {}. Error: {}",
+                    output.status.code().unwrap_or_default(),
+                    unsafe { libc::geteuid() },
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                #[cfg(windows)]
+                let reason = format!(
+                    "`watchman get-sockname` returned error code {}. Error: {}",
+                    output.status.code().unwrap_or_default(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+
+                return Err(Error::ConnectionDiscovery {
+                    watchman_path: watchman_path.to_path_buf(),
+                    reason,
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                });
+            }
+
             let info: GetSockNameResponse =
                 serde_bser::from_slice(&output.stdout).map_err(|source| {
                     Error::ConnectionDiscovery {
@@ -1090,6 +1112,59 @@ mod tests {
 
         let _ = std::fs::remove_file(&script);
         let _ = std::fs::remove_file(&args_log);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_unix_domain_path_reports_non_zero_get_sockname_exit() {
+        let unique = format!(
+            "watchman-client-discovery-error-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("watchman-discovery");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'boom on stderr\\n' >&2\nexit 3\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let err = Connector::new()
+            .watchman_cli_path(&script)
+            .resolve_unix_domain_path()
+            .await
+            .expect_err("non-zero get-sockname exit should fail discovery");
+
+        match err {
+            Error::ConnectionDiscovery { reason, stderr, .. } => {
+                assert_eq!(stderr, "boom on stderr\n");
+                assert!(
+                    reason.contains("`watchman get-sockname` returned error code 3"),
+                    "unexpected reason: {reason}"
+                );
+                assert!(
+                    reason.contains("boom on stderr"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected ConnectionDiscovery error, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(&script);
         let _ = std::fs::remove_dir(&dir);
     }
 

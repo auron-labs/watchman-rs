@@ -196,79 +196,9 @@ pub fn read_discovery_socket_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(sockname))
 }
 
-#[cfg(unix)]
-fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
-    signals::install_signal_handlers();
-    logging::initialize(
-        args.logfile.as_deref(),
-        args.log_level.unwrap_or(logging::LogLevel::Err),
-    )?;
-    let owns_socket_path = !args.inetd;
-    if owns_socket_path {
-        let _ = std::fs::remove_file(&args.unix_listener_path);
-    }
-    let listener = if args.inetd {
-        inherited_inetd_listener()?
-    } else {
-        UnixListener::bind(&args.unix_listener_path)?
-    };
-    listener.set_nonblocking(true)?;
-    let statefile = if args.no_save_state {
-        None
-    } else {
-        args.statefile.clone()
-    };
-    let (state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
-    let state = Arc::new(Mutex::new(state));
-    for warning in warnings {
-        eprintln!("{warning}");
-    }
-
-    publish_discovery_socket_path(&args.unix_listener_path)?;
-    if let Some(pipe) = startup_status {
-        write_startup_status(pipe, Ok(()))?;
-    }
-
-    if std::env::var_os("WATCHMAN_RUST_EXIT_AFTER_BIND").is_some() {
-        return Ok(());
-    }
-
-    let socket_path = args.unix_listener_path.clone();
-    let pidfile_path = args.pidfile.clone();
-    let sockname = args.unix_listener_path.display().to_string();
-
-    loop {
-        if signals::should_stop() {
-            break;
-        }
-        let (stream, _) = match listener.accept() {
-            Ok(result) => result,
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
-                for error in state.poll_runtime_activity() {
-                    eprintln!("{error}");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                continue;
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let state = Arc::clone(&state);
-        let sockname = sockname.clone();
-        thread::spawn(move || {
-            if let Err(err) = handle_client(stream, state, &sockname) {
-                eprintln!("{err}");
-            }
-        });
-    }
-
-    state
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .persist_and_sync()?;
-    drop(listener);
-    cleanup_runtime_artifacts(&socket_path, pidfile_path.as_deref(), owns_socket_path);
-    Ok(())
+#[cfg(not(unix))]
+fn serve(_args: Args) -> anyhow::Result<()> {
+    anyhow::bail!("watchman-rs daemon currently supports Unix only")
 }
 
 #[cfg(unix)]
@@ -375,6 +305,7 @@ fn handle_client(
             }
             ReadRequestResult::Closed => break,
         };
+// hint: Logic changed on both sides. Requires understanding intent of each change.
         let (encoding, request) = match decode_request(&buf) {
             Ok(decoded) => decoded,
             Err(DecodeRequestError::Validation { encoding, message }) => {
@@ -555,6 +486,7 @@ fn write_proxy_chunk(
     Ok(())
 }
 
+// hint: Structural and logic conflict. Both design and behavior differ.
 fn decode_request(data: &[u8]) -> Result<(Encoding, Vec<serde_json::Value>), DecodeRequestError> {
     if data.starts_with(&[0, 1]) {
         let normalized = normalize_bser_request(data).map_err(DecodeRequestError::Decode)?;
@@ -573,6 +505,109 @@ fn decode_request(data: &[u8]) -> Result<(Encoding, Vec<serde_json::Value>), Dec
         .map_err(anyhow::Error::from)
         .map_err(DecodeRequestError::Decode)?;
     validate_request_value(Encoding::Json, value)
+}
+
+fn response_encoding_for_request_bytes(data: &[u8]) -> Encoding {
+    match data.get(..2) {
+        Some([0, 1]) => Encoding::BserV1,
+        Some([0, 2]) => Encoding::BserV2,
+        _ => Encoding::Json,
+    }
+}
+
+fn malformed_request_error(data: &[u8], err: &anyhow::Error) -> serde_json::Value {
+    let message = match response_encoding_for_request_bytes(data) {
+        Encoding::Json => malformed_json_error_message(data, err),
+        Encoding::BserV1 | Encoding::BserV2 => malformed_bser_error_message(err),
+    };
+    json!({
+        "version": crate::PACKAGE_VERSION,
+        "error": message,
+    })
+}
+
+fn malformed_bser_error_message(err: &anyhow::Error) -> String {
+    if let Some(bser_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<serde_bser::Error>())
+    {
+        match bser_err {
+            serde_bser::Error::DeInvalidStartByte { byte, .. } => {
+                return format!(
+                    "invalid json at position 0: invalid bser encoding type: {byte:02x}"
+                );
+            }
+            serde_bser::Error::DeEof { expected, read } => {
+                return format!(
+                    "invalid json at position {read}: unexpected EOF at {read}: expected {} remaining but total document is {expected}",
+                    expected.saturating_sub(*read)
+                );
+            }
+            _ => {}
+        }
+    }
+    format!("invalid json at position 0: {err}")
+}
+
+fn malformed_json_error_message(data: &[u8], err: &anyhow::Error) -> String {
+    if let Some(json_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<serde_json::Error>())
+    {
+        let input = std::str::from_utf8(data).unwrap_or_default();
+        let position = json_error_position(input, json_err);
+        let rendered = json_err.to_string();
+        let reason = rendered.split(" at line ").next().unwrap_or("invalid json");
+        return format!("invalid json at position {position}: {reason}");
+    }
+    if let Some(utf8_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::str::Utf8Error>())
+    {
+        return format!(
+            "invalid json at position {}: {}",
+            utf8_err.valid_up_to(),
+            utf8_err
+        );
+    }
+    format!("invalid json at position 0: {err}")
+}
+
+fn json_error_position(input: &str, err: &serde_json::Error) -> usize {
+    let line = err.line();
+    let column = err.column();
+    if line <= 1 {
+        return column;
+    }
+
+    input
+        .split_inclusive('\n')
+        .take(line.saturating_sub(1))
+        .map(str::len)
+        .sum::<usize>()
+        + column
+}
+
+fn decode_and_validate_request(
+    data: &[u8],
+) -> Result<(Encoding, Vec<serde_json::Value>), (Encoding, serde_json::Value)> {
+    let (encoding, request) = match decode_request(data) {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            let encoding = response_encoding_for_request_bytes(data);
+            return Err((encoding, malformed_request_error(data, &err)));
+        }
+    };
+
+    match crate::protocol::parse_untyped_request(request) {
+        Ok(request) => Ok((encoding, request)),
+        Err(error) => Err((encoding, error)),
+    }
+}
+
+fn decode_bser_request(data: &[u8]) -> anyhow::Result<serde_json::Value> {
+    let request: serde_bser::value::Value = serde_bser::from_slice(data)?;
+    bser_value_to_json(request)
 }
 
 fn decode_bser_value(data: &[u8]) -> anyhow::Result<serde_json::Value> {
@@ -812,26 +847,6 @@ enum DecodeRequestError {
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    use std::io::{Cursor, Error, ErrorKind, Read};
-
-    #[cfg(unix)]
-    use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
-    #[cfg(unix)]
-    use std::time::Duration;
-
-    #[cfg(unix)]
-    use std::os::unix::net::UnixStream;
-
-    use super::{
-        Encoding, SessionCleanup, bser_value_to_json, decode_request, encode_bser_v1,
-        normalize_bser_request, parse_bser_request_len, proxy_connection, read_request,
-        try_split_request, write_envelope,
-    };
-    use crate::protocol::ProtocolState;
-    use crate::session::ClientSession;
-    use serde_json::json;
-
     #[test]
     fn splits_json_requests_on_newline() {
         assert_eq!(try_split_request(b"[\"get-pid\"]\nrest").unwrap(), Some(12));
@@ -857,7 +872,7 @@ mod tests {
         let (encoding, decoded) = decode_request(&frame).unwrap();
 
         assert!(matches!(encoding, super::Encoding::BserV1));
-        assert_eq!(decoded, request);
+        assert_eq!(decoded, json!(request));
     }
 
     #[test]
@@ -1147,6 +1162,108 @@ mod tests {
         drop(client_peer);
         thread.join().unwrap();
         crate::signals::reset_stop_state_for_test();
+    }
+
+    #[test]
+    fn decode_request_preserves_non_array_json_for_shape_validation() {
+        let (encoding, decoded) = decode_request(br#"{"not":"an array"}"#).unwrap();
+
+        assert!(matches!(encoding, super::Encoding::Json));
+        let err = crate::protocol::parse_untyped_request(decoded).unwrap_err();
+        assert_eq!(
+            err["error"],
+            "watchman::CommandValidationError: failed to validate command: invalid command (expected an array with some elements!)"
+        );
+    }
+
+    #[test]
+    fn malformed_request_error_uses_structured_json_shape() {
+        let err = decode_request(br#"{"#).unwrap_err();
+        let response = malformed_request_error(br#"{"#, &err);
+        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert_eq!(
+            response["error"],
+            "invalid json at position 1: EOF while parsing an object"
+        );
+    }
+
+    #[test]
+    fn decode_and_validate_request_returns_error_envelope_for_malformed_json() {
+        let (encoding, response) = decode_and_validate_request(br#"{"#).unwrap_err();
+        assert!(matches!(encoding, Encoding::Json));
+        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert_eq!(
+            response["error"],
+            "invalid json at position 1: EOF while parsing an object"
+        );
+    }
+
+    #[test]
+    fn decode_and_validate_request_returns_error_envelope_for_malformed_bser() {
+        let bad_bser = [0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff];
+        let (encoding, response) = decode_and_validate_request(&bad_bser).unwrap_err();
+        assert!(matches!(encoding, Encoding::BserV2));
+        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert_eq!(
+            response["error"],
+            "invalid json at position 0: invalid bser encoding type: ff"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_response_bytes_match_upstream_error_envelope_for_malformed_bser_v1() {
+        let response = daemon_response_bytes(&[0, 1, super::BSER_INT8, 1, 0xff]);
+        assert_eq!(&response[..3], &[0, 1, super::BSER_INT32]);
+        assert_eq!(
+            decode_bser_v1_response(&response),
+            json!({
+                "version": crate::PACKAGE_VERSION,
+                "error": "invalid json at position 0: invalid bser encoding type: ff",
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_response_bytes_match_upstream_error_envelope_for_malformed_bser_v2() {
+        let response = daemon_response_bytes(&[0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff]);
+        assert_eq!(&response[..2], &[0, 2]);
+        let decoded: serde_json::Value = serde_bser::from_slice(&response).unwrap();
+        assert_eq!(
+            decoded,
+            json!({
+                "version": crate::PACKAGE_VERSION,
+                "error": "invalid json at position 0: invalid bser encoding type: ff",
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    fn decode_bser_v1_response(frame: &[u8]) -> serde_json::Value {
+        let mut normalized = Vec::with_capacity(frame.len() + 4);
+        normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
+        normalized.extend_from_slice(&frame[2..]);
+        serde_bser::from_slice(&normalized).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn daemon_response_bytes(request: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        let (encoding, envelope) = match decode_and_validate_request(request) {
+            Ok((encoding, request)) => {
+                let mut state = ProtocolState::default();
+                let envelope = state
+                    .handle_request(&request, "/tmp/sock")
+                    .into_iter()
+                    .next()
+                    .expect("request should produce a response");
+                (encoding, envelope)
+            }
+            Err((encoding, error)) => (encoding, error),
+        };
+        write_envelope(&mut output, encoding, &envelope).unwrap();
+        output
     }
 }
 
