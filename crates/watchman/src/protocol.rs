@@ -387,11 +387,11 @@ impl ProtocolState {
                 .and_then(|v| v.as_str())
                 .unwrap_or("subscription");
             if session.has_seen_subscription(sub) {
-                return SessionResponse::immediate(vec![json!({
-                    "version":crate::PACKAGE_VERSION,
-                    "subscribe": sub,
-                    "warning": format!("subscription name '{}' is not unique", sub)
-                })]);
+                return SessionResponse::immediate(vec![subscribe_duplicate_warning_response(
+                    sub,
+                    json!(root.root.current_clock_string()),
+                    root.root.asserted_states().into_iter().collect(),
+                )]);
             }
             let query = request.get(3).cloned().unwrap_or_else(|| json!({}));
             let query = inject_relative_root(&query, root.relative_path.as_deref());
@@ -1075,11 +1075,11 @@ impl ProtocolState {
             .and_then(|v| v.as_str())
             .unwrap_or("subscription");
         if session.has_seen_subscription(sub) {
-            return SessionResponse::immediate(vec![json!({
-                "version":crate::PACKAGE_VERSION,
-                "subscribe": sub,
-                "warning": format!("subscription name '{}' is not unique", sub)
-            })]);
+            return SessionResponse::immediate(vec![subscribe_duplicate_warning_response(
+                sub,
+                scm.clock.clone(),
+                root.root.asserted_states().into_iter().collect(),
+            )]);
         }
 
         session.remember_subscription(sub);
@@ -2511,6 +2511,16 @@ fn subscribe_response(
     response
 }
 
+fn subscribe_duplicate_warning_response(
+    name: &str,
+    clock: Value,
+    asserted_states: Vec<String>,
+) -> Value {
+    let mut response = subscribe_response(name, clock, asserted_states, None);
+    response["warning"] = json!(format!("subscription name '{}' is not unique", name));
+    response
+}
+
 fn unilateral_response(
     name: &str,
     root: &std::path::Path,
@@ -2527,8 +2537,10 @@ fn unilateral_response(
         "unilateral":true,
         "is_fresh_instance":is_fresh_instance,
         "clock":clock,
-        "files":files,
     });
+    if !files.as_array().is_some_and(Vec::is_empty) {
+        response["files"] = files;
+    }
     if let Some(since) = since {
         response["since"] = since;
     }

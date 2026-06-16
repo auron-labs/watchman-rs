@@ -580,12 +580,35 @@ fn response_encoding_for_request_bytes(data: &[u8]) -> Encoding {
 fn malformed_request_error(data: &[u8], err: &anyhow::Error) -> serde_json::Value {
     let message = match response_encoding_for_request_bytes(data) {
         Encoding::Json => malformed_json_error_message(data, err),
-        Encoding::BserV1 | Encoding::BserV2 => format!("invalid bser: {err}"),
+        Encoding::BserV1 | Encoding::BserV2 => malformed_bser_error_message(err),
     };
     json!({
         "version": crate::PACKAGE_VERSION,
         "error": message,
     })
+}
+
+fn malformed_bser_error_message(err: &anyhow::Error) -> String {
+    if let Some(bser_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<serde_bser::Error>())
+    {
+        match bser_err {
+            serde_bser::Error::DeInvalidStartByte { byte, .. } => {
+                return format!(
+                    "invalid json at position 0: invalid bser encoding type: {byte:02x}"
+                );
+            }
+            serde_bser::Error::DeEof { expected, read } => {
+                return format!(
+                    "invalid json at position {read}: unexpected EOF at {read}: expected {} remaining but total document is {expected}",
+                    expected.saturating_sub(*read)
+                );
+            }
+            _ => {}
+        }
+    }
+    format!("invalid json at position 0: {err}")
 }
 
 fn malformed_json_error_message(data: &[u8], err: &anyhow::Error) -> String {
@@ -1045,15 +1068,42 @@ mod tests {
 
     #[test]
     fn decode_and_validate_request_returns_error_envelope_for_malformed_bser() {
-        let bad_bser = [0, 2, 0, 0, 0, 0, 0xff];
+        let bad_bser = [0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff];
         let (encoding, response) = decode_and_validate_request(&bad_bser).unwrap_err();
         assert!(matches!(encoding, Encoding::BserV2));
         assert_eq!(response["version"], crate::PACKAGE_VERSION);
-        assert!(
-            response["error"]
-                .as_str()
-                .is_some_and(|msg| msg.starts_with("invalid bser:")),
-            "unexpected response: {response}"
+        assert_eq!(
+            response["error"],
+            "invalid json at position 0: invalid bser encoding type: ff"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_response_bytes_match_upstream_error_envelope_for_malformed_bser_v1() {
+        let response = daemon_response_bytes(&[0, 1, super::BSER_INT8, 1, 0xff]);
+        assert_eq!(&response[..3], &[0, 1, super::BSER_INT32]);
+        assert_eq!(
+            decode_bser_v1_response(&response),
+            json!({
+                "version": crate::PACKAGE_VERSION,
+                "error": "invalid json at position 0: invalid bser encoding type: ff",
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_response_bytes_match_upstream_error_envelope_for_malformed_bser_v2() {
+        let response = daemon_response_bytes(&[0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff]);
+        assert_eq!(&response[..2], &[0, 2]);
+        let decoded: serde_json::Value = serde_bser::from_slice(&response).unwrap();
+        assert_eq!(
+            decoded,
+            json!({
+                "version": crate::PACKAGE_VERSION,
+                "error": "invalid json at position 0: invalid bser encoding type: ff",
+            })
         );
     }
 
@@ -1153,6 +1203,33 @@ mod tests {
         drop(client_peer);
         thread.join().unwrap();
         crate::signals::reset_stop_state_for_test();
+    }
+
+    #[cfg(unix)]
+    fn decode_bser_v1_response(frame: &[u8]) -> serde_json::Value {
+        let mut normalized = Vec::with_capacity(frame.len() + 4);
+        normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
+        normalized.extend_from_slice(&frame[2..]);
+        serde_bser::from_slice(&normalized).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn daemon_response_bytes(request: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        let (encoding, envelope) = match decode_and_validate_request(request) {
+            Ok((encoding, request)) => {
+                let mut state = ProtocolState::default();
+                let envelope = state
+                    .handle_request(&request, "/tmp/sock")
+                    .into_iter()
+                    .next()
+                    .expect("request should produce a response");
+                (encoding, envelope)
+            }
+            Err((encoding, error)) => (encoding, error),
+        };
+        write_envelope(&mut output, encoding, &envelope).unwrap();
+        output
     }
 }
 

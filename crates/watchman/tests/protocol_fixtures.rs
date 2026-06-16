@@ -8,11 +8,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
+use serde_json::json;
 use watchman::fields::NameOnly;
 use watchman::pdu::QueryResult;
 use watchman::pdu::SubscribeResponse;
+use watchman::protocol::ProtocolState;
+use watchman::session::ClientSession;
 use watchman::test_support::decode_bser;
 use watchman::test_support::decode_bser_value;
 use watchman::test_support::split_bser_frames;
@@ -63,6 +67,59 @@ fn fixture_for(scenario: &ManifestScenario) -> FixtureEnvelope {
         .join(&scenario.fixture_file);
     let fixture_json = fs::read_to_string(path).expect("read fixture");
     serde_json::from_str(&fixture_json).expect("valid fixture JSON")
+}
+
+fn scenario_by_id<'a>(manifest: &'a Manifest, id: &str) -> &'a ManifestScenario {
+    manifest
+        .scenarios
+        .iter()
+        .find(|item| item.id == id)
+        .unwrap_or_else(|| panic!("missing fixture scenario {id}"))
+}
+
+fn unique_temp_root(name: &str) -> std::path::PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "watchman-protocol-fixtures-{name}-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("temp root should be created");
+    root
+}
+
+fn normalize_response(
+    value: serde_json::Value,
+    sockname: &str,
+    root: &std::path::Path,
+) -> HashMap<String, serde_json::Value> {
+    let mut value = value;
+    let object = value.as_object_mut().expect("response should be an object");
+    for key in ["version", "clock"] {
+        if object.contains_key(key) {
+            object.insert(key.to_string(), json!(format!("<{key}>")));
+        }
+    }
+    for key in ["sockname", "unix_domain"] {
+        if object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| value == sockname)
+        {
+            object.insert(key.to_string(), json!("<sockname>"));
+        }
+    }
+    for key in ["root", "watch"] {
+        if object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| value == root.to_string_lossy())
+        {
+            object.insert(key.to_string(), json!("<root>"));
+        }
+    }
+    serde_json::from_value(value).expect("normalized response should remain an object")
 }
 
 #[test]
@@ -215,4 +272,85 @@ fn rejects_malformed_bser_fixture() {
     let malformed = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let result = split_bser_frames(&malformed);
     assert!(result.is_err());
+}
+
+#[test]
+fn get_sockname_fixtures_match_live_protocol_state_envelope() {
+    let manifest = load_manifest();
+    let mut state = ProtocolState::default();
+    let actual = state
+        .handle_request(&[json!("get-sockname")], "/tmp/sock")
+        .into_iter()
+        .next()
+        .expect("get-sockname response");
+    let normalized = normalize_response(actual, "/tmp/sock", Path::new("/unused-root"));
+
+    for scenario_id in [
+        "json-compact-get-sockname",
+        "json-pretty-get-sockname",
+        "bser-v1-get-sockname",
+        "bser-v2-get-sockname",
+    ] {
+        let fixture = fixture_for(scenario_by_id(&manifest, scenario_id));
+        assert_eq!(normalized, fixture.normalized_response, "{scenario_id}");
+    }
+}
+
+#[test]
+fn subscribe_fixtures_match_live_protocol_state_envelopes() {
+    let manifest = load_manifest();
+    let root = unique_temp_root("subscribe");
+    let sockname = "/tmp/protocol-fixtures.sock";
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+
+    let _ = state
+        .handle_request_for_session(&mut session, &[json!("watch"), json!(root)], sockname)
+        .envelopes();
+
+    let subscribe = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!("my_sub"),
+                json!({"fields": ["name"]}),
+            ],
+            sockname,
+        )
+        .envelopes();
+    assert_eq!(
+        subscribe.len(),
+        2,
+        "subscribe should emit ack and unilateral"
+    );
+
+    let duplicate = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!("my_sub"),
+                json!({"fields": ["name"]}),
+            ],
+            sockname,
+        )
+        .envelopes();
+    assert_eq!(duplicate.len(), 1, "duplicate subscribe should warn once");
+
+    let expected = [
+        ("subscribe-initial-response", &subscribe[0]),
+        ("subscribe-unilateral-envelope", &subscribe[1]),
+        ("subscribe-duplicate-name-warning", &duplicate[0]),
+    ];
+
+    for (scenario_id, actual) in expected {
+        let fixture = fixture_for(scenario_by_id(&manifest, scenario_id));
+        let normalized = normalize_response(actual.clone(), sockname, &root);
+        assert_eq!(normalized, fixture.normalized_response, "{scenario_id}");
+    }
+
+    let _ = fs::remove_dir_all(root);
 }
