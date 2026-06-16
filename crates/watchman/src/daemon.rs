@@ -196,8 +196,83 @@ pub fn read_discovery_socket_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(sockname))
 }
 
+#[cfg(unix)]
+fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
+    signals::install_signal_handlers();
+    logging::initialize(
+        args.logfile.as_deref(),
+        args.log_level.unwrap_or(logging::LogLevel::Err),
+    )?;
+    let owns_socket_path = !args.inetd;
+    if owns_socket_path {
+        let _ = std::fs::remove_file(&args.unix_listener_path);
+    }
+    let listener = if args.inetd {
+        inherited_inetd_listener()?
+    } else {
+        UnixListener::bind(&args.unix_listener_path)?
+    };
+    listener.set_nonblocking(true)?;
+    let statefile = if args.no_save_state {
+        None
+    } else {
+        args.statefile.clone()
+    };
+    let (state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
+    let state = Arc::new(Mutex::new(state));
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+
+    publish_discovery_socket_path(&args.unix_listener_path)?;
+    if let Some(pipe) = startup_status {
+        write_startup_status(pipe, Ok(()))?;
+    }
+
+    if std::env::var_os("WATCHMAN_RUST_EXIT_AFTER_BIND").is_some() {
+        return Ok(());
+    }
+
+    let socket_path = args.unix_listener_path.clone();
+    let pidfile_path = args.pidfile.clone();
+    let sockname = args.unix_listener_path.display().to_string();
+
+    loop {
+        if signals::should_stop() {
+            break;
+        }
+        let (stream, _) = match listener.accept() {
+            Ok(result) => result,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+                for error in state.poll_runtime_activity() {
+                    eprintln!("{error}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let state = Arc::clone(&state);
+        let sockname = sockname.clone();
+        thread::spawn(move || {
+            if let Err(err) = handle_client(stream, state, &sockname) {
+                eprintln!("{err}");
+            }
+        });
+    }
+
+    state
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .persist_and_sync()?;
+    drop(listener);
+    cleanup_runtime_artifacts(&socket_path, pidfile_path.as_deref(), owns_socket_path);
+    Ok(())
+}
+
 #[cfg(not(unix))]
-fn serve(_args: Args) -> anyhow::Result<()> {
+fn serve(_args: Args, _startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
     anyhow::bail!("watchman-rs daemon currently supports Unix only")
 }
 
@@ -306,13 +381,12 @@ fn handle_client(
             ReadRequestResult::Closed => break,
         };
 // hint: Logic changed on both sides. Requires understanding intent of each change.
-        let (encoding, request) = match decode_request(&buf) {
+        let (encoding, request) = match decode_and_validate_request(&buf) {
             Ok(decoded) => decoded,
-            Err(DecodeRequestError::Validation { encoding, message }) => {
-                write_envelope(&mut stream, encoding, &command_error_response(&message))?;
+            Err((encoding, envelope)) => {
+                write_envelope(&mut stream, encoding, &envelope)?;
                 break;
             }
-            Err(DecodeRequestError::Decode(err)) => return Err(err),
         };
         session_encoding = encoding;
         let should_proxy = {
@@ -378,11 +452,6 @@ fn read_request(
             Err(err) => return Err(err.into()),
         }
     }
-}
-
-#[cfg(not(unix))]
-fn serve(_args: Args) -> anyhow::Result<()> {
-    anyhow::bail!("watchman-rs daemon currently supports Unix only")
 }
 
 #[cfg(unix)]
@@ -487,7 +556,7 @@ fn write_proxy_chunk(
 }
 
 // hint: Structural and logic conflict. Both design and behavior differ.
-fn decode_request(data: &[u8]) -> Result<(Encoding, Vec<serde_json::Value>), DecodeRequestError> {
+fn decode_request(data: &[u8]) -> Result<(Encoding, serde_json::Value), DecodeRequestError> {
     if data.starts_with(&[0, 1]) {
         let normalized = normalize_bser_request(data).map_err(DecodeRequestError::Decode)?;
         let value = decode_bser_value(&normalized).map_err(DecodeRequestError::Decode)?;
@@ -515,7 +584,18 @@ fn response_encoding_for_request_bytes(data: &[u8]) -> Encoding {
     }
 }
 
-fn malformed_request_error(data: &[u8], err: &anyhow::Error) -> serde_json::Value {
+fn malformed_request_error(data: &[u8], err: &DecodeRequestError) -> serde_json::Value {
+    if let DecodeRequestError::Validation { message } = err {
+        return command_error_response(message);
+    }
+
+    let DecodeRequestError::Decode(err) = err else {
+        unreachable!();
+    };
+    malformed_request_decode_error(data, err)
+}
+
+fn malformed_request_decode_error(data: &[u8], err: &anyhow::Error) -> serde_json::Value {
     let message = match response_encoding_for_request_bytes(data) {
         Encoding::Json => malformed_json_error_message(data, err),
         Encoding::BserV1 | Encoding::BserV2 => malformed_bser_error_message(err),
@@ -605,11 +685,6 @@ fn decode_and_validate_request(
     }
 }
 
-fn decode_bser_request(data: &[u8]) -> anyhow::Result<serde_json::Value> {
-    let request: serde_bser::value::Value = serde_bser::from_slice(data)?;
-    bser_value_to_json(request)
-}
-
 fn decode_bser_value(data: &[u8]) -> anyhow::Result<serde_json::Value> {
     let request: serde_bser::value::Value = serde_bser::from_slice(data)?;
     bser_value_to_json(request)
@@ -618,26 +693,21 @@ fn decode_bser_value(data: &[u8]) -> anyhow::Result<serde_json::Value> {
 fn validate_request_value(
     encoding: Encoding,
     value: serde_json::Value,
-) -> Result<(Encoding, Vec<serde_json::Value>), DecodeRequestError> {
-    let serde_json::Value::Array(request) = value else {
-        return Err(DecodeRequestError::Validation {
-            encoding,
-            message: "invalid command (expected an array with some elements!)".to_string(),
-        });
+) -> Result<(Encoding, serde_json::Value), DecodeRequestError> {
+    let serde_json::Value::Array(request) = &value else {
+        return Ok((encoding, value));
     };
     if request.is_empty() {
         return Err(DecodeRequestError::Validation {
-            encoding,
             message: "invalid command (expected an array with some elements!)".to_string(),
         });
     }
     if !request[0].is_string() {
         return Err(DecodeRequestError::Validation {
-            encoding,
             message: "invalid command: expected element 0 to be the command name".to_string(),
         });
     }
-    Ok((encoding, request))
+    Ok((encoding, value))
 }
 
 fn bser_value_to_json(value: serde_bser::value::Value) -> anyhow::Result<serde_json::Value> {
@@ -840,13 +910,33 @@ fn command_error_response(message: &str) -> serde_json::Value {
 
 #[derive(Debug)]
 enum DecodeRequestError {
-    Validation { encoding: Encoding, message: String },
+    Validation { message: String },
     Decode(anyhow::Error),
 }
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
+    use std::io::{Cursor, Error, ErrorKind, Read};
+
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+    #[cfg(unix)]
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::time::Duration;
+
+    use super::{
+        Encoding, SessionCleanup, bser_value_to_json, decode_and_validate_request,
+        decode_request, encode_bser_v1, malformed_request_error, normalize_bser_request,
+        parse_bser_request_len, proxy_connection, read_request, try_split_request,
+        write_envelope,
+    };
+    use crate::protocol::ProtocolState;
+    use crate::session::ClientSession;
+    use serde_json::json;
+
     #[test]
     fn splits_json_requests_on_newline() {
         assert_eq!(try_split_request(b"[\"get-pid\"]\nrest").unwrap(), Some(12));
@@ -877,20 +967,14 @@ mod tests {
 
     #[test]
     fn rejects_non_array_json_requests_with_upstream_validation_message() {
-        let err = decode_request(br#"{"command":"version"}"#).unwrap_err();
+        let (encoding, response) =
+            decode_and_validate_request(br#"{"command":"version"}"#).unwrap_err();
 
-        match err {
-            super::DecodeRequestError::Validation { encoding, message } => {
-                assert!(matches!(encoding, Encoding::Json));
-                assert_eq!(
-                    message,
-                    "invalid command (expected an array with some elements!)"
-                );
-            }
-            super::DecodeRequestError::Decode(err) => {
-                panic!("expected validation error, got decode error: {err}")
-            }
-        }
+        assert!(matches!(encoding, Encoding::Json));
+        assert_eq!(
+            response["error"],
+            "watchman::CommandValidationError: failed to validate command: invalid command (expected an array with some elements!)"
+        );
     }
 
     #[test]
@@ -898,8 +982,7 @@ mod tests {
         let err = decode_request(br#"[]"#).unwrap_err();
 
         match err {
-            super::DecodeRequestError::Validation { encoding, message } => {
-                assert!(matches!(encoding, Encoding::Json));
+            super::DecodeRequestError::Validation { message } => {
                 assert_eq!(
                     message,
                     "invalid command (expected an array with some elements!)"
@@ -916,8 +999,7 @@ mod tests {
         let err = decode_request(br#"[1, "version"]"#).unwrap_err();
 
         match err {
-            super::DecodeRequestError::Validation { encoding, message } => {
-                assert!(matches!(encoding, Encoding::Json));
+            super::DecodeRequestError::Validation { message } => {
                 assert_eq!(
                     message,
                     "invalid command: expected element 0 to be the command name"
@@ -932,20 +1014,13 @@ mod tests {
     #[test]
     fn rejects_non_array_bser_v1_requests_with_upstream_validation_message() {
         let frame = encode_bser_v1(&json!({"command":"version"})).unwrap();
-        let err = decode_request(&frame).unwrap_err();
+        let (encoding, response) = decode_and_validate_request(&frame).unwrap_err();
 
-        match err {
-            super::DecodeRequestError::Validation { encoding, message } => {
-                assert!(matches!(encoding, Encoding::BserV1));
-                assert_eq!(
-                    message,
-                    "invalid command (expected an array with some elements!)"
-                );
-            }
-            super::DecodeRequestError::Decode(err) => {
-                panic!("expected validation error, got decode error: {err}")
-            }
-        }
+        assert!(matches!(encoding, Encoding::BserV1));
+        assert_eq!(
+            response["error"],
+            "watchman::CommandValidationError: failed to validate command: invalid command (expected an array with some elements!)"
+        );
     }
 
     #[test]
