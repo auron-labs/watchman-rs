@@ -485,6 +485,29 @@ fn log_commands_validate_and_write_to_the_configured_logfile() {
 }
 
 #[test]
+fn global_log_level_errors_use_global_command_name() {
+    let _guard = protocol_surface_test_lock();
+    watchman::logging::reset_for_test();
+
+    let mut state = ProtocolState::default();
+
+    let wrong_arity = state.handle_request(&[json!("global-log-level")], "/tmp/sock");
+    assert_eq!(
+        wrong_arity[0]["error"],
+        json!("wrong number of arguments to 'global-log-level'")
+    );
+
+    let invalid_level = state.handle_request(
+        &[json!("global-log-level"), json!("invalid")],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        invalid_level[0]["error"],
+        json!("invalid log level for 'global-log-level'")
+    );
+}
+
+#[test]
 fn poll_runtime_activity_runs_age_out_on_configured_cadence() {
     let _guard = protocol_surface_test_lock();
     let root = std::env::temp_dir().join(format!(

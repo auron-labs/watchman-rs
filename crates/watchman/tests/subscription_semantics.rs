@@ -219,6 +219,59 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
 }
 
 #[test]
+fn state_enter_leave_accept_bare_string_and_drive_subscription_pdus() {
+    let root = temp_root("asserted-states-string");
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[
+            json!("subscribe"),
+            json!(root.clone()),
+            json!("sub_defer_string"),
+            json!({"fields": ["name"], "defer": ["busy"]}),
+        ],
+        "/tmp/sock",
+    );
+
+    let entered = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("state-enter"), json!(root.clone()), json!("busy")],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(entered[0]["state-enter"], json!("busy"));
+    assert_eq!(entered[1]["subscription"], json!("sub_defer_string"));
+    assert_eq!(entered[1]["state-enter"], json!("busy"));
+
+    let asserted_states = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("debug-get-asserted-states"), json!(root.clone())],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(asserted_states[0]["states"], json!(["busy"]));
+
+    let left = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("state-leave"), json!(root), json!("busy")],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(left[0]["state-leave"], json!("busy"));
+    assert_eq!(left[1]["subscription"], json!("sub_defer_string"));
+    assert_eq!(left[1]["state-leave"], json!("busy"));
+}
+
+#[test]
 fn duplicate_and_unsubscribe_cleanup_do_not_leave_zombies() {
     let root = temp_root("dup");
     let mut state = ProtocolState::default();
@@ -323,6 +376,69 @@ fn flush_validates_sync_timeout_and_subscription_selection() {
             .as_str()
             .unwrap()
             .contains("this client does not have a subscription named")
+    );
+}
+
+#[test]
+fn flush_subscriptions_rejects_non_object_third_arg_with_upstream_message() {
+    let root = temp_root("flush-third-arg-shape");
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let response = state.handle_request(
+        &[
+            json!("flush-subscriptions"),
+            json!(root),
+            json!("bad-third-arg"),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(response[0]["error"], json!("'sync_timeout' must be an integer"));
+}
+
+#[test]
+fn flush_subscriptions_cross_root_error_matches_upstream() {
+    let first_root = temp_root("flush-cross-root-first");
+    let second_root = temp_root("flush-cross-root-second");
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch"), json!(first_root.clone())],
+        "/tmp/sock",
+    );
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch"), json!(second_root.clone())],
+        "/tmp/sock",
+    );
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[
+            json!("subscribe"),
+            json!(second_root.clone()),
+            json!("sub_other_root"),
+            json!({"fields": ["name"]}),
+        ],
+        "/tmp/sock",
+    );
+
+    let response = state.handle_request_for_session(
+        &mut session,
+        &[
+            json!("flush-subscriptions"),
+            json!(first_root.clone()),
+            json!({"subscriptions": ["sub_other_root"], "sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    );
+    let envelopes = response.envelopes();
+    assert_eq!(
+        envelopes[0]["error"],
+        json!(format!(
+            "subscription 'sub_other_root' is on root '{}' different from command root '{}'",
+            second_root.display(),
+            first_root.display()
+        ))
     );
 }
 
