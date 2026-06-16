@@ -444,25 +444,10 @@ impl ProtocolState {
                     &watched_root_resolution_error(request),
                 )]);
             };
-            if !request.get(2).is_some_and(|value| value.is_object()) {
-                return SessionResponse::immediate(vec![command_error(
-                    "the third argument to 'flush-subscriptions' must be an optional object",
-                )]);
-            }
-            if request
-                .get(2)
-                .and_then(|value| value.get("sync_timeout"))
-                .is_none()
-            {
-                return SessionResponse::immediate(vec![command_error(
-                    "key 'sync_timeout' is not present in this json object",
-                )]);
-            }
-            let sync_timeout =
-                match parse_sync_timeout_option(request.get(2), "flush-subscriptions") {
-                    Ok(sync_timeout) => sync_timeout,
-                    Err(err) => return SessionResponse::immediate(vec![command_error(&err)]),
-                };
+            let sync_timeout = match parse_flush_subscriptions_sync_timeout(request.get(2)) {
+                Ok(sync_timeout) => sync_timeout,
+                Err(err) => return SessionResponse::immediate(vec![command_error(&err)]),
+            };
             let selected = request
                 .get(2)
                 .and_then(|value| value.get("subscriptions"))
@@ -482,7 +467,7 @@ impl ProtocolState {
                     };
                     if entry.root != root.root.canonical_path().display().to_string() {
                         return SessionResponse::immediate(vec![command_error(&format!(
-                            "subscription '{}' is on root '{}', not '{}'",
+                            "subscription '{}' is on root '{}' different from command root '{}'",
                             name,
                             entry.root,
                             root.root.canonical_path().display(),
@@ -506,66 +491,68 @@ impl ProtocolState {
                     &watched_root_resolution_error(request),
                 )]);
             };
-            let Some(name) = request
-                .get(2)
-                .and_then(|v| v.as_object())
-                .and_then(|o| o.get("name"))
-                .and_then(|v| v.as_str())
-            else {
-                return SessionResponse::immediate(vec![command_error("state name is required")]);
+            let state_arg = match parse_state_argument(request, cmd) {
+                Ok(state_arg) => state_arg,
+                Err(err) => return SessionResponse::immediate(vec![command_error(&err)]),
             };
             let root_name = root.root.canonical_path().display().to_string();
             if cmd == COMMAND_STATE_ENTER {
-                if root.root.asserted_states().contains(name)
-                    && !session.owns_asserted_state(&root_name, name)
+                if root.root.asserted_states().contains(&state_arg.name)
+                    && !session.owns_asserted_state(&root_name, &state_arg.name)
                 {
                     return SessionResponse::immediate(vec![command_error(&format!(
-                        "state {name} is already asserted"
+                        "state {} is already asserted",
+                        state_arg.name
                     ))]);
                 }
-                root.root.set_asserted_state(name, true);
-                session.remember_asserted_state(&root_name, name);
+                root.root.set_asserted_state(&state_arg.name, true);
+                session.remember_asserted_state(&root_name, &state_arg.name);
                 session.subscriptions_mut().recompute_policies_for_root(
                     &root_name,
                     &root.root.asserted_states(),
                     &root.root.current_clock_string(),
                 );
+                if let Some(timeout_ms) = state_arg.sync_timeout.filter(|timeout| *timeout > 0) {
+                    if let Err(err) = root.root.sync_to_now(Duration::from_millis(timeout_ms)) {
+                        return SessionResponse::immediate(vec![command_error(&err.to_string())]);
+                    }
+                }
                 return SessionResponse::immediate(
                     self.state_transition_response(
                         session,
                         root.root.canonical_path(),
                         &root.root.current_clock_string(),
-                        name,
-                        request
-                            .get(2)
-                            .and_then(|value| value.get("metadata"))
-                            .cloned(),
+                        &state_arg.name,
+                        state_arg.metadata.clone(),
                         true,
                     ),
                 );
             }
-            if !session.owns_asserted_state(&root_name, name) {
+            if !session.owns_asserted_state(&root_name, &state_arg.name) {
                 return SessionResponse::immediate(vec![command_error(&format!(
-                    "state {name} is not asserted"
+                    "state {} is not asserted",
+                    state_arg.name
                 ))]);
             }
-            root.root.set_asserted_state(name, false);
-            session.forget_asserted_state(&root_name, name);
+            root.root.set_asserted_state(&state_arg.name, false);
+            session.forget_asserted_state(&root_name, &state_arg.name);
             session.subscriptions_mut().recompute_policies_for_root(
                 &root_name,
                 &root.root.asserted_states(),
                 &root.root.current_clock_string(),
             );
+            if let Some(timeout_ms) = state_arg.sync_timeout.filter(|timeout| *timeout > 0) {
+                if let Err(err) = root.root.sync_to_now(Duration::from_millis(timeout_ms)) {
+                    return SessionResponse::immediate(vec![command_error(&err.to_string())]);
+                }
+            }
             return SessionResponse::immediate(
                 self.state_transition_response(
                     session,
                     root.root.canonical_path(),
                     &root.root.current_clock_string(),
-                    name,
-                    request
-                        .get(2)
-                        .and_then(|value| value.get("metadata"))
-                        .cloned(),
+                    &state_arg.name,
+                    state_arg.metadata,
                     false,
                 ),
             );
@@ -574,10 +561,13 @@ impl ProtocolState {
             return SessionResponse::immediate(vec![self.handle_trigger(request)]);
         }
         if cmd == COMMAND_LOG_LEVEL {
-            return SessionResponse::immediate(vec![self.handle_log_level(request)]);
+            return SessionResponse::immediate(vec![self.handle_log_level(request, COMMAND_LOG_LEVEL)]);
         }
         if cmd == COMMAND_GLOBAL_LOG_LEVEL {
-            return SessionResponse::immediate(vec![self.handle_log_level(request)]);
+            return SessionResponse::immediate(vec![self.handle_log_level(
+                request,
+                COMMAND_GLOBAL_LOG_LEVEL,
+            )]);
         }
         if cmd == COMMAND_LOG {
             return SessionResponse::immediate(vec![self.handle_log(request)]);
@@ -1428,15 +1418,19 @@ impl ProtocolState {
         debug_cmds::cache_stats_response()
     }
 
-    fn handle_log_level(&self, request: &[serde_json::Value]) -> serde_json::Value {
+    fn handle_log_level(
+        &self,
+        request: &[serde_json::Value],
+        command: &str,
+    ) -> serde_json::Value {
         if request.len() != 2 {
-            return command_error("wrong number of arguments to 'log-level'");
+            return command_error(&format!("wrong number of arguments to '{command}'"));
         }
         let Some(level) = request.get(1).and_then(Value::as_str) else {
-            return command_error("invalid log level for 'log-level'");
+            return command_error(&format!("invalid log level for '{command}'"));
         };
         let Some(level) = logging::LogLevel::parse(level) else {
-            return command_error("invalid log level for 'log-level'");
+            return command_error(&format!("invalid log level for '{command}'"));
         };
         logging::set_log_level(level);
         json!({"version":crate::PACKAGE_VERSION, "log_level": level.as_str()})
@@ -2576,6 +2570,50 @@ fn capability_list() -> Vec<&'static str> {
     capabilities
 }
 
+struct StateArgument {
+    name: String,
+    metadata: Option<Value>,
+    sync_timeout: Option<u64>,
+}
+
+fn parse_state_argument(
+    request: &[serde_json::Value],
+    command: &str,
+) -> Result<StateArgument, String> {
+    if request.len() != 3 {
+        return Err(format!(
+            "invalid number of arguments, expected 3, got {}",
+            request.len()
+        ));
+    }
+
+    let Some(state_arg) = request.get(2) else {
+        return Err("state name is required".to_string());
+    };
+
+    if let Some(name) = state_arg.as_str() {
+        return Ok(StateArgument {
+            name: name.to_string(),
+            metadata: None,
+            sync_timeout: None,
+        });
+    }
+
+    let Some(name) = state_arg
+        .as_object()
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+    else {
+        return Err("state name is required".to_string());
+    };
+
+    Ok(StateArgument {
+        name: name.to_string(),
+        metadata: state_arg.get("metadata").cloned(),
+        sync_timeout: parse_sync_timeout_option(Some(state_arg), command)?,
+    })
+}
+
 fn parse_sync_timeout_option(
     options: Option<&Value>,
     command: &str,
@@ -2616,12 +2654,46 @@ fn parse_sync_timeout_option(
     ))
 }
 
+fn parse_flush_subscriptions_sync_timeout(options: Option<&Value>) -> Result<Option<u64>, String> {
+    let Some(sync_timeout) = options.and_then(|value| value.get("sync_timeout")) else {
+        return Err("'sync_timeout' must be an integer".to_string());
+    };
+
+    if let Some(sync_timeout) = sync_timeout.as_i64() {
+        return if sync_timeout < 0 {
+            Err(format!(
+                "the sync_timeout option passed to '{}' must be a non-negative integer",
+                COMMAND_FLUSH_SUBSCRIPTIONS
+            ))
+        } else if sync_timeout as u64 > MAX_SYNC_TIMEOUT_MS {
+            Err(format!(
+                "the sync_timeout option passed to '{}' must be <= {}",
+                COMMAND_FLUSH_SUBSCRIPTIONS, MAX_SYNC_TIMEOUT_MS
+            ))
+        } else {
+            Ok(Some(sync_timeout as u64))
+        };
+    }
+
+    if let Some(sync_timeout) = sync_timeout.as_u64() {
+        if sync_timeout > MAX_SYNC_TIMEOUT_MS {
+            return Err(format!(
+                "the sync_timeout option passed to '{}' must be <= {}",
+                COMMAND_FLUSH_SUBSCRIPTIONS, MAX_SYNC_TIMEOUT_MS
+            ));
+        }
+        return Ok(Some(sync_timeout));
+    }
+
+    Err("'sync_timeout' must be an integer".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::handle_client_mode_request;
-    use super::parse_sync_timeout_option;
+    use super::{parse_flush_subscriptions_sync_timeout, parse_sync_timeout_option};
     use crate::delegate::CppDelegate;
     use serde_json::json;
 
@@ -2633,6 +2705,18 @@ mod tests {
             parse_sync_timeout_option(Some(&options), "flush-subscriptions")
                 .unwrap_err()
                 .contains("must be <=")
+        );
+    }
+
+    #[test]
+    fn parse_flush_subscriptions_sync_timeout_requires_integer_shape() {
+        assert_eq!(
+            parse_flush_subscriptions_sync_timeout(Some(&json!("bad"))).unwrap_err(),
+            "'sync_timeout' must be an integer"
+        );
+        assert_eq!(
+            parse_flush_subscriptions_sync_timeout(Some(&json!({}))).unwrap_err(),
+            "'sync_timeout' must be an integer"
         );
     }
 
