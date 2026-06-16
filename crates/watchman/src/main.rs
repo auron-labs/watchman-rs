@@ -70,7 +70,11 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    let request_value = build_request(&mut request)?;
+    let mut request_value = build_request(&mut request)?;
+    if let Err(response) = validate_cli_request(&mut request_value) {
+        write_cli_responses(&request, vec![response])?;
+        std::process::exit(1);
+    }
     let is_null_request = request_value.is_empty();
     let explicit_socket = request
         .sockname
@@ -310,6 +314,75 @@ fn build_request(request: &mut RequestCommand) -> anyhow::Result<Vec<serde_json:
     Ok(values)
 }
 
+#[cfg(unix)]
+fn validate_cli_request(request: &mut [serde_json::Value]) -> Result<(), serde_json::Value> {
+    let Some(command) = request.first().and_then(|value| value.as_str()) else {
+        return Ok(());
+    };
+    if !uses_cli_root_validator(command) {
+        return Ok(());
+    }
+    if request.len() < 2 {
+        return Err(cli_validation_error("wrong number of arguments"));
+    }
+
+    let Some(path) = request.get(1).and_then(|value| value.as_str()) else {
+        return Err(cli_validation_error(
+            "second argument must be a string expressing the path to the watch",
+        ));
+    };
+
+    let resolved = std::fs::canonicalize(path).map_err(|err| {
+        cli_validation_error(&format!(
+            "Could not resolve {path} to the canonical watch path: {err}"
+        ))
+    })?;
+    request[1] = serde_json::Value::String(resolved.display().to_string());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn uses_cli_root_validator(command: &str) -> bool {
+    matches!(
+        command,
+        "clock"
+            | "debug-ageout"
+            | "debug-get-subscriptions"
+            | "debug-recrawl"
+            | "debug-root-status"
+            | "debug-set-parallel-crawl"
+            | "debug-show-cursors"
+            | "debug-status"
+            | "debug-symlink-target-cache"
+            | "debug-watcher-info"
+            | "debug-watcher-info-clear"
+            | "find"
+            | "flush-subscriptions"
+            | "get-config"
+            | "query"
+            | "since"
+            | "state-enter"
+            | "state-leave"
+            | "subscribe"
+            | "trigger"
+            | "trigger-del"
+            | "trigger-list"
+            | "unsubscribe"
+            | "watch"
+            | "watch-del"
+            | "watch-project"
+    )
+}
+
+#[cfg(unix)]
+fn cli_validation_error(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "error": format!("failed to validate command: {message}"),
+        "cli_validated": true,
+    })
+}
+
 enum StdinRequestEncoding {
     Json,
     BserV1,
@@ -516,6 +589,38 @@ fn read_json_responses(
         anyhow::bail!("watchman server closed the socket without replying");
     }
     Ok((responses, closed))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[cfg(unix)]
+    use super::{cli_validation_error, validate_cli_request};
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_validation_errors_include_cli_validated_marker() {
+        let error = cli_validation_error("wrong number of arguments");
+        assert_eq!(error["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            error["error"],
+            "failed to validate command: wrong number of arguments"
+        );
+        assert_eq!(error["cli_validated"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_root_validator_rejects_missing_root_argument() {
+        let mut request = vec![json!("get-config")];
+        let error = validate_cli_request(&mut request).unwrap_err();
+        assert_eq!(
+            error["error"],
+            "failed to validate command: wrong number of arguments"
+        );
+        assert_eq!(error["cli_validated"], true);
+    }
 }
 
 #[cfg(unix)]

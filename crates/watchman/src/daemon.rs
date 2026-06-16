@@ -579,13 +579,52 @@ fn response_encoding_for_request_bytes(data: &[u8]) -> Encoding {
 
 fn malformed_request_error(data: &[u8], err: &anyhow::Error) -> serde_json::Value {
     let message = match response_encoding_for_request_bytes(data) {
-        Encoding::Json => format!("invalid json: {err}"),
+        Encoding::Json => malformed_json_error_message(data, err),
         Encoding::BserV1 | Encoding::BserV2 => format!("invalid bser: {err}"),
     };
     json!({
         "version": crate::PACKAGE_VERSION,
         "error": message,
     })
+}
+
+fn malformed_json_error_message(data: &[u8], err: &anyhow::Error) -> String {
+    if let Some(json_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<serde_json::Error>())
+    {
+        let input = std::str::from_utf8(data).unwrap_or_default();
+        let position = json_error_position(input, json_err);
+        let rendered = json_err.to_string();
+        let reason = rendered.split(" at line ").next().unwrap_or("invalid json");
+        return format!("invalid json at position {position}: {reason}");
+    }
+    if let Some(utf8_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::str::Utf8Error>())
+    {
+        return format!(
+            "invalid json at position {}: {}",
+            utf8_err.valid_up_to(),
+            utf8_err
+        );
+    }
+    format!("invalid json at position 0: {err}")
+}
+
+fn json_error_position(input: &str, err: &serde_json::Error) -> usize {
+    let line = err.line();
+    let column = err.column();
+    if line <= 1 {
+        return column;
+    }
+
+    input
+        .split_inclusive('\n')
+        .take(line.saturating_sub(1))
+        .map(str::len)
+        .sum::<usize>()
+        + column
 }
 
 fn decode_and_validate_request(
@@ -869,11 +908,9 @@ mod tests {
         let err = decode_request(br#"{"#).unwrap_err();
         let response = malformed_request_error(br#"{"#, &err);
         assert_eq!(response["version"], crate::PACKAGE_VERSION);
-        assert!(
-            response["error"]
-                .as_str()
-                .is_some_and(|msg| msg.starts_with("invalid json:")),
-            "unexpected error response: {response}"
+        assert_eq!(
+            response["error"],
+            "invalid json at position 1: EOF while parsing an object"
         );
     }
 
@@ -1000,11 +1037,9 @@ mod tests {
         let (encoding, response) = decode_and_validate_request(br#"{"#).unwrap_err();
         assert!(matches!(encoding, Encoding::Json));
         assert_eq!(response["version"], crate::PACKAGE_VERSION);
-        assert!(
-            response["error"]
-                .as_str()
-                .is_some_and(|msg| msg.starts_with("invalid json:")),
-            "unexpected response: {response}"
+        assert_eq!(
+            response["error"],
+            "invalid json at position 1: EOF while parsing an object"
         );
     }
 

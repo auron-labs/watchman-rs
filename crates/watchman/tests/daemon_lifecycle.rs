@@ -727,6 +727,57 @@ fn binary_cli_request_mode_accepts_json_command_stdin() {
 
 #[cfg(unix)]
 #[test]
+fn binary_cli_request_mode_reports_cli_validated_errors_before_connecting() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = unique_path("cli-validated-runtime");
+    std::fs::create_dir_all(&runtime_dir).expect("runtime dir should be created");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env_remove("WATCHMAN_SOCK")
+        .args(["-j", "--no-spawn", "--no-local"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("watchman cli request should run");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin should be piped")
+        .write_all(br#"["get-config"]"#)
+        .expect("json request write should succeed");
+    let output = child
+        .wait_with_output()
+        .expect("watchman cli request should finish");
+    assert!(
+        !output.status.success(),
+        "cli request unexpectedly succeeded: {output:?}"
+    );
+
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cli output should be json");
+    assert_eq!(
+        response["error"],
+        "failed to validate command: wrong number of arguments"
+    );
+    assert_eq!(response["cli_validated"], true);
+    assert_eq!(response["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).trim().is_empty(),
+        "unexpected stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn binary_cli_request_mode_accepts_named_pipe_path_for_compatibility() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock().lock().unwrap();
