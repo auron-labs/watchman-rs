@@ -4196,6 +4196,8 @@ fn scenario_paths(name: &str) -> ScenarioPaths {
     ));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
+    // Canonicalize to avoid macOS /var vs /private/var aliasing reaching the C++ daemon.
+    let base = base.canonicalize().expect("base dir should exist");
 
     ScenarioPaths {
         root: base.join("root"),
