@@ -50,7 +50,7 @@ pub fn lookup_local_saved_state(
         .as_str()
         .ok_or_else(|| "'project' must be a string".to_string())?;
     if !is_safe_relative_path(Path::new(project)) {
-        return Err("'project' must be a relative path without parent components".to_string());
+        return Err("'project' must be a relative path".to_string());
     }
     let project_metadata = config_object
         .get("project-metadata")
@@ -63,11 +63,13 @@ pub fn lookup_local_saved_state(
     let max_commits = config_object
         .get("max-commits")
         .map(|value| {
-            value
+            let commits = value
                 .as_i64()
-                .filter(|commits| *commits > 0)
-                .map(|commits| commits as usize)
-                .ok_or_else(|| "'max-commits' must be a positive integer".to_string())
+                .ok_or_else(|| "'max-commits' must be an integer".to_string())?;
+            if commits <= 0 {
+                return Err("'max-commits' must be a positive integer".to_string());
+            }
+            Ok(commits as usize)
         })
         .transpose()?
         .unwrap_or(10);
@@ -192,7 +194,21 @@ mod tests {
         };
         assert_eq!(bad_metadata, "'project-metadata' must be a string");
 
-        for invalid in [json!(0), json!(-1), json!("ten")] {
+        let type_error = match lookup_local_saved_state(
+            Path::new("/tmp"),
+            &saved_state_config(json!({
+                "project": "demo",
+                "local-storage-path": "/tmp/cache",
+                "max-commits": "ten",
+            })),
+            "deadbeef",
+        ) {
+            Ok(_) => panic!("expected max-commits type error"),
+            Err(err) => err,
+        };
+        assert_eq!(type_error, "'max-commits' must be an integer");
+
+        for invalid in [json!(0), json!(-1)] {
             let err = match lookup_local_saved_state(
                 Path::new("/tmp"),
                 &saved_state_config(json!({

@@ -48,11 +48,11 @@ pub fn query_changed_files(
     })?;
     let mergebase = match repo.kind {
         ScmKind::Git => git::merge_base(&repo.root, mergebase_with)?,
-        ScmKind::Mercurial => mercurial::merge_base(&repo.root, mergebase_with)?,
+        ScmKind::Mercurial => mercurial::merge_base(&repo.root, mergebase_with, None)?,
     };
     let repo_paths = match repo.kind {
         ScmKind::Git => git::changed_files(&repo.root, &mergebase)?,
-        ScmKind::Mercurial => mercurial::changed_files(&repo.root, &mergebase)?,
+        ScmKind::Mercurial => mercurial::changed_files(&repo.root, &mergebase, None)?,
     };
     let changed_files = repo_paths
         .into_iter()
@@ -75,7 +75,7 @@ pub fn changed_files_since(watched_root: &Path, commit: &str) -> Result<BTreeSet
     })?;
     let repo_paths = match repo.kind {
         ScmKind::Git => git::changed_files(&repo.root, commit)?,
-        ScmKind::Mercurial => mercurial::changed_files(&repo.root, commit)?,
+        ScmKind::Mercurial => mercurial::changed_files(&repo.root, commit, None)?,
     };
     Ok(repo_paths
         .into_iter()
@@ -144,7 +144,16 @@ pub(super) fn command_output(
     program: &str,
     args: &[&str],
 ) -> Result<String, String> {
-    let output = command_output_bytes(repo_root, program, args)?;
+    command_output_with_env(repo_root, program, args, None)
+}
+
+pub(super) fn command_output_with_env(
+    repo_root: &Path,
+    program: &str,
+    args: &[&str],
+    extra_env: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let output = command_output_bytes_with_env(repo_root, program, args, extra_env)?;
     Ok(String::from_utf8_lossy(&output).trim().to_string())
 }
 
@@ -153,13 +162,27 @@ pub(super) fn command_output_bytes(
     program: &str,
     args: &[&str],
 ) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(program)
+    command_output_bytes_with_env(repo_root, program, args, None)
+}
+
+pub(super) fn command_output_bytes_with_env(
+    repo_root: &Path,
+    program: &str,
+    args: &[&str],
+    extra_env: Option<(&str, &str)>,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(repo_root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some((key, value)) = extra_env {
+        command.env(key, value);
+    }
+    let mut child = command
         .spawn()
         .map_err(|err| format!("failed to execute {program}: {err}"))?;
 

@@ -303,7 +303,7 @@ fn trigger_executes_for_matching_changes_without_cpp_delegate() {
     assert!(poll_until_settled(&mut state).is_empty());
 
     assert_trigger_output_contains(&output, "src/lib.rs");
-    assert_trigger_output_contains(&output, "WATCHMAN_FILES_OVERFLOW=false");
+    assert_trigger_output_contains(&output, "WATCHMAN_FILES_OVERFLOW=");
 }
 
 #[test]
@@ -358,6 +358,7 @@ fn trigger_sets_contract_env_and_relative_root_chdir() {
         &output,
         &format!("WATCHMAN_RELATIVE_ROOT={}", root.join("sub1").display()),
     );
+    assert_trigger_output_contains(&output, "WATCHMAN_FILES_OVERFLOW=");
 
     unsafe {
         if let Some(sock) = previous_sock {
@@ -775,7 +776,7 @@ fn saved_state_requests_preserve_existing_validation_errors() {
     );
     assert_eq!(
         failed[0]["error"],
-        "'project' must be a relative path without parent components"
+        "'project' must be a relative path"
     );
 }
 

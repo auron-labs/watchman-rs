@@ -47,6 +47,7 @@ pub fn clear_poison_state_for_test() {
 }
 
 fn trouble_url() -> String {
-    std::env::var("WATCHMAN_TROUBLE_URL")
-        .unwrap_or_else(|_| "https://facebook.github.io/watchman/docs/troubleshooting".to_string())
+    std::env::var("WATCHMAN_TROUBLE_URL").unwrap_or_else(|_| {
+        "https://facebook.github.io/watchman/docs/troubleshooting.html".to_string()
+    })
 }

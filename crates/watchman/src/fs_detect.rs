@@ -16,8 +16,7 @@ pub fn detect_filesystem_type(path: &Path) -> io::Result<String> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = path;
-        Ok("unknown".to_string())
+        detect_non_linux_filesystem_type(path)
     }
 }
 
@@ -85,4 +84,36 @@ fn detect_linux_filesystem_type(path: &Path) -> io::Result<String> {
     }
 
     Ok(best_fs.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn detect_non_linux_filesystem_type(path: &Path) -> io::Result<String> {
+    use std::ffi::CStr;
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    let canonical = std::fs::canonicalize(path)?;
+    let path = CString::new(canonical.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "root path contains interior null byte",
+        )
+    })?;
+
+    let mut statfs = MaybeUninit::<libc::statfs>::uninit();
+    let rc = unsafe { libc::statfs(path.as_ptr(), statfs.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let statfs = unsafe { statfs.assume_init() };
+    let fstype = unsafe { CStr::from_ptr(statfs.f_fstypename.as_ptr()) };
+    Ok(fstype.to_string_lossy().into_owned())
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+fn detect_non_linux_filesystem_type(path: &Path) -> io::Result<String> {
+    let _ = path;
+    Ok("unknown".to_string())
 }

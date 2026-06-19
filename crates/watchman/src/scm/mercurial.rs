@@ -7,10 +7,17 @@
 
 use std::path::Path;
 
-use super::{command_output, command_output_bytes, output_lines, output_nul_paths};
+use super::{
+    command_output, command_output_bytes_with_env, command_output_with_env, output_lines,
+    output_nul_paths,
+};
 
-pub fn merge_base(repo_root: &Path, mergebase_with: &str) -> Result<String, String> {
-    command_output(
+pub fn merge_base(
+    repo_root: &Path,
+    mergebase_with: &str,
+    request_id: Option<&str>,
+) -> Result<String, String> {
+    command_output_with_env(
         repo_root,
         "hg",
         &[
@@ -20,11 +27,16 @@ pub fn merge_base(repo_root: &Path, mergebase_with: &str) -> Result<String, Stri
             "-T",
             "{node}",
         ],
+        request_id.map(|request_id| ("HGREQUESTID", request_id)),
     )
 }
 
-pub fn changed_files(repo_root: &Path, mergebase: &str) -> Result<Vec<String>, String> {
-    Ok(output_nul_paths(command_output_bytes(
+pub fn changed_files(
+    repo_root: &Path,
+    mergebase: &str,
+    request_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    Ok(output_nul_paths(command_output_bytes_with_env(
         repo_root,
         "hg",
         &[
@@ -38,6 +50,7 @@ pub fn changed_files(repo_root: &Path, mergebase: &str) -> Result<Vec<String>, S
             "--removed",
             "--deleted",
         ],
+        request_id.map(|request_id| ("HGREQUESTID", request_id)),
     )?)
     .into_iter()
     .collect())

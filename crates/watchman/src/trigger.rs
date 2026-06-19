@@ -65,12 +65,13 @@ impl TriggerRegistry {
         trigger: Value,
         _current_clock: String,
     ) -> Result<(String, TriggerDisposition), String> {
+        validate_trigger_definition(&trigger)?;
         let Some(name) = trigger
             .as_object()
             .and_then(|obj| obj.get("name"))
             .and_then(|value| value.as_str())
         else {
-            return Err("trigger definition must include a string name".to_string());
+            return Err("invalid or missing name".to_string());
         };
         let name = name.to_string();
 
@@ -244,6 +245,61 @@ impl TriggerRegistry {
         }
         Ok(())
     }
+}
+
+fn validate_trigger_definition(trigger: &Value) -> Result<(), String> {
+    let Some(object) = trigger.as_object() else {
+        return Err("invalid or missing name".to_string());
+    };
+
+    if object.get("name").and_then(Value::as_str).is_none() {
+        return Err("invalid or missing name".to_string());
+    }
+
+    let Some(command) = object.get("command").and_then(Value::as_array) else {
+        return Err("invalid command array".to_string());
+    };
+    if command.is_empty() || command.iter().any(|entry| !entry.is_string()) {
+        return Err("invalid command array".to_string());
+    }
+
+    if let Some(stdin) = object.get("stdin") {
+        if let Some(value) = stdin.as_str() {
+            if value != "/dev/null" && value != "NAME_PER_LINE" {
+                return Err(format!("invalid stdin value {value}"));
+            }
+        } else if !stdin.is_array() {
+            return Err("invalid value for stdin".to_string());
+        }
+    }
+
+    if let Some(max_files_stdin) = object.get("max_files_stdin").and_then(Value::as_i64) {
+        if max_files_stdin < 0 {
+            return Err("max_files_stdin must be >= 0".to_string());
+        }
+    }
+
+    validate_redirect_prefix(object.get("stdout"), "stdout")?;
+    validate_redirect_prefix(object.get("stderr"), "stderr")?;
+
+    Ok(())
+}
+
+fn validate_redirect_prefix(value: Option<&Value>, label: &str) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let Some(path) = value.as_str() else {
+        return Err(format!(
+            "{label}: must be prefixed with either > or >>, got "
+        ));
+    };
+    if path.starts_with(">>") || path.starts_with('>') {
+        return Ok(());
+    }
+    Err(format!(
+        "{label}: must be prefixed with either > or >>, got {path}"
+    ))
 }
 
 fn trigger_might_match_paths(definition: &Value, changed_paths: &BTreeSet<String>) -> bool {
@@ -525,10 +581,14 @@ fn spawn_trigger_command(
     }
     child.env("WATCHMAN_TRIGGER", trigger_name);
     child.env("WATCHMAN_CLOCK", current_clock);
-    child.env(
-        "WATCHMAN_FILES_OVERFLOW",
-        if overflow { "true" } else { "false" },
-    );
+    if max_files_stdin > 0 {
+        child.env(
+            "WATCHMAN_FILES_OVERFLOW",
+            if overflow { "true" } else { "false" },
+        );
+    } else {
+        child.env_remove("WATCHMAN_FILES_OVERFLOW");
+    }
     if let Some(since) = since {
         child.env("WATCHMAN_SINCE", since);
     } else {
