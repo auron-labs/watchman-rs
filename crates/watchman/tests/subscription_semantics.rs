@@ -392,7 +392,10 @@ fn flush_subscriptions_rejects_non_object_third_arg_with_upstream_message() {
         ],
         "/tmp/sock",
     );
-    assert_eq!(response[0]["error"], json!("'sync_timeout' must be an integer"));
+    assert_eq!(
+        response[0]["error"],
+        json!("'sync_timeout' must be an integer")
+    );
 }
 
 #[test]

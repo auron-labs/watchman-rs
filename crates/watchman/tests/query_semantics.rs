@@ -1966,7 +1966,9 @@ fn since_command_returns_default_object_fields_for_null_clock() {
     assert_eq!(file["new"], json!(true));
     assert_eq!(file["size"], json!(metadata.len()));
     assert_eq!(file["mode"], json!(metadata.mode()));
-    for key in ["uid", "gid", "ino", "dev", "nlink", "cclock", "oclock", "ctime", "mtime"] {
+    for key in [
+        "uid", "gid", "ino", "dev", "nlink", "cclock", "oclock", "ctime", "mtime",
+    ] {
         assert!(
             file.get(key).is_some(),
             "expected default since field {key} to be present"

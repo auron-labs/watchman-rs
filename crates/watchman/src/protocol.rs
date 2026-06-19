@@ -523,16 +523,14 @@ impl ProtocolState {
                         return SessionResponse::immediate(vec![command_error(&err.to_string())]);
                     }
                 }
-                return SessionResponse::immediate(
-                    self.state_transition_response(
-                        session,
-                        root.root.canonical_path(),
-                        &root.root.current_clock_string(),
-                        &state_arg.name,
-                        state_arg.metadata.clone(),
-                        true,
-                    ),
-                );
+                return SessionResponse::immediate(self.state_transition_response(
+                    session,
+                    root.root.canonical_path(),
+                    &root.root.current_clock_string(),
+                    &state_arg.name,
+                    state_arg.metadata.clone(),
+                    true,
+                ));
             }
             if !session.owns_asserted_state(&root_name, &state_arg.name) {
                 return SessionResponse::immediate(vec![command_error(&format!(
@@ -552,28 +550,27 @@ impl ProtocolState {
                     return SessionResponse::immediate(vec![command_error(&err.to_string())]);
                 }
             }
-            return SessionResponse::immediate(
-                self.state_transition_response(
-                    session,
-                    root.root.canonical_path(),
-                    &root.root.current_clock_string(),
-                    &state_arg.name,
-                    state_arg.metadata,
-                    false,
-                ),
-            );
+            return SessionResponse::immediate(self.state_transition_response(
+                session,
+                root.root.canonical_path(),
+                &root.root.current_clock_string(),
+                &state_arg.name,
+                state_arg.metadata,
+                false,
+            ));
         }
         if cmd == COMMAND_TRIGGER {
             return SessionResponse::immediate(vec![self.handle_trigger(request)]);
         }
         if cmd == COMMAND_LOG_LEVEL {
-            return SessionResponse::immediate(vec![self.handle_log_level(request, COMMAND_LOG_LEVEL)]);
+            return SessionResponse::immediate(vec![
+                self.handle_log_level(request, COMMAND_LOG_LEVEL),
+            ]);
         }
         if cmd == COMMAND_GLOBAL_LOG_LEVEL {
-            return SessionResponse::immediate(vec![self.handle_log_level(
-                request,
-                COMMAND_GLOBAL_LOG_LEVEL,
-            )]);
+            return SessionResponse::immediate(vec![
+                self.handle_log_level(request, COMMAND_GLOBAL_LOG_LEVEL),
+            ]);
         }
         if cmd == COMMAND_LOG {
             return SessionResponse::immediate(vec![self.handle_log(request)]);
@@ -1439,11 +1436,7 @@ impl ProtocolState {
         debug_cmds::cache_stats_response()
     }
 
-    fn handle_log_level(
-        &self,
-        request: &[serde_json::Value],
-        command: &str,
-    ) -> serde_json::Value {
+    fn handle_log_level(&self, request: &[serde_json::Value], command: &str) -> serde_json::Value {
         if request.len() != 2 {
             return command_error(&format!("wrong number of arguments to '{command}'"));
         }

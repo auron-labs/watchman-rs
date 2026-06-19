@@ -539,10 +539,8 @@ fn global_log_level_errors_use_global_command_name() {
         json!("wrong number of arguments to 'global-log-level'")
     );
 
-    let invalid_level = state.handle_request(
-        &[json!("global-log-level"), json!("invalid")],
-        "/tmp/sock",
-    );
+    let invalid_level =
+        state.handle_request(&[json!("global-log-level"), json!("invalid")], "/tmp/sock");
     assert_eq!(
         invalid_level[0]["error"],
         json!("invalid log level for 'global-log-level'")

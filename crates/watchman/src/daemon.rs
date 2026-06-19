@@ -380,7 +380,7 @@ fn handle_client(
             }
             ReadRequestResult::Closed => break,
         };
-// hint: Logic changed on both sides. Requires understanding intent of each change.
+        // hint: Logic changed on both sides. Requires understanding intent of each change.
         let (encoding, request) = match decode_and_validate_request(&buf) {
             Ok(decoded) => decoded,
             Err((encoding, envelope)) => {
@@ -928,10 +928,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Encoding, SessionCleanup, bser_value_to_json, decode_and_validate_request,
-        decode_request, encode_bser_v1, malformed_request_error, normalize_bser_request,
-        parse_bser_request_len, proxy_connection, read_request, try_split_request,
-        write_envelope,
+        Encoding, SessionCleanup, bser_value_to_json, decode_and_validate_request, decode_request,
+        encode_bser_v1, malformed_request_error, normalize_bser_request, parse_bser_request_len,
+        proxy_connection, read_request, try_split_request, write_envelope,
     };
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
