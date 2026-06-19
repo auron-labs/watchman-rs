@@ -44,6 +44,53 @@ pub struct QuerySnapshot {
     pub files: Vec<FileRecord>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IgnoreRules {
+    ignored_dirs: Vec<PathBuf>,
+    ignored_vcs_dirs: Vec<PathBuf>,
+}
+
+impl IgnoreRules {
+    pub fn new(ignored_dirs: Vec<PathBuf>, ignored_vcs_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            ignored_dirs,
+            ignored_vcs_dirs,
+        }
+    }
+
+    fn ignores_path(&self, path: &Path) -> bool {
+        self.ignored_dirs
+            .iter()
+            .any(|ignored| path.starts_with(ignored))
+            || self
+                .ignored_vcs_dirs
+                .iter()
+                .any(|ignored| path.starts_with(ignored) && component_count(path) > 2)
+    }
+
+    fn includes_directory_entry(&self, path: &Path) -> bool {
+        !self
+            .ignored_dirs
+            .iter()
+            .any(|ignored| path.starts_with(ignored))
+            && !self
+                .ignored_vcs_dirs
+                .iter()
+                .any(|ignored| path.starts_with(ignored) && component_count(path) > 2)
+    }
+
+    fn should_recurse_into_dir(&self, path: &Path) -> bool {
+        !self
+            .ignored_dirs
+            .iter()
+            .any(|ignored| path.starts_with(ignored))
+            && !self
+                .ignored_vcs_dirs
+                .iter()
+                .any(|ignored| path.starts_with(ignored) && component_count(path) >= 2)
+    }
+}
+
 #[derive(Debug)]
 struct ViewState {
     clock: ClockState,
@@ -72,6 +119,7 @@ pub struct InMemoryView {
     name: String,
     root_path: PathBuf,
     case_sensitive: bool,
+    ignore_rules: IgnoreRules,
     ready: Mutex<bool>,
     ready_cv: Condvar,
     state: Mutex<ViewState>,
@@ -92,6 +140,7 @@ impl InMemoryView {
             name: name.into(),
             root_path: root_path.into(),
             case_sensitive: default_case_sensitivity(),
+            ignore_rules: IgnoreRules::default(),
             ready: Mutex::new(false),
             ready_cv: Condvar::new(),
             state: Mutex::new(state),
@@ -104,6 +153,10 @@ impl InMemoryView {
 
     pub fn set_case_sensitive(&mut self, case_sensitive: bool) {
         self.case_sensitive = case_sensitive;
+    }
+
+    pub fn set_ignore_rules(&mut self, ignore_rules: IgnoreRules) {
+        self.ignore_rules = ignore_rules;
     }
 
     pub fn mark_ready(&self) {
@@ -141,7 +194,12 @@ impl InMemoryView {
         let mut state = self.state.lock().expect("state lock poisoned");
         state.clock.mark_recrawl(reason, warning);
         let mut discovered = BTreeMap::new();
-        crawl_directory(&self.root_path, &self.root_path, &mut discovered);
+        crawl_directory(
+            &self.root_path,
+            &self.root_path,
+            &self.ignore_rules,
+            &mut discovered,
+        );
         state.files = discovered
             .into_keys()
             .map(|path| {
@@ -337,7 +395,12 @@ impl InMemoryView {
 
     fn crawl_root(&self) {
         let mut discovered = BTreeMap::new();
-        crawl_directory(&self.root_path, &self.root_path, &mut discovered);
+        crawl_directory(
+            &self.root_path,
+            &self.root_path,
+            &self.ignore_rules,
+            &mut discovered,
+        );
 
         let mut state = self.state.lock().expect("state lock poisoned");
         for path in discovered.into_keys() {
@@ -374,6 +437,9 @@ impl InMemoryView {
             let Some(path) = relative_change_path(&self.root_path, &change.path) else {
                 continue;
             };
+            if self.ignore_rules.ignores_path(&path) {
+                continue;
+            }
 
             let observed_timestamp = now_unix_seconds();
             let should_materialize_descendants = {
@@ -399,6 +465,7 @@ impl InMemoryView {
                     }
                     FileChangeKind::Delete => {
                         entry.exists = false;
+                        mark_descendants_deleted(&mut state.files, &path, tick, observed_timestamp);
                         false
                     }
                 }
@@ -408,6 +475,7 @@ impl InMemoryView {
                     &mut state.files,
                     &self.root_path,
                     &path,
+                    &self.ignore_rules,
                     tick,
                     observed_timestamp,
                 );
@@ -458,6 +526,7 @@ fn materialize_directory_descendants(
     files: &mut BTreeMap<PathBuf, FileRecord>,
     root_path: &Path,
     path: &Path,
+    ignore_rules: &IgnoreRules,
     tick: u64,
     observed_timestamp: i64,
 ) {
@@ -470,7 +539,7 @@ fn materialize_directory_descendants(
     }
 
     let mut discovered = BTreeMap::new();
-    crawl_directory(root_path, &absolute, &mut discovered);
+    crawl_directory(root_path, &absolute, ignore_rules, &mut discovered);
     for descendant in discovered.into_keys() {
         let entry = files.entry(descendant.clone()).or_insert(FileRecord {
             path: descendant,
@@ -487,6 +556,21 @@ fn materialize_directory_descendants(
         entry.exists = true;
         entry.observed_tick = tick;
         entry.observed_timestamp = observed_timestamp;
+    }
+}
+
+fn mark_descendants_deleted(
+    files: &mut BTreeMap<PathBuf, FileRecord>,
+    path: &Path,
+    tick: u64,
+    observed_timestamp: i64,
+) {
+    for (descendant, record) in files.iter_mut() {
+        if descendant != path && descendant.starts_with(path) {
+            record.exists = false;
+            record.observed_tick = tick;
+            record.observed_timestamp = observed_timestamp;
+        }
     }
 }
 
@@ -544,7 +628,7 @@ fn resolve_since_boundary(
     since: Option<&str>,
 ) -> SinceBoundary {
     let named_cursor_tick = since.and_then(parse_clock).and_then(|parsed| match parsed {
-        ParsedClock::NamedCursor(name) => cursors.get(&name).copied(),
+        ParsedClock::NamedCursor(name) => cursors.get(&format!("n:{name}")).copied(),
         _ => None,
     });
     let (tick, is_fresh_instance) =
@@ -569,7 +653,7 @@ fn resolve_since_boundary_mut(
     };
 
     if let Some(ParsedClock::NamedCursor(name)) = parse_clock(since) {
-        let previous = cursors.insert(name, clock.tick());
+        let previous = cursors.insert(format!("n:{name}"), clock.tick());
         let (tick, is_fresh_instance) =
             clock.resolve_since_boundary(Some(since), last_age_out_tick, previous);
         return SinceBoundary {
@@ -581,7 +665,12 @@ fn resolve_since_boundary_mut(
     resolve_since_boundary(clock, last_age_out_tick, cursors, Some(since))
 }
 
-fn crawl_directory(root: &Path, path: &Path, files: &mut BTreeMap<PathBuf, ()>) {
+fn crawl_directory(
+    root: &Path,
+    path: &Path,
+    ignore_rules: &IgnoreRules,
+    files: &mut BTreeMap<PathBuf, ()>,
+) {
     let Ok(entries) = std::fs::read_dir(path) else {
         return;
     };
@@ -594,15 +683,23 @@ fn crawl_directory(root: &Path, path: &Path, files: &mut BTreeMap<PathBuf, ()>) 
 
         if file_type.is_dir() {
             if let Some(relative) = relative_change_path(root, &child) {
-                files.insert(relative, ());
+                if ignore_rules.includes_directory_entry(&relative) {
+                    files.insert(relative.clone(), ());
+                }
+                if ignore_rules.should_recurse_into_dir(&relative) {
+                    crawl_directory(root, &child, ignore_rules, files);
+                }
+                continue;
             }
-            crawl_directory(root, &child, files);
             continue;
         }
 
         let Some(relative) = relative_change_path(root, &child) else {
             continue;
         };
+        if ignore_rules.ignores_path(&relative) {
+            continue;
+        }
         files.insert(relative, ());
     }
 }
@@ -639,6 +736,12 @@ fn relative_change_path(root: &Path, path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(relative.components().collect())
+}
+
+fn component_count(path: &Path) -> usize {
+    path.components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .count()
 }
 
 #[cfg(test)]

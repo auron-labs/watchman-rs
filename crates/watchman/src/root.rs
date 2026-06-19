@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::config::{Configuration, default_global_config_path};
 use crate::cookie_sync::{CookieSync, SyncResult};
 use crate::fs_detect::{detect_case_sensitivity, detect_filesystem_type};
-use crate::view::{InMemoryView, QueryableView};
+use crate::view::{IgnoreRules, InMemoryView, QueryableView};
 use crate::watcher::{WatcherBackendRuntime, WatcherOutcome, attach_watcher_backend};
 
 fn default_watcher() -> &'static str {
@@ -44,6 +44,7 @@ pub struct WatchedRoot {
     last_activity: Mutex<Instant>,
     warning: Mutex<Option<String>>,
     failure_reason: Mutex<Option<String>>,
+    recrawl_count: Mutex<u64>,
     last_reap_timestamp: Mutex<Instant>,
     enable_parallel_crawl: Mutex<bool>,
 }
@@ -60,6 +61,9 @@ impl WatchedRoot {
         let mut view =
             InMemoryView::new_pending(canonical_path.clone(), watcher.clone(), root_number);
         view.set_case_sensitive(case_sensitive);
+        if let Ok(ignore_rules) = ignore_rules_for_config(&config) {
+            view.set_ignore_rules(ignore_rules);
+        }
         Self {
             canonical_path: canonical_path.clone(),
             config,
@@ -73,6 +77,7 @@ impl WatchedRoot {
             last_activity: Mutex::new(Instant::now()),
             warning: Mutex::new(None),
             failure_reason: Mutex::new(None),
+            recrawl_count: Mutex::new(0),
             last_reap_timestamp: Mutex::new(Instant::now()),
             enable_parallel_crawl: Mutex::new(true),
         }
@@ -145,8 +150,8 @@ impl WatchedRoot {
                 }
             }
             WatcherOutcome::DesyncedRecrawl { reason } => {
-                self.view
-                    .mark_recrawl_with_warning(reason.clone(), self.warning());
+                let warning = self.schedule_recrawl_warning(&reason);
+                self.view.mark_recrawl_with_warning(reason.clone(), warning);
                 self.cookie_sync.abort_all_cookies();
                 should_touch_activity = true;
             }
@@ -162,7 +167,9 @@ impl WatchedRoot {
     }
 
     pub fn mark_debug_recrawl(&self) {
-        self.view.mark_recrawl("debug-recrawl");
+        let warning = self.schedule_recrawl_warning("debug-recrawl");
+        self.view
+            .mark_recrawl_with_warning("debug-recrawl", warning);
         self.cookie_sync.abort_all_cookies();
         let mut last = self.last_activity.lock().expect("activity lock poisoned");
         *last = Instant::now();
@@ -308,6 +315,28 @@ impl WatchedRoot {
 
     pub fn warning(&self) -> Option<String> {
         self.warning.lock().expect("warning lock poisoned").clone()
+    }
+
+    fn schedule_recrawl_warning(&self, reason: &str) -> Option<String> {
+        let mut count = self
+            .recrawl_count
+            .lock()
+            .expect("recrawl count lock poisoned");
+        *count += 1;
+
+        let warning = match self.config.get_bool("suppress_recrawl_warnings", false) {
+            Ok(true) => None,
+            Ok(false) | Err(_) => Some(format!(
+                "Recrawled this watch {} time{}, most recently because:\n{}\
+To resolve, please review the information on\n{}#recrawl",
+                *count,
+                if *count == 1 { "" } else { "s" },
+                reason,
+                trouble_url()
+            )),
+        };
+        self.set_warning(warning.clone());
+        warning
     }
 
     pub fn set_failure_reason(&self, failure_reason: Option<String>) {
@@ -459,6 +488,7 @@ impl RootRegistry {
         if let Some(existing) = self.roots.get(&canonical) {
             if existing.is_canceled() {
                 let config = Configuration::for_root(&canonical)?;
+                validate_ignore_config(&config)?;
                 let case_sensitive = query_case_sensitivity_for_root(&canonical, &config)?;
                 let root = Arc::new(WatchedRoot::new(
                     canonical.clone(),
@@ -474,6 +504,7 @@ impl RootRegistry {
         }
 
         let config = Configuration::for_root(&canonical)?;
+        validate_ignore_config(&config)?;
         let case_sensitive = query_case_sensitivity_for_root(&canonical, &config)?;
         let root = Arc::new(WatchedRoot::new(
             canonical.clone(),
@@ -506,6 +537,14 @@ impl RootRegistry {
 }
 
 fn validate_root_admission(canonical: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if canonical.parent().is_none() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("cannot watch {}", canonical.display()),
+        ));
+    }
+
     let config = Configuration::global()?;
     validate_allowed_fs(canonical, &config)?;
     validate_root_restrictions(canonical, &config)?;
@@ -557,6 +596,53 @@ fn validate_root_restrictions(path: &Path, config: &Configuration) -> io::Result
     ))
 }
 
+fn validate_ignore_config(config: &Configuration) -> io::Result<()> {
+    let _ = config.get_string_array("ignore_vcs")?;
+    let _ = config.get_string_array("ignore_dirs")?;
+    Ok(())
+}
+
+fn ignore_rules_for_config(config: &Configuration) -> io::Result<IgnoreRules> {
+    const DEFAULT_IGNORE_VCS: &[&str] = &[".git", ".svn", ".hg", ".jj"];
+
+    let ignored_dirs = config
+        .get_string_array("ignore_dirs")?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| normalize_ignore_entry(&entry))
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
+    let ignored_vcs_dirs = config
+        .get_string_array("ignore_vcs")?
+        .unwrap_or_else(|| {
+            DEFAULT_IGNORE_VCS
+                .iter()
+                .map(|entry| (*entry).to_string())
+                .collect()
+        })
+        .into_iter()
+        .map(|entry| normalize_ignore_entry(&entry))
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
+
+    Ok(IgnoreRules::new(ignored_dirs, ignored_vcs_dirs))
+}
+
+fn normalize_ignore_entry(entry: &str) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in Path::new(&entry.replace('\\', "/")).components() {
+        match component {
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+    normalized
+}
+
 fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
     let rel = path.strip_prefix(root).ok()?;
     if rel.as_os_str().is_empty() {
@@ -567,7 +653,26 @@ fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
-    std::fs::canonicalize(path)
+    std::fs::canonicalize(preferred_input_path(path))
+}
+
+#[cfg(target_os = "macos")]
+fn preferred_input_path(path: &Path) -> PathBuf {
+    rewrite_private_var_alias(path)
+}
+
+#[cfg(target_os = "macos")]
+fn rewrite_private_var_alias(path: &Path) -> PathBuf {
+    let original_text = path.to_string_lossy();
+    if original_text.starts_with("/var/") {
+        return PathBuf::from(original_text.replacen("/var/", "/private/var/", 1));
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn preferred_input_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 fn find_project_root(path: &Path) -> io::Result<Option<PathBuf>> {
@@ -618,6 +723,12 @@ fn get_int_with_legacy_fallback(
     } else {
         config.get_int(legacy, default)
     }
+}
+
+fn trouble_url() -> String {
+    std::env::var("WATCHMAN_TROUBLE_URL").unwrap_or_else(|_| {
+        "https://facebook.github.io/watchman/docs/troubleshooting.html".to_string()
+    })
 }
 
 fn query_case_sensitivity_for_root(path: &Path, _config: &Configuration) -> io::Result<bool> {

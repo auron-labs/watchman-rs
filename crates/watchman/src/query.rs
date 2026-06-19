@@ -120,6 +120,7 @@ struct ParsedQuery {
     fields: Vec<String>,
     since: Option<QuerySince>,
     relative_root: Option<PathBuf>,
+    request_id: Option<String>,
     empty_on_fresh_instance: bool,
     dedup_results: bool,
     glob: Option<Vec<String>>,
@@ -152,6 +153,12 @@ pub fn execute_query(
         Ok(parsed) => parsed,
         Err(error) => return query_parse_error(&error),
     };
+    if let Some(request_id) = parsed.request_id.as_deref() {
+        let _ = crate::logging::write_log(
+            crate::logging::LogLevel::Debug,
+            &format!("request_id = {request_id}"),
+        );
+    }
     let _ = parsed.sync_timeout;
     let lock_timeout = parsed.lock_timeout.unwrap_or(DEFAULT_QUERY_LOCK_TIMEOUT_MS);
 
@@ -160,7 +167,7 @@ pub fn execute_query(
         Duration::from_millis(lock_timeout),
     ) {
         Ok(snapshot) => snapshot,
-        Err(error) => return query_exec_error(&error),
+        Err(error) => return query_exec_error(&error.to_string()),
     };
     if let Err(error) = resolve_relative_root(&snapshot, &mut parsed) {
         return query_exec_error(&error);
@@ -212,6 +219,7 @@ fn parse_query(
     let fields = parse_fields(query_obj.get("fields"))?;
     let since = parse_since(query_obj.get("since"), allow_scm_since)?;
     let relative_root = parse_relative_root(query_obj.get("relative_root"))?;
+    let request_id = parse_request_id(query_obj.get("request_id"))?;
     let empty_on_fresh_instance = parse_bool_param(
         query_obj.get("empty_on_fresh_instance"),
         "empty_on_fresh_instance",
@@ -253,6 +261,7 @@ fn parse_query(
         fields,
         since,
         relative_root,
+        request_id,
         empty_on_fresh_instance,
         dedup_results,
         glob,
@@ -315,6 +324,14 @@ fn parse_relative_root(relative_root: Option<&Value>) -> Result<Option<PathBuf>,
         None => Ok(None),
         Some(Value::String(path)) => Ok(normalize_relative_root(path)),
         Some(_) => Err("'relative_root' must be a string".to_string()),
+    }
+}
+
+fn parse_request_id(request_id: Option<&Value>) -> Result<Option<String>, String> {
+    match request_id {
+        None => Ok(None),
+        Some(Value::String(request_id)) => Ok(Some(request_id.clone())),
+        Some(_) => Err("'request_id' must be a string".to_string()),
     }
 }
 
@@ -549,14 +566,18 @@ fn parse_name_expression(
     let names_value = terms
         .get(1)
         .ok_or_else(|| format!("Invalid number of arguments for '{}' term", which))?;
-    let wholename = match terms.get(2).and_then(Value::as_str) {
-        None | Some("basename") => false,
-        Some("wholename") => true,
-        Some(scope) => {
+    let wholename = match terms.get(2) {
+        None => false,
+        Some(Value::String(scope)) if scope == "basename" => false,
+        Some(Value::String(scope)) if scope == "wholename" => true,
+        Some(Value::String(scope)) => {
             return Err(format!(
                 "Invalid scope '{}' for {} expression",
                 scope, which
             ));
+        }
+        Some(_) => {
+            return Err(format!("Argument 3 to '{}' must be a string", which));
         }
     };
     let paths = if let Some(name) = names_value.as_str() {
@@ -824,6 +845,9 @@ fn render_files(
 
     for index in candidates {
         let file = &snapshot.files[index];
+        if scm_changed_files.is_none() && snapshot.is_fresh_instance && !file.exists {
+            continue;
+        }
         let name = render_name_path(file, relative_root);
         if name.as_os_str().is_empty() {
             continue;
@@ -936,10 +960,9 @@ fn candidate_indexes(
         for (index, file) in snapshot.files.iter().enumerate() {
             let candidate_name = render_name_path(file, relative_root);
             let candidate = candidate_name.to_string_lossy();
-            if globs
-                .iter()
-                .any(|glob| glob_matches_with_options(glob, candidate.as_ref(), query.glob_options))
-            {
+            if globs.iter().any(|glob| {
+                glob_matches_with_options(glob, candidate.as_ref(), query.glob_options, false)
+            }) {
                 candidates.push(index);
             }
         }
@@ -1090,7 +1113,7 @@ fn evaluate_expression(
                     .unwrap_or_else(|| file.path.clone())
             };
             let candidate = candidate.to_string_lossy().to_string();
-            glob_matches_with_options(pattern, &candidate, *options)
+            glob_matches_with_options(pattern, &candidate, *options, true)
         }
         QueryExpression::Pcre { regex, wholename } => {
             let candidate = if *wholename {
@@ -1209,15 +1232,9 @@ fn render_file(
                     query_since,
                     runtime
                 ))),
-                "size" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .filter(|metadata| {
-                            let file_type = metadata.file_type();
-                            file_type.is_file() || file_type.is_symlink()
-                        })
-                        .map_or(Value::Null, |metadata| json!(metadata.len())),
-                ),
+                "size" => Some(runtime.metadata_for(file).map_or(Value::Null, |metadata| {
+                    json!(metadata.len())
+                })),
                 "mode" => Some(
                     runtime
                         .metadata_for(file)
@@ -1376,12 +1393,25 @@ fn normalize_name_pattern(value: &str, case_insensitive: bool) -> String {
     }
 }
 
-fn glob_matches_with_options(pattern: &str, candidate: &str, options: GlobOptions) -> bool {
-    let normalized_pattern = normalize_path_separators(pattern);
-    let normalized_candidate = normalize_path_separators(candidate);
+fn glob_matches_with_options(
+    pattern: &str,
+    candidate: &str,
+    options: GlobOptions,
+    collapse_repeated_slashes: bool,
+) -> bool {
+    let normalized_pattern = if collapse_repeated_slashes {
+        collapse_repeated_slashes_in_path(pattern)
+    } else {
+        pattern.to_string()
+    };
+    let normalized_candidate = if collapse_repeated_slashes {
+        collapse_repeated_slashes_in_path(candidate)
+    } else {
+        candidate.to_string()
+    };
     if !options.include_dotfiles
-        && normalized_candidate.starts_with('.')
-        && !normalized_pattern.starts_with('.')
+        && candidate_has_hidden_component(&normalized_candidate)
+        && !pattern_allows_hidden_component(&normalized_pattern)
     {
         return false;
     }
@@ -1435,7 +1465,19 @@ fn glob_matches_with_options(pattern: &str, candidate: &str, options: GlobOption
         .unwrap_or(false)
 }
 
-fn normalize_path_separators(value: &str) -> String {
+fn candidate_has_hidden_component(candidate: &str) -> bool {
+    candidate
+        .split('/')
+        .any(|component| component.starts_with('.') && component != "." && component != "..")
+}
+
+fn pattern_allows_hidden_component(pattern: &str) -> bool {
+    pattern
+        .split('/')
+        .any(|component| component.starts_with('.') && component != "." && component != "..")
+}
+
+fn collapse_repeated_slashes_in_path(value: &str) -> String {
     let mut normalized = String::with_capacity(value.len());
     let mut last_was_slash = false;
     for ch in value.chars() {
