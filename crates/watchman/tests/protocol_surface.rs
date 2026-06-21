@@ -1171,16 +1171,6 @@ fn upstream_expected_capabilities_for_host() -> BTreeSet<String> {
 fn intentional_missing_upstream_capabilities_for_host() -> BTreeSet<String> {
     let missing = BTreeSet::new();
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut missing = missing;
-        missing.insert("watcher-kqueue".to_string());
-        missing.insert("watcher-kqueue+fsevents".to_string());
-        missing.insert("cmd-debug-kqueue-and-fsevents-recrawl".to_string());
-        missing.insert("cmd-debug-fsevents-inject-drop".to_string());
-        return missing;
-    }
-
     #[cfg(target_os = "windows")]
     {
         let mut missing = missing;
@@ -1247,6 +1237,137 @@ fn poison_state_blocks_non_lifecycle_requests_with_stable_message() {
     assert!(pid[0]["pid"].as_u64().is_some());
 
     watchman::poison::clear_poison_state_for_test();
+}
+
+#[test]
+fn debug_poison_returns_message_string_not_boolean() {
+    let _guard = protocol_surface_test_lock();
+    watchman::poison::clear_poison_state_for_test();
+
+    let mut state = ProtocolState::default();
+    let responses = state.handle_request(
+        &[json!("debug-poison"), json!("/tmp/test-root")],
+        "/tmp/sock",
+    );
+    assert_eq!(responses.len(), 1);
+    let response = &responses[0];
+
+    // Should have a "poison" field with the actual message string (not a boolean).
+    let poison = response["poison"]
+        .as_str()
+        .expect("poison should be a string");
+    assert!(poison.contains("A non-recoverable condition has triggered"));
+    assert!(poison.contains("/tmp/test-root"));
+    assert!(poison.contains("All requests will continue to fail"));
+
+    // Should NOT have a "poisoned" boolean field.
+    assert!(
+        response.get("poisoned").is_none(),
+        "response should not include 'poisoned' field, got: {response}"
+    );
+
+    watchman::poison::clear_poison_state_for_test();
+}
+
+#[test]
+fn non_owner_cannot_mutate_watch_state_or_shutdown() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("protocol-surface-non-owner");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let alt_root = unique_temp_root("protocol-surface-non-owner-alt");
+    std::fs::create_dir_all(&alt_root).unwrap();
+
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+
+    let initial_watch = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("watch"), json!(root.clone())],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert!(initial_watch[0].get("watch").is_some());
+
+    let drop_privs = state
+        .handle_request_for_session(&mut session, &[json!("debug-drop-privs")], "/tmp/sock")
+        .envelopes();
+    assert_eq!(drop_privs[0]["owner"], false);
+
+    let rewatch_existing = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("watch"), json!(root.clone())],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert!(rewatch_existing[0].get("watch").is_some());
+
+    let watch_new_root = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("watch"), json!(alt_root)],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert!(
+        watch_new_root[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("process owner")
+    );
+
+    let watch_del = state
+        .handle_request_for_session(
+            &mut session,
+            &[json!("watch-del"), json!(root.clone())],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert!(
+        watch_del[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("process owner")
+    );
+
+    let shutdown = state
+        .handle_request_for_session(&mut session, &[json!("shutdown-server")], "/tmp/sock")
+        .envelopes();
+    assert!(
+        shutdown[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("process owner")
+    );
+}
+
+#[test]
+fn invalid_query_sync_timeout_uses_query_parse_error_prefix() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("protocol-surface-query-parse");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let watch = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+    let watch_root = watch[0]["watch"].clone();
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            watch_root,
+            json!({"fields": ["name"], "sync_timeout": -1}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        response[0]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("watchman::QueryParseError: failed to parse query:")
+    );
 }
 
 #[test]

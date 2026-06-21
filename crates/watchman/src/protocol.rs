@@ -190,6 +190,18 @@ const SUPPORTED_CAPABILITIES: &[&str] = &[
     "wildmatch-multislash",
 ];
 
+#[cfg(target_os = "macos")]
+const EXTRA_CAPABILITIES: &[&str] = &[
+    "cmd-debug-fsevents-inject-drop",
+    "cmd-debug-kqueue-and-fsevents-recrawl",
+    "watcher-eden",
+    "watcher-kqueue",
+    "watcher-kqueue+fsevents",
+];
+
+#[cfg(not(target_os = "macos"))]
+const EXTRA_CAPABILITIES: &[&str] = &[];
+
 #[cfg(target_os = "linux")]
 const WATCHER_CAPABILITY: &str = "watcher-inotify";
 #[cfg(target_os = "linux")]
@@ -319,6 +331,11 @@ impl ProtocolState {
             return SessionResponse::immediate(vec![version_response(request)]);
         }
         if cmd == COMMAND_SHUTDOWN_SERVER {
+            if !session.is_owner() {
+                return SessionResponse::immediate(vec![command_error(
+                    "you must be the process owner to execute 'shutdown-server'",
+                )]);
+            }
             signals::request_shutdown();
             return SessionResponse::immediate(vec![json!({
                 "version":crate::PACKAGE_VERSION,
@@ -326,10 +343,10 @@ impl ProtocolState {
             })]);
         }
         if cmd == COMMAND_WATCH {
-            return SessionResponse::immediate(vec![self.handle_watch(request)]);
+            return SessionResponse::immediate(vec![self.handle_watch(session, request)]);
         }
         if cmd == COMMAND_WATCH_PROJECT {
-            return SessionResponse::immediate(vec![self.handle_watch_project(request)]);
+            return SessionResponse::immediate(vec![self.handle_watch_project(session, request)]);
         }
         if cmd == COMMAND_WATCH_LIST {
             return SessionResponse::immediate(vec![
@@ -355,9 +372,14 @@ impl ProtocolState {
             return SessionResponse::immediate(vec![self.handle_since(request)]);
         }
         if cmd == COMMAND_WATCH_DEL {
-            return SessionResponse::immediate(vec![self.handle_watch_del(request)]);
+            return SessionResponse::immediate(vec![self.handle_watch_del(session, request)]);
         }
         if cmd == COMMAND_WATCH_DEL_ALL {
+            if !session.is_owner() {
+                return SessionResponse::immediate(vec![command_error(
+                    "you must be the process owner to execute 'watch-del-all'",
+                )]);
+            }
             let roots = self.roots.remove_all();
             self.triggers.remove_roots(roots.iter().cloned());
             for root in &roots {
@@ -632,12 +654,20 @@ impl ProtocolState {
         SessionResponse::immediate(vec![unknown_command(cmd)])
     }
 
-    fn handle_watch(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
+    fn handle_watch(
+        &mut self,
+        session: &ClientSession,
+        request: &[serde_json::Value],
+    ) -> serde_json::Value {
         let Some(path) = request_path(request) else {
             return command_error(
                 "second argument must be a string expressing the path to the watch",
             );
         };
+
+        if !session.is_owner() && self.roots.resolve_existing(path).ok().flatten().is_none() {
+            return command_error("you must be the process owner to execute 'watch'");
+        }
 
         match self.roots.watch_path(path) {
             Ok(root) => {
@@ -660,10 +690,18 @@ impl ProtocolState {
         }
     }
 
-    fn handle_watch_project(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
+    fn handle_watch_project(
+        &mut self,
+        session: &ClientSession,
+        request: &[serde_json::Value],
+    ) -> serde_json::Value {
         let Some(path) = request_path(request) else {
             return command_error("second argument must be a string");
         };
+
+        if !session.is_owner() && self.roots.resolve_existing(path).ok().flatten().is_none() {
+            return command_error("you must be the process owner to execute 'watch-project'");
+        }
 
         match self.roots.watch_project_path(path) {
             Ok(resolution) => {
@@ -768,12 +806,20 @@ impl ProtocolState {
         })
     }
 
-    fn handle_watch_del(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
+    fn handle_watch_del(
+        &mut self,
+        session: &ClientSession,
+        request: &[serde_json::Value],
+    ) -> serde_json::Value {
         let Some(path) = request_path(request) else {
             return command_error(
                 "second argument must be a string expressing the path to the watch",
             );
         };
+
+        if !session.is_owner() {
+            return command_error("you must be the process owner to execute 'watch-del'");
+        }
 
         match self.roots.remove(path) {
             Ok(Some(root)) => {
@@ -815,7 +861,7 @@ impl ProtocolState {
         let query = inject_relative_root(query, root.relative_path.as_deref());
         let sync_timeout = match crate::query::parse_query_sync_timeout(&query) {
             Ok(sync_timeout) => sync_timeout,
-            Err(error) => return command_error(&format!("failed to parse query: {error}")),
+            Err(error) => return query_parse_error(&error),
         };
         let mut cookie_files = Vec::new();
         let should_sync = sync_timeout.unwrap_or(60_000);
@@ -894,7 +940,7 @@ impl ProtocolState {
             &root.root.current_clock_string(),
         ) {
             Ok(scm) => scm,
-            Err(err) => return command_error(&err),
+            Err(err) => return query_error(&err),
         };
 
         let mut effective_query = query.clone();
@@ -1073,7 +1119,7 @@ impl ProtocolState {
             &root.root.current_clock_string(),
         ) {
             Ok(scm) => scm,
-            Err(err) => return SessionResponse::immediate(vec![command_error(&err)]),
+            Err(err) => return SessionResponse::immediate(vec![query_error(&err)]),
         };
 
         let sub = request
@@ -1221,7 +1267,7 @@ impl ProtocolState {
         let syscall = options
             .and_then(|opts| opts.get("syscall"))
             .and_then(Value::as_str)
-            .unwrap_or("open");
+            .unwrap_or("debug-poison");
         let message = options
             .and_then(|opts| opts.get("message"))
             .and_then(Value::as_str)
@@ -1230,7 +1276,7 @@ impl ProtocolState {
         poison::set_poison_state(path, std::time::SystemTime::now(), syscall, &err);
         json!({
             "version": crate::PACKAGE_VERSION,
-            "poisoned": poison::poisoned_reason().is_some(),
+            "poison": poison::poisoned_reason().unwrap_or_default(),
         })
     }
 
@@ -2206,9 +2252,16 @@ fn command_error(message: &str) -> serde_json::Value {
 
 fn query_parse_error(message: &str) -> serde_json::Value {
     json!({
-        "version":crate::PACKAGE_VERSION,
-        "error": format!("failed to parse query: {message}")
+        "version": crate::PACKAGE_VERSION,
+        "error": format!("watchman::QueryParseError: failed to parse query: {message}")
     })
+}
+
+fn query_error(message: &str) -> serde_json::Value {
+    if message.starts_with("watchman::") {
+        return command_error(message);
+    }
+    query_parse_error(message)
 }
 
 fn request_path(request: &[serde_json::Value]) -> Option<&str> {
@@ -2628,6 +2681,7 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
 fn capability_supported(name: &str) -> bool {
     name == WATCHER_CAPABILITY
         || EXTRA_WATCHER_CAPABILITIES.contains(&name)
+        || EXTRA_CAPABILITIES.contains(&name)
         || SUPPORTED_CAPABILITIES.contains(&name)
 }
 
@@ -2635,6 +2689,7 @@ fn capability_list() -> Vec<&'static str> {
     let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
     capabilities.push(WATCHER_CAPABILITY);
     capabilities.extend_from_slice(EXTRA_WATCHER_CAPABILITIES);
+    capabilities.extend_from_slice(EXTRA_CAPABILITIES);
     capabilities
 }
 

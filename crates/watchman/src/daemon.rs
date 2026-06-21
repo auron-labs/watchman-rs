@@ -384,7 +384,10 @@ fn handle_client(
         let (encoding, request) = match decode_and_validate_request(&buf) {
             Ok(decoded) => decoded,
             Err((encoding, envelope)) => {
-                write_envelope(&mut stream, encoding, &envelope)?;
+                // ponytail: C++ closes without response for malformed BSER; just close for BSER.
+                if !matches!(encoding, Encoding::BserV1 | Encoding::BserV2) {
+                    write_envelope(&mut stream, encoding, &envelope)?;
+                }
                 break;
             }
         };
@@ -1286,30 +1289,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn daemon_response_bytes_match_upstream_error_envelope_for_malformed_bser_v1() {
+    fn malformed_bser_v1_closes_without_response() {
         let response = daemon_response_bytes(&[0, 1, super::BSER_INT8, 1, 0xff]);
-        assert_eq!(&response[..3], &[0, 1, super::BSER_INT32]);
-        assert_eq!(
-            decode_bser_v1_response(&response),
-            json!({
-                "version": crate::PACKAGE_VERSION,
-                "error": "invalid json at position 0: invalid bser encoding type: ff",
-            })
+        assert!(
+            response.is_empty(),
+            "malformed BSER v1 should produce no response, got {} bytes",
+            response.len()
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn daemon_response_bytes_match_upstream_error_envelope_for_malformed_bser_v2() {
+    fn malformed_bser_v2_closes_without_response() {
         let response = daemon_response_bytes(&[0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff]);
-        assert_eq!(&response[..2], &[0, 2]);
-        let decoded: serde_json::Value = serde_bser::from_slice(&response).unwrap();
-        assert_eq!(
-            decoded,
-            json!({
-                "version": crate::PACKAGE_VERSION,
-                "error": "invalid json at position 0: invalid bser encoding type: ff",
-            })
+        assert!(
+            response.is_empty(),
+            "malformed BSER v2 should produce no response, got {} bytes",
+            response.len()
         );
     }
 
@@ -1334,7 +1330,13 @@ mod tests {
                     .expect("request should produce a response");
                 (encoding, envelope)
             }
-            Err((encoding, error)) => (encoding, error),
+            Err((encoding, error)) => {
+                // Malformed BSER: close without response (matches C++ behavior).
+                if matches!(encoding, Encoding::BserV1 | Encoding::BserV2) {
+                    return output;
+                }
+                (encoding, error)
+            }
         };
         write_envelope(&mut output, encoding, &envelope).unwrap();
         output

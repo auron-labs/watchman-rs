@@ -237,10 +237,40 @@ impl WatchedRoot {
     }
 
     pub fn sync_to_now(&self, timeout: Duration) -> io::Result<SyncResult> {
-        let pending = self.cookie_sync.sync()?;
         if self.has_backend() {
-            self.sync_from_backend().map(|_| ())?;
+            let pending = self.cookie_sync.sync()?;
+            let deadline = Instant::now() + timeout;
+            loop {
+                self.sync_from_backend().map(|_| ())?;
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!(
+                            "syncToNow: timed out waiting for cookie file to be observed by watcher within {} milliseconds",
+                            timeout.as_millis()
+                        ),
+                    ));
+                }
+                let slice = std::cmp::min(
+                    deadline.saturating_duration_since(now),
+                    Duration::from_millis(10),
+                );
+                match pending.wait(slice) {
+                    Ok(crate::cookie_sync::SyncWaitOutcome::Observed(result)) => return Ok(result),
+                    Ok(crate::cookie_sync::SyncWaitOutcome::Aborted) => {
+                        return Err(io::Error::new(
+                            ErrorKind::Interrupted,
+                            "syncToNow aborted while waiting for cookie observation",
+                        ));
+                    }
+                    Err(err) if err.kind() == ErrorKind::TimedOut => continue,
+                    Err(err) => return Err(err),
+                }
+            }
         }
+
+        let pending = self.cookie_sync.sync()?;
         let cookie_paths = pending.cookie_file_names().to_vec();
         for cookie_path in cookie_paths {
             self.cookie_sync.notify_cookie(&cookie_path);

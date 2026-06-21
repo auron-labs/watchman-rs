@@ -128,7 +128,6 @@ struct ParsedQuery {
     path: Option<Vec<ParsedPath>>,
     suffix: Option<Vec<String>>,
     expression: Option<QueryExpression>,
-    sync_timeout: Option<u64>,
     lock_timeout: Option<u64>,
     always_include_directories: bool,
     omit_changed_files: bool,
@@ -159,7 +158,6 @@ pub fn execute_query(
             &format!("request_id = {request_id}"),
         );
     }
-    let _ = parsed.sync_timeout;
     let lock_timeout = parsed.lock_timeout.unwrap_or(DEFAULT_QUERY_LOCK_TIMEOUT_MS);
 
     let mut snapshot = match view.query_snapshot_with_timeout(
@@ -246,7 +244,7 @@ fn parse_query(
     if glob.is_some() || suffix.is_some() {
         dedup_results = true;
     }
-    let sync_timeout = parse_nonnegative_integer(query_obj.get("sync_timeout"), "sync_timeout")?;
+    let _ = parse_nonnegative_integer(query_obj.get("sync_timeout"), "sync_timeout")?;
     let lock_timeout = parse_nonnegative_integer(query_obj.get("lock_timeout"), "lock_timeout")?;
     let always_include_directories = parse_bool_param(
         query_obj.get("always_include_directories"),
@@ -269,7 +267,6 @@ fn parse_query(
         path: parse_path_generator(query_obj.get("path"))?,
         suffix,
         expression: parse_expression(query_obj.get("expression"), case_sensitive)?,
-        sync_timeout,
         lock_timeout,
         always_include_directories,
         omit_changed_files,
@@ -1232,9 +1229,11 @@ fn render_file(
                     query_since,
                     runtime
                 ))),
-                "size" => Some(runtime.metadata_for(file).map_or(Value::Null, |metadata| {
-                    json!(metadata.len())
-                })),
+                "size" => Some(
+                    runtime
+                        .metadata_for(file)
+                        .map_or(Value::Null, |metadata| json!(metadata.len())),
+                ),
                 "mode" => Some(
                     runtime
                         .metadata_for(file)
