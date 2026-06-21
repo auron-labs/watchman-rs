@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -582,7 +582,7 @@ impl ProtocolState {
             ));
         }
         if cmd == COMMAND_TRIGGER {
-            return SessionResponse::immediate(vec![self.handle_trigger(request)]);
+            return SessionResponse::immediate(vec![self.handle_trigger(session, request)]);
         }
         if cmd == COMMAND_LOG_LEVEL {
             return SessionResponse::immediate(vec![
@@ -659,10 +659,9 @@ impl ProtocolState {
         session: &ClientSession,
         request: &[serde_json::Value],
     ) -> serde_json::Value {
-        let Some(path) = request_path(request) else {
-            return command_error(
-                "second argument must be a string expressing the path to the watch",
-            );
+        let path = match request_root_path(request) {
+            Ok(path) => path,
+            Err(err) => return command_error(err),
         };
 
         if !session.is_owner() && self.roots.resolve_existing(path).ok().flatten().is_none() {
@@ -695,8 +694,9 @@ impl ProtocolState {
         session: &ClientSession,
         request: &[serde_json::Value],
     ) -> serde_json::Value {
-        let Some(path) = request_path(request) else {
-            return command_error("second argument must be a string");
+        let path = match request_root_path(request) {
+            Ok(path) => path,
+            Err(err) => return command_error(err),
         };
 
         if !session.is_owner() && self.roots.resolve_existing(path).ok().flatten().is_none() {
@@ -811,37 +811,36 @@ impl ProtocolState {
         session: &ClientSession,
         request: &[serde_json::Value],
     ) -> serde_json::Value {
-        let Some(path) = request_path(request) else {
-            return command_error(
-                "second argument must be a string expressing the path to the watch",
-            );
+        let path = match request_root_path(request) {
+            Ok(path) => path,
+            Err(err) => return command_error(err),
         };
 
         if !session.is_owner() {
             return command_error("you must be the process owner to execute 'watch-del'");
         }
 
-        match self.roots.remove(path) {
-            Ok(Some(root)) => {
-                self.triggers.remove_root(root.canonical_path());
-                self.purge_root_subscriptions(root.canonical_path());
-                if let Err(err) = self.persist_state() {
-                    return command_error(&format!("failed to persist statefile: {err}"));
+        match self.roots.resolve_existing(path) {
+            Ok(None) => command_error(&watched_root_resolution_error(request)),
+            Ok(Some(_)) => match self.roots.remove(path) {
+                Ok(Some(root)) => {
+                    self.triggers.remove_root(root.canonical_path());
+                    self.purge_root_subscriptions(root.canonical_path());
+                    if let Err(err) = self.persist_state() {
+                        return command_error(&format!("failed to persist statefile: {err}"));
+                    }
+                    if let Err(err) = self.sync_cpp_delegate() {
+                        return command_error(&format!("failed to sync delegated C++ daemon: {err}"));
+                    }
+                    json!({
+                        "version": crate::PACKAGE_VERSION,
+                        "watch-del": true,
+                        "root": root.canonical_path(),
+                    })
                 }
-                if let Err(err) = self.sync_cpp_delegate() {
-                    return command_error(&format!("failed to sync delegated C++ daemon: {err}"));
-                }
-                json!({
-                    "version": crate::PACKAGE_VERSION,
-                    "watch-del": true,
-                    "root": root.canonical_path(),
-                })
-            }
-            Ok(None) => json!({
-                "version": crate::PACKAGE_VERSION,
-                "watch-del": false,
-                "root": path,
-            }),
+                Ok(None) => command_error(&watched_root_resolution_error(request)),
+                Err(err) => command_error(&format!("failed to resolve watch path: {err}")),
+            },
             Err(err) => command_error(&format!("failed to resolve watch path: {err}")),
         }
     }
@@ -973,16 +972,21 @@ impl ProtocolState {
             return command_error("wrong number of arguments for 'get-config'");
         }
 
-        let Some(path) = request_path(request) else {
-            return command_error("second argument must be a string");
+        let path = match request_root_path(request) {
+            Ok(path) => path,
+            Err(err) => return command_error(err),
         };
-        let config = match config::Configuration::for_root(std::path::Path::new(path)) {
-            Ok(config) => config,
+        let config = match self.roots.resolve_existing(path) {
+            Ok(Some(root)) => root.root.local_config_object().unwrap_or_else(|| json!({})),
+            Ok(None) => match config::Configuration::for_root(std::path::Path::new(path)) {
+                Ok(config) => config.local_object().unwrap_or_else(|| json!({})),
+                Err(err) => return command_error(&format!("failed to load config: {err}")),
+            },
             Err(err) => return command_error(&format!("failed to load config: {err}")),
         };
         json!({
             "version": crate::PACKAGE_VERSION,
-            "config": config.local_object().unwrap_or_else(|| json!({})),
+            "config": config,
         })
     }
 
@@ -1174,10 +1178,17 @@ impl ProtocolState {
         ])
     }
 
-    fn handle_trigger(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
+    fn handle_trigger(
+        &mut self,
+        session: &ClientSession,
+        request: &[serde_json::Value],
+    ) -> serde_json::Value {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
+        if !session.is_owner() {
+            return command_error("you must be the process owner to execute 'trigger'");
+        }
         let Some(raw_trigger) = request.get(2) else {
             return command_error("expected trigger definition as third argument");
         };
@@ -2266,6 +2277,16 @@ fn query_error(message: &str) -> serde_json::Value {
 
 fn request_path(request: &[serde_json::Value]) -> Option<&str> {
     request.get(1).and_then(|value| value.as_str())
+}
+
+fn request_root_path(request: &[serde_json::Value]) -> Result<&str, &'static str> {
+    let Some(path) = request_path(request) else {
+        return Err("second argument must be a string expressing an absolute root path");
+    };
+    if !Path::new(path).is_absolute() {
+        return Err("second argument must be an absolute root path");
+    }
+    Ok(path)
 }
 
 fn build_legacy_trigger_definition(request: &[Value]) -> Result<Value, String> {

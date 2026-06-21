@@ -738,10 +738,15 @@ fn parse_dirname_depth(value: &Value) -> Result<RelOp, String> {
 }
 
 fn parse_type_expression(terms: &[Value]) -> Result<QueryExpression, String> {
-    let term = terms
-        .get(1)
-        .and_then(Value::as_str)
-        .ok_or_else(|| "invalid expression".to_string())?;
+    if terms.len() < 2 {
+        return Err("\"type\" term requires a type string parameter".to_string());
+    }
+    let term = terms.get(1).ok_or_else(|| {
+        "\"type\" term requires a type string parameter".to_string()
+    })?;
+    let term = term
+        .as_str()
+        .ok_or_else(|| "First parameter to \"type\" term must be a type string".to_string())?;
     let file_type = match term {
         "b" => FileTypeTerm::Block,
         "c" => FileTypeTerm::Char,
@@ -751,7 +756,7 @@ fn parse_type_expression(terms: &[Value]) -> Result<QueryExpression, String> {
         "p" => FileTypeTerm::Fifo,
         "s" => FileTypeTerm::Socket,
         "D" => FileTypeTerm::Door,
-        _ => return Err("invalid expression".to_string()),
+        _ => return Err(format!("invalid type string '{}'", term)),
     };
     Ok(QueryExpression::Type(file_type))
 }

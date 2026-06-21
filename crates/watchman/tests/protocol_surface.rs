@@ -465,6 +465,17 @@ fn get_config_returns_only_local_watchmanconfig_or_empty_object() {
         local[0]["config"],
         json!({"test-key":"test-value","ignore_dirs":["buck-out"]})
     );
+
+    std::fs::write(
+        configured_root.join(".watchmanconfig"),
+        br#"{"test-key":"updated","ignore_dirs":["gen"]}"#,
+    )
+    .unwrap();
+    let stale = state.handle_request(&[json!("get-config"), json!(configured_root)], "/tmp/sock");
+    assert_eq!(
+        stale[0]["config"],
+        json!({"test-key":"test-value","ignore_dirs":["buck-out"]})
+    );
 }
 
 #[test]
@@ -1332,6 +1343,27 @@ fn non_owner_cannot_mutate_watch_state_or_shutdown() {
             .contains("process owner")
     );
 
+    let trigger = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("trigger"),
+                json!(root.clone()),
+                json!({
+                    "name": "non-owner-trigger",
+                    "command": ["/bin/true"],
+                }),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert!(
+        trigger[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("process owner")
+    );
+
     let shutdown = state
         .handle_request_for_session(&mut session, &[json!("shutdown-server")], "/tmp/sock")
         .envelopes();
@@ -1340,6 +1372,93 @@ fn non_owner_cannot_mutate_watch_state_or_shutdown() {
             .as_str()
             .unwrap()
             .contains("process owner")
+    );
+}
+
+#[test]
+fn socket_requests_require_absolute_root_paths() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("protocol-surface-absolute-root");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut state = ProtocolState::default();
+    let relative_watch = state.handle_request(&[json!("watch"), json!(".")], "/tmp/sock");
+    assert!(
+        relative_watch[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("absolute")
+    );
+
+    let absolute_watch = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+    assert!(absolute_watch[0].get("watch").is_some());
+}
+
+#[test]
+fn watch_del_errors_when_root_is_not_watched() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("protocol-surface-watch-del-unwatched");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let watched = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    assert!(watched[0].get("watch").is_some());
+
+    let deleted = state.handle_request(&[json!("watch-del"), json!(root.clone())], "/tmp/sock");
+    assert_eq!(deleted[0]["watch-del"], true);
+
+    let missing = state.handle_request(&[json!("watch-del"), json!(root)], "/tmp/sock");
+    assert!(
+        missing[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("is not watched")
+    );
+}
+
+#[test]
+fn type_query_reports_upstream_compatible_validation_errors() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("protocol-surface-type-errors");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let watched = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    assert!(watched[0].get("watch").is_some());
+
+    let invalid_type = state.handle_request(
+        &[json!("query"), json!(root.clone()), json!({"expression": ["type", "x"]})],
+        "/tmp/sock",
+    );
+    assert!(
+        invalid_type[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid type string 'x'")
+    );
+
+    let missing_arg = state.handle_request(
+        &[json!("query"), json!(root.clone()), json!({"expression": ["type"]})],
+        "/tmp/sock",
+    );
+    assert!(
+        missing_arg[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("\"type\" term requires a type string parameter")
+    );
+
+    let non_string = state.handle_request(
+        &[json!("query"), json!(root), json!({"expression": ["type", 123]})],
+        "/tmp/sock",
+    );
+    assert!(
+        non_string[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("First parameter to \"type\" term must be a type string")
     );
 }
 
