@@ -130,6 +130,9 @@ impl ClockState {
                 if !same_root {
                     return (Some(0), true);
                 }
+                if tick > self.tick {
+                    return (Some(0), false);
+                }
 
                 let is_fresh_instance = self.fresh_instance || tick < last_age_out_tick;
                 (

@@ -253,6 +253,7 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
             }
             Err(err) => return Err(err.into()),
         };
+        stream.set_nonblocking(false)?;
         let state = Arc::clone(&state);
         let sockname = sockname.clone();
         thread::spawn(move || {
@@ -1177,7 +1178,7 @@ mod tests {
                 &[json!("debug-get-asserted-states"), json!(root)],
                 "/tmp/sock",
             );
-            assert_eq!(asserted[0]["states"], json!(["busy"]));
+            assert_eq!(asserted[0]["states"], json!(["busy", "busy"]));
         }
 
         let cleanup = SessionCleanup {

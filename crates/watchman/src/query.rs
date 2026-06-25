@@ -385,7 +385,7 @@ fn parse_glob(glob: Option<&Value>) -> Result<Option<Vec<String>>, String> {
     for entry in entries {
         let pattern = entry
             .as_str()
-            .ok_or_else(|| "glob entries must be strings".to_string())?;
+            .ok_or_else(|| "expected json string object for glob entry".to_string())?;
         if Path::new(pattern).is_absolute() || pattern.starts_with("//") {
             return Err(format!(
                 "glob `{}` is an absolute path.  All globs must be relative paths!",
@@ -491,9 +491,15 @@ fn parse_expression_term(
             "false" => Ok(QueryExpression::False),
             "exists" => Ok(QueryExpression::Exists),
             "empty" => Ok(QueryExpression::Empty),
+            "type" => Err("\"type\" term requires a type string parameter".to_string()),
             "name" | "iname" | "match" | "imatch" | "pcre" | "ipcre" | "dirname" | "idirname"
-            | "type" | "size" | "suffix" | "since" | "allof" | "anyof" | "not" => {
-                Err(format!("Expected array for '{}' term", term))
+            | "size" | "suffix" | "since" | "allof" | "anyof" | "not" => {
+                let effective_term = if term == "name" && !query_case_sensitive {
+                    "iname"
+                } else {
+                    term
+                };
+                Err(format!("Expected array for '{}' term", effective_term))
             }
             unknown => Err(format!("unknown expression term '{}'", unknown)),
         };
@@ -526,8 +532,8 @@ fn parse_expression_term(
         "iname" => parse_name_expression(terms, true),
         "match" => parse_match_expression(terms, !query_case_sensitive),
         "imatch" => parse_match_expression(terms, true),
-        "pcre" => parse_pcre_expression(terms, !query_case_sensitive),
-        "ipcre" => parse_pcre_expression(terms, true),
+        "pcre" => parse_pcre_expression(terms, !query_case_sensitive, "pcre"),
+        "ipcre" => parse_pcre_expression(terms, true, "ipcre"),
         "dirname" => parse_dirname_expression(terms, !query_case_sensitive),
         "idirname" => parse_dirname_expression(terms, true),
         "type" => parse_type_expression(terms),
@@ -681,7 +687,11 @@ fn parse_match_options(
     })
 }
 
-fn parse_pcre_expression(terms: &[Value], caseless: bool) -> Result<QueryExpression, String> {
+fn parse_pcre_expression(
+    terms: &[Value],
+    caseless: bool,
+    operator: &str,
+) -> Result<QueryExpression, String> {
     let pattern = terms
         .get(1)
         .and_then(Value::as_str)
@@ -695,8 +705,16 @@ fn parse_pcre_expression(terms: &[Value], caseless: bool) -> Result<QueryExpress
 
     let mut builder = RegexBuilder::new();
     builder.caseless(caseless);
-    if builder.build(pattern).is_err() {
-        return Err("invalid expression".to_string());
+    if let Err(err) = builder.build(pattern) {
+        if let Some(offset) = err.offset() {
+            return Err(format!(
+                "invalid {operator}: code {} at offset {} in {}",
+                err.code(),
+                offset,
+                pattern
+            ));
+        }
+        return Err(format!("invalid {operator}: {err}"));
     }
 
     Ok(QueryExpression::Pcre {
@@ -741,9 +759,9 @@ fn parse_type_expression(terms: &[Value]) -> Result<QueryExpression, String> {
     if terms.len() < 2 {
         return Err("\"type\" term requires a type string parameter".to_string());
     }
-    let term = terms.get(1).ok_or_else(|| {
-        "\"type\" term requires a type string parameter".to_string()
-    })?;
+    let term = terms
+        .get(1)
+        .ok_or_else(|| "\"type\" term requires a type string parameter".to_string())?;
     let term = term
         .as_str()
         .ok_or_else(|| "First parameter to \"type\" term must be a type string".to_string())?;
@@ -1234,11 +1252,13 @@ fn render_file(
                     query_since,
                     runtime
                 ))),
-                "size" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.len())),
-                ),
+                "size" => Some(runtime.metadata_for(file).map_or(Value::Null, |metadata| {
+                    if metadata.is_dir() {
+                        json!(0)
+                    } else {
+                        json!(metadata.len())
+                    }
+                })),
                 "mode" => Some(
                     runtime
                         .metadata_for(file)

@@ -31,8 +31,71 @@ use crate::watcher::WatcherOutcome;
 
 fn watched_root_resolution_error(request: &[serde_json::Value]) -> String {
     let path = request_path(request).unwrap_or("<unknown>");
+    let missing = !Path::new(path).exists();
+    let missing_detail = if missing {
+        ": No such file or directory"
+    } else {
+        ""
+    };
     format!(
-        "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: directory {path} is not watched"
+        "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}{missing_detail}: failed to resolve root: directory {path} is not watched"
+    )
+}
+
+fn watch_path_resolution_error(path: &str, err: &std::io::Error) -> String {
+    let message = err.to_string();
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return format!(
+            "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: realpath({path}) -> No such file or directory"
+        );
+    }
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        if message.contains("illegal_fstypes")
+            || message.contains("configured watchman to prevent watching path")
+            || message.contains("cannot watch ")
+        {
+            return format!(
+                "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: {message}"
+            );
+        }
+        return format!(
+            "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: opendir({path}) -> Permission denied"
+        );
+    }
+    if err.kind() == std::io::ErrorKind::InvalidData {
+        return format!(
+            "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: {err}"
+        );
+    }
+    format!(
+        "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: {err}"
+    )
+}
+
+fn watch_project_resolution_error(path: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return format!(
+            "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: realpath({path}) -> No such file or directory"
+        );
+    }
+    let message = err.to_string();
+    if message.contains("enforce_root_files is set to true") {
+        let root_files_detail = message
+            .split_once("root_files is defined by ")
+            .map(|(_, detail)| detail)
+            .map(|detail| detail.replace(".  Try pulling", ". Try pulling"))
+            .unwrap_or_default();
+        return format!(
+            "watchman::CommandValidationError: failed to validate command: resolve_projpath:  None of the files listed in global config root_files are present in path `{path}` or any of its parent directories.  root_files is defined by {root_files_detail}"
+        );
+    }
+    if err.kind() == std::io::ErrorKind::InvalidData {
+        return format!(
+            "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: {err}"
+        );
+    }
+    format!(
+        "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: {err}"
     )
 }
 
@@ -83,6 +146,7 @@ const DEFAULT_SINCE_FIELDS: &[&str] = &[
     "name", "exists", "new", "size", "mode", "uid", "gid", "ino", "dev", "nlink", "cclock",
     "oclock", "ctime", "mtime",
 ];
+const DEFAULT_LEGACY_FIND_FIELDS: &[&str] = DEFAULT_SINCE_FIELDS;
 
 const SUPPORTED_CAPABILITIES: &[&str] = &[
     "bser-v2",
@@ -304,7 +368,6 @@ impl ProtocolState {
                 COMMAND_GET_SOCKNAME
                     | COMMAND_GET_PID
                     | COMMAND_LIST_CAPABILITIES
-                    | COMMAND_VERSION
                     | COMMAND_SHUTDOWN_SERVER
             ) {
                 return SessionResponse::immediate(vec![command_error(&reason)]);
@@ -427,7 +490,7 @@ impl ProtocolState {
                 sub,
                 root.root.canonical_path().display().to_string(),
                 query.clone(),
-                root.root.current_clock_string(),
+                json!(root.root.current_clock_string()),
                 defer,
                 drop,
                 defer_vcs,
@@ -525,12 +588,19 @@ impl ProtocolState {
             };
             let root_name = root.root.canonical_path().display().to_string();
             if cmd == COMMAND_STATE_ENTER {
-                if root.root.asserted_states().contains(&state_arg.name)
-                    && !session.owns_asserted_state(&root_name, &state_arg.name)
-                {
+                if root.root.asserted_states().contains(&state_arg.name) {
                     return SessionResponse::immediate(vec![command_error(&format!(
                         "state {} is already asserted",
                         state_arg.name
+                    ))]);
+                }
+                if state_arg
+                    .sync_timeout
+                    .is_some_and(|timeout| timeout > MAX_SYNC_TIMEOUT_MS)
+                {
+                    return SessionResponse::immediate(vec![command_error(&format!(
+                        "the sync_timeout option passed to '{}' must be <= {}",
+                        cmd, MAX_SYNC_TIMEOUT_MS
                     ))]);
                 }
                 root.root.set_asserted_state(&state_arg.name, true);
@@ -545,19 +615,39 @@ impl ProtocolState {
                         return SessionResponse::immediate(vec![command_error(&err.to_string())]);
                     }
                 }
+                if state_arg.notify_transition {
+                    self.queue_state_transition_for_daemon_sessions(
+                        &root_name,
+                        root.root.canonical_path(),
+                        &root.root.current_clock_string(),
+                        &state_arg.name,
+                        state_arg.metadata.clone(),
+                        true,
+                        &root.root.asserted_states(),
+                    );
+                }
                 return SessionResponse::immediate(self.state_transition_response(
                     session,
                     root.root.canonical_path(),
                     &root.root.current_clock_string(),
                     &state_arg.name,
                     state_arg.metadata.clone(),
-                    true,
+                    state_arg.notify_transition,
                 ));
             }
             if !session.owns_asserted_state(&root_name, &state_arg.name) {
                 return SessionResponse::immediate(vec![command_error(&format!(
                     "state {} is not asserted",
                     state_arg.name
+                ))]);
+            }
+            if state_arg
+                .sync_timeout
+                .is_some_and(|timeout| timeout > MAX_SYNC_TIMEOUT_MS)
+            {
+                return SessionResponse::immediate(vec![command_error(&format!(
+                    "the sync_timeout option passed to '{}' must be <= {}",
+                    cmd, MAX_SYNC_TIMEOUT_MS
                 ))]);
             }
             root.root.set_asserted_state(&state_arg.name, false);
@@ -572,6 +662,15 @@ impl ProtocolState {
                     return SessionResponse::immediate(vec![command_error(&err.to_string())]);
                 }
             }
+            self.queue_state_transition_for_daemon_sessions(
+                &root_name,
+                root.root.canonical_path(),
+                &root.root.current_clock_string(),
+                &state_arg.name,
+                state_arg.metadata.clone(),
+                false,
+                &root.root.asserted_states(),
+            );
             return SessionResponse::immediate(self.state_transition_response(
                 session,
                 root.root.canonical_path(),
@@ -607,7 +706,7 @@ impl ProtocolState {
             return SessionResponse::immediate(vec![self.handle_debug_root_status(request)]);
         }
         if cmd == COMMAND_DEBUG_RECRAWL {
-            return SessionResponse::immediate(vec![self.handle_debug_recrawl(request)]);
+            return SessionResponse::immediate(vec![self.handle_debug_recrawl(session, request)]);
         }
         if cmd == COMMAND_DEBUG_SHOW_CURSORS {
             return SessionResponse::immediate(vec![self.handle_debug_show_cursors(request)]);
@@ -679,13 +778,15 @@ impl ProtocolState {
                 if let Err(err) = self.sync_cpp_delegate() {
                     return command_error(&format!("failed to sync delegated C++ daemon: {err}"));
                 }
-                json!({
+                let mut response = json!({
                     "version": crate::PACKAGE_VERSION,
                     "watch": root.canonical_path(),
                     "watcher": root.watcher(),
-                })
+                });
+                attach_root_warning(&mut response, root.warning());
+                response
             }
-            Err(err) => command_error(&format!("failed to resolve watch path: {err}")),
+            Err(err) => command_error(&watch_path_resolution_error(path, &err)),
         }
     }
 
@@ -721,9 +822,11 @@ impl ProtocolState {
                 if let Some(relative_path) = resolution.relative_path {
                     response.insert("relative_path".to_string(), json!(relative_path));
                 }
-                serde_json::Value::Object(response)
+                let mut response = serde_json::Value::Object(response);
+                attach_root_warning(&mut response, resolution.root.warning());
+                response
             }
-            Err(err) => command_error(&format!("failed to resolve project watch path: {err}")),
+            Err(err) => command_error(&watch_project_resolution_error(path, &err)),
         }
     }
 
@@ -795,15 +898,24 @@ impl ProtocolState {
                 Err(err) => return command_error(&err.to_string()),
             };
             cookie_files = sync.cookie_file_names;
+            self.pending_subscription_roots
+                .insert(root.root.canonical_path().display().to_string());
+            self.queue_live_subscription_updates_for_root(&root.root);
         }
 
-        let response =
+        let mut response =
             crate::query::execute_query(root.root.view(), &query, None, &cookie_files, None, false);
-        json!({
+        if response.get("error").is_some() {
+            return response;
+        }
+        attach_root_warning(&mut response, root.root.warning());
+        let mut response = json!({
             "version": crate::PACKAGE_VERSION,
             "clock": response["clock"].clone(),
             "files": response["files"].clone(),
-        })
+        });
+        attach_root_warning(&mut response, root.root.warning());
+        response
     }
 
     fn handle_watch_del(
@@ -830,7 +942,9 @@ impl ProtocolState {
                         return command_error(&format!("failed to persist statefile: {err}"));
                     }
                     if let Err(err) = self.sync_cpp_delegate() {
-                        return command_error(&format!("failed to sync delegated C++ daemon: {err}"));
+                        return command_error(&format!(
+                            "failed to sync delegated C++ daemon: {err}"
+                        ));
                     }
                     json!({
                         "version": crate::PACKAGE_VERSION,
@@ -870,9 +984,15 @@ impl ProtocolState {
                 Err(err) => return command_error(&err.to_string()),
             };
             cookie_files = sync.cookie_file_names;
+            self.pending_subscription_roots
+                .insert(root.root.canonical_path().display().to_string());
+            self.queue_live_subscription_updates_for_root(&root.root);
         }
 
-        crate::query::execute_query(root.root.view(), &query, None, &cookie_files, None, false)
+        let mut response =
+            crate::query::execute_query(root.root.view(), &query, None, &cookie_files, None, false);
+        attach_root_warning(&mut response, root.root.warning());
+        response
     }
 
     fn handle_since(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -905,14 +1025,16 @@ impl ProtocolState {
             Ok(sync) => sync,
             Err(err) => return command_error(&err.to_string()),
         };
-        crate::query::execute_query(
+        let mut response = crate::query::execute_query(
             root.root.view(),
             &query,
             None,
             &sync.cookie_file_names,
             None,
             false,
-        )
+        );
+        attach_root_warning(&mut response, root.root.warning());
+        response
     }
 
     fn handle_scm_query(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -964,6 +1086,7 @@ impl ProtocolState {
         if let Some(saved_state_info) = scm.saved_state_info {
             response["saved-state-info"] = saved_state_info;
         }
+        attach_root_warning(&mut response, root.root.warning());
         response
     }
 
@@ -1022,19 +1145,18 @@ impl ProtocolState {
                 continue;
             }
 
-            let query = subscription_query_for_delivery(&entry.query, &entry.since_clock);
+            let query = subscription_query_for_delivery(&entry.query, &entry.since);
             let result =
                 crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
             let clock = result["clock"].clone();
             let files = result["files"].clone();
             let has_files = files.as_array().is_some_and(|files| !files.is_empty());
-            let current_clock = clock
-                .as_str()
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| root.root.current_clock_string());
             session
                 .subscriptions_mut()
-                .set_since_clock(&name, &current_clock);
+                .set_since_value(&name, clock.clone());
+            if let Some(entry) = session.subscriptions_mut().subscriptions.get_mut(&name) {
+                entry.deferred = false;
+            }
 
             if has_files {
                 synced.push(name.clone());
@@ -1043,7 +1165,7 @@ impl ProtocolState {
                     root.root.canonical_path(),
                     false,
                     clock,
-                    Some(json!(entry.since_clock)),
+                    Some(entry.since.clone()),
                     None,
                     files,
                 ));
@@ -1105,6 +1227,53 @@ impl ProtocolState {
         response
     }
 
+    fn queue_state_transition_for_daemon_sessions(
+        &mut self,
+        root_name: &str,
+        root: &std::path::Path,
+        clock: &str,
+        name: &str,
+        metadata: Option<Value>,
+        entering: bool,
+        asserted_states: &BTreeSet<String>,
+    ) {
+        for (session_id, registry) in self.daemon_session_subscriptions.iter_mut() {
+            registry.recompute_policies_for_root(root_name, asserted_states, clock);
+            let envelopes = registry
+                .subscriptions
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.root == root_name
+                        && (entry.defer.contains(name) || entry.drop.contains(name))
+                })
+                .map(|(sub_name, _)| {
+                    let mut pdu = json!({
+                        "version": crate::PACKAGE_VERSION,
+                        "subscription": sub_name,
+                        "root": root,
+                        "clock": clock,
+                        "unilateral": true,
+                    });
+                    if entering {
+                        pdu["state-enter"] = json!(name);
+                    } else {
+                        pdu["state-leave"] = json!(name);
+                    }
+                    if let Some(metadata) = metadata.clone() {
+                        pdu["metadata"] = metadata;
+                    }
+                    pdu
+                })
+                .collect::<Vec<_>>();
+            if !envelopes.is_empty() {
+                self.daemon_session_unilateral
+                    .entry(*session_id)
+                    .or_default()
+                    .extend(envelopes);
+            }
+        }
+    }
+
     fn handle_scm_subscribe_for_session(
         &mut self,
         session: &mut ClientSession,
@@ -1144,7 +1313,7 @@ impl ProtocolState {
             sub,
             root.root.canonical_path().display().to_string(),
             query.clone(),
-            root.root.current_clock_string(),
+            scm.clock.clone(),
             defer,
             drop,
             defer_vcs,
@@ -1158,6 +1327,7 @@ impl ProtocolState {
             scm.always_include_directories_supported,
         );
         let initial_files = initial.get("files").cloned().unwrap_or_else(|| json!([]));
+        let initial_since = scm_initial_since(&scm.clock);
 
         SessionResponse::immediate(vec![
             subscribe_response(
@@ -1171,7 +1341,7 @@ impl ProtocolState {
                 root.root.canonical_path(),
                 root.root.is_fresh_instance(),
                 scm.clock,
-                None,
+                Some(initial_since),
                 scm.saved_state_info,
                 initial_files,
             ),
@@ -1190,7 +1360,7 @@ impl ProtocolState {
             return command_error("you must be the process owner to execute 'trigger'");
         }
         let Some(raw_trigger) = request.get(2) else {
-            return command_error("expected trigger definition as third argument");
+            return command_error("not enough arguments for 'trigger'");
         };
         let trigger = if raw_trigger.is_string() {
             match build_legacy_trigger_definition(request) {
@@ -1279,11 +1449,11 @@ impl ProtocolState {
             .and_then(|opts| opts.get("syscall"))
             .and_then(Value::as_str)
             .unwrap_or("debug-poison");
-        let message = options
+        let err = options
             .and_then(|opts| opts.get("message"))
             .and_then(Value::as_str)
-            .unwrap_or("operation not permitted");
-        let err = std::io::Error::other(message.to_string());
+            .map(std::io::Error::other)
+            .unwrap_or_else(|| std::io::Error::other("Cannot allocate memory"));
         poison::set_poison_state(path, std::time::SystemTime::now(), syscall, &err);
         json!({
             "version": crate::PACKAGE_VERSION,
@@ -1334,7 +1504,11 @@ impl ProtocolState {
         })
     }
 
-    fn handle_debug_recrawl(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
+    fn handle_debug_recrawl(
+        &mut self,
+        session: &mut ClientSession,
+        request: &[serde_json::Value],
+    ) -> serde_json::Value {
         if request.len() != 2 {
             return command_error("wrong number of arguments for 'debug-recrawl'");
         }
@@ -1342,6 +1516,23 @@ impl ProtocolState {
             return command_error(&watched_root_resolution_error(request));
         };
         root.root.mark_debug_recrawl();
+        let root_name = root.root.canonical_path().display().to_string();
+        let current_clock = root.root.current_clock_string();
+        for entry in session.subscriptions_mut().subscriptions.values_mut() {
+            if entry.root == root_name {
+                entry.since_clock = current_clock.clone();
+                entry.since = json!(current_clock.clone());
+            }
+        }
+        for registry in self.daemon_session_subscriptions.values_mut() {
+            for entry in registry.subscriptions.values_mut() {
+                if entry.root == root_name {
+                    entry.since_clock = current_clock.clone();
+                    entry.since = json!(current_clock.clone());
+                }
+            }
+        }
+        self.pending_subscription_roots.insert(root_name);
         json!({"version":crate::PACKAGE_VERSION, "recrawl": true})
     }
 
@@ -1443,10 +1634,17 @@ impl ProtocolState {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
+        let root_name = root.root.canonical_path().display().to_string();
+        let mut states = root.root.asserted_states().into_iter().collect::<Vec<_>>();
+        for session_states in self.daemon_session_asserted_states.values() {
+            if let Some(asserted) = session_states.get(&root_name) {
+                states.extend(asserted.iter().cloned());
+            }
+        }
         json!({
             "version":crate::PACKAGE_VERSION,
             "root": root.root.canonical_path(),
-            "states": root.root.asserted_states().into_iter().collect::<Vec<_>>(),
+            "states": states,
         })
     }
 
@@ -1611,6 +1809,15 @@ impl ProtocolState {
                 if let Ok(Some(root)) = self.roots.resolve_existing(&root_name) {
                     for state in states {
                         root.root.set_asserted_state(&state, false);
+                        self.queue_state_transition_for_daemon_sessions(
+                            &root_name,
+                            root.root.canonical_path(),
+                            &root.root.current_clock_string(),
+                            &state,
+                            None,
+                            false,
+                            &root.root.asserted_states(),
+                        );
                     }
                 }
             }
@@ -1730,28 +1937,71 @@ impl ProtocolState {
                 if entry.dropped || entry.deferred || entry.debug_paused {
                     continue;
                 }
+                if entry.defer_vcs && vcs_lock_exists(root.canonical_path()) {
+                    if let Some(entry) = registry.subscriptions.get_mut(&name) {
+                        entry.deferred = true;
+                    }
+                    continue;
+                }
 
-                let query = subscription_query_for_delivery(&entry.query, &entry.since_clock);
-                let result =
-                    crate::query::execute_query(root.view(), &query, None, &[], None, false);
-                let clock = result["clock"].clone();
-                let files = result["files"].clone();
-                let current_clock = clock
-                    .as_str()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| root.current_clock_string());
-                registry.set_since_clock(&name, &current_clock);
+                let query = subscription_query_for_delivery(&entry.query, &entry.since);
+                let scm = query_requests_scm(&query)
+                    .then(|| {
+                        resolve_scm_query(
+                            root.canonical_path(),
+                            &query,
+                            &root.current_clock_string(),
+                        )
+                    })
+                    .transpose();
+                let scm = match scm {
+                    Ok(scm) => scm,
+                    Err(_) => continue,
+                };
+                let mut effective_query = query.clone();
+                if let Some(clock) = scm
+                    .as_ref()
+                    .and_then(|scm| scm.since_clock_override.as_ref())
+                {
+                    if let Some(query_object) = effective_query.as_object_mut() {
+                        query_object.insert("since".to_string(), json!(clock));
+                    }
+                }
+                let result = crate::query::execute_query(
+                    root.view(),
+                    &effective_query,
+                    scm.as_ref().and_then(|scm| scm.saved_state_info.clone()),
+                    &[],
+                    scm.as_ref().and_then(|scm| scm.changed_files.as_ref()),
+                    scm.as_ref()
+                        .is_some_and(|scm| scm.always_include_directories_supported),
+                );
+                let clock = scm
+                    .as_ref()
+                    .map(|scm| scm.clock.clone())
+                    .unwrap_or_else(|| result["clock"].clone());
+                let files = if scm.is_some() {
+                    wrap_name_string_files(result["files"].clone())
+                } else {
+                    result["files"].clone()
+                };
+                let warning = root.warning().map(Value::String);
+                registry.set_since_value(&name, clock.clone());
 
-                if files.as_array().is_some_and(|files| !files.is_empty()) {
-                    envelopes.push(unilateral_response(
+                if files.as_array().is_some_and(|files| !files.is_empty()) || warning.is_some() {
+                    let mut response = unilateral_response(
                         &name,
                         root.canonical_path(),
                         false,
                         clock,
-                        Some(json!(entry.since_clock)),
+                        Some(entry.since.clone()),
                         None,
                         files,
-                    ));
+                    );
+                    if let Some(warning) = warning {
+                        response["warning"] = warning;
+                    }
+                    envelopes.push(response);
                 }
             }
 
@@ -1802,8 +2052,8 @@ impl ProtocolState {
                         root_path.display()
                     )
                 })?;
-            self.queue_live_subscription_updates_for_root(root);
         }
+        self.queue_live_subscription_updates_for_root(root);
 
         Ok(())
     }
@@ -1874,9 +2124,11 @@ impl ProtocolState {
                 ));
             }
             let mut canceled_during_poll = false;
+            let mut saw_watcher_outcome = false;
             match root.sync_from_backend() {
                 Ok(outcomes) => {
                     for outcome in outcomes {
+                        saw_watcher_outcome = true;
                         if !matches!(outcome, WatcherOutcome::CancelRoot) {
                             self.pending_subscription_roots
                                 .insert(root.canonical_path().display().to_string());
@@ -2007,7 +2259,8 @@ impl ProtocolState {
             let trigger_overlap_ready =
                 has_pending_triggers && self.triggers.has_running(root.canonical_path());
             let test_seam_ready = !root.has_backend() && has_pending_triggers;
-            if settle_ready || trigger_overlap_ready || test_seam_ready {
+            let warning_update_ready = saw_watcher_outcome && root.warning().is_some();
+            if settle_ready || trigger_overlap_ready || test_seam_ready || warning_update_ready {
                 if let Err(err) = self
                     .triggers
                     .execute_pending(root.canonical_path(), root.view())
@@ -2261,6 +2514,15 @@ fn command_error(message: &str) -> serde_json::Value {
     json!({"version":crate::PACKAGE_VERSION, "error": message})
 }
 
+fn attach_root_warning(response: &mut serde_json::Value, warning: Option<String>) {
+    let Some(warning) = warning else {
+        return;
+    };
+    if let Some(object) = response.as_object_mut() {
+        object.insert("warning".to_string(), json!(warning));
+    }
+}
+
 fn query_parse_error(message: &str) -> serde_json::Value {
     json!({
         "version": crate::PACKAGE_VERSION,
@@ -2284,7 +2546,7 @@ fn request_root_path(request: &[serde_json::Value]) -> Result<&str, &'static str
         return Err("second argument must be a string expressing an absolute root path");
     };
     if !Path::new(path).is_absolute() {
-        return Err("second argument must be an absolute root path");
+        return Err("root path must be absolute");
     }
     Ok(path)
 }
@@ -2300,10 +2562,6 @@ fn build_legacy_trigger_definition(request: &[Value]) -> Result<Value, String> {
         .skip(3)
         .find_map(|(index, value)| (value.as_str() == Some("--")).then_some(index))
         .ok_or_else(|| "no command was specified".to_string())?;
-    if separator == 3 {
-        return Err("expected at least one legacy trigger pattern".to_string());
-    }
-
     let mut terms = Vec::new();
     for value in &request[3..separator] {
         let pattern = value
@@ -2317,9 +2575,9 @@ fn build_legacy_trigger_definition(request: &[Value]) -> Result<Value, String> {
     }
     let mut command = Vec::new();
     for value in &request[(separator + 1)..] {
-        let arg = value
-            .as_str()
-            .ok_or_else(|| "legacy trigger command arguments must be strings".to_string())?;
+        let arg = value.as_str().ok_or_else(|| {
+            "failed to parse query: rule @ position 4 is not a string value".to_string()
+        })?;
         command.push(Value::String(arg.to_string()));
     }
 
@@ -2406,6 +2664,7 @@ fn build_legacy_find_query(
     if let Some(expression) = expression {
         query.insert("expression".to_string(), expression);
     }
+    query.insert("fields".to_string(), json!(DEFAULT_LEGACY_FIND_FIELDS));
     if client_mode {
         query.insert("sync_timeout".to_string(), json!(0));
     }
@@ -2461,12 +2720,17 @@ fn resolve_scm_query(
         .get("mergebase-with")
         .and_then(Value::as_str)
         .ok_or_else(|| "key 'mergebase-with' is not present in this json object".to_string())?;
+    let request_id = match query_object.get("request_id") {
+        Some(Value::String(request_id)) => Some(request_id.as_str()),
+        Some(_) => return Err("'request_id' must be a string".to_string()),
+        None => None,
+    };
     let ScmQueryResult {
         mergebase_with,
         mergebase,
         changed_files,
         always_include_directories_supported,
-    } = crate::scm::query_changed_files(watched_root, mergebase_with)?;
+    } = crate::scm::query_changed_files(watched_root, mergebase_with, request_id)?;
     let mut changed_files = Some(changed_files);
 
     let mut saved_state_info = None;
@@ -2553,7 +2817,7 @@ fn subscribe_policies(
     let defer_vcs = query
         .get("defer_vcs")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
     (defer, drop, defer_vcs)
 }
 
@@ -2576,6 +2840,42 @@ fn parse_subscription_selection(
         out.insert(name.to_string());
     }
     Ok(out)
+}
+
+fn vcs_lock_exists(root: &std::path::Path) -> bool {
+    root.join(".hg/wlock").exists()
+}
+
+fn scm_initial_since(clock: &Value) -> Value {
+    let scm = clock
+        .get("scm")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut initial_scm = serde_json::Map::new();
+    if let Some(mergebase_with) = scm.get("mergebase-with") {
+        initial_scm.insert("mergebase-with".to_string(), mergebase_with.clone());
+    }
+    initial_scm.insert("mergebase".to_string(), json!(""));
+    json!({
+        "clock": clock.get("clock").cloned().unwrap_or_else(|| json!("")),
+        "scm": initial_scm,
+    })
+}
+
+fn wrap_name_string_files(files: Value) -> Value {
+    let Value::Array(files) = files else {
+        return files;
+    };
+    Value::Array(
+        files
+            .into_iter()
+            .map(|file| match file {
+                Value::String(name) => json!({"name": name}),
+                other => other,
+            })
+            .collect(),
+    )
 }
 
 fn subscribe_response(
@@ -2635,9 +2935,9 @@ fn unilateral_response(
     response
 }
 
-fn subscription_query_for_delivery(query: &Value, since_clock: &str) -> Value {
+fn subscription_query_for_delivery(query: &Value, since: &Value) -> Value {
     let mut query = query.as_object().cloned().unwrap_or_default();
-    query.insert("since".to_string(), json!(since_clock));
+    query.insert("since".to_string(), since.clone());
     Value::Object(query)
 }
 
@@ -2677,10 +2977,12 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
         "version".to_string(),
         serde_json::Value::String(crate::PACKAGE_VERSION.to_string()),
     );
-    response.insert(
-        "buildinfo".to_string(),
-        serde_json::Value::String(crate::BUILDINFO.to_string()),
-    );
+    if requested_capabilities && (!optional.is_empty() || unsupported_required.is_empty()) {
+        response.insert(
+            "buildinfo".to_string(),
+            serde_json::Value::String(crate::BUILDINFO.to_string()),
+        );
+    }
     if requested_capabilities {
         response.insert(
             "capabilities".to_string(),
@@ -2718,6 +3020,7 @@ struct StateArgument {
     name: String,
     metadata: Option<Value>,
     sync_timeout: Option<u64>,
+    notify_transition: bool,
 }
 
 fn parse_state_argument(
@@ -2740,6 +3043,7 @@ fn parse_state_argument(
             name: name.to_string(),
             metadata: None,
             sync_timeout: None,
+            notify_transition: true,
         });
     }
 
@@ -2751,11 +3055,38 @@ fn parse_state_argument(
         return Err("state name is required".to_string());
     };
 
+    let sync_timeout = state_arg.get("sync_timeout");
+    let notify_transition = !(command == COMMAND_STATE_ENTER
+        && sync_timeout.is_some()
+        && sync_timeout.and_then(Value::as_i64).is_none()
+        && sync_timeout.and_then(Value::as_u64).is_none());
+
     Ok(StateArgument {
         name: name.to_string(),
         metadata: state_arg.get("metadata").cloned(),
-        sync_timeout: parse_sync_timeout_option(Some(state_arg), command)?,
+        sync_timeout: parse_state_sync_timeout_option(sync_timeout)?,
+        notify_transition,
     })
+}
+
+fn parse_state_sync_timeout_option(sync_timeout: Option<&Value>) -> Result<Option<u64>, String> {
+    let Some(sync_timeout) = sync_timeout else {
+        return Ok(None);
+    };
+
+    if let Some(sync_timeout) = sync_timeout.as_i64() {
+        return if sync_timeout < 0 {
+            Err("sync_timeout must be >= 0".to_string())
+        } else {
+            Ok(Some(sync_timeout as u64))
+        };
+    }
+
+    if let Some(sync_timeout) = sync_timeout.as_u64() {
+        return Ok(Some(sync_timeout));
+    }
+
+    Ok(None)
 }
 
 fn parse_sync_timeout_option(
@@ -2839,6 +3170,7 @@ mod tests {
     use super::handle_client_mode_request;
     use super::{parse_flush_subscriptions_sync_timeout, parse_sync_timeout_option};
     use crate::delegate::CppDelegate;
+    use crate::session::ClientSession;
     use serde_json::json;
 
     #[test]
@@ -2927,5 +3259,106 @@ mod tests {
                 "unix_domain": "/tmp/watchman.sock",
             })]
         );
+    }
+
+    #[test]
+    fn state_enter_queues_subscription_event_for_other_daemon_session() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-state-enter-cross-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+        let mut state = super::ProtocolState::default();
+        let mut subscriber = ClientSession::default();
+        let mut owner = ClientSession::default();
+
+        let _ = state.handle_request_for_session(
+            &mut subscriber,
+            &[json!("watch-project"), json!(root)],
+            "/tmp/sock",
+        );
+        let _ = state.handle_request_for_session(
+            &mut subscriber,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!("sub"),
+                json!({"fields": ["name"], "defer": ["busy"]}),
+            ],
+            "/tmp/sock",
+        );
+        state.reconcile_daemon_session_subscriptions(1, &mut subscriber);
+
+        let enter = state.handle_request_for_session(
+            &mut owner,
+            &[json!("state-enter"), json!(root), json!({"name": "busy"})],
+            "/tmp/sock",
+        );
+        assert_eq!(enter.envelopes()[0]["state-enter"], json!("busy"));
+
+        state.drain_daemon_session_unilateral(1, &mut subscriber);
+        let queued = subscriber.poll_unilateral();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["subscription"], json!("sub"));
+        assert_eq!(queued[0]["state-enter"], json!("busy"));
+    }
+
+    #[test]
+    fn abandoned_state_queues_leave_event_for_other_daemon_session() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-state-cleanup-cross-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+        let mut state = super::ProtocolState::default();
+        let mut subscriber = ClientSession::default();
+        let mut owner = ClientSession::default();
+
+        let _ = state.handle_request_for_session(
+            &mut subscriber,
+            &[json!("watch-project"), json!(root)],
+            "/tmp/sock",
+        );
+        let _ = state.handle_request_for_session(
+            &mut subscriber,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!("sub"),
+                json!({"fields": ["name"], "defer": ["busy"]}),
+            ],
+            "/tmp/sock",
+        );
+        state.reconcile_daemon_session_subscriptions(1, &mut subscriber);
+
+        let _ = state.handle_request_for_session(
+            &mut owner,
+            &[json!("state-enter"), json!(root), json!({"name": "busy"})],
+            "/tmp/sock",
+        );
+        state.reconcile_daemon_session_subscriptions(2, &mut owner);
+        state.drain_daemon_session_unilateral(1, &mut subscriber);
+        let _ = subscriber.poll_unilateral();
+
+        state.clear_daemon_session_subscriptions(2);
+        state.drain_daemon_session_unilateral(1, &mut subscriber);
+        let queued = subscriber.poll_unilateral();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["subscription"], json!("sub"));
+        assert_eq!(queued[0]["state-leave"], json!("busy"));
     }
 }

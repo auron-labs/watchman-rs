@@ -1429,7 +1429,11 @@ fn type_query_reports_upstream_compatible_validation_errors() {
     assert!(watched[0].get("watch").is_some());
 
     let invalid_type = state.handle_request(
-        &[json!("query"), json!(root.clone()), json!({"expression": ["type", "x"]})],
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"expression": ["type", "x"]}),
+        ],
         "/tmp/sock",
     );
     assert!(
@@ -1440,7 +1444,11 @@ fn type_query_reports_upstream_compatible_validation_errors() {
     );
 
     let missing_arg = state.handle_request(
-        &[json!("query"), json!(root.clone()), json!({"expression": ["type"]})],
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"expression": ["type"]}),
+        ],
         "/tmp/sock",
     );
     assert!(
@@ -1451,7 +1459,11 @@ fn type_query_reports_upstream_compatible_validation_errors() {
     );
 
     let non_string = state.handle_request(
-        &[json!("query"), json!(root), json!({"expression": ["type", 123]})],
+        &[
+            json!("query"),
+            json!(root),
+            json!({"expression": ["type", 123]}),
+        ],
         "/tmp/sock",
     );
     assert!(

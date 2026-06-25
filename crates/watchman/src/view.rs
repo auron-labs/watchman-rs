@@ -193,6 +193,7 @@ impl InMemoryView {
     pub fn mark_recrawl_with_warning(&self, reason: impl Into<String>, warning: Option<String>) {
         let mut state = self.state.lock().expect("state lock poisoned");
         state.clock.mark_recrawl(reason, warning);
+        let tick = state.clock.advance_tick();
         let mut discovered = BTreeMap::new();
         crawl_directory(
             &self.root_path,
@@ -200,20 +201,32 @@ impl InMemoryView {
             &self.ignore_rules,
             &mut discovered,
         );
-        state.files = discovered
-            .into_keys()
-            .map(|path| {
-                let record = FileRecord {
-                    path: path.clone(),
-                    exists: true,
-                    created_tick: 0,
-                    observed_tick: 0,
-                    created_timestamp: timestamp_for_path(&self.root_path.join(&path)),
-                    observed_timestamp: timestamp_for_path(&self.root_path.join(&path)),
-                };
-                (path, record)
-            })
-            .collect();
+        let observed_timestamp = now_unix_seconds();
+        for record in state.files.values_mut() {
+            if record.exists {
+                record.exists = false;
+                record.observed_tick = tick;
+                record.observed_timestamp = observed_timestamp;
+            }
+        }
+        for path in discovered.into_keys() {
+            let timestamp = timestamp_for_path(&self.root_path.join(&path));
+            let entry = state.files.entry(path.clone()).or_insert(FileRecord {
+                path,
+                exists: false,
+                created_tick: tick,
+                observed_tick: tick,
+                created_timestamp: timestamp,
+                observed_timestamp: timestamp,
+            });
+            if !entry.exists {
+                entry.created_tick = tick;
+                entry.created_timestamp = timestamp;
+            }
+            entry.exists = true;
+            entry.observed_tick = tick;
+            entry.observed_timestamp = timestamp;
+        }
         state.pending.clear();
     }
 
@@ -380,6 +393,74 @@ impl InMemoryView {
             .clear();
     }
 
+    pub fn reconcile_with_disk(&self) {
+        let mut discovered = BTreeMap::new();
+        crawl_directory(
+            &self.root_path,
+            &self.root_path,
+            &self.ignore_rules,
+            &mut discovered,
+        );
+
+        let mut state = self.state.lock().expect("state lock poisoned");
+        let tick = state.clock.advance_tick();
+        let observed_timestamp = now_unix_seconds();
+        let mut changes = Vec::new();
+
+        for path in discovered.into_keys() {
+            let absolute_path = self.root_path.join(&path);
+            let timestamp = timestamp_for_path(&absolute_path);
+            let entry = state.files.entry(path.clone()).or_insert(FileRecord {
+                path: path.clone(),
+                exists: false,
+                created_tick: tick,
+                observed_tick: tick,
+                created_timestamp: timestamp,
+                observed_timestamp: timestamp,
+            });
+
+            if !entry.exists {
+                entry.created_tick = tick;
+                entry.created_timestamp = timestamp;
+                changes.push(FileChange {
+                    path: absolute_path,
+                    kind: FileChangeKind::Create,
+                });
+                entry.observed_tick = tick;
+                entry.observed_timestamp = timestamp;
+            } else if entry.observed_timestamp != timestamp {
+                changes.push(FileChange {
+                    path: absolute_path,
+                    kind: FileChangeKind::Modify,
+                });
+                entry.observed_tick = tick;
+                entry.observed_timestamp = timestamp;
+            }
+            entry.exists = true;
+        }
+
+        let existing_paths = state
+            .files
+            .iter()
+            .filter_map(|(path, record)| record.exists.then_some(path.clone()))
+            .collect::<Vec<_>>();
+        for path in existing_paths {
+            if self.root_path.join(&path).symlink_metadata().is_err() {
+                if let Some(record) = state.files.get_mut(&path) {
+                    record.exists = false;
+                    record.observed_tick = tick;
+                    record.observed_timestamp = observed_timestamp;
+                }
+                changes.push(FileChange {
+                    path: self.root_path.join(path),
+                    kind: FileChangeKind::Delete,
+                });
+            }
+        }
+
+        state.pending.extend(changes);
+    }
+
     pub fn drain_pending_changes(&self) -> Vec<FileChange> {
         let mut state = self.state.lock().expect("state lock poisoned");
         std::mem::take(&mut state.pending)
@@ -434,7 +515,7 @@ impl InMemoryView {
                 continue;
             }
 
-            let Some(path) = relative_change_path(&self.root_path, &change.path) else {
+            let Some(mut path) = relative_change_path(&self.root_path, &change.path) else {
                 continue;
             };
             if self.ignore_rules.ignores_path(&path) {
@@ -442,6 +523,32 @@ impl InMemoryView {
             }
 
             let observed_timestamp = now_unix_seconds();
+            if !self.case_sensitive {
+                if let Some(existing_path) = find_case_insensitive_existing(&state.files, &path) {
+                    match change.kind {
+                        FileChangeKind::Delete => {
+                            path = existing_path;
+                        }
+                        FileChangeKind::Create | FileChangeKind::Modify
+                            if existing_path != path =>
+                        {
+                            if let Some(existing) = state.files.get_mut(&existing_path) {
+                                existing.exists = false;
+                                existing.observed_tick = tick;
+                                existing.observed_timestamp = observed_timestamp;
+                            }
+                            mark_descendants_deleted(
+                                &mut state.files,
+                                &existing_path,
+                                tick,
+                                observed_timestamp,
+                            );
+                        }
+                        FileChangeKind::Create | FileChangeKind::Modify => {}
+                    }
+                }
+            }
+
             let should_materialize_descendants = {
                 let entry = state.files.entry(path.clone()).or_insert(FileRecord {
                     path: path.clone(),
@@ -493,6 +600,21 @@ impl InMemoryView {
             }
         }
     }
+}
+
+fn find_case_insensitive_existing(
+    files: &BTreeMap<PathBuf, FileRecord>,
+    path: &Path,
+) -> Option<PathBuf> {
+    files
+        .iter()
+        .find(|(candidate, record)| record.exists && path_eq_ignore_ascii_case(candidate, path))
+        .map(|(candidate, _)| candidate.clone())
+}
+
+fn path_eq_ignore_ascii_case(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
 }
 
 fn touch_parent_directory(
@@ -552,10 +674,10 @@ fn materialize_directory_descendants(
         if !entry.exists {
             entry.created_tick = tick;
             entry.created_timestamp = observed_timestamp;
+            entry.observed_tick = tick;
+            entry.observed_timestamp = observed_timestamp;
         }
         entry.exists = true;
-        entry.observed_tick = tick;
-        entry.observed_timestamp = observed_timestamp;
     }
 }
 
@@ -725,7 +847,11 @@ fn default_case_sensitivity() -> bool {
 }
 
 fn relative_change_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let relative = path.strip_prefix(root).ok()?;
+    let relative = path
+        .strip_prefix(root)
+        .map(Path::to_path_buf)
+        .ok()
+        .or_else(|| macos_alias_relative_path(root, path))?;
     if relative.as_os_str().is_empty() {
         return None;
     }
@@ -736,6 +862,27 @@ fn relative_change_path(root: &Path, path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(relative.components().collect())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_alias_relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = rewrite_private_var_alias(root);
+    let path = rewrite_private_var_alias(path);
+    path.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_alias_relative_path(_root: &Path, _path: &Path) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn rewrite_private_var_alias(path: &Path) -> PathBuf {
+    let original_text = path.to_string_lossy();
+    if original_text.starts_with("/var/") {
+        return PathBuf::from(original_text.replacen("/var/", "/private/var/", 1));
+    }
+    path.to_path_buf()
 }
 
 fn component_count(path: &Path) -> usize {

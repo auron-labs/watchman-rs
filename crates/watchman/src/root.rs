@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,11 +31,28 @@ fn default_watcher() -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RootIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl RootIdentity {
+    fn for_path(path: &Path) -> Option<Self> {
+        let metadata = path.metadata().ok()?;
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct WatchedRoot {
     canonical_path: PathBuf,
     watcher: String,
     config: Configuration,
+    root_identity: Option<RootIdentity>,
     view: Arc<InMemoryView>,
     cookie_sync: CookieSync,
     backend: Mutex<Option<WatcherBackendRuntime>>,
@@ -58,6 +76,7 @@ impl WatchedRoot {
         case_sensitive: bool,
     ) -> Self {
         let watcher = watcher.into();
+        let root_identity = RootIdentity::for_path(&canonical_path);
         let mut view =
             InMemoryView::new_pending(canonical_path.clone(), watcher.clone(), root_number);
         view.set_case_sensitive(case_sensitive);
@@ -67,6 +86,7 @@ impl WatchedRoot {
         Self {
             canonical_path: canonical_path.clone(),
             config,
+            root_identity,
             view: Arc::new(view),
             cookie_sync: CookieSync::new(canonical_path.clone()),
             watcher,
@@ -121,6 +141,7 @@ impl WatchedRoot {
             if slot.is_none() {
                 *slot = Some(backend);
                 self.mark_ready();
+                self.set_permission_warning_from_tree();
             }
         }
         self.wait_until_ready();
@@ -222,6 +243,12 @@ impl WatchedRoot {
     }
 
     pub fn sync_from_backend(&self) -> io::Result<Vec<WatcherOutcome>> {
+        if self.backend_name().as_deref() == Some("fsevents") && self.root_identity_changed() {
+            let outcome = WatcherOutcome::CancelRoot;
+            self.apply_watcher_outcome(outcome.clone());
+            return Ok(vec![outcome]);
+        }
+
         let outcomes = {
             let slot = self.backend.lock().expect("backend lock poisoned");
             let Some(backend) = slot.as_ref() else {
@@ -238,6 +265,13 @@ impl WatchedRoot {
 
     pub fn sync_to_now(&self, timeout: Duration) -> io::Result<SyncResult> {
         if self.has_backend() {
+            if self.backend_name().as_deref() == Some("fsevents") && self.root_identity_changed() {
+                self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
+                return Err(io::Error::new(
+                    ErrorKind::NotFound,
+                    "root dir was removed and replaced",
+                ));
+            }
             let pending = self.cookie_sync.sync()?;
             let deadline = Instant::now() + timeout;
             loop {
@@ -257,7 +291,19 @@ impl WatchedRoot {
                     Duration::from_millis(10),
                 );
                 match pending.wait(slice) {
-                    Ok(crate::cookie_sync::SyncWaitOutcome::Observed(result)) => return Ok(result),
+                    Ok(crate::cookie_sync::SyncWaitOutcome::Observed(result)) => {
+                        if self.backend_name().as_deref() == Some("fsevents") {
+                            if self.root_identity_changed() {
+                                self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
+                                return Err(io::Error::new(
+                                    ErrorKind::NotFound,
+                                    "root dir was removed and replaced",
+                                ));
+                            }
+                            self.view.reconcile_with_disk();
+                        }
+                        return Ok(result);
+                    }
                     Ok(crate::cookie_sync::SyncWaitOutcome::Aborted) => {
                         return Err(io::Error::new(
                             ErrorKind::Interrupted,
@@ -282,6 +328,11 @@ impl WatchedRoot {
                 "syncToNow aborted while waiting for cookie observation",
             )),
         }
+    }
+
+    fn root_identity_changed(&self) -> bool {
+        self.root_identity
+            .is_some_and(|identity| RootIdentity::for_path(&self.canonical_path) != Some(identity))
     }
 
     pub fn cookie_sync(&self) -> &CookieSync {
@@ -345,6 +396,20 @@ impl WatchedRoot {
 
     pub fn warning(&self) -> Option<String> {
         self.warning.lock().expect("warning lock poisoned").clone()
+    }
+
+    fn set_permission_warning_from_tree(&self) {
+        if self.warning().is_some() {
+            return;
+        }
+        if let Some(path) = first_permission_denied_directory(&self.canonical_path) {
+            self.set_warning(Some(format!(
+                "opendir({}) -> Permission denied. Marking this portion of the tree deleted\nTo clear this warning, run:\n`watchman watch-del '{}' ; watchman watch-project '{}'`\n",
+                path.display(),
+                self.canonical_path.display(),
+                self.canonical_path.display()
+            )));
+        }
     }
 
     fn schedule_recrawl_warning(&self, reason: &str) -> Option<String> {
@@ -581,6 +646,25 @@ fn validate_root_admission(canonical: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn first_permission_denied_directory(path: &Path) -> Option<PathBuf> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => return Some(path.to_path_buf()),
+        Err(_) => return None,
+    };
+
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if let Some(denied) = first_permission_denied_directory(&child) {
+            return Some(denied);
+        }
+    }
+    None
+}
+
 fn validate_allowed_fs(path: &Path, config: &Configuration) -> io::Result<()> {
     let Some(illegal) = config.get_string_array("illegal_fstypes")? else {
         return Ok(());
@@ -616,20 +700,33 @@ fn validate_root_restrictions(path: &Path, config: &Configuration) -> io::Result
         .global_config_file_path()?
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| default_global_config_path().display().to_string());
-    let listed = root_files.join(", ");
+    let listed = root_files
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
     Err(io::Error::new(
         ErrorKind::PermissionDenied,
         format!(
-            "Your watchman administrator has configured watchman to prevent watching path `{}`. None of the files listed in global config root_files are present and enforce_root_files is set to true. root_files is defined by the `{cfg_path}` config file and includes {listed}. One or more of these files must be present in order to allow a watch.",
+            "Your watchman administrator has configured watchman to prevent watching path `{}`.  None of the files listed in global config root_files are present and enforce_root_files is set to true.  root_files is defined by the `{cfg_path}` config file and includes {listed}.  One or more of these files must be present in order to allow a watch.  Try pulling and checking out a newer version of the project?",
             path.display()
         ),
     ))
 }
 
 fn validate_ignore_config(config: &Configuration) -> io::Result<()> {
-    let _ = config.get_string_array("ignore_vcs")?;
-    let _ = config.get_string_array("ignore_dirs")?;
+    get_ignore_config_array(config, "ignore_vcs")?;
+    get_ignore_config_array(config, "ignore_dirs")?;
     Ok(())
+}
+
+fn get_ignore_config_array(config: &Configuration, name: &str) -> io::Result<()> {
+    config.get_string_array(name).map(|_| ()).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{name} must be an array of strings"),
+        )
+    })
 }
 
 fn ignore_rules_for_config(config: &Configuration) -> io::Result<IgnoreRules> {

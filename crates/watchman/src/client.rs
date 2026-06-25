@@ -145,9 +145,6 @@ pub(crate) enum TaskError {
     #[error("EOF on Watchman socket")]
     Eof,
 
-    #[error("Received a unilateral PDU from the server")]
-    UnilateralPdu,
-
     #[error("Deserialization error (data: {data:x?})")]
     Deserialize {
         #[source]
@@ -484,7 +481,19 @@ impl ClientTask {
                         Some(TaskItem::RegisterSubscription(name, tx)) => {
                             self.register_subscription(name, tx)
                         }
-                        None => break,
+                        None => {
+                            if let Err(err) = self.writer.shutdown().await {
+                                if !matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::NotConnected
+                                        | std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionReset
+                                ) {
+                                    return Err(err.into());
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -562,7 +571,7 @@ impl ClientTask {
 
             request.respond(Ok(pdu));
         } else {
-            return Err(TaskError::UnilateralPdu);
+            return Ok(());
         }
 
         self.send_next_request().await?;
@@ -592,7 +601,7 @@ impl ClientInner {
     ) -> Result<Response, Error>
     where
         Request: serde::Serialize + std::fmt::Debug,
-        Response: serde::de::DeserializeOwned,
+        Response: serde::de::DeserializeOwned + 'static,
     {
         let mut request_data = vec![];
         serde_bser::ser::serialize(&mut request_data, &request).map_err(|source| {
@@ -624,12 +633,14 @@ impl ClientInner {
             error: Option<String>,
         }
 
-        let maybe_err: MaybeError = bunser(&pdu_data)?;
-        if let Some(message) = maybe_err.error {
-            return Err(Error::WatchmanServerError {
-                message,
-                command: format!("{:#?}", request),
-            });
+        if std::any::TypeId::of::<Response>() != std::any::TypeId::of::<Value>() {
+            let maybe_err: MaybeError = bunser(&pdu_data)?;
+            if let Some(message) = maybe_err.error {
+                return Err(Error::WatchmanServerError {
+                    message,
+                    command: format!("{:#?}", request),
+                });
+            }
         }
 
         let response: Response = bunser(&pdu_data)?;
@@ -724,7 +735,7 @@ impl Client {
     ) -> Result<Response, Error>
     where
         Request: serde::Serialize + std::fmt::Debug,
-        Response: serde::de::DeserializeOwned,
+        Response: serde::de::DeserializeOwned + 'static,
     {
         let mut inner = self.inner.lock().await;
         let response: Response = inner.generic_request(request).await?;
@@ -799,7 +810,7 @@ impl Client {
         query: QueryRequestCommon,
     ) -> Result<QueryResult<F>, Error>
     where
-        F: serde::de::DeserializeOwned + std::fmt::Debug + Clone + QueryFieldList,
+        F: serde::de::DeserializeOwned + std::fmt::Debug + Clone + QueryFieldList + 'static,
     {
         let query = QueryRequest(
             "query",

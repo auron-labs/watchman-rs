@@ -285,7 +285,7 @@ fn load_optional_config_object(path: &Path, label: &str) -> io::Result<Option<Ma
     let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
         io::Error::new(
             ErrorKind::InvalidData,
-            format!("failed to parse {label}: {err}"),
+            format!("failed to parse json from {label}: {err}"),
         )
     })?;
     let Some(object) = parsed.as_object() else {

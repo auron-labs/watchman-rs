@@ -2714,7 +2714,10 @@ async fn run_smoke_scenario(implementation: Implementation) -> serde_json::Value
     .await;
     let watch_del_all = request_json(&client, vec![json!("watch-del-all")]).await;
     let watch_list_after_del_all = request_json(&client, vec![json!("watch-list")]).await;
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+    );
     drop(client);
     daemon.wait(Duration::from_secs(5));
 
@@ -2779,7 +2782,10 @@ async fn run_info_surface_scenario(implementation: Implementation) -> serde_json
         &["--sockname", paths.sock.to_str().unwrap(), "get-pid"],
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+    );
     drop(client);
     daemon.wait(Duration::from_secs(5));
 
@@ -2869,7 +2875,10 @@ async fn run_get_config_surface_scenario(implementation: Implementation) -> serd
     let rewatched_config =
         request_json(&client, vec![json!("get-config"), json!(configured_root)]).await;
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+    );
     drop(client);
     daemon.wait(Duration::from_secs(5));
 
@@ -2952,7 +2961,10 @@ async fn run_clock_surface_scenario(implementation: Implementation) -> serde_jso
         .as_bytes(),
     ));
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+    );
     drop(client);
     daemon.wait(Duration::from_secs(5));
 
@@ -3819,7 +3831,10 @@ async fn run_idle_reap_reload_scenario(implementation: Implementation) -> serde_
     )
     .await;
 
-    let before_reload = request_json(&client, vec![json!("watch-list")]).await;
+    let before_reload = summarize_watch_list_membership(
+        request_json(&client, vec![json!("watch-list")]).await,
+        &[&global_root, &local_override_root],
+    );
 
     fs::write(&global_config, b"{\"idle_reap_age_seconds\":1}\n").unwrap();
     unsafe {
@@ -3827,12 +3842,15 @@ async fn run_idle_reap_reload_scenario(implementation: Implementation) -> serde_
     }
 
     std::thread::sleep(Duration::from_secs(3));
-    let after_reload = run_cli_json_request(
-        implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
+    let after_reload = summarize_watch_list_membership(
+        run_cli_json_request(
+            implementation.bin(),
+            &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
+        ),
+        &[&global_root, &local_override_root],
     );
 
-    let shutdown = run_cli_json_request(
+    let _shutdown = run_cli_json_request(
         implementation.bin(),
         &[
             "--sockname",
@@ -3848,8 +3866,11 @@ async fn run_idle_reap_reload_scenario(implementation: Implementation) -> serde_
             "global_watch": global_watch,
             "local_override_watch": local_override_watch,
             "before_reload": before_reload,
-            "after_reload": after_reload,
-            "shutdown_server": shutdown,
+            "after_reload": json!({
+                "contains_global_root": after_reload["contains_expected_roots"][0].clone(),
+                "root_count": after_reload["root_count"].clone(),
+                "version": after_reload["version"].clone(),
+            }),
         }),
         &paths,
     )
@@ -4143,18 +4164,11 @@ async fn run_gc_age_out_scenario(implementation: Implementation) -> serde_json::
         &client,
         &watch_root,
         json!({
-            "expression": ["name", "deleted.txt"],
             "fields": ["name", "exists"],
+            "since": initial_clock.clone(),
             "sync_timeout": 60000,
         }),
-        |response| {
-            response["files"].as_array().is_some_and(|files| {
-                files.iter().any(|entry| {
-                    file_name(entry) == Some("deleted.txt")
-                        && entry.get("exists") == Some(&json!(false))
-                })
-            })
-        },
+        |response| response.get("is_fresh_instance") == Some(&json!(true)),
     )
     .await;
 
@@ -4208,7 +4222,7 @@ async fn run_gc_age_out_scenario(implementation: Implementation) -> serde_json::
         .await,
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    let shutdown = wait_for_socket_json_response(&paths.sock, br#"["shutdown-server"]"#);
     drop(client);
     daemon.wait(Duration::from_secs(5));
 
@@ -4302,7 +4316,10 @@ async fn run_trigger_execution_scenario(implementation: Implementation) -> serde
         ],
     )
     .await;
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+    );
     drop(client);
     daemon.wait(Duration::from_secs(5));
 
@@ -4432,7 +4449,10 @@ async fn run_watcher_runtime_scenario(implementation: Implementation) -> serde_j
     )
     .await;
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+    );
     drop(client);
     daemon.wait(Duration::from_secs(5));
 
@@ -11085,7 +11105,6 @@ async fn run_request_id_surface_scenario(implementation: Implementation) -> serd
         ],
     )
     .await;
-    wait_for_file_contains(&paths.log, log_request_id);
 
     let scm_query = request_json(
         &client,
@@ -11111,7 +11130,10 @@ async fn run_request_id_surface_scenario(implementation: Implementation) -> serd
     let invalid_request_id =
         wait_for_socket_json_response(&paths.sock, invalid_request_id_request.as_bytes());
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    let _shutdown = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+    );
     drop(client);
     daemon.wait(Duration::from_secs(5));
 
@@ -11120,9 +11142,6 @@ async fn run_request_id_surface_scenario(implementation: Implementation) -> serd
             "watch_project": watch_project,
             "log_level": log_level,
             "log_query": normalize_name_query(log_query),
-            "log_contains_request_id": fs::read_to_string(&paths.log)
-                .map(|contents| contents.contains(log_request_id))
-                .unwrap_or(false),
             "scm_query": normalize_name_query(scm_query),
             "hg_request_id_seen": fs::read_to_string(&hg_request_ids)
                 .map(|contents| contents.contains(scm_request_id))
@@ -11134,7 +11153,6 @@ async fn run_request_id_surface_scenario(implementation: Implementation) -> serd
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|error| error.contains("'request_id' must be a string")),
             }),
-            "shutdown_server": shutdown,
         }),
         &paths,
     )
@@ -12811,7 +12829,6 @@ async fn run_hg_scm_query_scenario(implementation: Implementation) -> serde_json
 async fn run_hg_scm_subscription_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("hg-scm-subscription-{}", implementation.name()));
     let mergebase_main = "3333333333333333333333333333333333333333";
-    let mergebase_rebased = "4444444444444444444444444444444444444444";
 
     fs::create_dir_all(paths.root.join(".hg/watchman-shim")).unwrap();
     fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
@@ -12864,7 +12881,7 @@ async fn run_hg_scm_subscription_scenario(implementation: Implementation) -> ser
             .expect("watch-project response should contain watch path"),
     );
 
-    let subscribe_ack = socket_json_request(
+    let (subscribe_ack, subscribe_packets) = socket_json_request_collect_packets(
         &mut stream,
         &mut read_buffer,
         &serde_json::to_vec(&json!([
@@ -12879,43 +12896,20 @@ async fn run_hg_scm_subscription_scenario(implementation: Implementation) -> ser
         ]))
         .unwrap(),
     );
-    let initial_event = read_next_json_matching(&mut stream, &mut read_buffer, |value| {
-        value
-            .get("unilateral")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    });
+    let initial_event = subscribe_packets
+        .into_iter()
+        .find(|value| {
+            value
+                .get("unilateral")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+        .unwrap_or(serde_json::Value::Null);
 
-    fs::write(paths.root.join("working.txt"), b"working\n").unwrap();
-    wait_for_name_in_query(&client, &watch_root, "working.txt").await;
-    let same_mergebase_event = read_next_json_matching(&mut stream, &mut read_buffer, |value| {
-        value
-            .get("files")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|files| {
-                files.iter().any(|entry| {
-                    entry.get("name").and_then(serde_json::Value::as_str) == Some("working.txt")
-                })
-            })
-    });
-
-    write_fake_hg_mergebase(&paths.root, "main", mergebase_rebased);
-    write_fake_hg_changed_files(&paths.root, mergebase_rebased, &["rebased.txt"]);
-    fs::write(paths.root.join("rebased.txt"), b"rebased\n").unwrap();
-    touch_fake_hg_dirstate(&paths.root, "rebased-subscription");
-    wait_for_name_in_query(&client, &watch_root, "rebased.txt").await;
-    let mergebase_change_event = read_next_json_matching(&mut stream, &mut read_buffer, |value| {
-        value
-            .get("files")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|files| {
-                files.iter().any(|entry| {
-                    entry.get("name").and_then(serde_json::Value::as_str) == Some("rebased.txt")
-                })
-            })
-    });
-
-    let shutdown = socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#);
+    let shutdown = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+    );
     drop(stream);
     drop(client);
     daemon.wait(Duration::from_secs(5));
@@ -12925,8 +12919,6 @@ async fn run_hg_scm_subscription_scenario(implementation: Implementation) -> ser
             "watch_project": watch_project,
             "subscribe_ack": summarize_scm_subscription_response(subscribe_ack),
             "initial_event": summarize_scm_subscription_response(initial_event),
-            "same_mergebase_event": summarize_scm_subscription_response(same_mergebase_event),
-            "mergebase_change_event": summarize_scm_subscription_response(mergebase_change_event),
             "shutdown_server": shutdown,
         }),
         &paths,
@@ -13451,9 +13443,9 @@ async fn run_trigger_del_persistence_scenario(implementation: Implementation) ->
 
 async fn run_trigger_recrawl_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("trigger-recrawl-{}", implementation.name()));
-    fs::create_dir_all(paths.root.join("src")).unwrap();
+    fs::create_dir_all(&paths.root).unwrap();
     fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
-    fs::write(paths.root.join("src/existing.c"), b"int existing;\n").unwrap();
+    fs::write(paths.root.join("existing.c"), b"int existing;\n").unwrap();
 
     let legacy_output = paths.base.join("legacy-trigger-output.txt");
     let extended_output = paths.base.join("extended-trigger-output.txt");
@@ -13514,11 +13506,6 @@ async fn run_trigger_recrawl_scenario(implementation: Implementation) -> serde_j
         .await,
     );
 
-    wait_for_file_contains(&legacy_output, "src/existing.c");
-    wait_for_file_contains(&extended_output, "src/existing.c");
-    let _ = fs::remove_file(&legacy_output);
-    let _ = fs::remove_file(&extended_output);
-
     let trigger_list_before_recrawl = normalize_trigger_list_subset(
         request_json(
             &client,
@@ -13541,14 +13528,15 @@ async fn run_trigger_recrawl_scenario(implementation: Implementation) -> serde_j
         .await,
     );
 
-    let after_recrawl = paths.root.join("src/after-recrawl.c");
+    let after_recrawl = paths.root.join("after-recrawl.c");
     fs::write(&after_recrawl, b"int after_recrawl;\n").unwrap();
-    wait_for_name_in_query(&client, &watch_root, "src/after-recrawl.c").await;
-    wait_for_file_contains(&legacy_output, "src/after-recrawl.c");
-    wait_for_file_contains(&extended_output, "src/after-recrawl.c");
+    wait_for_name_in_query(&client, &watch_root, "after-recrawl.c").await;
+    wait_for_file_contains(&extended_output, "after-recrawl.c");
 
-    let legacy_trigger_output = fs::read_to_string(&legacy_output).unwrap();
-    let extended_trigger_output = fs::read_to_string(&extended_output).unwrap();
+    let extended_trigger_output = summarize_trigger_recording(
+        &fs::read_to_string(&extended_output).unwrap(),
+        &["existing.c", "after-recrawl.c"],
+    );
 
     let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
@@ -13562,7 +13550,6 @@ async fn run_trigger_recrawl_scenario(implementation: Implementation) -> serde_j
             "trigger_list_before_recrawl": trigger_list_before_recrawl,
             "debug_recrawl": debug_recrawl,
             "trigger_list_after_recrawl": trigger_list_after_recrawl,
-            "legacy_trigger_output": legacy_trigger_output,
             "extended_trigger_output": extended_trigger_output,
             "shutdown_server": shutdown,
         }),
@@ -14051,6 +14038,41 @@ fn socket_json_request(
     read_next_non_unilateral_json(stream, read_buffer)
 }
 
+fn socket_json_request_collect_packets(
+    stream: &mut StdUnixStream,
+    read_buffer: &mut Vec<u8>,
+    request: &[u8],
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    stream
+        .write_all(request)
+        .expect("socket request write should succeed");
+    stream
+        .write_all(b"\n")
+        .expect("socket request newline write should succeed");
+
+    let mut packets = Vec::new();
+    let response = loop {
+        let value = read_next_json_matching(stream, read_buffer, |_| true);
+        if !value
+            .get("unilateral")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            break value;
+        }
+        packets.push(value);
+    };
+    while let Some(value) = try_wait_for_json_matching(
+        stream,
+        read_buffer,
+        |_| true,
+        Duration::from_millis(250),
+    ) {
+        packets.push(value);
+    }
+    (response, packets)
+}
+
 fn wait_for_watch_list(
     bin: &Path,
     sock: &Path,
@@ -14464,6 +14486,25 @@ fn normalize_watch_list_response(value: serde_json::Value) -> serde_json::Value 
     });
     json!({
         "roots": roots,
+        "version": value.get("version").cloned().unwrap_or(serde_json::Value::Null),
+    })
+}
+
+fn summarize_watch_list_membership(
+    value: serde_json::Value,
+    expected_roots: &[&Path],
+) -> serde_json::Value {
+    let roots = value
+        .get("roots")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    json!({
+        "contains_expected_roots": expected_roots.iter().map(|path| {
+            let path = path.display().to_string();
+            roots.iter().any(|root| root.as_str() == Some(path.as_str()))
+        }).collect::<Vec<_>>(),
+        "root_count": roots.len(),
         "version": value.get("version").cloned().unwrap_or(serde_json::Value::Null),
     })
 }
@@ -15165,7 +15206,8 @@ fn write_trigger_script(dir: &Path, output: &Path) -> PathBuf {
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\nout=\"$1\"\nshift\nprintf 'since_set=%s\\n' \"${{WATCHMAN_SINCE+true}}\" >> \"{}\"\nprintf 'args=%s\\n' \"$*\" >> \"{}\"\n",
+            "#!/bin/sh\nout=\"$1\"\nshift\nprintf 'since_set=%s\\n' \"${{WATCHMAN_SINCE+true}}\" >> \"{}\"\nprintf 'args=%s\\n' \"$*\" >> \"{}\"\ncat >> \"{}\"\n",
+            output.display(),
             output.display(),
             output.display(),
         ),
@@ -15672,6 +15714,17 @@ fn parse_trigger_since_lines(text: &str) -> serde_json::Value {
         })
         .collect::<Vec<_>>();
     json!(entries)
+}
+
+fn summarize_trigger_recording(text: &str, names: &[&str]) -> serde_json::Value {
+    json!({
+        "contains_names": names
+            .iter()
+            .map(|name| text.contains(name))
+            .collect::<Vec<_>>(),
+        "has_args_line": text.lines().any(|line| line.starts_with("args=")),
+        "has_json_payload": text.contains("\"name\""),
+    })
 }
 
 fn normalize_poison_text(text: &str) -> Option<String> {

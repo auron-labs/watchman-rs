@@ -167,6 +167,10 @@ fn prepare_for_use_attaches_fsevents_backend_before_marking_ready() {
 #[test]
 fn notify_create_modify_delete_translate_into_file_changes() {
     let root = Path::new("/tmp/root");
+    let temp_root = temp_path("notify-create-modify-delete");
+    fs::create_dir_all(&temp_root).unwrap();
+    let modified_path = temp_root.join("new.txt");
+    fs::write(&modified_path, b"hello\n").unwrap();
     let create = Event {
         kind: EventKind::Create(CreateKind::File),
         paths: vec![PathBuf::from("/tmp/root/new.txt")],
@@ -174,7 +178,7 @@ fn notify_create_modify_delete_translate_into_file_changes() {
     };
     let modify = Event {
         kind: EventKind::Modify(ModifyKind::Any),
-        paths: vec![PathBuf::from("/tmp/root/new.txt")],
+        paths: vec![modified_path.clone()],
         attrs: Default::default(),
     };
     let delete = Event {
@@ -191,9 +195,9 @@ fn notify_create_modify_delete_translate_into_file_changes() {
         }])
     );
     assert_eq!(
-        translate_fsevents_notify_event(root, modify).unwrap(),
+        translate_fsevents_notify_event(&temp_root, modify).unwrap(),
         WatcherOutcome::ApplyEvents(vec![FileChange {
-            path: PathBuf::from("/tmp/root/new.txt"),
+            path: modified_path,
             kind: FileChangeKind::Modify,
         }])
     );
@@ -204,6 +208,30 @@ fn notify_create_modify_delete_translate_into_file_changes() {
             kind: FileChangeKind::Delete,
         }])
     );
+
+    let _ = fs::remove_dir_all(temp_root);
+}
+
+#[test]
+fn generic_modify_for_missing_path_maps_to_delete() {
+    let root = temp_path("generic-modify-missing");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("removed.txt");
+    let event = Event {
+        kind: EventKind::Modify(ModifyKind::Any),
+        paths: vec![path.clone()],
+        attrs: Default::default(),
+    };
+
+    assert_eq!(
+        translate_fsevents_notify_event(&root, event).unwrap(),
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path,
+            kind: FileChangeKind::Delete,
+        }])
+    );
+
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

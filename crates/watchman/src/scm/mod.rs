@@ -39,6 +39,7 @@ struct ScmRepo {
 pub fn query_changed_files(
     watched_root: &Path,
     mergebase_with: &str,
+    request_id: Option<&str>,
 ) -> Result<ScmQueryResult, String> {
     let repo = detect_repo(watched_root).ok_or_else(|| {
         format!(
@@ -48,11 +49,11 @@ pub fn query_changed_files(
     })?;
     let mergebase = match repo.kind {
         ScmKind::Git => git::merge_base(&repo.root, mergebase_with)?,
-        ScmKind::Mercurial => mercurial::merge_base(&repo.root, mergebase_with, None)?,
+        ScmKind::Mercurial => mercurial::merge_base(&repo.root, mergebase_with, request_id)?,
     };
     let repo_paths = match repo.kind {
         ScmKind::Git => git::changed_files(&repo.root, &mergebase)?,
-        ScmKind::Mercurial => mercurial::changed_files(&repo.root, &mergebase, None)?,
+        ScmKind::Mercurial => mercurial::changed_files(&repo.root, &mergebase, request_id)?,
     };
     let changed_files = repo_paths
         .into_iter()
@@ -62,7 +63,7 @@ pub fn query_changed_files(
         mergebase_with: mergebase_with.to_string(),
         mergebase,
         changed_files,
-        always_include_directories_supported: matches!(repo.kind, ScmKind::Mercurial),
+        always_include_directories_supported: false,
     })
 }
 

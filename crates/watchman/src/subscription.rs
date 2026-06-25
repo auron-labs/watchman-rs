@@ -23,6 +23,7 @@ pub struct SubscriptionEntry {
     pub root: String,
     pub query: Value,
     pub since_clock: String,
+    pub since: Value,
     pub deferred: bool,
     pub dropped: bool,
     pub debug_paused: bool,
@@ -42,7 +43,7 @@ impl SubscriptionRegistry {
         name: &str,
         root: String,
         query: Value,
-        clock: String,
+        since: Value,
         defer: BTreeSet<String>,
         drop: BTreeSet<String>,
         defer_vcs: bool,
@@ -50,12 +51,17 @@ impl SubscriptionRegistry {
         if self.subscriptions.contains_key(name) {
             return Err(format!("subscription name '{}' is not unique", name));
         }
+        let since_clock = since
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| since.to_string());
         self.subscriptions.insert(
             name.to_string(),
             SubscriptionEntry {
                 root,
                 query,
-                since_clock: clock,
+                since_clock,
+                since,
                 deferred: false,
                 dropped: false,
                 debug_paused: false,
@@ -76,6 +82,7 @@ impl SubscriptionRegistry {
             match action {
                 SubscriptionAction::Drop => {
                     sub.since_clock = current_clock.to_string();
+                    sub.since = json!(current_clock);
                     sub.dropped = true;
                 }
                 SubscriptionAction::Defer => {
@@ -91,6 +98,17 @@ impl SubscriptionRegistry {
     pub fn set_since_clock(&mut self, name: &str, clock: &str) {
         if let Some(sub) = self.subscriptions.get_mut(name) {
             sub.since_clock = clock.to_string();
+            sub.since = json!(clock);
+        }
+    }
+
+    pub fn set_since_value(&mut self, name: &str, since: Value) {
+        if let Some(sub) = self.subscriptions.get_mut(name) {
+            sub.since_clock = since
+                .as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| since.to_string());
+            sub.since = since;
         }
     }
 
@@ -107,15 +125,15 @@ impl SubscriptionRegistry {
         {
             let should_drop = sub.drop.iter().any(|state| asserted_states.contains(state));
             let should_defer = !should_drop
-                && (sub
+                && sub
                     .defer
                     .iter()
-                    .any(|state| asserted_states.contains(state))
-                    || sub.defer_vcs);
+                    .any(|state| asserted_states.contains(state));
 
             if should_drop {
                 if !sub.dropped {
                     sub.since_clock = current_clock.to_string();
+                    sub.since = json!(current_clock);
                 }
                 sub.dropped = true;
                 sub.deferred = false;
@@ -124,6 +142,7 @@ impl SubscriptionRegistry {
 
             if sub.dropped {
                 sub.since_clock = current_clock.to_string();
+                sub.since = json!(current_clock);
             }
 
             sub.dropped = false;

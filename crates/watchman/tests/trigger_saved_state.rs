@@ -774,10 +774,7 @@ fn saved_state_requests_preserve_existing_validation_errors() {
         &[json!("query"), json!(root), escaping_project],
         "/tmp/sock",
     );
-    assert_eq!(
-        failed[0]["error"],
-        "'project' must be a relative path"
-    );
+    assert_eq!(failed[0]["error"], "'project' must be a relative path");
 }
 
 #[cfg(unix)]

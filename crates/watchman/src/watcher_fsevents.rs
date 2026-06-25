@@ -46,6 +46,7 @@ pub fn translate_fsevents_notify_event(
         EventKind::Create(CreateKind::Any | CreateKind::File | CreateKind::Folder) => {
             for path in event.paths {
                 if let Some(path) = normalize_if_under_root(root_path, path) {
+                    let path = current_filesystem_path(root_path, path);
                     changes.push(FileChange {
                         path,
                         kind: FileChangeKind::Create,
@@ -72,6 +73,7 @@ pub fn translate_fsevents_notify_event(
                     .cloned()
                     .and_then(|p| normalize_if_under_root(root_path, p))
                 {
+                    let to = current_filesystem_path(root_path, to);
                     changes.push(FileChange {
                         path: to,
                         kind: FileChangeKind::Create,
@@ -98,6 +100,7 @@ pub fn translate_fsevents_notify_event(
                     .cloned()
                     .and_then(|p| normalize_if_under_root(root_path, p))
                 {
+                    let to = current_filesystem_path(root_path, to);
                     changes.push(FileChange {
                         path: to,
                         kind: FileChangeKind::Create,
@@ -109,16 +112,28 @@ pub fn translate_fsevents_notify_event(
         EventKind::Modify(_) => {
             for path in event.paths {
                 if let Some(path) = normalize_if_under_root(root_path, path) {
-                    changes.push(FileChange {
-                        path,
-                        kind: FileChangeKind::Modify,
-                    });
+                    let exists = path_exists_for_fsevents(&path);
+                    let path = if exists {
+                        current_filesystem_path(root_path, path)
+                    } else {
+                        path
+                    };
+                    let kind = if exists {
+                        FileChangeKind::Modify
+                    } else {
+                        FileChangeKind::Delete
+                    };
+                    if !exists {
+                        push_nearest_existing_ancestor(root_path, &path, &mut changes);
+                    }
+                    changes.push(FileChange { path, kind });
                 }
             }
         }
         EventKind::Remove(RemoveKind::Any | RemoveKind::File | RemoveKind::Folder) => {
             for path in event.paths {
                 if let Some(path) = normalize_if_under_root(root_path, path) {
+                    push_nearest_existing_ancestor(root_path, &path, &mut changes);
                     changes.push(FileChange {
                         path,
                         kind: FileChangeKind::Delete,
@@ -132,7 +147,64 @@ pub fn translate_fsevents_notify_event(
     Ok(WatcherOutcome::ApplyEvents(changes))
 }
 
+fn path_exists_for_fsevents(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+fn current_filesystem_path(root_path: &Path, path: PathBuf) -> PathBuf {
+    actual_case_path(root_path, &path).unwrap_or(path)
+}
+
+fn push_nearest_existing_ancestor(root_path: &Path, path: &Path, changes: &mut Vec<FileChange>) {
+    let mut ancestor = path.parent();
+    while let Some(candidate) = ancestor {
+        if candidate == root_path {
+            return;
+        }
+        if candidate.symlink_metadata().is_ok() {
+            changes.push(FileChange {
+                path: current_filesystem_path(root_path, candidate.to_path_buf()),
+                kind: FileChangeKind::Modify,
+            });
+            return;
+        }
+        ancestor = candidate.parent();
+    }
+}
+
+fn actual_case_path(root_path: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = normalize_if_under_root(root_path, path.to_path_buf())?
+        .strip_prefix(root_path)
+        .ok()?
+        .to_path_buf();
+    let mut actual = root_path.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(wanted) = component else {
+            return None;
+        };
+        let wanted_text = wanted.to_string_lossy();
+        let mut matched = None;
+        for entry in actual.read_dir().ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if name.to_string_lossy().eq_ignore_ascii_case(&wanted_text) {
+                matched = Some(name);
+                break;
+            }
+        }
+        actual.push(matched?);
+    }
+    Some(actual)
+}
+
 fn normalize_if_under_root(root_path: &Path, path: PathBuf) -> Option<PathBuf> {
+    let normalized_root = normalize_path(preferred_macos_path_alias(root_path))?;
+    let normalized_path = normalize_path(preferred_macos_path_alias(&path))?;
+    let relative = normalized_path.strip_prefix(&normalized_root).ok()?;
+    Some(root_path.join(relative))
+}
+
+fn normalize_path(path: PathBuf) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -146,5 +218,19 @@ fn normalize_if_under_root(root_path: &Path, path: PathBuf) -> Option<PathBuf> {
             }
         }
     }
-    normalized.starts_with(root_path).then_some(normalized)
+    Some(normalized)
+}
+
+#[cfg(target_os = "macos")]
+fn preferred_macos_path_alias(path: &Path) -> PathBuf {
+    let original_text = path.to_string_lossy();
+    if original_text.starts_with("/var/") {
+        return PathBuf::from(original_text.replacen("/var/", "/private/var/", 1));
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn preferred_macos_path_alias(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
