@@ -863,7 +863,7 @@ fn write_envelope(
             stream.write_all(&text)?;
         }
         Encoding::BserV1 => {
-            let bytes = encode_bser_v1(envelope)?;
+            let bytes = serde_bser::serialize_v1(Vec::new(), envelope)?;
             stream.write_all(&bytes)?;
         }
         Encoding::BserV2 => {
@@ -872,37 +872,6 @@ fn write_envelope(
         }
     }
     Ok(())
-}
-
-fn encode_bser_v1(value: &impl serde::Serialize) -> anyhow::Result<Vec<u8>> {
-    let v2 = serde_bser::ser::serialize(Vec::new(), value)?;
-    let (payload_len, payload_offset) = parse_bser_int(&v2, 6)?
-        .ok_or_else(|| anyhow!("serialized BSER payload missing length header"))?;
-    if payload_len < 0 {
-        return Err(anyhow!(
-            "serialized BSER payload has negative length: {payload_len}"
-        ));
-    }
-    let payload_len = usize::try_from(payload_len)
-        .map_err(|_| anyhow!("serialized BSER payload length out of range: {payload_len}"))?;
-    let payload_end = payload_offset
-        .checked_add(payload_len)
-        .ok_or_else(|| anyhow!("serialized BSER payload length overflow: {payload_len}"))?;
-    let payload = v2
-        .get(payload_offset..payload_end)
-        .ok_or_else(|| anyhow!("serialized BSER payload shorter than advertised"))?;
-
-    let payload_len = i32::try_from(payload.len()).map_err(|_| {
-        anyhow!(
-            "serialized BSER payload too large for v1: {}",
-            payload.len()
-        )
-    })?;
-    let mut v1 = Vec::with_capacity(payload.len() + 7);
-    v1.extend_from_slice(&[0, 1, BSER_INT32]);
-    v1.extend_from_slice(&payload_len.to_le_bytes());
-    v1.extend_from_slice(payload);
-    Ok(v1)
 }
 
 fn command_error_response(message: &str) -> serde_json::Value {
@@ -933,8 +902,8 @@ mod tests {
 
     use super::{
         Encoding, SessionCleanup, bser_value_to_json, decode_and_validate_request, decode_request,
-        encode_bser_v1, malformed_request_error, normalize_bser_request, parse_bser_request_len,
-        proxy_connection, read_request, try_split_request, write_envelope,
+        malformed_request_error, normalize_bser_request, parse_bser_request_len, proxy_connection,
+        read_request, try_split_request, write_envelope,
     };
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
@@ -948,7 +917,7 @@ mod tests {
     #[test]
     fn waits_for_complete_bser_v1_frame() {
         let request = [json!("version"), json!({"required": ["bser-v2"]})];
-        let mut frame = encode_bser_v1(&request).unwrap();
+        let mut frame = serde_bser::serialize_v1(Vec::new(), &request).unwrap();
         let truncated = frame.split_off(frame.len() - 1);
 
         assert_eq!(try_split_request(&frame).unwrap(), None);
@@ -960,7 +929,7 @@ mod tests {
     #[test]
     fn decodes_bser_v1_requests_after_normalization() {
         let request = [json!("version"), json!({"required": ["bser-v2"]})];
-        let frame = encode_bser_v1(&request).unwrap();
+        let frame = serde_bser::serialize_v1(Vec::new(), &request).unwrap();
 
         let (encoding, decoded) = decode_request(&frame).unwrap();
 
@@ -1016,7 +985,7 @@ mod tests {
 
     #[test]
     fn rejects_non_array_bser_v1_requests_with_upstream_validation_message() {
-        let frame = encode_bser_v1(&json!({"command":"version"})).unwrap();
+        let frame = serde_bser::serialize_v1(Vec::new(), &json!({"command":"version"})).unwrap();
         let (encoding, response) = decode_and_validate_request(&frame).unwrap_err();
 
         assert!(matches!(encoding, Encoding::BserV1));
@@ -1028,7 +997,7 @@ mod tests {
 
     #[test]
     fn normalizing_v1_adds_v2_capability_header() {
-        let frame = encode_bser_v1(&[json!("get-pid")]).unwrap();
+        let frame = serde_bser::serialize_v1(Vec::new(), &[json!("get-pid")]).unwrap();
         let normalized = normalize_bser_request(&frame).unwrap();
 
         assert_eq!(&normalized[..6], &[0, 2, 0, 0, 0, 0]);

@@ -153,7 +153,7 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
             payload.push(b'\n');
             payload
         }
-        RequestServerEncoding::Bser => encode_bser_v1(&request_value)?,
+        RequestServerEncoding::Bser => serde_bser::serialize_v1(Vec::new(), &request_value)?,
         RequestServerEncoding::BserV2 => serde_bser::ser::serialize(Vec::new(), &request_value)?,
     };
     stream.write_all(&payload)?;
@@ -244,33 +244,6 @@ fn request_socket_path(request: &RequestCommand) -> std::path::PathBuf {
 #[cfg(not(unix))]
 fn run_request(_request: RequestCommand) -> anyhow::Result<()> {
     anyhow::bail!("watchman CLI request mode currently supports Unix domain sockets only")
-}
-
-#[cfg(unix)]
-fn encode_bser_v1(value: &impl serde::Serialize) -> anyhow::Result<Vec<u8>> {
-    let v2 = serde_bser::ser::serialize(Vec::new(), value)?;
-    let (payload_len, payload_offset) = parse_bser_int(&v2, 6)
-        .ok_or_else(|| anyhow::anyhow!("serialized BSER payload missing length header"))?;
-    if payload_len < 0 {
-        anyhow::bail!("serialized BSER payload has negative length: {payload_len}");
-    }
-
-    let payload_len = usize::try_from(payload_len)
-        .map_err(|_| anyhow::anyhow!("serialized BSER payload length out of range"))?;
-    let payload_end = payload_offset
-        .checked_add(payload_len)
-        .ok_or_else(|| anyhow::anyhow!("serialized BSER payload length overflow"))?;
-    let payload = v2
-        .get(payload_offset..payload_end)
-        .ok_or_else(|| anyhow::anyhow!("serialized BSER payload shorter than advertised"))?;
-
-    let payload_len = i32::try_from(payload.len())
-        .map_err(|_| anyhow::anyhow!("serialized BSER payload too large for v1"))?;
-    let mut v1 = Vec::with_capacity(payload.len() + 7);
-    v1.extend_from_slice(&[0, 1, 0x05]);
-    v1.extend_from_slice(&payload_len.to_le_bytes());
-    v1.extend_from_slice(payload);
-    Ok(v1)
 }
 
 fn build_request(request: &mut RequestCommand) -> anyhow::Result<Vec<serde_json::Value>> {
@@ -526,7 +499,7 @@ fn write_cli_responses(
             let mut stdout = std::io::stdout();
             for response in responses {
                 let payload = match request.output_encoding {
-                    RequestOutputEncoding::Bser => encode_bser_v1(&response)?,
+                    RequestOutputEncoding::Bser => serde_bser::serialize_v1(Vec::new(), &response)?,
                     RequestOutputEncoding::BserV2 => {
                         serde_bser::ser::serialize(Vec::new(), &response)?
                     }

@@ -7,6 +7,11 @@
 
 //! Header constants for BSER.
 
+pub const BSER_MAGIC: u8 = 0x00;
+pub const BSER_VERSION_1: u8 = 0x01;
+pub const BSER_VERSION_2: u8 = 0x02;
+pub const BSER_V1_HEADER: &[u8] = &[BSER_MAGIC, BSER_VERSION_1, BSER_INT32];
+pub const BSER_V2_HEADER: &[u8] = &[BSER_MAGIC, BSER_VERSION_2, 0x00, 0x00, 0x00, 0x00];
 pub const EMPTY_HEADER: &[u8] = b"\x00\x02\x00\x00\x00\x00\x05\x00\x00\x00\x00";
 
 pub const BSER_ARRAY: u8 = 0x00;

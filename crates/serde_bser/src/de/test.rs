@@ -12,8 +12,54 @@ use std::io::Cursor;
 use maplit::hashmap;
 use serde::Deserialize;
 
+use crate::de::Bunser;
+use crate::de::SliceRead;
 use crate::from_reader;
 use crate::from_slice;
+use crate::header::BSER_ARRAY;
+use crate::header::BSER_FALSE;
+use crate::header::BSER_OBJECT;
+use crate::header::BSER_TRUE;
+use crate::header::BSER_UTF8STRING;
+
+const BASIC_V1_SERIALIZED: &[u8] = b"\x00\x01\x053\x00\x00\x00\x01\x03\x03\r\x03\x04name\
+                                  \r\x03\x08watchman\r\x03\x06values\x00\x03\x03\x03\x07\
+                                  \x03*\x04\x00\x04\r\x03\x07enabled\x08";
+
+#[derive(Debug, Eq, PartialEq)]
+struct V1Fixture {
+    name: Vec<u8>,
+    values: Vec<i64>,
+    enabled: bool,
+}
+
+fn decode_utf8string(bunser: &mut Bunser<SliceRead<'_>>) -> Vec<u8> {
+    assert_eq!(bunser.peek().unwrap(), BSER_UTF8STRING);
+    bunser.discard();
+    let len = bunser.check_next_int().unwrap();
+    bunser.read_bytes(len).unwrap().get_ref().to_vec()
+}
+
+fn decode_array_of_ints(bunser: &mut Bunser<SliceRead<'_>>) -> Vec<i64> {
+    assert_eq!(bunser.peek().unwrap(), BSER_ARRAY);
+    bunser.discard();
+    let len = bunser.check_next_int().unwrap();
+    (0..len).map(|_| bunser.check_next_int().unwrap()).collect()
+}
+
+fn decode_bool(bunser: &mut Bunser<SliceRead<'_>>) -> bool {
+    match bunser.peek().unwrap() {
+        BSER_TRUE => {
+            bunser.discard();
+            true
+        }
+        BSER_FALSE => {
+            bunser.discard();
+            false
+        }
+        other => panic!("unexpected bool byte: {other}"),
+    }
+}
 
 // For "from_reader" data in owned and for "from_slice" data is borrowed
 
@@ -68,6 +114,40 @@ enum StringVariant {
     TestNewtype(String),
     TestTuple(String, String),
     TestStruct { abc: String, def: String },
+}
+
+#[test]
+fn test_bunser_decodes_v1_fixture_payload() {
+    assert_eq!(BASIC_V1_SERIALIZED[1], 1);
+    assert_eq!(i32::from_le_bytes(BASIC_V1_SERIALIZED[3..7].try_into().unwrap()), 51);
+
+    let mut bunser = Bunser::new(SliceRead::new(&BASIC_V1_SERIALIZED[7..]));
+
+    assert_eq!(bunser.peek().unwrap(), BSER_OBJECT);
+    bunser.discard();
+    assert_eq!(bunser.check_next_int().unwrap(), 3);
+
+    let decoded = V1Fixture {
+        name: {
+            assert_eq!(decode_utf8string(&mut bunser), b"name");
+            decode_utf8string(&mut bunser)
+        },
+        values: {
+            assert_eq!(decode_utf8string(&mut bunser), b"values");
+            decode_array_of_ints(&mut bunser)
+        },
+        enabled: {
+            assert_eq!(decode_utf8string(&mut bunser), b"enabled");
+            decode_bool(&mut bunser)
+        },
+    };
+
+    assert_eq!(decoded, V1Fixture {
+        name: b"watchman".to_vec(),
+        values: vec![7, 42, 1024],
+        enabled: true,
+    });
+    assert_eq!(bunser.read_count() as usize, BASIC_V1_SERIALIZED.len() - 7);
 }
 
 #[test]

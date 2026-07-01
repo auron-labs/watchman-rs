@@ -10,6 +10,7 @@ use std::f64::consts;
 use serde::Serialize;
 
 use super::serialize;
+use super::serialize_v1;
 
 #[derive(Debug, Serialize)]
 #[allow(clippy::enum_variant_names)]
@@ -28,6 +29,13 @@ struct SerializeStruct {
     test_enum_list: Vec<TestEnum>,
 }
 
+#[derive(Debug, Serialize)]
+struct SerializeV1Fixture {
+    name: String,
+    values: Vec<i32>,
+    enabled: bool,
+}
+
 const BASIC_SERIALIZED: &[u8] = b"\x00\x02\x00\x00\x00\x00\x04\xcb\x00\x01\x03\x04\r\x03\t\
                                   test_list\x00\x03\x05\x03\x03\x03\x04\x03*\x04\xdb\x03\x05\x00\
                                   \x00\x08\x00\r\x03\ntest_tuple\x00\x03\x02\r\x03\x03foo\x07\
@@ -37,6 +45,10 @@ const BASIC_SERIALIZED: &[u8] = b"\x00\x02\x00\x00\x00\x00\x04\xcb\x00\x01\x03\x
                                   \x06\xff\xff\xff\xff\xff\xff\xff\x7f\x01\x03\x01\r\x03\n\
                                   TestStruct\x00\x03\x02\r\x03\x03abc\n\r\x03\x03\
                                   def\r\x03\x04\xf0\x9f\x92\xa9";
+
+const BASIC_V1_SERIALIZED: &[u8] = b"\x00\x01\x053\x00\x00\x00\x01\x03\x03\r\x03\x04name\
+                                     \r\x03\x08watchman\r\x03\x06values\x00\x03\x03\x03\x07\
+                                     \x03*\x04\x00\x04\r\x03\x07enabled\x08";
 
 #[test]
 fn test_basic_serialize() {
@@ -57,4 +69,20 @@ fn test_basic_serialize() {
     let out = Vec::new();
     let out = serialize(out, to_serialize).unwrap();
     assert_eq!(out, BASIC_SERIALIZED);
+}
+
+#[test]
+fn test_basic_serialize_v1() {
+    let to_serialize = SerializeV1Fixture {
+        name: "watchman".into(),
+        values: vec![7, 42, 1024],
+        enabled: true,
+    };
+
+    let out = serialize_v1(Vec::new(), to_serialize).unwrap();
+
+    assert_eq!(out, BASIC_V1_SERIALIZED);
+    assert_eq!(out[1], 1);
+    assert_eq!(out[2], 5);
+    assert_eq!(i32::from_le_bytes(out[3..7].try_into().unwrap()), 51);
 }

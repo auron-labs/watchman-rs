@@ -9,6 +9,7 @@ mod count_write;
 #[cfg(test)]
 mod test;
 
+use std::convert::TryFrom;
 use std::io;
 
 use bytes::BufMut;
@@ -27,6 +28,25 @@ where
     W: io::Write,
     T: ser::Serialize,
 {
+    serialize_with_header(&mut writer, &value, write_v2_header)?;
+    Ok(writer)
+}
+
+pub fn serialize_v1<W, T>(mut writer: W, value: T) -> Result<W>
+where
+    W: io::Write,
+    T: ser::Serialize,
+{
+    serialize_with_header(&mut writer, &value, write_v1_header)?;
+    Ok(writer)
+}
+
+fn serialize_with_header<W, T, F>(writer: &mut W, value: &T, write_header: F) -> Result<()>
+where
+    W: io::Write,
+    T: ser::Serialize + ?Sized,
+    F: FnOnce(&mut W, usize) -> Result<()>,
+{
     // For the PDU info we need to first count how many bytes it is going to be.
     let mut count_serializer = Serializer::new(CountWrite::new());
     value.serialize(&mut count_serializer)?;
@@ -36,13 +56,36 @@ where
     // Now write out the first bits of PDU info.
     // TODO: make this tokio AsyncWrite compatible
     // TODO: support capabilities
-    writer.write_all(b"\x00\x02\x00\x00\x00\x00")?;
-    let mut serializer = Serializer::new(writer);
-    count.serialize(&mut serializer)?;
+    write_header(writer, count)?;
 
     // Finally, serialize the value
+    let mut serializer = Serializer::new(writer);
     value.serialize(&mut serializer)?;
-    Ok(serializer.finish()?)
+    serializer.finish()?;
+    Ok(())
+}
+
+fn write_v1_header<W>(writer: &mut W, count: usize) -> Result<()>
+where
+    W: io::Write,
+{
+    let count = i32::try_from(count).map_err(|_| Error::SerCustom {
+        msg: format!("BSER v1 payload too large for i32 length: {count}"),
+    })?;
+    writer.write_all(BSER_V1_HEADER)?;
+    writer.write_all(&count.to_le_bytes())?;
+    Ok(())
+}
+
+fn write_v2_header<W>(writer: &mut W, count: usize) -> Result<()>
+where
+    W: io::Write,
+{
+    writer.write_all(BSER_V2_HEADER)?;
+    let mut serializer = Serializer::new(writer);
+    count.serialize(&mut serializer)?;
+    serializer.finish()?;
+    Ok(())
 }
 
 pub struct Serializer<W> {
