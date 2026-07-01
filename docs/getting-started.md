@@ -34,7 +34,13 @@ cargo build --workspace
 
 ## First successful run
 
-Start the daemon with an explicit Unix socket path:
+Start the daemon in the foreground. Without `--unix-listener-path`, it binds the default per-user runtime socket (`$XDG_RUNTIME_DIR/watchman-<euid>.sock`):
+
+```sh
+watchman --foreground
+```
+
+To use an explicit socket path instead, pass `--unix-listener-path`:
 
 ```sh
 watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock

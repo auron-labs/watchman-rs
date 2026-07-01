@@ -1252,13 +1252,11 @@ fn render_file(
                     query_since,
                     runtime
                 ))),
-                "size" => Some(runtime.metadata_for(file).map_or(Value::Null, |metadata| {
-                    if metadata.is_dir() {
-                        json!(0)
-                    } else {
-                        json!(metadata.len())
-                    }
-                })),
+                "size" => Some(
+                    runtime
+                        .metadata_for(file)
+                        .map_or(Value::Null, |metadata| json!(metadata.len())),
+                ),
                 "mode" => Some(
                     runtime
                         .metadata_for(file)

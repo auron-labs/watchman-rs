@@ -147,6 +147,33 @@ define_field!(
 );
 
 define_field!(
+    /// The field corresponding to the `ctime_ms` field.
+    /// ctime is the last inode change time measured in integer milliseconds
+    /// since the unix epoch.
+    CTimeInMillisecondsField,
+    i64,
+    "ctime_ms"
+);
+
+define_field!(
+    /// The field corresponding to the `ctime_us` field.
+    /// ctime is the last inode change time measured in integer microseconds
+    /// since the unix epoch.
+    CTimeInMicrosecondsField,
+    i64,
+    "ctime_us"
+);
+
+define_field!(
+    /// The field corresponding to the `ctime_ns` field.
+    /// ctime is the last inode change time measured in integer nanoseconds
+    /// since the unix epoch.
+    CTimeInNanosecondsField,
+    i64,
+    "ctime_ns"
+);
+
+define_field!(
     /// The field corresponding to the `mtime` field.
     /// mtime is the last modified time measured in integer seconds
     /// since the unix epoch.
@@ -162,6 +189,69 @@ define_field!(
     MTimeAsFloatField,
     f32,
     "mtime_f"
+);
+
+define_field!(
+    /// The field corresponding to the `mtime_ms` field.
+    /// mtime is the last modified time measured in integer milliseconds
+    /// since the unix epoch.
+    MTimeInMillisecondsField,
+    i64,
+    "mtime_ms"
+);
+
+define_field!(
+    /// The field corresponding to the `mtime_us` field.
+    /// mtime is the last modified time measured in integer microseconds
+    /// since the unix epoch.
+    MTimeInMicrosecondsField,
+    i64,
+    "mtime_us"
+);
+
+define_field!(
+    /// The field corresponding to the `mtime_ns` field.
+    /// mtime is the last modified time measured in integer nanoseconds
+    /// since the unix epoch.
+    MTimeInNanosecondsField,
+    i64,
+    "mtime_ns"
+);
+
+define_field!(
+    /// The field corresponding to the `atime` field.
+    /// atime is the last access time measured in integer seconds
+    /// since the unix epoch.
+    ATimeField,
+    i64,
+    "atime"
+);
+
+define_field!(
+    /// The field corresponding to the `atime_ms` field.
+    /// atime is the last access time measured in integer milliseconds
+    /// since the unix epoch.
+    ATimeInMillisecondsField,
+    i64,
+    "atime_ms"
+);
+
+define_field!(
+    /// The field corresponding to the `atime_us` field.
+    /// atime is the last access time measured in integer microseconds
+    /// since the unix epoch.
+    ATimeInMicrosecondsField,
+    i64,
+    "atime_us"
+);
+
+define_field!(
+    /// The field corresponding to the `atime_ns` field.
+    /// atime is the last access time measured in integer nanoseconds
+    /// since the unix epoch.
+    ATimeInNanosecondsField,
+    i64,
+    "atime_ns"
 );
 
 define_field!(
@@ -358,5 +448,52 @@ pub struct NoField {}
 impl QueryFieldList for NoField {
     fn field_list() -> Vec<&'static str> {
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(dead_code)]
+
+    use super::*;
+
+    query_result_type! {
+        struct TimestampFields {
+            atime: ATimeField,
+            atime_ms: ATimeInMillisecondsField,
+            atime_us: ATimeInMicrosecondsField,
+            atime_ns: ATimeInNanosecondsField,
+            mtime_ms: MTimeInMillisecondsField,
+            mtime_us: MTimeInMicrosecondsField,
+            mtime_ns: MTimeInNanosecondsField,
+            ctime_ms: CTimeInMillisecondsField,
+            ctime_us: CTimeInMicrosecondsField,
+            ctime_ns: CTimeInNanosecondsField,
+        }
+    }
+
+    #[test]
+    fn timestamp_field_names_match_watchman_protocol() {
+        assert_eq!(ATimeField::field_name(), "atime");
+        assert_eq!(ATimeInMillisecondsField::field_name(), "atime_ms");
+        assert_eq!(ATimeInMicrosecondsField::field_name(), "atime_us");
+        assert_eq!(ATimeInNanosecondsField::field_name(), "atime_ns");
+        assert_eq!(MTimeInMillisecondsField::field_name(), "mtime_ms");
+        assert_eq!(MTimeInMicrosecondsField::field_name(), "mtime_us");
+        assert_eq!(MTimeInNanosecondsField::field_name(), "mtime_ns");
+        assert_eq!(CTimeInMillisecondsField::field_name(), "ctime_ms");
+        assert_eq!(CTimeInMicrosecondsField::field_name(), "ctime_us");
+        assert_eq!(CTimeInNanosecondsField::field_name(), "ctime_ns");
+    }
+
+    #[test]
+    fn query_result_type_uses_field_names_for_timestamp_fields() {
+        assert_eq!(
+            TimestampFields::field_list(),
+            vec![
+                "atime", "atime_ms", "atime_us", "atime_ns", "mtime_ms", "mtime_us", "mtime_ns",
+                "ctime_ms", "ctime_us", "ctime_ns",
+            ]
+        );
     }
 }

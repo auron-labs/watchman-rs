@@ -5,6 +5,59 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+//! Rust client bindings and daemon support for a Watchman-compatible server.
+//!
+//! `watchman::prelude::*` re-exports the most common client-facing types,
+//! including the query expression builders, typed query result fields, and the
+//! `query_result_type!` helper macro.
+//!
+//! Query expressions cover both the original case-sensitive operators and the
+//! case-insensitive wrappers:
+//! `Expr::DirName`/`Expr::IDirName`,
+//! `Expr::Match`/`Expr::IMatch`,
+//! `Expr::Name`/`Expr::IName`, and
+//! `Expr::Pcre`/`Expr::IPcre`.
+//!
+//! Query result structs should use the provided field wrappers rather than
+//! manually deserializing raw Watchman field names. That includes the integer
+//! timestamp wrappers for access, modified, and change times such as
+//! `ATimeField`, `ATimeInMillisecondsField`, `ATimeInMicrosecondsField`,
+//! `ATimeInNanosecondsField`, `MTimeInMillisecondsField`,
+//! `MTimeInMicrosecondsField`, `MTimeInNanosecondsField`,
+//! `CTimeInMillisecondsField`, `CTimeInMicrosecondsField`, and
+//! `CTimeInNanosecondsField`.
+//!
+//! ```
+//! use serde::Deserialize;
+//! use watchman::prelude::*;
+//!
+//! query_result_type! {
+//!     struct FileTimes {
+//!         name: NameField,
+//!         atime: ATimeField,
+//!         atime_ms: ATimeInMillisecondsField,
+//!         mtime_ns: MTimeInNanosecondsField,
+//!         ctime_us: CTimeInMicrosecondsField,
+//!     }
+//! }
+//!
+//! let expr = Expr::All(vec![
+//!     Expr::IDirName(DirNameTerm {
+//!         path: "src".into(),
+//!         depth: None,
+//!     }),
+//!     Expr::IMatch(MatchTerm {
+//!         glob: "**/*.rs".into(),
+//!         wholename: true,
+//!         include_dot_files: false,
+//!         no_escape: false,
+//!     }),
+//! ]);
+//!
+//! let _ = std::any::type_name::<FileTimes>();
+//! let _ = expr;
+//! ```
+
 pub mod args;
 pub mod audit;
 mod client;

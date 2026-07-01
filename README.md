@@ -22,6 +22,13 @@ The workspace has two crates:
 - `crates/watchman`: the `watchman` daemon binary and Rust client API
 - `crates/serde_bser`: serde support for Watchman's BSER encoding
 
+## Rust client API highlights
+
+- `watchman::prelude::*` re-exports the query-expression builders and typed query-result fields.
+- Query expressions include both the existing case-sensitive terms and the case-insensitive wrappers: `Expr::DirName`/`Expr::IDirName`, `Expr::Match`/`Expr::IMatch`, `Expr::Name`/`Expr::IName`, and `Expr::Pcre`/`Expr::IPcre`.
+- Query result fields are exposed as typed wrappers for `query_result_type!`, including integer timestamp fields such as `ATimeField`, `ATimeInMillisecondsField`, `ATimeInMicrosecondsField`, `ATimeInNanosecondsField`, `MTimeInMillisecondsField`, `MTimeInMicrosecondsField`, `MTimeInNanosecondsField`, `CTimeInMillisecondsField`, `CTimeInMicrosecondsField`, and `CTimeInNanosecondsField`.
+- You do not need to manually deserialize raw Watchman field names like `atime_ms` or `mtime_ns`; the provided field wrappers handle the serde mapping.
+
 ## Quick start
 
 ### 1. Build or install `watchman`
@@ -48,19 +55,19 @@ cargo install --path crates/watchman
 
 ### 2. Start the daemon
 
-`watchman` daemonizes by default on Unix. For a normal local run, give it a socket path and, ideally, a pidfile and logfile:
+`watchman` daemonizes by default on Unix. Without `--unix-listener-path`, it binds the default per-user runtime socket (`$XDG_RUNTIME_DIR/watchman-<euid>.sock`):
+
+```sh
+watchman --foreground
+```
+
+To use an explicit socket path with a pidfile and logfile:
 
 ```sh
 watchman \
   --unix-listener-path=/tmp/watchman-rs.sock \
   --pidfile=/tmp/watchman-rs.pid \
   --logfile=/tmp/watchman-rs.log
-```
-
-For local debugging, keep it attached to your terminal instead:
-
-```sh
-watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 ```
 
 Useful optional paths:
@@ -71,7 +78,13 @@ Useful optional paths:
 
 ### 3. Talk to that daemon
 
-In another shell, point client commands at the socket explicitly:
+If you started the daemon with the default socket, client commands discover it automatically:
+
+```sh
+watchman audit /path/to/repo
+```
+
+If you used an explicit `--unix-listener-path`, point client commands at that socket:
 
 ```sh
 WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
@@ -89,16 +102,14 @@ watchman rage
 
 - On Unix, omitting `--foreground` causes a double-fork daemon launch. Use `--foreground` when you want logs and startup errors in the current terminal.
 - Daemon mode and subcommand mode are separate. Do not combine daemon flags such as `--foreground` or `--unix-listener-path` with `audit` or `rage`.
-- The currently supported daemon and client transport is Unix domain sockets. `--named-pipe-path` now fails explicitly instead of looking partially supported.
+- The currently supported daemon and client transport is Unix domain sockets. `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored; Windows named-pipe transport is not yet implemented.
 - `watchman::Connector` checks an explicit `--socket` override first, then `WATCHMAN_SOCK`. If neither is set, it falls back to `watchman --output-encoding bser-v2 get-sockname`. `audit` and `rage` also accept `--watchman-cli-path` to override that fallback binary.
 - Root detection defaults to `.watchmanconfig`, `.hg`, `.git`, and `.svn`.
 
 ## Troubleshooting
 
-- If startup fails with `missing --unix-listener-path`, add `--unix-listener-path=/path/to/socket`.
-- If startup fails with `--named-pipe-path is not supported in this build`, switch to `--unix-listener-path=/path/to/socket`.
 - If the daemon appears to start and then disappear, pass `--foreground` once to surface startup errors in the current terminal.
-- If binding the socket fails, make sure the parent directory already exists and is writable.
+- If binding the socket fails, make sure the parent directory already exists and is writable. When omitting `--unix-listener-path`, ensure `XDG_RUNTIME_DIR` points to a writable directory.
 - If `audit` or `rage` talks to the wrong server, pass `--socket=/path/to/socket` or set `WATCHMAN_SOCK` explicitly. Use `--watchman-cli-path=/path/to/watchman` if fallback discovery should use a non-default CLI.
 - If root resolution fails in tests or local experiments, create a `.watchmanconfig` file in the repository root you want to watch, or run `watch-project` from a directory containing one of the configured root markers.
 

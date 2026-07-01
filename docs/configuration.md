@@ -9,14 +9,13 @@
 | Argument | Required | Purpose |
 | --- | --- | --- |
 | `--foreground` | no | Keep the daemon in the foreground instead of double-forking. |
-| `--unix-listener-path=PATH` | yes | Unix socket path the daemon binds to. |
+| `--unix-listener-path=PATH` | no | Unix socket path the daemon binds to. If omitted, defaults to the per-user runtime socket path (see below). |
 | `--logfile=PATH` | no | Write daemon logs to this file. |
 | `--statefile=PATH` | no | Restore and persist protocol state from this file. |
 | `--pidfile=PATH` | no | Write the daemon PID through a process lock file. |
-| `--named-pipe-path=PATH` | rejected | The current build supports Unix domain sockets only; use `--unix-listener-path` instead. |
+| `--named-pipe-path=PATH` | no (no-op on Unix) | Accepted on Unix for CLI compatibility and ignored by the current Unix-domain transport implementation. Windows named-pipe transport is not yet implemented. |
 
-If `--unix-listener-path` is missing, argument parsing fails with `missing --unix-listener-path`.
-If `--named-pipe-path` is provided, argument parsing fails with `--named-pipe-path is not supported in this build; use --unix-listener-path instead`.
+When `--unix-listener-path` is omitted for daemon startup, `watchman` binds the default per-user runtime socket path constructed by `default_socket_path()` in `crates/watchman/src/args.rs` and `crates/watchman/src/daemon.rs`: `$XDG_RUNTIME_DIR/watchman-<euid>.sock` (falling back to the system temp dir when `XDG_RUNTIME_DIR` is unset). An explicit `--unix-listener-path` or `--sockname` always wins over the default.
 
 ### Global and local Watchman config
 

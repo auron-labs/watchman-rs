@@ -39,4 +39,4 @@ The source of truth for behavior lives in the crate sources and workspace files,
 
 - The repository documents `cargo build --workspace`, `cargo test --workspace`, `cargo fmt --check`, and `cargo clippy --workspace --all-targets -- -D warnings` as the primary verification commands.
 - Upstream parity requires a separate ignored smoke test because it depends on an installed C++ Watchman binary.
-- The current daemon/client transport is Unix domain sockets; `--named-pipe-path` is rejected explicitly.
+- The current daemon/client transport is Unix domain sockets; `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored. Windows named-pipe transport is not yet implemented.

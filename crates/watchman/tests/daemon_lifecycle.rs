@@ -1560,6 +1560,99 @@ fn binary_accepts_named_pipe_path_for_compatibility_on_unix_startup() {
     signals::reset_stop_state_for_test();
 }
 
+struct EnvVarGuard {
+    key: &'static str,
+    old: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set<K: AsRef<std::ffi::OsStr>>(key: &'static str, value: K) -> Self {
+        let old = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, old }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match self.old.as_ref() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_foreground_without_socket_uses_default_runtime_socket() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    // ponytail: short path to stay under Unix SUN_LEN; unique_path is too long on macOS
+    let runtime_dir = std::env::temp_dir().join(format!("wt-dfl-{}", std::process::id()));
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let socket = runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }));
+    let pidfile = runtime_dir.join("watchman-default.pid");
+
+    {
+        let _runtime_dir_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
+
+        let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+            .args(["--foreground", "--pidfile", pidfile.to_str().unwrap()])
+            .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+            .status()
+            .expect("watchman binary should launch with default runtime socket");
+        assert!(
+            status.success(),
+            "daemon should start with default runtime socket"
+        );
+        assert!(socket.exists(), "default runtime socket should be created");
+        assert!(pidfile.exists(), "pidfile should be created");
+    }
+
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_named_pipe_only_on_unix_uses_default_runtime_socket() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    // ponytail: short path to stay under Unix SUN_LEN; unique_path is too long on macOS
+    let runtime_dir = std::env::temp_dir().join(format!("wt-np-{}", std::process::id()));
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let socket = runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }));
+
+    {
+        let _runtime_dir_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
+
+        let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+            .args([
+                "--foreground",
+                "--named-pipe-path",
+                "\\\\.\\pipe\\watchman-test",
+            ])
+            .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+            .status()
+            .expect("watchman binary should ignore named-pipe-path on unix");
+        assert!(
+            status.success(),
+            "daemon should start with named-pipe-path ignored"
+        );
+        assert!(
+            socket.exists(),
+            "default runtime socket should be created despite named-pipe-path"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
 #[cfg(unix)]
 #[test]
 fn binary_accepts_bare_sockname_alias_for_daemon_startup() {

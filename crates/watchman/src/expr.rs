@@ -37,6 +37,10 @@ pub enum Expr {
     /// <https://facebook.github.io/watchman/docs/expr/dirname.html>
     DirName(DirNameTerm),
 
+    /// Case-insensitive match on the parent directory structure.
+    /// <https://facebook.github.io/watchman/docs/expr/dirname.html>
+    IDirName(DirNameTerm),
+
     /// Evaluates as true if the file exists, has size 0 and is a regular
     /// file or directory.
     /// <https://facebook.github.io/watchman/docs/expr/empty.html>
@@ -53,9 +57,17 @@ pub enum Expr {
     /// <https://facebook.github.io/watchman/docs/expr/match.html>
     Match(MatchTerm),
 
+    /// Performs a case-insensitive glob-style match against the file name.
+    /// <https://facebook.github.io/watchman/docs/expr/match.html>
+    IMatch(MatchTerm),
+
     /// Performs an exact match against the file name.
     /// <https://facebook.github.io/watchman/docs/expr/name.html>
     Name(NameTerm),
+
+    /// Performs a case-insensitive exact match against the file name.
+    /// <https://facebook.github.io/watchman/docs/expr/name.html>
+    IName(NameTerm),
 
     /// Use PCRE to match the filename.
     /// Note that this is an optional server feature and using this term
@@ -63,6 +75,13 @@ pub enum Expr {
     /// error in response to the query.
     /// <https://facebook.github.io/watchman/docs/expr/pcre.html>
     Pcre(PcreTerm),
+
+    /// Use case-insensitive PCRE to match the filename.
+    /// Note that this is an optional server feature and using this term
+    /// on a server that doesn't support this feature will generate an
+    /// error in response to the query.
+    /// <https://facebook.github.io/watchman/docs/expr/pcre.html>
+    IPcre(PcreTerm),
 
     /// Evaluates as true if the specified time property of the file is
     /// greater than the since value.
@@ -108,10 +127,32 @@ impl From<Expr> for Value {
                 }
                 expr.into()
             }
+            Expr::IDirName(term) => {
+                let mut expr: Vec<Value> = vec!["idirname".into(), term.path.try_into().unwrap()];
+                if let Some(depth) = term.depth {
+                    expr.push(depth.into_term("depth"));
+                }
+                expr.into()
+            }
             Expr::Empty => "empty".into(),
             Expr::Exists => "exists".into(),
             Expr::Match(term) => vec![
                 "match".into(),
+                term.glob.into(),
+                if term.wholename {
+                    "wholename"
+                } else {
+                    "basename"
+                }
+                .into(),
+                Value::Object(hashmap! {
+                    "includedotfiles".to_string() => term.include_dot_files.into(),
+                    "noescape".to_string() => term.no_escape.into()
+                }),
+            ]
+            .into(),
+            Expr::IMatch(term) => vec![
+                "imatch".into(),
                 term.glob.into(),
                 if term.wholename {
                     "wholename"
@@ -141,8 +182,35 @@ impl From<Expr> for Value {
                 .into(),
             ]
             .into(),
+            Expr::IName(term) => vec![
+                "iname".into(),
+                Value::Array(
+                    term.paths
+                        .into_iter()
+                        .map(|p| p.try_into().unwrap())
+                        .collect(),
+                ),
+                if term.wholename {
+                    "wholename"
+                } else {
+                    "basename"
+                }
+                .into(),
+            ]
+            .into(),
             Expr::Pcre(term) => vec![
                 "pcre".into(),
+                term.pattern.into(),
+                if term.wholename {
+                    "wholename"
+                } else {
+                    "basename"
+                }
+                .into(),
+            ]
+            .into(),
+            Expr::IPcre(term) => vec![
+                "ipcre".into(),
                 term.pattern.into(),
                 if term.wholename {
                     "wholename"
@@ -318,12 +386,31 @@ mod tests {
             vec!["dirname".into(), Value::ByteString("foo".into())].into()
         );
         assert_eq!(
+            val(Expr::IDirName(DirNameTerm {
+                path: "foo".into(),
+                depth: None,
+            })),
+            vec!["idirname".into(), Value::ByteString("foo".into())].into()
+        );
+        assert_eq!(
             val(Expr::DirName(DirNameTerm {
                 path: "foo".into(),
                 depth: Some(RelOp::GreaterOrEqual(1)),
             })),
             vec![
                 "dirname".into(),
+                Value::ByteString("foo".into()),
+                vec!["depth".into(), "ge".into(), 1.into()].into()
+            ]
+            .into()
+        );
+        assert_eq!(
+            val(Expr::IDirName(DirNameTerm {
+                path: "foo".into(),
+                depth: Some(RelOp::GreaterOrEqual(1)),
+            })),
+            vec![
+                "idirname".into(),
                 Value::ByteString("foo".into()),
                 vec!["depth".into(), "ge".into(), 1.into()].into()
             ]
@@ -337,6 +424,23 @@ mod tests {
             })),
             vec![
                 "match".into(),
+                "*.txt".into(),
+                "basename".into(),
+                hashmap! {
+                    "includedotfiles".to_string() => Value::Bool(false),
+                    "noescape".to_string() => Value::Bool(false),
+                }
+                .into()
+            ]
+            .into()
+        );
+        assert_eq!(
+            val(Expr::IMatch(MatchTerm {
+                glob: "*.txt".into(),
+                ..Default::default()
+            })),
+            vec![
+                "imatch".into(),
                 "*.txt".into(),
                 "basename".into(),
                 hashmap! {
@@ -367,6 +471,25 @@ mod tests {
             ]
             .into()
         );
+        assert_eq!(
+            val(Expr::IMatch(MatchTerm {
+                glob: "*.txt".into(),
+                wholename: true,
+                include_dot_files: true,
+                no_escape: true,
+            })),
+            vec![
+                "imatch".into(),
+                "*.txt".into(),
+                "wholename".into(),
+                hashmap! {
+                    "includedotfiles".to_string() => Value::Bool(true),
+                    "noescape".to_string() => Value::Bool(true),
+                }
+                .into()
+            ]
+            .into()
+        );
 
         assert_eq!(
             val(Expr::Name(NameTerm {
@@ -380,6 +503,30 @@ mod tests {
             ]
             .into()
         );
+        assert_eq!(
+            val(Expr::IName(NameTerm {
+                paths: vec!["foo".into()],
+                wholename: true,
+            })),
+            vec![
+                "iname".into(),
+                vec![Value::ByteString("foo".into())].into(),
+                "wholename".into()
+            ]
+            .into()
+        );
+        assert_eq!(
+            val(Expr::IName(NameTerm {
+                paths: vec!["foo".into()],
+                wholename: false,
+            })),
+            vec![
+                "iname".into(),
+                vec![Value::ByteString("foo".into())].into(),
+                "basename".into()
+            ]
+            .into()
+        );
 
         assert_eq!(
             val(Expr::Pcre(PcreTerm {
@@ -387,6 +534,20 @@ mod tests {
                 wholename: true,
             })),
             vec!["pcre".into(), "foo$".into(), "wholename".into()].into()
+        );
+        assert_eq!(
+            val(Expr::IPcre(PcreTerm {
+                pattern: "foo$".into(),
+                wholename: false,
+            })),
+            vec!["ipcre".into(), "foo$".into(), "basename".into()].into()
+        );
+        assert_eq!(
+            val(Expr::IPcre(PcreTerm {
+                pattern: "foo$".into(),
+                wholename: true,
+            })),
+            vec!["ipcre".into(), "foo$".into(), "wholename".into()].into()
         );
 
         assert_eq!(

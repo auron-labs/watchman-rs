@@ -96,5 +96,5 @@ Public API from `crates/serde_bser/src/lib.rs`:
 
 ## Notes
 
-- `watchman` currently rejects `--named-pipe-path` and supports Unix domain socket startup via `--unix-listener-path`.
+- `watchman` accepts `--named-pipe-path` on Unix for CLI compatibility and ignores it; Unix domain socket startup uses `--unix-listener-path` or the default per-user runtime socket path when omitted.
 - The public API surface is larger than listed here; this page covers the entry points most useful for application integration.

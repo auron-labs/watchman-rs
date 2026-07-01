@@ -244,8 +244,7 @@ impl TryFrom<DaemonArgs> for Args {
             }
             (Some(sockname), _, _) => sockname,
             (_, Some(unix_listener_path), _) => unix_listener_path,
-            (None, None, true) => default_socket_path(),
-            (None, None, false) => anyhow::bail!("missing --unix-listener-path/--sockname"),
+            (None, None, _) => default_socket_path(),
         };
 
         Ok(Self {
@@ -372,8 +371,7 @@ impl Args {
 
         let unix_listener_path = match (unix_listener_path, inetd) {
             (Some(unix_listener_path), _) => unix_listener_path,
-            (None, true) => default_socket_path(),
-            (None, false) => anyhow::bail!("missing --unix-listener-path/--sockname"),
+            (None, _) => default_socket_path(),
         };
         let _ = no_spawn;
         Ok(Self {
@@ -804,7 +802,9 @@ fn default_socket_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
 
     use super::Args;
     use super::Cli;
@@ -1383,5 +1383,80 @@ mod tests {
 
         assert!(request.command.is_empty());
         assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        old: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set<K: AsRef<std::ffi::OsStr>>(key: &'static str, value: K) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.old.as_ref() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    #[test]
+    fn parse_foreground_defaults_socket_path_when_omitted() {
+        let _guard = env_test_lock();
+        let runtime_dir = std::env::temp_dir().join("watchman-args-default-sock");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        {
+            let _runtime_dir_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
+
+            let args = Args::parse(["watchman", "--foreground"].into_iter().map(str::to_string))
+                .expect("foreground startup should default the socket path");
+
+            assert_eq!(
+                args.unix_listener_path,
+                runtime_dir.join(format!(
+                    "watchman-{}.sock",
+                    unsafe { libc::geteuid() }
+                ))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[test]
+    fn cli_foreground_without_socket_becomes_daemon_with_default_socket() {
+        let _guard = env_test_lock();
+        let runtime_dir = std::env::temp_dir().join("watchman-cli-default-sock");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        {
+            let _runtime_dir_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
+
+            let cli = Cli::from_iter_safe(["watchman", "--foreground"]).unwrap();
+            let Invocation::Daemon(args) = cli.into_invocation().unwrap() else {
+                panic!("expected daemon invocation");
+            };
+
+            assert_eq!(
+                args.unix_listener_path,
+                runtime_dir.join(format!(
+                    "watchman-{}.sock",
+                    unsafe { libc::geteuid() }
+                ))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&runtime_dir);
     }
 }

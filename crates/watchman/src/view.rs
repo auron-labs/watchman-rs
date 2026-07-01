@@ -193,7 +193,7 @@ impl InMemoryView {
     pub fn mark_recrawl_with_warning(&self, reason: impl Into<String>, warning: Option<String>) {
         let mut state = self.state.lock().expect("state lock poisoned");
         state.clock.mark_recrawl(reason, warning);
-        let tick = state.clock.advance_tick();
+        let tick = state.clock.tick();
         let mut discovered = BTreeMap::new();
         crawl_directory(
             &self.root_path,
@@ -227,6 +227,7 @@ impl InMemoryView {
             entry.observed_tick = tick;
             entry.observed_timestamp = timestamp;
         }
+        state.files.retain(|_, entry| entry.exists);
         state.pending.clear();
     }
 

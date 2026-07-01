@@ -19,7 +19,7 @@
 ## Entry Points
 
 - `watchman` starts in `crates/watchman/src/main.rs`; it runs in-process with `--foreground` and otherwise double-forks into the background.
-- The daemon argument parser is custom in `crates/watchman/src/args.rs`, not Clap: `--unix-listener-path=...` is required; `--logfile=...`, `--statefile=...`, and `--pidfile=...` are optional.
+- The daemon argument parser is custom in `crates/watchman/src/args.rs`, not Clap: `--unix-listener-path=...` is optional and defaults to the per-user runtime socket (`$XDG_RUNTIME_DIR/watchman-<euid>.sock`); `--logfile=...`, `--statefile=...`, and `--pidfile=...` are also optional.
 - `watchman` also exposes `audit` and `rage` subcommands from `crates/watchman/src/main.rs`.
 
 ## Watchman-Specific Behavior

@@ -1061,7 +1061,7 @@ impl ProtocolState {
             &root.root.current_clock_string(),
         ) {
             Ok(scm) => scm,
-            Err(err) => return query_error(&err),
+            Err(err) => return command_error(&err),
         };
 
         let mut effective_query = query.clone();
@@ -2977,12 +2977,10 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
         "version".to_string(),
         serde_json::Value::String(crate::PACKAGE_VERSION.to_string()),
     );
-    if requested_capabilities && (!optional.is_empty() || unsupported_required.is_empty()) {
-        response.insert(
-            "buildinfo".to_string(),
-            serde_json::Value::String(crate::BUILDINFO.to_string()),
-        );
-    }
+    response.insert(
+        "buildinfo".to_string(),
+        serde_json::Value::String(crate::BUILDINFO.to_string()),
+    );
     if requested_capabilities {
         response.insert(
             "capabilities".to_string(),

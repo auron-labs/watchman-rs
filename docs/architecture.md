@@ -18,7 +18,7 @@ The workspace in `Cargo.toml` contains two members:
 
 The daemon:
 
-- binds `--unix-listener-path`;
+- binds the resolved Unix socket path, defaulting to the runtime socket path when `--unix-listener-path` is omitted;
 - optionally writes logs, state, and PID files;
 - restores persisted protocol state if a state file was supplied;
 - serves client requests over the socket.

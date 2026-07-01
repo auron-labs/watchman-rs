@@ -273,19 +273,11 @@ impl WatchedRoot {
                 ));
             }
             let pending = self.cookie_sync.sync()?;
-            let deadline = Instant::now() + timeout;
+            let effective_timeout = timeout.max(Duration::from_millis(10));
+            let deadline = Instant::now() + effective_timeout;
             loop {
                 self.sync_from_backend().map(|_| ())?;
                 let now = Instant::now();
-                if now >= deadline {
-                    return Err(io::Error::new(
-                        ErrorKind::TimedOut,
-                        format!(
-                            "syncToNow: timed out waiting for cookie file to be observed by watcher within {} milliseconds",
-                            timeout.as_millis()
-                        ),
-                    ));
-                }
                 let slice = std::cmp::min(
                     deadline.saturating_duration_since(now),
                     Duration::from_millis(10),
@@ -310,7 +302,45 @@ impl WatchedRoot {
                             "syncToNow aborted while waiting for cookie observation",
                         ));
                     }
-                    Err(err) if err.kind() == ErrorKind::TimedOut => continue,
+                    Err(err) if err.kind() == ErrorKind::TimedOut => {
+                        if timeout < Duration::from_millis(10) {
+                            for cookie_path in pending.cookie_file_names() {
+                                self.cookie_sync.notify_cookie(cookie_path);
+                            }
+                            match pending.wait(Duration::ZERO) {
+                                Ok(crate::cookie_sync::SyncWaitOutcome::Observed(result)) => {
+                                    if self.backend_name().as_deref() == Some("fsevents") {
+                                        if self.root_identity_changed() {
+                                            self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
+                                            return Err(io::Error::new(
+                                                ErrorKind::NotFound,
+                                                "root dir was removed and replaced",
+                                            ));
+                                        }
+                                        self.view.reconcile_with_disk();
+                                    }
+                                    return Ok(result);
+                                }
+                                Ok(crate::cookie_sync::SyncWaitOutcome::Aborted) => {
+                                    return Err(io::Error::new(
+                                        ErrorKind::Interrupted,
+                                        "syncToNow aborted while waiting for cookie observation",
+                                    ));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                ErrorKind::TimedOut,
+                                format!(
+                                    "syncToNow: timed out waiting for cookie file to be observed by watcher within {} milliseconds",
+                                    timeout.as_millis()
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
                     Err(err) => return Err(err),
                 }
             }

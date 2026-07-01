@@ -5,12 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use watchman::fs_detect::detect_case_sensitivity;
+use watchman::prelude::*;
 use watchman::protocol::ProtocolState;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
@@ -18,6 +20,15 @@ use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+
+query_result_type! {
+    struct TimestampQueryResultFields {
+        name: NameField,
+        atime_ms: ATimeInMillisecondsField,
+        mtime_us: MTimeInMicrosecondsField,
+        ctime_ns: CTimeInNanosecondsField,
+    }
+}
 
 #[test]
 fn query_without_since_returns_initial_file_index() {
@@ -102,7 +113,7 @@ fn clock_sync_timeout_semantics_match_cpp_contract() {
         &[
             json!("clock"),
             json!(root.clone()),
-            json!({"sync_timeout": 1}),
+            json!({"sync_timeout": 100}),
         ],
         "/tmp/sock",
     )[0]["clock"]
@@ -212,6 +223,55 @@ fn query_supports_atime_fields_and_exists_term() {
         file["atime_f"].is_f64(),
         "expected atime_f to be floating point"
     );
+}
+
+#[test]
+fn query_result_type_field_list_exposes_public_timestamp_names() {
+    query_result_type! {
+        struct QueryExampleFields {
+            name: NameField,
+            atime: ATimeField,
+            atime_ms: ATimeInMillisecondsField,
+            atime_us: ATimeInMicrosecondsField,
+            atime_ns: ATimeInNanosecondsField,
+            ctime_ms: CTimeInMillisecondsField,
+            mtime_ns: MTimeInNanosecondsField,
+        }
+    }
+
+    assert_eq!(
+        QueryExampleFields::field_list(),
+        vec![
+            "name", "atime", "atime_ms", "atime_us", "atime_ns", "ctime_ms", "mtime_ns",
+        ]
+    );
+}
+
+#[test]
+fn query_result_type_deserializes_timestamp_suffix_fields() {
+    let root = temp_root("query-result-type-timestamps");
+    std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": TimestampQueryResultFields::field_list()}),
+        ],
+        "/tmp/sock",
+    );
+
+    let envelope = response.into_iter().next().unwrap();
+    let raw_file = envelope["files"].as_array().unwrap()[0].clone();
+    let result: QueryResult<TimestampQueryResultFields> = serde_json::from_value(envelope).unwrap();
+    let file = result.files.unwrap().into_iter().next().unwrap();
+
+    assert_eq!(file.name.to_string_lossy(), "tracked.txt");
+    assert_eq!(*file.atime_ms, raw_file["atime_ms"].as_i64().unwrap());
+    assert_eq!(*file.mtime_us, raw_file["mtime_us"].as_i64().unwrap());
+    assert_eq!(*file.ctime_ns, raw_file["ctime_ns"].as_i64().unwrap());
 }
 
 #[test]

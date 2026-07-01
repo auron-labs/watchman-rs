@@ -1,38 +1,24 @@
 # Troubleshooting
 
-## `watchman` will not start
+## The daemon cannot bind the socket
 
-**Symptom:** The daemon exits immediately with `missing --unix-listener-path`.
+**Symptom:** Startup fails while binding the listener.
 
-**Cause:** The argument parser in `crates/watchman/src/args.rs` requires `--unix-listener-path=...`.
+**Likely causes:**
 
-**Fix:** Start the daemon with a socket path:
+- the parent directory of the socket path does not exist,
+- the daemon cannot write to the target directory,
+- an existing socket file is in the way.
+
+When `--unix-listener-path` is omitted, the default path is `$XDG_RUNTIME_DIR/watchman-<euid>.sock` (or the system temp dir if `XDG_RUNTIME_DIR` is unset). Ensure that directory exists and is writable.
+
+**Fix:** Use an existing writable directory, either by setting `XDG_RUNTIME_DIR` or by passing an explicit path:
 
 ```sh
 watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 ```
 
 **Related code:** `crates/watchman/src/main.rs`, `crates/watchman/src/args.rs`, `crates/watchman/src/daemon.rs`.
-
-## The socket path is invalid
-
-**Symptom:** Startup fails while binding the listener.
-
-**Likely causes:**
-
-- the parent directory does not exist,
-- the daemon cannot write to the target directory,
-- an existing socket file is in the way.
-
-**Fix:** Use an existing writable directory for `--unix-listener-path`.
-
-## `--named-pipe-path` is rejected
-
-**Symptom:** Startup fails with `--named-pipe-path is not supported in this build`.
-
-**Cause:** The current daemon/client transport is Unix domain sockets only.
-
-**Fix:** Start the daemon with `--unix-listener-path=...` instead.
 
 ## `watchman` subcommands connect to the wrong server
 
@@ -56,7 +42,7 @@ WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
 
 **Fix:** Use one mode per invocation:
 
-- daemon mode: `watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock`
+- daemon mode: `watchman --foreground` (or `watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock`)
 - command mode: `watchman audit /path/to/repo`
 
 ## `watchman rage` cannot gather diagnostics
