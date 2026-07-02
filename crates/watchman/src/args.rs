@@ -794,10 +794,13 @@ fn parse_startup_log_level_value(value: &str) -> anyhow::Result<crate::logging::
 }
 
 fn default_socket_path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
+    let runtime_dir = if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        path.join("watchman")
+    } else {
+        std::env::temp_dir().join(format!("watchman-{}", unsafe { libc::geteuid() }))
+    };
+
+    runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
 }
 
 #[cfg(test)]
@@ -1425,10 +1428,7 @@ mod tests {
 
             assert_eq!(
                 args.unix_listener_path,
-                runtime_dir.join(format!(
-                    "watchman-{}.sock",
-                    unsafe { libc::geteuid() }
-                ))
+                runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
             );
         }
 
@@ -1450,10 +1450,7 @@ mod tests {
 
             assert_eq!(
                 args.unix_listener_path,
-                runtime_dir.join(format!(
-                    "watchman-{}.sock",
-                    unsafe { libc::geteuid() }
-                ))
+                runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
             );
         }
 

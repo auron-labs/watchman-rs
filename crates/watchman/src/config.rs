@@ -119,6 +119,16 @@ impl Configuration {
         }
     }
 
+    pub fn get_object(&self, name: &str) -> io::Result<Option<Map<String, Value>>> {
+        let Some(value) = self.get(name)? else {
+            return Ok(None);
+        };
+        let Some(object) = value.as_object() else {
+            return Err(type_error(name, "an object"));
+        };
+        Ok(Some(object.clone()))
+    }
+
     pub fn get_double(&self, name: &str, default: f64) -> io::Result<f64> {
         match self.get(name)? {
             Some(value) => value.as_f64().ok_or_else(|| type_error(name, "a number")),
@@ -314,4 +324,11 @@ fn type_error(name: &str, expected: &str) -> io::Error {
         ErrorKind::InvalidData,
         format!("Expected config value {name} to be {expected}"),
     )
+}
+
+#[cfg(test)]
+impl Configuration {
+    pub(crate) fn from_local(local: Map<String, Value>) -> Self {
+        Self { local: Some(local) }
+    }
 }

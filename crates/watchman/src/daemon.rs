@@ -6,19 +6,37 @@
  */
 
 use crate::args::Args;
+#[cfg(unix)]
+use crate::config::Configuration;
 use crate::logging;
 use crate::process_lock::ProcessLock;
 use crate::protocol::{Encoding, ProtocolState};
 use crate::session::ClientSession;
 use crate::signals;
+#[cfg(unix)]
+use crate::socket_perms::{
+    DirectoryHandle, ResolvedGroup, SockAccess, apply_group_to_directory, apply_mode,
+    apply_mode_to_directory, directory_group, directory_mode, ensure_runtime_directory,
+    socket_file_group, socket_mode, validate_socket_group,
+};
+#[cfg(target_os = "linux")]
+use crate::socket_perms::{
+    apply_secondary_group_acl, apply_secondary_group_acl_to_directory, secondary_socket_group,
+};
 use anyhow::Context;
 use anyhow::anyhow;
+#[cfg(unix)]
+use nix::unistd::Uid;
 use serde_json::json;
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::fd::FromRawFd;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
@@ -181,19 +199,172 @@ pub fn default_socket_path() -> std::path::PathBuf {
 
 #[cfg(unix)]
 fn runtime_dir() -> std::path::PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from) {
+        return path.join("watchman");
+    }
+
+    std::env::temp_dir().join(format!("watchman-{}", unsafe { libc::geteuid() }))
+}
+
+#[cfg(unix)]
+fn ensure_discovery_runtime_dir() -> anyhow::Result<DirectoryHandle> {
+    let path = runtime_dir();
+    ensure_runtime_directory(&path, Uid::current())
+        .with_context(|| format!("preparing discovery runtime directory {}", path.display()))
 }
 
 #[cfg(unix)]
 pub fn read_discovery_socket_path() -> anyhow::Result<std::path::PathBuf> {
-    let contents = std::fs::read_to_string(discovery_file_path())?;
+    let _runtime_dir = ensure_discovery_runtime_dir()?;
+    let discovery_path = discovery_file_path();
+    let path_cstr = std::ffi::CString::new(discovery_path.as_os_str().as_bytes())?;
+    let fd = unsafe {
+        libc::open(
+            path_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd == -1 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("opening discovery file {}", discovery_path.display()));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        anyhow::bail!(
+            "watchman discovery file {} is not a regular file",
+            discovery_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            anyhow::bail!(
+                "watchman discovery file {} is owned by uid {}, expected {}",
+                discovery_path.display(),
+                metadata.uid(),
+                unsafe { libc::geteuid() }
+            );
+        }
+        if metadata.mode() & 0o077 != 0 {
+            anyhow::bail!(
+                "watchman discovery file {} must not be accessible by group or others",
+                discovery_path.display()
+            );
+        }
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
     let sockname = contents.trim();
     if sockname.is_empty() {
         anyhow::bail!("watchman discovery file is empty");
     }
     Ok(std::path::PathBuf::from(sockname))
+}
+
+#[cfg(unix)]
+struct SocketPermissions {
+    access: SockAccess,
+    socket_group: Option<ResolvedGroup>,
+    #[cfg(target_os = "linux")]
+    secondary_socket_group: Option<ResolvedGroup>,
+}
+
+#[cfg(unix)]
+fn prepare_socket_path(socket_path: &std::path::Path) -> anyhow::Result<SocketPermissions> {
+    let config = Configuration::global().context("loading global watchman config")?;
+    let access = SockAccess::from_config(&config).context("parsing sock_access config")?;
+    let directory_group =
+        directory_group(&config).context("resolving sock_group for socket directory")?;
+    let socket_group =
+        socket_file_group(&config).context("resolving sock_group for socket file")?;
+    #[cfg(target_os = "linux")]
+    let secondary_socket_group =
+        secondary_socket_group(&config).context("resolving secondary_sock_group for Linux ACLs")?;
+    let directory_path = socket_path.parent().ok_or_else(|| {
+        anyhow!(
+            "socket path '{}' must include a parent directory",
+            socket_path.display()
+        )
+    })?;
+
+    let directory =
+        ensure_runtime_directory(directory_path, Uid::current()).with_context(|| {
+            format!(
+                "refusing to use socket directory {}",
+                directory_path.display()
+            )
+        })?;
+
+    if let Some(group) = directory_group.as_ref() {
+        apply_group_to_directory(&directory, group).with_context(|| {
+            format!(
+                "setting group {} on socket directory {}",
+                group.name,
+                directory.path().display()
+            )
+        })?;
+    }
+
+    apply_mode_to_directory(&directory, directory_mode(access)).with_context(|| {
+        format!(
+            "setting permissions on socket directory {}",
+            directory.path().display()
+        )
+    })?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(group) = secondary_socket_group.as_ref() {
+        apply_secondary_group_acl_to_directory(&directory, group, true, false, true).with_context(
+            || {
+                format!(
+                    "setting secondary ACL group {} on socket directory {}",
+                    group.name,
+                    directory.path().display()
+                )
+            },
+        )?;
+    }
+
+    Ok(SocketPermissions {
+        access,
+        socket_group,
+        #[cfg(target_os = "linux")]
+        secondary_socket_group,
+    })
+}
+
+#[cfg(unix)]
+fn configure_socket_file(
+    socket_path: &std::path::Path,
+    permissions: &SocketPermissions,
+) -> anyhow::Result<()> {
+    apply_mode(socket_path, socket_mode(permissions.access))
+        .with_context(|| format!("setting permissions on socket {}", socket_path.display()))?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(group) = permissions.secondary_socket_group.as_ref() {
+        apply_secondary_group_acl(socket_path, group, true, true, false).with_context(|| {
+            format!(
+                "setting secondary ACL group {} on socket {}",
+                group.name,
+                socket_path.display()
+            )
+        })?;
+    }
+
+    if let Some(group) = permissions.socket_group.as_ref() {
+        validate_socket_group(socket_path, group).with_context(|| {
+            format!(
+                "validating group {} on socket {}",
+                group.name,
+                socket_path.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -204,13 +375,25 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
         args.log_level.unwrap_or(logging::LogLevel::Err),
     )?;
     let owns_socket_path = !args.inetd;
+    let socket_permissions = if owns_socket_path {
+        Some(prepare_socket_path(&args.unix_listener_path)?)
+    } else {
+        None
+    };
     if owns_socket_path {
         let _ = std::fs::remove_file(&args.unix_listener_path);
     }
     let listener = if args.inetd {
         inherited_inetd_listener()?
     } else {
-        UnixListener::bind(&args.unix_listener_path)?
+        let listener = UnixListener::bind(&args.unix_listener_path)?;
+        configure_socket_file(
+            &args.unix_listener_path,
+            socket_permissions
+                .as_ref()
+                .expect("owned socket path should have prepared permissions"),
+        )?;
+        listener
     };
     listener.set_nonblocking(true)?;
     let statefile = if args.no_save_state {
@@ -338,11 +521,32 @@ fn wait_for_startup_status(pipe: &mut std::fs::File, child_pid: libc::pid_t) -> 
 
 #[cfg(unix)]
 fn publish_discovery_socket_path(socket_path: &std::path::Path) -> anyhow::Result<()> {
+    let runtime_dir = ensure_discovery_runtime_dir()?;
     let discovery_path = discovery_file_path();
-    if let Some(parent) = discovery_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp_path = runtime_dir.path().join(format!(
+        ".watchman-{}-{nonce}.sockname.tmp",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temp_path)
+        .with_context(|| format!("creating discovery temp file {}", temp_path.display()))?;
+    let result = (|| -> anyhow::Result<()> {
+        file.write_all(format!("{}\n", socket_path.display()).as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp_path, &discovery_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
     }
-    std::fs::write(discovery_path, socket_path.display().to_string())?;
+    result?;
     Ok(())
 }
 
@@ -891,6 +1095,8 @@ enum DecodeRequestError {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use std::io::{Cursor, Error, ErrorKind, Read};
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
 
     #[cfg(unix)]
     use std::os::unix::net::UnixStream;
@@ -901,12 +1107,17 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Encoding, SessionCleanup, bser_value_to_json, decode_and_validate_request, decode_request,
-        malformed_request_error, normalize_bser_request, parse_bser_request_len, proxy_connection,
-        read_request, try_split_request, write_envelope,
+        Encoding, SessionCleanup, SocketPermissions, bser_value_to_json, configure_socket_file,
+        decode_and_validate_request, decode_request, malformed_request_error,
+        normalize_bser_request, parse_bser_request_len, proxy_connection, read_request,
+        try_split_request, write_envelope,
     };
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
+    #[cfg(unix)]
+    use crate::socket_perms::{ResolvedGroup, SockAccess};
+    #[cfg(unix)]
+    use nix::unistd::Gid;
     use serde_json::json;
 
     #[test]
@@ -1211,6 +1422,45 @@ mod tests {
         crate::signals::reset_stop_state_for_test();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn configure_socket_file_rejects_gid_mismatch() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "watchman-configure-socket-file-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&socket_path);
+
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let socket_gid = std::fs::metadata(&socket_path).unwrap().gid();
+        let permissions = SocketPermissions {
+            access: SockAccess::default(),
+            socket_group: Some(ResolvedGroup {
+                name: "test-mismatch".to_owned(),
+                gid: Gid::from_raw(socket_gid.saturating_add(1)),
+            }),
+            #[cfg(target_os = "linux")]
+            secondary_socket_group: None,
+        };
+
+        let err = configure_socket_file(&socket_path, &permissions)
+            .expect_err("socket gid mismatch should be rejected");
+        let message = format!("{err:#}");
+        assert!(message.contains("validating group test-mismatch on socket"));
+        assert!(message.contains(&format!(
+            "gid {} doesn't match expected gid {}",
+            socket_gid,
+            socket_gid.saturating_add(1)
+        )));
+
+        drop(listener);
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
     #[test]
     fn decode_request_preserves_non_array_json_for_shape_validation() {
         let (encoding, decoded) = decode_request(br#"{"not":"an array"}"#).unwrap();
@@ -1322,9 +1572,12 @@ pub(crate) fn cleanup_runtime_artifacts(
     if remove_socket_path {
         let _ = std::fs::remove_file(socket_path);
     }
-    if let Ok(published) = std::fs::read_to_string(discovery_file_path()) {
-        if published.trim() == socket_path.to_string_lossy() {
-            let _ = std::fs::remove_file(discovery_file_path());
+    let discovery_path = discovery_file_path();
+    if discovery_path.is_file() {
+        if let Ok(published) = read_discovery_socket_path() {
+            if published == socket_path {
+                let _ = std::fs::remove_file(discovery_path);
+            }
         }
     }
     if let Some(pidfile) = pidfile_path {

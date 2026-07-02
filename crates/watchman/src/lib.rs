@@ -83,6 +83,8 @@ pub mod saved_state;
 pub mod scm;
 pub mod session;
 pub mod signals;
+#[cfg(unix)]
+pub mod socket_perms;
 pub mod state;
 pub mod subscription;
 #[doc(hidden)]
