@@ -475,11 +475,17 @@ impl ProtocolState {
                 .get(2)
                 .and_then(|v| v.as_str())
                 .unwrap_or("subscription");
+            // Upstream subscribe.cpp checks duplicate names in the client-local
+            // subscription map before root association, so uniqueness is scoped
+            // to a single client session (across all watched roots), not per
+            // root and not daemon-wide.
             if session.has_seen_subscription(sub) {
-                return SessionResponse::immediate(vec![subscribe_duplicate_warning_response(
+                return SessionResponse::immediate(vec![duplicate_subscription_response(
+                    &root.root,
                     sub,
                     json!(root.root.current_clock_string()),
                     root.root.asserted_states().into_iter().collect(),
+                    true,
                 )]);
             }
             let query = request.get(3).cloned().unwrap_or_else(|| json!({}));
@@ -1300,10 +1306,12 @@ impl ProtocolState {
             .and_then(|v| v.as_str())
             .unwrap_or("subscription");
         if session.has_seen_subscription(sub) {
-            return SessionResponse::immediate(vec![subscribe_duplicate_warning_response(
+            return SessionResponse::immediate(vec![duplicate_subscription_response(
+                &root.root,
                 sub,
                 scm.clock.clone(),
                 root.root.asserted_states().into_iter().collect(),
+                true,
             )]);
         }
 
@@ -1685,10 +1693,10 @@ impl ProtocolState {
         if request.len() != 2 {
             return command_error(&format!("wrong number of arguments for '{command}'"));
         }
-        if self.resolve_root(request).is_none() {
+        let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
-        }
-        debug_cmds::cache_stats_response()
+        };
+        debug_cmds::cache_stats_response(&root.root, command)
     }
 
     fn handle_log_level(&self, request: &[serde_json::Value], command: &str) -> serde_json::Value {
@@ -2906,6 +2914,22 @@ fn subscribe_duplicate_warning_response(
     response
 }
 
+fn duplicate_subscription_response(
+    root: &crate::root::WatchedRoot,
+    name: &str,
+    clock: Value,
+    asserted_states: Vec<String>,
+    reject_when_enforced: bool,
+) -> Value {
+    match root.enforce_unique_subscription_names() {
+        Ok(true) if reject_when_enforced => {
+            command_error(&format!("subscription name '{}' is not unique", name))
+        }
+        Ok(_) => subscribe_duplicate_warning_response(name, clock, asserted_states),
+        Err(err) => command_error(&format!("failed to load config: {err}")),
+    }
+}
+
 fn unilateral_response(
     name: &str,
     root: &std::path::Path,
@@ -3164,6 +3188,7 @@ fn parse_flush_subscriptions_sync_timeout(options: Option<&Value>) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::process::Command;
 
     use super::handle_client_mode_request;
     use super::{parse_flush_subscriptions_sync_timeout, parse_sync_timeout_option};
@@ -3256,6 +3281,258 @@ mod tests {
                 "sockname": "/tmp/watchman.sock",
                 "unix_domain": "/tmp/watchman.sock",
             })]
+        );
+    }
+
+    #[test]
+    fn duplicate_subscribe_surfaces_invalid_enforcement_config() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-duplicate-sub-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".watchmanconfig"),
+            br#"{"enforce_unique_subscription_names":"yes"}
+"#,
+        )
+        .unwrap();
+
+        let mut state = super::ProtocolState::default();
+        let mut session = ClientSession::default();
+
+        let _ = state.handle_request_for_session(
+            &mut session,
+            &[json!("watch-project"), json!(root)],
+            "/tmp/sock",
+        );
+        let _ = state.handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!("sub"),
+                json!({"fields": ["name"]}),
+            ],
+            "/tmp/sock",
+        );
+
+        let duplicate = state.handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!("sub"),
+                json!({"fields": ["name"]}),
+            ],
+            "/tmp/sock",
+        );
+
+        assert_eq!(
+            duplicate.envelopes()[0]["error"],
+            json!(
+                "failed to load config: Expected config value enforce_unique_subscription_names to be a boolean"
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_subscribe_with_enforcement_enabled_returns_error_without_unilateral() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-duplicate-sub-enforced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".watchmanconfig"),
+            br#"{"enforce_unique_subscription_names":true}
+"#,
+        )
+        .unwrap();
+
+        let mut state = super::ProtocolState::default();
+        let mut session = ClientSession::default();
+
+        let _ = state.handle_request_for_session(
+            &mut session,
+            &[json!("watch-project"), json!(root.clone())],
+            "/tmp/sock",
+        );
+        let initial = state
+            .handle_request_for_session(
+                &mut session,
+                &[
+                    json!("subscribe"),
+                    json!(root.clone()),
+                    json!("sub"),
+                    json!({"fields": ["name"]}),
+                ],
+                "/tmp/sock",
+            )
+            .envelopes();
+        assert_eq!(initial.len(), 2);
+
+        let original = session
+            .subscriptions()
+            .subscriptions
+            .get("sub")
+            .expect("original subscription should exist")
+            .clone();
+
+        let duplicate = state
+            .handle_request_for_session(
+                &mut session,
+                &[
+                    json!("subscribe"),
+                    json!(root.clone()),
+                    json!("sub"),
+                    json!({"fields": ["name"]}),
+                ],
+                "/tmp/sock",
+            )
+            .envelopes();
+
+        assert_eq!(duplicate.len(), 1);
+        assert_eq!(
+            duplicate[0]["error"],
+            json!("subscription name 'sub' is not unique")
+        );
+        assert!(duplicate[0].get("unilateral").is_none());
+        assert!(duplicate[0].get("subscription").is_none());
+
+        let current = session
+            .subscriptions()
+            .subscriptions
+            .get("sub")
+            .expect("duplicate subscribe must preserve original subscription");
+        assert_eq!(session.subscriptions().subscriptions.len(), 1);
+        assert_eq!(current.root, original.root);
+        assert_eq!(current.query, original.query);
+        assert_eq!(current.since, original.since);
+        assert_eq!(current.since_clock, original.since_clock);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_scm_subscribe_with_enforcement_enabled_returns_error_without_unilateral() {
+        if !tool_available("git") {
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "watchman-duplicate-scm-sub-enforced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        run(&root, "git", &["init", "-b", "main"]);
+        run(
+            &root,
+            "git",
+            &["config", "user.email", "watchman@example.com"],
+        );
+        run(&root, "git", &["config", "user.name", "Watchman Test"]);
+        std::fs::write(root.join("base.txt"), b"base\n").unwrap();
+        std::fs::write(
+            root.join(".watchmanconfig"),
+            br#"{"enforce_unique_subscription_names":true}
+"#,
+        )
+        .unwrap();
+        run(&root, "git", &["add", "."]);
+        run(&root, "git", &["commit", "-m", "base"]);
+        run(&root, "git", &["checkout", "-b", "feature"]);
+        std::fs::write(root.join("changed.txt"), b"changed\n").unwrap();
+        run(&root, "git", &["add", "."]);
+        run(&root, "git", &["commit", "-m", "changed"]);
+
+        let mut state = super::ProtocolState::default();
+        let mut session = ClientSession::default();
+        let request = [
+            json!("subscribe"),
+            json!(root.clone()),
+            json!("sub"),
+            json!({"fields": ["name"], "since": {"scm": {"mergebase-with": "main"}}}),
+        ];
+
+        let _ = state.handle_request_for_session(
+            &mut session,
+            &[json!("watch-project"), json!(root.clone())],
+            "/tmp/sock",
+        );
+        let initial = state
+            .handle_request_for_session(&mut session, &request, "/tmp/sock")
+            .envelopes();
+        assert_eq!(initial.len(), 2);
+
+        let original = session
+            .subscriptions()
+            .subscriptions
+            .get("sub")
+            .expect("original scm subscription should exist")
+            .clone();
+
+        let duplicate = state
+            .handle_request_for_session(&mut session, &request, "/tmp/sock")
+            .envelopes();
+
+        assert_eq!(duplicate.len(), 1);
+        assert_eq!(
+            duplicate[0]["error"],
+            json!("subscription name 'sub' is not unique")
+        );
+        assert!(duplicate[0].get("unilateral").is_none());
+        assert!(duplicate[0].get("subscription").is_none());
+
+        let current = session
+            .subscriptions()
+            .subscriptions
+            .get("sub")
+            .expect("duplicate scm subscribe must preserve original subscription");
+        assert_eq!(session.subscriptions().subscriptions.len(), 1);
+        assert_eq!(current.root, original.root);
+        assert_eq!(current.query, original.query);
+        assert_eq!(current.since, original.since);
+        assert_eq!(current.since_clock, original.since_clock);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn tool_available(tool: &str) -> bool {
+        Command::new(tool)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn run(root: &std::path::Path, program: &str, args: &[&str]) {
+        let status = Command::new(program)
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap_or_else(|err| panic!("failed to run {program}: {err}"));
+        assert!(
+            status.success(),
+            "command failed: {} {}",
+            program,
+            args.join(" ")
         );
     }
 

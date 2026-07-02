@@ -9,21 +9,60 @@ use serde_json::json;
 
 use crate::root::{RootRegistry, WatchedRoot};
 use crate::session::ClientSession;
+use crate::view::ExpensiveFieldCacheStats;
 use crate::view::QueryableView;
 
-pub fn cache_stats_response() -> serde_json::Value {
+fn cache_stats_fields(
+    stats: ExpensiveFieldCacheStats,
+    negative_cache_items: Option<usize>,
+) -> serde_json::Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
-        "cacheHit": 0,
+        "cacheHit": stats.hits,
         "cacheShare": 0,
-        "cacheMiss": 0,
-        "cacheEvict": 0,
+        "cacheMiss": stats.misses,
+        "cacheEvict": stats.evictions,
         "cacheStore": 0,
         "cacheLoad": 0,
         "cacheErase": 0,
         "clearCount": 0,
-        "size": 0,
+        "size": stats.items,
+        "items": stats.items,
+        "maxItems": stats.max_items,
+        "hits": stats.hits,
+        "misses": stats.misses,
+        "evictions": stats.evictions,
+        "negativeCacheItems": negative_cache_items,
     })
+}
+
+pub fn cache_stats_response(root: &WatchedRoot, command: &str) -> serde_json::Value {
+    let stats = match command {
+        crate::protocol::COMMAND_DEBUG_CONTENTHASH => root.content_hash_cache_stats(),
+        crate::protocol::COMMAND_DEBUG_SYMLINK_TARGET_CACHE => root.symlink_target_cache_stats(),
+        _ => ExpensiveFieldCacheStats::default(),
+    };
+
+    let negative_cache_items = match command {
+        crate::protocol::COMMAND_DEBUG_CONTENTHASH => None,
+        crate::protocol::COMMAND_DEBUG_SYMLINK_TARGET_CACHE => None,
+        _ => None,
+    };
+
+    let mut response = json!({
+        "version": crate::PACKAGE_VERSION,
+    });
+
+    response
+        .as_object_mut()
+        .expect("cache stats response should be an object")
+        .extend(
+            cache_stats_fields(stats, negative_cache_items)
+                .as_object()
+                .expect("cache stats fields should be an object")
+                .clone(),
+        );
+
+    response
 }
 
 pub fn root_status(root: &WatchedRoot) -> serde_json::Value {

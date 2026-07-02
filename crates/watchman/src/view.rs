@@ -5,11 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Condvar, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use serde_json::Value;
 
 use crate::cookie_sync::CookieSync;
 use crate::state::{ClockState, ParsedClock, RecrawlInfo, parse_clock};
@@ -34,7 +37,7 @@ pub struct FileRecord {
     pub observed_timestamp: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct QuerySnapshot {
     pub root_path: PathBuf,
     pub current_clock: String,
@@ -42,6 +45,195 @@ pub struct QuerySnapshot {
     pub is_fresh_instance: bool,
     pub since_tick: Option<u64>,
     pub files: Vec<FileRecord>,
+    pub expensive_field_caches: Arc<RootScopedExpensiveFieldCaches>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ExpensiveFieldCacheKey {
+    pub path: PathBuf,
+    pub file_size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+impl ExpensiveFieldCacheKey {
+    pub fn from_metadata(path: PathBuf, metadata: &std::fs::Metadata) -> Self {
+        Self {
+            path,
+            file_size: metadata.len(),
+            mtime_sec: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime_sec: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExpensiveFieldCacheStats {
+    pub items: usize,
+    pub max_items: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+#[derive(Debug)]
+struct BoundedCache<V> {
+    max_items: usize,
+    entries: HashMap<ExpensiveFieldCacheKey, V>,
+    usage_order: VecDeque<ExpensiveFieldCacheKey>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl<V> BoundedCache<V> {
+    fn new(max_items: usize) -> Self {
+        Self {
+            max_items,
+            entries: HashMap::new(),
+            usage_order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn record_miss(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+    }
+
+    fn insert(&mut self, key: ExpensiveFieldCacheKey, value: V) {
+        if self.max_items == 0 {
+            return;
+        }
+        self.touch(&key);
+        self.entries.insert(key, value);
+        while self.entries.len() > self.max_items {
+            let Some(oldest) = self.usage_order.pop_front() else {
+                break;
+            };
+            if self.entries.remove(&oldest).is_some() {
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+    }
+
+    fn stats(&self) -> ExpensiveFieldCacheStats {
+        ExpensiveFieldCacheStats {
+            items: self.entries.len(),
+            max_items: self.max_items,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+
+    fn touch(&mut self, key: &ExpensiveFieldCacheKey) {
+        self.usage_order.retain(|existing| existing != key);
+        self.usage_order.push_back(key.clone());
+    }
+}
+
+impl<V: Clone> BoundedCache<V> {
+    fn get(&mut self, key: &ExpensiveFieldCacheKey) -> Option<V> {
+        if let Some(value) = self.entries.get(key).cloned() {
+            self.hits = self.hits.saturating_add(1);
+            self.touch(key);
+            return Some(value);
+        }
+        self.record_miss();
+        None
+    }
+}
+
+#[derive(Debug)]
+struct RootScopedExpensiveFieldCacheState {
+    sha1hex: BoundedCache<Value>,
+    symlink_target: BoundedCache<Value>,
+}
+
+#[derive(Debug)]
+pub struct RootScopedExpensiveFieldCaches {
+    state: Mutex<RootScopedExpensiveFieldCacheState>,
+}
+
+impl RootScopedExpensiveFieldCaches {
+    pub fn new(sha1hex_max_items: usize, symlink_target_max_items: usize) -> Self {
+        Self {
+            state: Mutex::new(RootScopedExpensiveFieldCacheState {
+                sha1hex: BoundedCache::new(sha1hex_max_items),
+                symlink_target: BoundedCache::new(symlink_target_max_items),
+            }),
+        }
+    }
+
+    pub fn get_sha1hex(&self, key: &ExpensiveFieldCacheKey) -> Option<Value> {
+        self.state
+            .lock()
+            .expect("expensive field cache lock poisoned")
+            .sha1hex
+            .get(key)
+    }
+
+    pub fn get_symlink_target(&self, key: &ExpensiveFieldCacheKey) -> Option<Value> {
+        self.state
+            .lock()
+            .expect("expensive field cache lock poisoned")
+            .symlink_target
+            .get(key)
+    }
+
+    pub fn record_sha1hex_miss(&self) {
+        self.state
+            .lock()
+            .expect("expensive field cache lock poisoned")
+            .sha1hex
+            .record_miss();
+    }
+
+    pub fn record_symlink_target_miss(&self) {
+        self.state
+            .lock()
+            .expect("expensive field cache lock poisoned")
+            .symlink_target
+            .record_miss();
+    }
+
+    pub fn insert_sha1hex(&self, key: ExpensiveFieldCacheKey, value: Value) {
+        self.state
+            .lock()
+            .expect("expensive field cache lock poisoned")
+            .sha1hex
+            .insert(key, value);
+    }
+
+    pub fn insert_symlink_target(&self, key: ExpensiveFieldCacheKey, value: Value) {
+        self.state
+            .lock()
+            .expect("expensive field cache lock poisoned")
+            .symlink_target
+            .insert(key, value);
+    }
+
+    pub fn sha1hex_stats(&self) -> ExpensiveFieldCacheStats {
+        self.state
+            .lock()
+            .expect("expensive field cache lock poisoned")
+            .sha1hex
+            .stats()
+    }
+
+    pub fn symlink_target_stats(&self) -> ExpensiveFieldCacheStats {
+        self.state
+            .lock()
+            .expect("expensive field cache lock poisoned")
+            .symlink_target
+            .stats()
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -120,6 +312,7 @@ pub struct InMemoryView {
     root_path: PathBuf,
     case_sensitive: bool,
     ignore_rules: IgnoreRules,
+    expensive_field_caches: Arc<RootScopedExpensiveFieldCaches>,
     ready: Mutex<bool>,
     ready_cv: Condvar,
     state: Mutex<ViewState>,
@@ -131,6 +324,16 @@ impl InMemoryView {
         name: impl Into<String>,
         root_number: u64,
     ) -> Self {
+        Self::new_pending_with_cache_limits(root_path, name, root_number, 256, 256)
+    }
+
+    pub fn new_pending_with_cache_limits(
+        root_path: impl Into<PathBuf>,
+        name: impl Into<String>,
+        root_number: u64,
+        sha1hex_max_items: usize,
+        symlink_target_max_items: usize,
+    ) -> Self {
         let mut state = ViewState {
             clock: ClockState::new(root_number),
             ..ViewState::default()
@@ -141,6 +344,10 @@ impl InMemoryView {
             root_path: root_path.into(),
             case_sensitive: default_case_sensitivity(),
             ignore_rules: IgnoreRules::default(),
+            expensive_field_caches: Arc::new(RootScopedExpensiveFieldCaches::new(
+                sha1hex_max_items,
+                symlink_target_max_items,
+            )),
             ready: Mutex::new(false),
             ready_cv: Condvar::new(),
             state: Mutex::new(state),
@@ -157,6 +364,10 @@ impl InMemoryView {
 
     pub fn set_ignore_rules(&mut self, ignore_rules: IgnoreRules) {
         self.ignore_rules = ignore_rules;
+    }
+
+    pub fn expensive_field_caches(&self) -> Arc<RootScopedExpensiveFieldCaches> {
+        Arc::clone(&self.expensive_field_caches)
     }
 
     pub fn mark_ready(&self) {
@@ -375,6 +586,7 @@ impl InMemoryView {
             is_fresh_instance: since_boundary.is_fresh_instance,
             since_tick: since_boundary.tick,
             files: state.files.values().cloned().collect(),
+            expensive_field_caches: Arc::clone(&self.expensive_field_caches),
         }
     }
 

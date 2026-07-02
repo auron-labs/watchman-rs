@@ -16,8 +16,17 @@ use std::time::{Duration, Instant};
 use crate::config::{Configuration, default_global_config_path};
 use crate::cookie_sync::{CookieSync, SyncResult};
 use crate::fs_detect::{detect_case_sensitivity, detect_filesystem_type};
-use crate::view::{IgnoreRules, InMemoryView, QueryableView};
-use crate::watcher::{WatcherBackendRuntime, WatcherOutcome, attach_watcher_backend};
+use crate::view::{ExpensiveFieldCacheStats, IgnoreRules, InMemoryView, QueryableView};
+use crate::watcher::{
+    WatcherBackendRuntime, WatcherNameStatus, WatcherOutcome, attach_watcher_backend,
+    classify_watcher_name,
+};
+
+const WATCHER_CONFIG_KEY: &str = "watcher";
+const DEFAULT_CONTENT_HASH_MAX_ITEMS: usize = 128 * 1024;
+const DEFAULT_CONTENT_HASH_NEGATIVE_CACHE_TTL_MS: u64 = 2_000;
+const DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE: usize = 1_024;
+const DEFAULT_SYMLINK_TARGET_MAX_ITEMS: usize = 32 * 1024;
 
 fn default_watcher() -> &'static str {
     #[cfg(target_os = "macos")]
@@ -28,6 +37,117 @@ fn default_watcher() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "inotify"
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RootCacheConfig {
+    pub content_hash_max_items: usize,
+    pub content_hash_negative_cache_ttl: Duration,
+    pub content_hash_warming: bool,
+    pub content_hash_max_warm_per_settle: usize,
+    pub content_hash_warm_wait_before_settle: bool,
+    pub symlink_target_max_items: usize,
+}
+
+impl Default for RootCacheConfig {
+    fn default() -> Self {
+        Self {
+            content_hash_max_items: DEFAULT_CONTENT_HASH_MAX_ITEMS,
+            content_hash_negative_cache_ttl: Duration::from_millis(
+                DEFAULT_CONTENT_HASH_NEGATIVE_CACHE_TTL_MS,
+            ),
+            content_hash_warming: false,
+            content_hash_max_warm_per_settle: DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE,
+            content_hash_warm_wait_before_settle: false,
+            symlink_target_max_items: DEFAULT_SYMLINK_TARGET_MAX_ITEMS,
+        }
+    }
+}
+
+impl RootCacheConfig {
+    fn from_config(config: &Configuration) -> io::Result<Self> {
+        Ok(Self {
+            content_hash_max_items: usize_from_nonnegative_u64(
+                "content_hash_max_items",
+                get_nonnegative_u64(
+                    config,
+                    "content_hash_max_items",
+                    "content_hash_max_items",
+                    DEFAULT_CONTENT_HASH_MAX_ITEMS as u64,
+                )?,
+            )?,
+            content_hash_negative_cache_ttl: Duration::from_millis(get_nonnegative_u64(
+                config,
+                "content_hash_negative_cache_ttl_ms",
+                "content_hash_negative_cache_ttl_ms",
+                DEFAULT_CONTENT_HASH_NEGATIVE_CACHE_TTL_MS,
+            )?),
+            content_hash_warming: config.get_bool("content_hash_warming", false)?,
+            content_hash_max_warm_per_settle: usize_from_nonnegative_u64(
+                "content_hash_max_warm_per_settle",
+                get_nonnegative_u64(
+                    config,
+                    "content_hash_max_warm_per_settle",
+                    "content_hash_max_warm_per_settle",
+                    DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE as u64,
+                )?,
+            )?,
+            content_hash_warm_wait_before_settle: config
+                .get_bool("content_hash_warm_wait_before_settle", false)?,
+            symlink_target_max_items: usize_from_nonnegative_u64(
+                "symlink_target_max_items",
+                get_nonnegative_u64(
+                    config,
+                    "symlink_target_max_items",
+                    "symlink_target_max_items",
+                    DEFAULT_SYMLINK_TARGET_MAX_ITEMS as u64,
+                )?,
+            )?,
+        })
+    }
+}
+
+fn validate_watcher_name(watcher: &str) -> io::Result<()> {
+    if watcher == "auto" {
+        return Ok(());
+    }
+
+    match classify_watcher_name(watcher) {
+        WatcherNameStatus::Supported => Ok(()),
+        WatcherNameStatus::PlatformIncompatible => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "{WATCHER_CONFIG_KEY} refers to unsupported watcher backend `{watcher}` on this platform"
+            ),
+        )),
+        WatcherNameStatus::KnownButUnimplemented => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            format!("{WATCHER_CONFIG_KEY} refers to unsupported watcher backend `{watcher}`"),
+        )),
+        WatcherNameStatus::Unknown => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{WATCHER_CONFIG_KEY} must be one of `auto`, `inotify`, `fsevents`, `eden`, `kqueue`, or `win32`; got `{watcher}`"
+            ),
+        )),
+    }
+}
+
+fn resolve_configured_watcher(config: &Configuration, watcher: &str) -> io::Result<String> {
+    validate_watcher_name(watcher)?;
+
+    let resolved = if watcher == "auto" {
+        config.get_string(WATCHER_CONFIG_KEY, watcher)?
+    } else {
+        watcher.to_string()
+    };
+
+    validate_watcher_name(&resolved)?;
+    if resolved == "auto" {
+        Ok(default_watcher().to_string())
+    } else {
+        Ok(resolved)
     }
 }
 
@@ -52,6 +172,7 @@ pub struct WatchedRoot {
     canonical_path: PathBuf,
     watcher: String,
     config: Configuration,
+    cache_config: RootCacheConfig,
     root_identity: Option<RootIdentity>,
     view: Arc<InMemoryView>,
     cookie_sync: CookieSync,
@@ -73,12 +194,18 @@ impl WatchedRoot {
         watcher: impl Into<String>,
         root_number: u64,
         config: Configuration,
+        cache_config: RootCacheConfig,
         case_sensitive: bool,
     ) -> Self {
         let watcher = watcher.into();
         let root_identity = RootIdentity::for_path(&canonical_path);
-        let mut view =
-            InMemoryView::new_pending(canonical_path.clone(), watcher.clone(), root_number);
+        let mut view = InMemoryView::new_pending_with_cache_limits(
+            canonical_path.clone(),
+            watcher.clone(),
+            root_number,
+            cache_config.content_hash_max_items,
+            cache_config.symlink_target_max_items,
+        );
         view.set_case_sensitive(case_sensitive);
         if let Ok(ignore_rules) = ignore_rules_for_config(&config) {
             view.set_ignore_rules(ignore_rules);
@@ -86,6 +213,7 @@ impl WatchedRoot {
         Self {
             canonical_path: canonical_path.clone(),
             config,
+            cache_config,
             root_identity,
             view: Arc::new(view),
             cookie_sync: CookieSync::new(canonical_path.clone()),
@@ -158,6 +286,22 @@ impl WatchedRoot {
 
     pub fn view(&self) -> Arc<InMemoryView> {
         Arc::clone(&self.view)
+    }
+
+    pub fn cache_config(&self) -> &RootCacheConfig {
+        &self.cache_config
+    }
+
+    pub fn expensive_field_caches(&self) -> Arc<crate::view::RootScopedExpensiveFieldCaches> {
+        self.view.expensive_field_caches()
+    }
+
+    pub fn content_hash_cache_stats(&self) -> ExpensiveFieldCacheStats {
+        self.expensive_field_caches().sha1hex_stats()
+    }
+
+    pub fn symlink_target_cache_stats(&self) -> ExpensiveFieldCacheStats {
+        self.expensive_field_caches().symlink_target_stats()
     }
 
     pub fn apply_watcher_outcome(&self, outcome: WatcherOutcome) {
@@ -420,6 +564,11 @@ impl WatchedRoot {
         self.config.local_object()
     }
 
+    pub fn enforce_unique_subscription_names(&self) -> io::Result<bool> {
+        self.config
+            .get_bool("enforce_unique_subscription_names", false)
+    }
+
     pub fn set_warning(&self, warning: Option<String>) {
         *self.warning.lock().expect("warning lock poisoned") = warning;
     }
@@ -504,7 +653,7 @@ impl RootRegistry {
     pub fn watch_path(&mut self, path: impl AsRef<Path>) -> std::io::Result<Arc<WatchedRoot>> {
         let canonical = canonicalize_path(path.as_ref())?;
         validate_root_admission(&canonical)?;
-        self.get_or_create(canonical, default_watcher())
+        self.get_or_create(canonical, "auto")
     }
 
     pub fn watch_path_with_watcher(
@@ -534,7 +683,7 @@ impl RootRegistry {
 
         if let Some(project_root) = find_project_root(&canonical)? {
             validate_root_admission(&project_root)?;
-            let root = self.get_or_create(project_root.clone(), default_watcher())?;
+            let root = self.get_or_create(project_root.clone(), "auto")?;
             let relative_path = relative_path(&project_root, &canonical);
             return Ok(RootResolution {
                 root,
@@ -545,7 +694,7 @@ impl RootRegistry {
         Ok(RootResolution {
             root: {
                 validate_root_admission(&canonical)?;
-                self.get_or_create(canonical, default_watcher())?
+                self.get_or_create(canonical, "auto")?
             },
             relative_path: None,
         })
@@ -611,31 +760,26 @@ impl RootRegistry {
 
     fn get_or_create(&mut self, canonical: PathBuf, watcher: &str) -> io::Result<Arc<WatchedRoot>> {
         if let Some(existing) = self.roots.get(&canonical) {
-            if existing.is_canceled() {
-                let config = Configuration::for_root(&canonical)?;
-                validate_ignore_config(&config)?;
-                let case_sensitive = query_case_sensitivity_for_root(&canonical, &config)?;
-                let root = Arc::new(WatchedRoot::new(
-                    canonical.clone(),
-                    watcher,
-                    self.allocate_root_number(),
-                    config,
-                    case_sensitive,
-                ));
-                self.roots.insert(canonical, Arc::clone(&root));
-                return Ok(root);
+            if !existing.is_canceled() {
+                return Ok(Arc::clone(existing));
             }
-            return Ok(Arc::clone(existing));
         }
 
         let config = Configuration::for_root(&canonical)?;
         validate_ignore_config(&config)?;
+        let cache_config = RootCacheConfig::from_config(&config)?;
+        let watcher = if watcher == "auto" {
+            resolve_configured_watcher(&config, watcher)?
+        } else {
+            watcher.to_string()
+        };
         let case_sensitive = query_case_sensitivity_for_root(&canonical, &config)?;
         let root = Arc::new(WatchedRoot::new(
             canonical.clone(),
             watcher,
             self.allocate_root_number(),
             config,
+            cache_config,
             case_sensitive,
         ));
         self.roots.insert(canonical, Arc::clone(&root));
@@ -882,6 +1026,15 @@ fn get_int_with_legacy_fallback(
     }
 }
 
+fn usize_from_nonnegative_u64(name: &str, value: u64) -> io::Result<usize> {
+    usize::try_from(value).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Expected config value {name} to fit within usize"),
+        )
+    })
+}
+
 fn trouble_url() -> String {
     std::env::var("WATCHMAN_TROUBLE_URL").unwrap_or_else(|_| {
         "https://facebook.github.io/watchman/docs/troubleshooting.html".to_string()
@@ -890,4 +1043,286 @@ fn trouble_url() -> String {
 
 fn query_case_sensitivity_for_root(path: &Path, _config: &Configuration) -> io::Result<bool> {
     detect_case_sensitivity(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_nanos();
+        let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("watchman-root-{name}-{unique}-{nonce}"));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn configured_watcher_defaults_when_missing() {
+        let root = temp_root("watcher-missing");
+        let config = Configuration::for_root(&root).unwrap();
+
+        assert_eq!(
+            resolve_configured_watcher(&config, "auto").unwrap(),
+            default_watcher()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn configured_watcher_maps_auto_to_platform_default() {
+        let root = temp_root("watcher-auto");
+        fs::write(root.join(".watchmanconfig"), r#"{"watcher":"auto"}"#).unwrap();
+        let config = Configuration::for_root(&root).unwrap();
+
+        assert_eq!(
+            resolve_configured_watcher(&config, "auto").unwrap(),
+            default_watcher()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn configured_watcher_preserves_config_key_for_type_errors() {
+        let root = temp_root("watcher-type-error");
+        fs::write(root.join(".watchmanconfig"), r#"{"watcher":true}"#).unwrap();
+        let config = Configuration::for_root(&root).unwrap();
+
+        let err = resolve_configured_watcher(&config, "auto").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("watcher"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_roots_validate_watcher_from_root_config() {
+        let root = temp_root("watcher-invalid-config");
+        fs::write(root.join(".watchmanconfig"), r#"{"watcher":"bogus"}"#).unwrap();
+
+        let canonical = canonicalize_path(&root).unwrap();
+        let mut registry = RootRegistry::default();
+        let err = registry.get_or_create(canonical, "auto").unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains(WATCHER_CONFIG_KEY));
+        assert!(err.to_string().contains("bogus"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_roots_reject_known_but_unimplemented_watcher_backends() {
+        for watcher in ["kqueue", "eden", "win32"] {
+            let root = temp_root(watcher);
+            fs::write(
+                root.join(".watchmanconfig"),
+                format!(r#"{{"watcher":"{watcher}"}}"#),
+            )
+            .unwrap();
+
+            let canonical = canonicalize_path(&root).unwrap();
+            let mut registry = RootRegistry::default();
+            let err = registry.get_or_create(canonical, "auto").unwrap_err();
+
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+            assert!(
+                err.to_string()
+                    .contains(&format!("unsupported watcher backend `{watcher}`"))
+            );
+
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn get_or_create_reuses_active_root_after_config_changes() {
+        let root = temp_root("stable-root");
+        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+        let canonical = canonicalize_path(&root).unwrap();
+        let mut registry = RootRegistry::default();
+        let initial = registry.get_or_create(canonical.clone(), "auto").unwrap();
+
+        fs::write(root.join(".watchmanconfig"), r#"{"watcher":"bogus"}"#).unwrap();
+
+        let reused = registry.get_or_create(canonical, "auto").unwrap();
+        assert!(Arc::ptr_eq(&initial, &reused));
+        assert_eq!(reused.watcher(), initial.watcher());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn get_or_create_reloads_config_for_recreated_root() {
+        let root = temp_root("recreated-root");
+        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+        let canonical = canonicalize_path(&root).unwrap();
+        let mut registry = RootRegistry::default();
+        let initial = registry.get_or_create(canonical.clone(), "auto").unwrap();
+        initial.cancel();
+
+        fs::write(root.join(".watchmanconfig"), r#"{"watcher":"bogus"}"#).unwrap();
+
+        let err = registry.get_or_create(canonical, "auto").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("bogus"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_cache_config_uses_defaults() {
+        let root = temp_root("cache-defaults");
+        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+        let config = Configuration::for_root(&root).unwrap();
+        let cache_config = RootCacheConfig::from_config(&config).unwrap();
+        assert_eq!(cache_config, RootCacheConfig::default());
+
+        let watched = WatchedRoot::new(
+            root.clone(),
+            "inotify",
+            1,
+            config,
+            cache_config.clone(),
+            true,
+        );
+        assert_eq!(watched.cache_config(), &cache_config);
+        assert_eq!(
+            watched.expensive_field_caches().sha1hex_stats().max_items,
+            DEFAULT_CONTENT_HASH_MAX_ITEMS
+        );
+        assert_eq!(
+            watched
+                .expensive_field_caches()
+                .symlink_target_stats()
+                .max_items,
+            DEFAULT_SYMLINK_TARGET_MAX_ITEMS
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_cache_config_reads_explicit_values_and_zero_disables_cache_limits() {
+        let root = temp_root("cache-explicit-values");
+        fs::write(
+            root.join(".watchmanconfig"),
+            concat!(
+                "{",
+                "\"content_hash_max_items\":0,",
+                "\"content_hash_negative_cache_ttl_ms\":7,",
+                "\"content_hash_warming\":true,",
+                "\"content_hash_max_warm_per_settle\":9,",
+                "\"content_hash_warm_wait_before_settle\":true,",
+                "\"symlink_target_max_items\":11",
+                "}",
+            ),
+        )
+        .unwrap();
+
+        let config = Configuration::for_root(&root).unwrap();
+        let cache_config = RootCacheConfig::from_config(&config).unwrap();
+        assert_eq!(
+            cache_config,
+            RootCacheConfig {
+                content_hash_max_items: 0,
+                content_hash_negative_cache_ttl: Duration::from_millis(7),
+                content_hash_warming: true,
+                content_hash_max_warm_per_settle: 9,
+                content_hash_warm_wait_before_settle: true,
+                symlink_target_max_items: 11,
+            }
+        );
+
+        let watched = WatchedRoot::new(
+            root.clone(),
+            "inotify",
+            1,
+            config,
+            cache_config.clone(),
+            true,
+        );
+        assert_eq!(
+            watched.expensive_field_caches().sha1hex_stats().max_items,
+            0
+        );
+        assert_eq!(
+            watched
+                .expensive_field_caches()
+                .symlink_target_stats()
+                .max_items,
+            11
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_cache_config_rejects_negative_integer_values() {
+        let root = temp_root("cache-negative");
+        fs::write(
+            root.join(".watchmanconfig"),
+            r#"{"content_hash_negative_cache_ttl_ms":-1}"#,
+        )
+        .unwrap();
+
+        let config = Configuration::for_root(&root).unwrap();
+        let err = RootCacheConfig::from_config(&config).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(
+            err.to_string()
+                .contains("content_hash_negative_cache_ttl_ms")
+        );
+        assert!(err.to_string().contains("non-negative integer"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_cache_config_rejects_wrong_types() {
+        let root = temp_root("cache-wrong-types");
+        fs::write(
+            root.join(".watchmanconfig"),
+            concat!(
+                "{",
+                "\"content_hash_max_items\":true,",
+                "\"content_hash_warming\":\"yes\"",
+                "}",
+            ),
+        )
+        .unwrap();
+
+        let config = Configuration::for_root(&root).unwrap();
+        let err = RootCacheConfig::from_config(&config).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("content_hash_max_items"));
+        assert!(err.to_string().contains("an integer"));
+
+        fs::write(
+            root.join(".watchmanconfig"),
+            r#"{"content_hash_warming":"yes"}"#,
+        )
+        .unwrap();
+        let config = Configuration::for_root(&root).unwrap();
+        let err = RootCacheConfig::from_config(&config).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("content_hash_warming"));
+        assert!(err.to_string().contains("a boolean"));
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

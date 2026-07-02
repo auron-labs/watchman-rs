@@ -10,6 +10,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
 mod common;
 
 use watchman::protocol::ProtocolState;
@@ -978,12 +981,17 @@ fn watcher_identity_is_consistent_across_watch_and_debug_surfaces() {
     let root = unique_temp_root("watchman-protocol-watcher-identity");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let configured_watcher = expected_watcher_name();
+    std::fs::write(
+        root.join(".watchmanconfig"),
+        format!("{{\n  \"watcher\": \"{configured_watcher}\"\n}}\n"),
+    )
+    .unwrap();
 
     let mut state = ProtocolState::default();
     let watch = state.handle_request(&[json!("watch-project"), json!(root.clone())], "/tmp/sock");
     assert_eq!(watch.len(), 1);
-    assert_eq!(watch[0]["watcher"], json!(expected_watcher_name()));
+    assert_eq!(watch[0]["watcher"], json!(configured_watcher));
 
     let root_status = state.handle_request(
         &[json!("debug-root-status"), json!(root.clone())],
@@ -991,15 +999,104 @@ fn watcher_identity_is_consistent_across_watch_and_debug_surfaces() {
     );
     assert_eq!(
         root_status[0]["root_status"]["watcher"],
-        json!(expected_watcher_name())
+        watch[0]["watcher"]
     );
 
     let watcher_info =
         state.handle_request(&[json!("debug-watcher-info"), json!(root)], "/tmp/sock");
     assert_eq!(
         watcher_info[0]["watcher-debug-info"]["watcher"],
-        json!(expected_watcher_name())
+        watch[0]["watcher"]
     );
+}
+
+#[test]
+fn capability_advertisement_remains_platform_driven_after_configured_watcher_selection() {
+    let _guard = protocol_surface_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    let config = unique_temp_root("watchman-protocol-capability-platform-driven");
+    let previous_config = std::env::var_os("WATCHMAN_CONFIG_FILE");
+    std::fs::write(
+        &config,
+        format!(
+            "{{\n  \"watcher\": \"{}\"\n}}\n",
+            configured_extra_watcher_name()
+        ),
+    )
+    .unwrap();
+    std::env::set_var("WATCHMAN_CONFIG_FILE", &config);
+    watchman::config::reload_global_config().unwrap();
+
+    let mut state = ProtocolState::default();
+    let before = state.handle_request(
+        &[
+            json!("version"),
+            json!({
+                "optional": [
+                    expected_watcher_capability(),
+                    configured_extra_watcher_capability(),
+                ]
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        before[0]["capabilities"][expected_watcher_capability()],
+        true
+    );
+    assert_eq!(
+        before[0]["capabilities"][configured_extra_watcher_capability()],
+        true
+    );
+
+    let root = unique_temp_root("watchman-protocol-capability-platform-driven-root");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let watch = state.handle_request(&[json!("watch-project"), json!(root.clone())], "/tmp/sock");
+    let error = watch[0]["error"].as_str().unwrap();
+    assert!(error.contains(&format!(
+        "unsupported watcher backend `{}`",
+        configured_extra_watcher_name()
+    )));
+
+    let listed = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
+    let caps = listed[0]["capabilities"].as_array().unwrap();
+    assert!(
+        caps.iter()
+            .any(|value| value == expected_watcher_capability())
+    );
+    assert!(
+        caps.iter()
+            .any(|value| value == configured_extra_watcher_capability())
+    );
+
+    let after = state.handle_request(
+        &[
+            json!("version"),
+            json!({
+                "optional": [
+                    expected_watcher_capability(),
+                    configured_extra_watcher_capability(),
+                ]
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        after[0]["capabilities"][expected_watcher_capability()],
+        true
+    );
+    assert_eq!(
+        after[0]["capabilities"][configured_extra_watcher_capability()],
+        true
+    );
+
+    if let Some(value) = previous_config {
+        std::env::set_var("WATCHMAN_CONFIG_FILE", value);
+    } else {
+        std::env::remove_var("WATCHMAN_CONFIG_FILE");
+    }
+    let _ = watchman::config::reload_global_config();
 }
 
 fn wait_until(mut retries: usize, mut predicate: impl FnMut() -> bool) {
@@ -1046,6 +1143,30 @@ fn expected_watcher_capability() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "watcher-inotify"
+    }
+}
+
+fn configured_extra_watcher_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "kqueue"
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "eden"
+    }
+}
+
+fn configured_extra_watcher_capability() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "watcher-kqueue"
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "watcher-eden"
     }
 }
 
@@ -1572,17 +1693,325 @@ fn phase11_debug_commands_report_and_mutate_root_state() {
     );
     assert_eq!(clear[0]["version"], env!("CARGO_PKG_VERSION"));
 
-    for command in ["debug-contenthash", "debug-symlink-target-cache"] {
-        let stats = state.handle_request(&[json!(command), json!(root)], "/tmp/sock");
-        assert_eq!(stats[0]["cacheHit"], 0);
-        assert_eq!(stats[0]["size"], 0);
-    }
+    let contenthash = state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
+    assert_eq!(contenthash[0]["cacheHit"], 0);
+    assert_eq!(contenthash[0]["cacheMiss"], 0);
+    assert_eq!(contenthash[0]["size"], 0);
+    assert_eq!(contenthash[0]["items"], 0);
+    assert_eq!(contenthash[0]["maxItems"], 131072);
+    assert_eq!(
+        contenthash[0]["negativeCacheItems"],
+        serde_json::Value::Null
+    );
+
+    let symlink_target_cache = state.handle_request(
+        &[json!("debug-symlink-target-cache"), json!(root)],
+        "/tmp/sock",
+    );
+    assert_eq!(symlink_target_cache[0]["cacheHit"], 0);
+    assert_eq!(symlink_target_cache[0]["cacheMiss"], 0);
+    assert_eq!(symlink_target_cache[0]["size"], 0);
+    assert_eq!(symlink_target_cache[0]["items"], 0);
+    assert_eq!(symlink_target_cache[0]["maxItems"], 32768);
+    assert_eq!(
+        symlink_target_cache[0]["negativeCacheItems"],
+        serde_json::Value::Null
+    );
 
     let parallel = state.handle_request(
         &[json!("debug-set-parallel-crawl"), json!(root), json!(false)],
         "/tmp/sock",
     );
     assert_eq!(parallel[0]["enable_parallel_crawl"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn debug_contenthash_reports_root_scoped_cache_stats_after_queries() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("watchman-phase11-debug-cache-stats");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join("hashed.txt"), b"one\n").unwrap();
+    symlink("hashed.txt", root.join("link")).unwrap();
+
+    let mut state = ProtocolState::default();
+    state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+
+    let contenthash_before =
+        state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
+    assert_eq!(contenthash_before[0]["cacheHit"], 0);
+    assert_eq!(contenthash_before[0]["cacheMiss"], 0);
+    assert_eq!(contenthash_before[0]["size"], 0);
+    assert_eq!(contenthash_before[0]["maxItems"], 131072);
+    assert_eq!(
+        contenthash_before[0]["negativeCacheItems"],
+        serde_json::Value::Null
+    );
+
+    let symlink_before = state.handle_request(
+        &[json!("debug-symlink-target-cache"), json!(root)],
+        "/tmp/sock",
+    );
+    assert_eq!(symlink_before[0]["cacheHit"], 0);
+    assert_eq!(symlink_before[0]["cacheMiss"], 0);
+    assert_eq!(symlink_before[0]["size"], 0);
+    assert_eq!(symlink_before[0]["maxItems"], 32768);
+    assert_eq!(
+        symlink_before[0]["negativeCacheItems"],
+        serde_json::Value::Null
+    );
+
+    let _ = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "expression": ["name", "hashed.txt"],
+                "fields": ["name", "content.sha1hex"],
+                "sync_timeout": 0,
+            }),
+        ],
+        "/tmp/sock",
+    );
+    let _ = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "expression": ["name", "link"],
+                "fields": ["name", "symlink_target"],
+                "sync_timeout": 0,
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    let contenthash_after_first =
+        state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
+    assert_eq!(contenthash_after_first[0]["cacheHit"], 0);
+    assert_eq!(contenthash_after_first[0]["cacheMiss"], 1);
+    assert_eq!(contenthash_after_first[0]["cacheEvict"], 0);
+    assert_eq!(contenthash_after_first[0]["size"], 1);
+    assert_eq!(contenthash_after_first[0]["items"], 1);
+    assert_eq!(contenthash_after_first[0]["hits"], 0);
+    assert_eq!(contenthash_after_first[0]["misses"], 1);
+    assert_eq!(contenthash_after_first[0]["evictions"], 0);
+    assert_eq!(
+        contenthash_after_first[0]["negativeCacheItems"],
+        serde_json::Value::Null
+    );
+
+    let symlink_after_first = state.handle_request(
+        &[json!("debug-symlink-target-cache"), json!(root)],
+        "/tmp/sock",
+    );
+    assert_eq!(symlink_after_first[0]["cacheHit"], 0);
+    assert_eq!(symlink_after_first[0]["cacheMiss"], 1);
+    assert_eq!(symlink_after_first[0]["cacheEvict"], 0);
+    assert_eq!(symlink_after_first[0]["size"], 1);
+    assert_eq!(symlink_after_first[0]["items"], 1);
+    assert_eq!(symlink_after_first[0]["hits"], 0);
+    assert_eq!(symlink_after_first[0]["misses"], 1);
+    assert_eq!(symlink_after_first[0]["evictions"], 0);
+    assert_eq!(
+        symlink_after_first[0]["negativeCacheItems"],
+        serde_json::Value::Null
+    );
+
+    let _ = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "expression": ["name", "hashed.txt"],
+                "fields": ["name", "content.sha1hex"],
+                "sync_timeout": 0,
+            }),
+        ],
+        "/tmp/sock",
+    );
+    let _ = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "expression": ["name", "link"],
+                "fields": ["name", "symlink_target"],
+                "sync_timeout": 0,
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    let contenthash_after_second =
+        state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
+    assert_eq!(contenthash_after_second[0]["cacheHit"], 1);
+    assert_eq!(contenthash_after_second[0]["cacheMiss"], 1);
+    assert_eq!(contenthash_after_second[0]["size"], 1);
+    assert_eq!(contenthash_after_second[0]["hits"], 1);
+    assert_eq!(contenthash_after_second[0]["misses"], 1);
+    assert_eq!(
+        contenthash_after_second[0]["negativeCacheItems"],
+        serde_json::Value::Null
+    );
+
+    let symlink_after_second = state.handle_request(
+        &[json!("debug-symlink-target-cache"), json!(root)],
+        "/tmp/sock",
+    );
+    assert_eq!(symlink_after_second[0]["cacheHit"], 1);
+    assert_eq!(symlink_after_second[0]["cacheMiss"], 1);
+    assert_eq!(symlink_after_second[0]["size"], 1);
+    assert_eq!(symlink_after_second[0]["hits"], 1);
+    assert_eq!(symlink_after_second[0]["misses"], 1);
+    assert_eq!(
+        symlink_after_second[0]["negativeCacheItems"],
+        serde_json::Value::Null
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn debug_cache_commands_respect_zero_item_cache_config() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("watchman-phase11-debug-cache-disabled");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join(".watchmanconfig"),
+        br#"{"content_hash_max_items":0,"symlink_target_max_items":0}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("hashed.txt"), b"one\n").unwrap();
+    symlink("hashed.txt", root.join("link")).unwrap();
+
+    let mut state = ProtocolState::default();
+    state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    for _ in 0..2 {
+        let _ = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({
+                    "expression": ["name", "hashed.txt"],
+                    "fields": ["name", "content.sha1hex"],
+                }),
+            ],
+            "/tmp/sock",
+        );
+        let _ = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({
+                    "expression": ["name", "link"],
+                    "fields": ["name", "symlink_target"],
+                }),
+            ],
+            "/tmp/sock",
+        );
+    }
+
+    let contenthash = state.handle_request(
+        &[json!("debug-contenthash"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert_eq!(contenthash[0]["cacheHit"], 0);
+    assert_eq!(contenthash[0]["cacheMiss"], 2);
+    assert_eq!(contenthash[0]["size"], 0);
+    assert_eq!(contenthash[0]["items"], 0);
+    assert_eq!(contenthash[0]["maxItems"], 0);
+
+    let symlink_stats = state.handle_request(
+        &[json!("debug-symlink-target-cache"), json!(root)],
+        "/tmp/sock",
+    );
+    assert_eq!(symlink_stats[0]["cacheHit"], 0);
+    assert_eq!(symlink_stats[0]["cacheMiss"], 2);
+    assert_eq!(symlink_stats[0]["size"], 0);
+    assert_eq!(symlink_stats[0]["items"], 0);
+    assert_eq!(symlink_stats[0]["maxItems"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn debug_cache_commands_reset_after_watch_del_and_rewatch() {
+    let _guard = protocol_surface_test_lock();
+    let root = unique_temp_root("watchman-phase11-debug-cache-reset");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join("hashed.txt"), b"one\n").unwrap();
+    symlink("hashed.txt", root.join("link")).unwrap();
+
+    let mut state = ProtocolState::default();
+    state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    for _ in 0..2 {
+        let _ = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({
+                    "expression": ["name", "hashed.txt"],
+                    "fields": ["name", "content.sha1hex"],
+                }),
+            ],
+            "/tmp/sock",
+        );
+        let _ = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({
+                    "expression": ["name", "link"],
+                    "fields": ["name", "symlink_target"],
+                }),
+            ],
+            "/tmp/sock",
+        );
+    }
+
+    let contenthash_before = state.handle_request(
+        &[json!("debug-contenthash"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert_eq!(contenthash_before[0]["cacheHit"], 1);
+    assert_eq!(contenthash_before[0]["size"], 1);
+
+    let symlink_before = state.handle_request(
+        &[json!("debug-symlink-target-cache"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert_eq!(symlink_before[0]["cacheHit"], 1);
+    assert_eq!(symlink_before[0]["size"], 1);
+
+    let deleted = state.handle_request(&[json!("watch-del"), json!(root.clone())], "/tmp/sock");
+    assert_eq!(deleted[0]["watch-del"], true);
+
+    let rewatches = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    assert_eq!(rewatches[0]["watch"], json!(root));
+
+    let contenthash_after = state.handle_request(
+        &[json!("debug-contenthash"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert_eq!(contenthash_after[0]["cacheHit"], 0);
+    assert_eq!(contenthash_after[0]["cacheMiss"], 0);
+    assert_eq!(contenthash_after[0]["size"], 0);
+    assert_eq!(contenthash_after[0]["items"], 0);
+
+    let symlink_after = state.handle_request(
+        &[json!("debug-symlink-target-cache"), json!(root)],
+        "/tmp/sock",
+    );
+    assert_eq!(symlink_after[0]["cacheHit"], 0);
+    assert_eq!(symlink_after[0]["cacheMiss"], 0);
+    assert_eq!(symlink_after[0]["size"], 0);
+    assert_eq!(symlink_after[0]["items"], 0);
 }
 
 #[test]

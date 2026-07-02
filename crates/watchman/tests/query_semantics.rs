@@ -8,6 +8,8 @@
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
+#[cfg(unix)]
+use sha1::{Digest, Sha1};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2354,6 +2356,154 @@ fn query_renders_sha1hex_with_null_and_error_shapes() {
     std::fs::set_permissions(root.join("permission-denied.txt"), restored).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn query_content_sha1hex_invalidates_after_cached_modify_and_remove() {
+    let root = temp_root("query-phase8-content-sha1hex-invalidation");
+    let file = root.join("hashed.txt");
+    std::fs::write(&file, b"one\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let query = [
+        json!("query"),
+        json!(root.clone()),
+        json!({
+            "expression": ["name", "hashed.txt"],
+            "fields": ["name", "content.sha1hex"],
+        }),
+    ];
+
+    let first = state.handle_request(&query, "/tmp/sock");
+    let first_hash = first[0]["files"].as_array().unwrap()[0]["content.sha1hex"].clone();
+    assert_eq!(first_hash, json!(sha1_hex(b"one\n")));
+
+    let second = state.handle_request(&query, "/tmp/sock");
+    assert_eq!(
+        second[0]["files"].as_array().unwrap()[0]["content.sha1hex"],
+        first_hash
+    );
+
+    let warm_stats = state.handle_request(
+        &[json!("debug-contenthash"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert_eq!(warm_stats[0]["cacheHit"], 1);
+    assert_eq!(warm_stats[0]["size"], 1);
+
+    std::thread::sleep(Duration::from_millis(5));
+    std::fs::write(&file, b"updated contents\n").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: file.clone(),
+            kind: FileChangeKind::Modify,
+        }]),
+    ));
+
+    let modified = state.handle_request(&query, "/tmp/sock");
+    let modified_hash = modified[0]["files"].as_array().unwrap()[0]["content.sha1hex"].clone();
+    assert_eq!(modified_hash, json!(sha1_hex(b"updated contents\n")));
+    assert_ne!(modified_hash, first_hash);
+
+    let before_delete_clock = state.handle_request(
+        &[
+            json!("clock"),
+            json!(root.clone()),
+            json!({"sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    )[0]["clock"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    std::fs::remove_file(&file).unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: file,
+            kind: FileChangeKind::Delete,
+        }]),
+    ));
+
+    let deleted = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({
+                "expression": ["name", "hashed.txt"],
+                "fields": ["name", "content.sha1hex"],
+                "since": before_delete_clock,
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(
+        deleted[0]["files"].as_array().unwrap()[0]["content.sha1hex"],
+        Value::Null
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn query_symlink_target_invalidates_after_cached_retarget() {
+    let root = temp_root("query-phase8-symlink-target-invalidation");
+    std::fs::write(root.join("target-a.txt"), b"a").unwrap();
+    std::fs::write(root.join("longer-target-b.txt"), b"b").unwrap();
+    let link = root.join("target-link");
+    symlink("target-a.txt", &link).unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let query = [
+        json!("query"),
+        json!(root.clone()),
+        json!({
+            "expression": ["name", "target-link"],
+            "fields": ["name", "symlink_target"],
+        }),
+    ];
+
+    let first = state.handle_request(&query, "/tmp/sock");
+    assert_eq!(
+        first[0]["files"].as_array().unwrap()[0]["symlink_target"],
+        json!("target-a.txt")
+    );
+
+    let second = state.handle_request(&query, "/tmp/sock");
+    assert_eq!(
+        second[0]["files"].as_array().unwrap()[0]["symlink_target"],
+        json!("target-a.txt")
+    );
+
+    let warm_stats = state.handle_request(
+        &[json!("debug-symlink-target-cache"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert_eq!(warm_stats[0]["cacheHit"], 1);
+    assert_eq!(warm_stats[0]["size"], 1);
+
+    std::thread::sleep(Duration::from_millis(5));
+    std::fs::remove_file(&link).unwrap();
+    symlink("longer-target-b.txt", &link).unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: link,
+            kind: FileChangeKind::Modify,
+        }]),
+    ));
+
+    let retargeted = state.handle_request(&query, "/tmp/sock");
+    assert_eq!(
+        retargeted[0]["files"].as_array().unwrap()[0]["symlink_target"],
+        json!("longer-target-b.txt")
+    );
+}
+
 #[test]
 fn since_command_returns_default_object_fields_for_null_clock() {
     let root = temp_root("since-command");
@@ -2474,4 +2624,11 @@ fn expected_root_case_sensitivity(root: &std::path::Path) -> bool {
     {
         detect_case_sensitivity(root).unwrap()
     }
+}
+
+#[cfg(unix)]
+fn sha1_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
 }

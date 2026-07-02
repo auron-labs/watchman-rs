@@ -21,7 +21,7 @@ use sha1::{Digest, Sha1};
 use pcre2::bytes::RegexBuilder;
 
 use crate::state::{ParsedClock, parse_clock};
-use crate::view::{FileRecord, InMemoryView, QuerySnapshot};
+use crate::view::{ExpensiveFieldCacheKey, FileRecord, InMemoryView, QuerySnapshot};
 
 #[derive(Clone, Debug)]
 struct ParsedPath {
@@ -1557,8 +1557,9 @@ fn compare_relop(relop: RelOp, value: u64) -> bool {
 struct QueryRuntime<'a> {
     snapshot: &'a QuerySnapshot,
     metadata_cache: HashMap<PathBuf, Option<std::fs::Metadata>>,
-    symlink_target_cache: HashMap<PathBuf, Value>,
-    sha1hex_cache: HashMap<PathBuf, Value>,
+    cache_key_cache: HashMap<PathBuf, Option<ExpensiveFieldCacheKey>>,
+    resolved_symlink_target: HashMap<PathBuf, Value>,
+    resolved_sha1hex: HashMap<PathBuf, Value>,
     pending_symlink: HashSet<PathBuf>,
     pending_sha1: HashSet<PathBuf>,
 }
@@ -1568,8 +1569,9 @@ impl<'a> QueryRuntime<'a> {
         Self {
             snapshot,
             metadata_cache: HashMap::new(),
-            symlink_target_cache: HashMap::new(),
-            sha1hex_cache: HashMap::new(),
+            cache_key_cache: HashMap::new(),
+            resolved_symlink_target: HashMap::new(),
+            resolved_sha1hex: HashMap::new(),
             pending_symlink: HashSet::new(),
             pending_sha1: HashSet::new(),
         }
@@ -1589,25 +1591,59 @@ impl<'a> QueryRuntime<'a> {
     }
 
     fn symlink_target_for(&mut self, file: &FileRecord) -> LazyField {
-        if let Some(value) = self.symlink_target_cache.get(&file.path) {
+        if let Some(value) = self.resolved_symlink_target.get(&file.path) {
             return LazyField::Ready(value.clone());
+        }
+        if let Some(key) = self.cache_key_for(file) {
+            if let Some(value) = self
+                .snapshot
+                .expensive_field_caches
+                .get_symlink_target(&key)
+            {
+                return LazyField::Ready(value);
+            }
+        } else {
+            self.snapshot
+                .expensive_field_caches
+                .record_symlink_target_miss();
         }
         self.pending_symlink.insert(file.path.clone());
         LazyField::NeedData
     }
 
     fn sha1hex_for(&mut self, file: &FileRecord) -> LazyField {
-        if let Some(value) = self.sha1hex_cache.get(&file.path) {
+        if let Some(value) = self.resolved_sha1hex.get(&file.path) {
             return LazyField::Ready(value.clone());
+        }
+        if let Some(key) = self.cache_key_for(file) {
+            if let Some(value) = self.snapshot.expensive_field_caches.get_sha1hex(&key) {
+                return LazyField::Ready(value);
+            }
+        } else {
+            self.snapshot.expensive_field_caches.record_sha1hex_miss();
         }
         self.pending_sha1.insert(file.path.clone());
         LazyField::NeedData
+    }
+
+    fn cache_key_for(&mut self, file: &FileRecord) -> Option<ExpensiveFieldCacheKey> {
+        if let Some(cached) = self.cache_key_cache.get(&file.path) {
+            return cached.clone();
+        }
+        let key = self
+            .metadata_for(file)
+            .map(|metadata| ExpensiveFieldCacheKey::from_metadata(file.path.clone(), metadata));
+        self.cache_key_cache.insert(file.path.clone(), key.clone());
+        key
     }
 
     fn load_pending_expensive_fields(&mut self) {
         let pending_symlink: Vec<PathBuf> = self.pending_symlink.drain().collect();
         for path in pending_symlink {
             let full = self.snapshot.root_path.join(&path);
+            let cache_key = std::fs::symlink_metadata(&full)
+                .ok()
+                .map(|metadata| ExpensiveFieldCacheKey::from_metadata(path.clone(), &metadata));
             let value = match std::fs::symlink_metadata(&full) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     std::fs::read_link(&full).map_or(Value::Null, |target| json!(target))
@@ -1615,12 +1651,21 @@ impl<'a> QueryRuntime<'a> {
                 Ok(_) => Value::Null,
                 Err(_) => Value::Null,
             };
-            self.symlink_target_cache.insert(path, value);
+            self.resolved_symlink_target
+                .insert(path.clone(), value.clone());
+            if let Some(cache_key) = cache_key {
+                self.snapshot
+                    .expensive_field_caches
+                    .insert_symlink_target(cache_key, value);
+            }
         }
 
         let pending_sha1: Vec<PathBuf> = self.pending_sha1.drain().collect();
         for path in pending_sha1 {
             let full = self.snapshot.root_path.join(&path);
+            let cache_key = std::fs::symlink_metadata(&full)
+                .ok()
+                .map(|metadata| ExpensiveFieldCacheKey::from_metadata(path.clone(), &metadata));
             let value = match std::fs::symlink_metadata(&full) {
                 Ok(metadata) if metadata.file_type().is_symlink() => Value::Null,
                 Ok(_) => match std::fs::read(&full) {
@@ -1645,7 +1690,12 @@ impl<'a> QueryRuntime<'a> {
                 }
                 Err(err) => format_sha1hex_error(&full, &err),
             };
-            self.sha1hex_cache.insert(path, value);
+            self.resolved_sha1hex.insert(path.clone(), value.clone());
+            if let Some(cache_key) = cache_key {
+                self.snapshot
+                    .expensive_field_caches
+                    .insert_sha1hex(cache_key, value);
+            }
         }
     }
 }
@@ -1852,4 +1902,197 @@ fn query_exec_error(message: &str) -> Value {
         "version": crate::PACKAGE_VERSION,
         "error": format!("watchman::QueryExecError: query failed: {}", message),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let unique = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("watchman-query-{label}-{nanos}-{unique}"));
+        fs::create_dir_all(&path).expect("create temp root");
+        path
+    }
+
+    fn sha1hex(contents: &str) -> String {
+        let mut hasher = Sha1::new();
+        hasher.update(contents.as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn query_field_value(response: &Value, field: &str) -> Value {
+        response["files"][0][field].clone()
+    }
+
+    #[test]
+    fn content_sha1hex_cache_hits_and_invalidates_on_metadata_change() {
+        let root = temp_root("content-sha1hex-cache");
+        let file = root.join("sample.txt");
+        fs::write(&file, "one").expect("write initial file");
+
+        let view = Arc::new(InMemoryView::new_pending(root.clone(), "test", 1));
+        view.reconcile_with_disk();
+
+        let query = json!({"fields": ["name", "content.sha1hex"]});
+        let first = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        assert_eq!(
+            query_field_value(&first, "content.sha1hex"),
+            json!(sha1hex("one"))
+        );
+
+        let caches = view.expensive_field_caches();
+        assert_eq!(
+            caches.sha1hex_stats(),
+            crate::view::ExpensiveFieldCacheStats {
+                items: 1,
+                max_items: 256,
+                hits: 0,
+                misses: 1,
+                evictions: 0,
+            }
+        );
+
+        let second = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        assert_eq!(
+            query_field_value(&second, "content.sha1hex"),
+            json!(sha1hex("one"))
+        );
+        assert_eq!(
+            caches.sha1hex_stats(),
+            crate::view::ExpensiveFieldCacheStats {
+                items: 1,
+                max_items: 256,
+                hits: 1,
+                misses: 1,
+                evictions: 0,
+            }
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+        fs::write(&file, "two").expect("rewrite file with new contents");
+        view.reconcile_with_disk();
+
+        let third = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        assert_eq!(
+            query_field_value(&third, "content.sha1hex"),
+            json!(sha1hex("two"))
+        );
+
+        let stats = caches.sha1hex_stats();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 2);
+        assert!(stats.items >= 1);
+    }
+
+    #[test]
+    fn content_sha1hex_cache_can_be_disabled_with_zero_items() {
+        let root = temp_root("content-sha1hex-cache-disabled");
+        let file = root.join("sample.txt");
+        fs::write(&file, "one").expect("write initial file");
+
+        let view = Arc::new(InMemoryView::new_pending_with_cache_limits(
+            root.clone(),
+            "test",
+            1,
+            0,
+            0,
+        ));
+        view.reconcile_with_disk();
+
+        let query = json!({"fields": ["name", "content.sha1hex"]});
+        let first = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        assert_eq!(
+            query_field_value(&first, "content.sha1hex"),
+            json!(sha1hex("one"))
+        );
+
+        let second = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        assert_eq!(
+            query_field_value(&second, "content.sha1hex"),
+            json!(sha1hex("one"))
+        );
+
+        let stats = view.expensive_field_caches().sha1hex_stats();
+        assert_eq!(stats.items, 0);
+        assert_eq!(stats.max_items, 0);
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 2);
+        assert_eq!(stats.evictions, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_target_cache_hits_and_invalidates_on_metadata_change() {
+        let root = temp_root("symlink-target-cache");
+        let link = root.join("current");
+        symlink("target-a", &link).expect("create initial symlink");
+
+        let view = Arc::new(InMemoryView::new_pending(root.clone(), "test", 1));
+        view.reconcile_with_disk();
+
+        let query = json!({"fields": ["name", "symlink_target"]});
+        let first = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        assert_eq!(
+            query_field_value(&first, "symlink_target"),
+            json!("target-a")
+        );
+
+        let caches = view.expensive_field_caches();
+        assert_eq!(
+            caches.symlink_target_stats(),
+            crate::view::ExpensiveFieldCacheStats {
+                items: 1,
+                max_items: 256,
+                hits: 0,
+                misses: 1,
+                evictions: 0,
+            }
+        );
+
+        let second = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        assert_eq!(
+            query_field_value(&second, "symlink_target"),
+            json!("target-a")
+        );
+        assert_eq!(
+            caches.symlink_target_stats(),
+            crate::view::ExpensiveFieldCacheStats {
+                items: 1,
+                max_items: 256,
+                hits: 1,
+                misses: 1,
+                evictions: 0,
+            }
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+        fs::remove_file(&link).expect("remove symlink before retargeting");
+        symlink("target-b", &link).expect("retarget symlink");
+        view.reconcile_with_disk();
+
+        let third = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        assert_eq!(
+            query_field_value(&third, "symlink_target"),
+            json!("target-b")
+        );
+
+        let stats = caches.symlink_target_stats();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 2);
+        assert!(stats.items >= 1);
+    }
 }
