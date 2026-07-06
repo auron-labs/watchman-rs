@@ -9,6 +9,7 @@ use serde_json::json;
 use watchman::protocol::ProtocolState;
 use watchman::session::ClientSession;
 use watchman::subscription::SubscriptionAction;
+use watchman::subscription::SubscriptionEntry;
 
 #[test]
 fn drop_action_fast_forwards_since_and_suppresses_delivery() {
@@ -272,7 +273,7 @@ fn state_enter_leave_accept_bare_string_and_drive_subscription_pdus() {
 }
 
 #[test]
-fn duplicate_and_unsubscribe_cleanup_do_not_leave_zombies() {
+fn duplicate_subscription_names_must_be_unique_and_unsubscribe_cleanup_do_not_leave_zombies() {
     let root = temp_root("dup");
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -301,6 +302,151 @@ fn duplicate_and_unsubscribe_cleanup_do_not_leave_zombies() {
         "/tmp/sock",
     );
     assert_eq!(state.subscription_since_for_test("sub_dup"), None);
+}
+
+#[test]
+fn duplicate_subscribe_warns_by_default_and_preserves_original_subscription() {
+    let root = configured_temp_root(
+        "duplicate-warning-default",
+        br#"{"enforce_unique_subscription_names":false}
+"#,
+    );
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch-project"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    let original = subscribe_with_query(
+        &mut state,
+        &mut session,
+        &root,
+        json!({"fields": ["name"], "expression": ["name", "lemon"]}),
+    );
+    let duplicate = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root.clone()),
+                json!("sub"),
+                json!({"fields": ["name"], "expression": ["name", "banana"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+
+    assert_eq!(duplicate.len(), 1);
+    assert_eq!(duplicate[0]["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(duplicate[0]["subscribe"], json!("sub"));
+    assert!(duplicate[0].get("clock").is_some());
+    assert_eq!(duplicate[0]["asserted-states"], json!([]));
+    assert_eq!(
+        duplicate[0]["warning"],
+        json!("subscription name 'sub' is not unique")
+    );
+    assert!(duplicate[0].get("error").is_none());
+    assert!(duplicate[0].get("unilateral").is_none());
+
+    assert_subscription_preserved(&session, &original);
+}
+
+#[test]
+fn duplicate_subscribe_with_enforcement_returns_error_and_preserves_original_subscription() {
+    let root = configured_temp_root(
+        "duplicate-warning-enforced",
+        br#"{"enforce_unique_subscription_names":true}
+"#,
+    );
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch-project"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    let original = subscribe_with_query(
+        &mut state,
+        &mut session,
+        &root,
+        json!({"fields": ["name"], "expression": ["name", "lemon"]}),
+    );
+    let duplicate = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root.clone()),
+                json!("sub"),
+                json!({"fields": ["name"], "expression": ["name", "banana"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+
+    assert_eq!(duplicate.len(), 1);
+    assert_eq!(duplicate[0]["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        duplicate[0]["error"],
+        json!("subscription name 'sub' is not unique")
+    );
+    assert!(duplicate[0].get("subscribe").is_none());
+    assert!(duplicate[0].get("warning").is_none());
+    assert!(duplicate[0].get("unilateral").is_none());
+
+    assert_subscription_preserved(&session, &original);
+}
+
+#[test]
+fn duplicate_subscribe_with_wrong_type_config_returns_error_and_preserves_original_subscription() {
+    let root = configured_temp_root(
+        "duplicate-warning-wrong-type",
+        br#"{"enforce_unique_subscription_names":"yes"}
+"#,
+    );
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch-project"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    let original = subscribe_with_query(
+        &mut state,
+        &mut session,
+        &root,
+        json!({"fields": ["name"], "expression": ["name", "lemon"]}),
+    );
+    let duplicate = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root.clone()),
+                json!("sub"),
+                json!({"fields": ["name"], "expression": ["name", "banana"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+
+    assert_eq!(duplicate.len(), 1);
+    assert_eq!(duplicate[0]["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        duplicate[0]["error"],
+        json!(
+            "failed to load config: Expected config value enforce_unique_subscription_names to be a boolean"
+        )
+    );
+    assert!(duplicate[0].get("subscribe").is_none());
+    assert!(duplicate[0].get("warning").is_none());
+    assert!(duplicate[0].get("unilateral").is_none());
+
+    assert_subscription_preserved(&session, &original);
 }
 
 #[test]
@@ -447,11 +593,57 @@ fn flush_subscriptions_cross_root_error_matches_upstream() {
 
 fn temp_root(name: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!(
-        "watchman-server-subscription-semantics-{}-{}",
+        "watchman-server-subscription-semantics-{}-{}-{}",
         std::process::id(),
-        name
+        name,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
+}
+
+fn configured_temp_root(name: &str, config: &[u8]) -> std::path::PathBuf {
+    let root = temp_root(name);
+    std::fs::write(root.join(".watchmanconfig"), config).unwrap();
+    root
+}
+
+fn subscribe_with_query(
+    state: &mut ProtocolState,
+    session: &mut ClientSession,
+    root: &std::path::Path,
+    query: serde_json::Value,
+) -> SubscriptionEntry {
+    let response = state
+        .handle_request_for_session(
+            session,
+            &[json!("subscribe"), json!(root), json!("sub"), query],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(response.len(), 2);
+
+    session
+        .subscriptions()
+        .subscriptions
+        .get("sub")
+        .expect("original subscription should exist")
+        .clone()
+}
+
+fn assert_subscription_preserved(session: &ClientSession, original: &SubscriptionEntry) {
+    let current = session
+        .subscriptions()
+        .subscriptions
+        .get("sub")
+        .expect("duplicate subscribe must preserve original subscription");
+    assert_eq!(session.subscriptions().subscriptions.len(), 1);
+    assert_eq!(current.root, original.root);
+    assert_eq!(current.query, original.query);
+    assert_eq!(current.since, original.since);
+    assert_eq!(current.since_clock, original.since_clock);
 }

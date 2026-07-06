@@ -142,7 +142,9 @@ fn canceled_root_can_be_rewatched_via_watch_project() {
         fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
         let mut registry = RootRegistry::default();
-        let first = registry.watch_path_with_watcher(&root, "fsevents").unwrap();
+        let first = registry
+            .watch_path_with_watcher(&root, platform_default_watcher())
+            .unwrap();
         first.apply_watcher_outcome(WatcherOutcome::CancelRoot);
 
         let resolution = registry.watch_project_path(&child).unwrap();
@@ -153,6 +155,116 @@ fn canceled_root_can_be_rewatched_via_watch_project() {
             registry.list_roots(),
             vec![fs::canonicalize(&root).unwrap()]
         );
+    });
+}
+
+#[test]
+fn watch_path_with_watcher_preserves_direct_platform_override_for_internal_callers() {
+    with_env_locked(|| {
+        let root = temp_path("direct-watcher-override");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut registry = RootRegistry::default();
+        let watched = registry
+            .watch_path_with_watcher(&root, platform_incompatible_watcher())
+            .unwrap();
+
+        assert_eq!(
+            watched.canonical_path(),
+            fs::canonicalize(&root).unwrap().as_path()
+        );
+        assert_eq!(watched.watcher(), platform_incompatible_watcher());
+    });
+}
+
+#[test]
+fn watcher_config_watch_uses_configured_root_watcher_selection() {
+    with_env_locked(|| {
+        for case in watcher_selection_cases() {
+            let root = temp_path(&format!("watch-watcher-{}", case.name));
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join(".watchmanconfig"), &case.config).unwrap();
+
+            let mut state = ProtocolState::default();
+            let response =
+                state.handle_request(&[json!("watch"), json!(root)], "/tmp/watchman.sock");
+
+            match case.expected_watcher {
+                Some(expected) => {
+                    let payload = &response[0];
+                    assert!(
+                        payload.get("error").is_none(),
+                        "unexpected watch error for {}: {payload}",
+                        case.name
+                    );
+                    assert_eq!(
+                        payload.get("watcher").and_then(|value| value.as_str()),
+                        Some(expected)
+                    );
+
+                    let watch_root = payload
+                        .get("watch")
+                        .and_then(|value| value.as_str())
+                        .unwrap();
+                    assert_selected_watcher(&mut state, watch_root, expected);
+                }
+                None => assert_watcher_error(
+                    &response[0],
+                    case.name,
+                    case.expected_error.as_deref().unwrap(),
+                ),
+            }
+        }
+    });
+}
+
+#[test]
+fn watcher_config_watch_project_uses_configured_root_watcher_selection() {
+    with_env_locked(|| {
+        for case in watcher_selection_cases() {
+            let root = temp_path(&format!("watch-project-watcher-{}", case.name));
+            let child = root.join("nested/dir");
+            fs::create_dir_all(&child).unwrap();
+            fs::write(root.join(".watchmanconfig"), &case.config).unwrap();
+
+            let mut state = ProtocolState::default();
+            let response = state.handle_request(
+                &[json!("watch-project"), json!(child)],
+                "/tmp/watchman.sock",
+            );
+
+            match case.expected_watcher {
+                Some(expected) => {
+                    let payload = &response[0];
+                    assert!(
+                        payload.get("error").is_none(),
+                        "unexpected watch-project error for {}: {payload}",
+                        case.name
+                    );
+                    assert_eq!(
+                        payload.get("watcher").and_then(|value| value.as_str()),
+                        Some(expected)
+                    );
+                    assert_eq!(
+                        payload
+                            .get("relative_path")
+                            .and_then(|value| value.as_str()),
+                        Some("nested/dir")
+                    );
+
+                    let watch_root = payload
+                        .get("watch")
+                        .and_then(|value| value.as_str())
+                        .unwrap();
+                    assert_selected_watcher(&mut state, watch_root, expected);
+                }
+                None => assert_watcher_error(
+                    &response[0],
+                    case.name,
+                    case.expected_error.as_deref().unwrap(),
+                ),
+            }
+        }
     });
 }
 
@@ -290,6 +402,112 @@ fn temp_path(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&base);
     base
+}
+
+struct WatcherSelectionCase {
+    name: &'static str,
+    config: String,
+    expected_watcher: Option<&'static str>,
+    expected_error: Option<String>,
+}
+
+fn watcher_selection_cases() -> Vec<WatcherSelectionCase> {
+    vec![
+        WatcherSelectionCase {
+            name: "absent",
+            config: "{}\n".to_string(),
+            expected_watcher: Some(platform_default_watcher()),
+            expected_error: None,
+        },
+        WatcherSelectionCase {
+            name: "auto",
+            config: "{\n  \"watcher\": \"auto\"\n}\n".to_string(),
+            expected_watcher: Some(platform_default_watcher()),
+            expected_error: None,
+        },
+        WatcherSelectionCase {
+            name: "supported",
+            config: format!(
+                "{{\n  \"watcher\": \"{}\"\n}}\n",
+                platform_default_watcher()
+            ),
+            expected_watcher: Some(platform_default_watcher()),
+            expected_error: None,
+        },
+        WatcherSelectionCase {
+            name: "platform-incompatible",
+            config: format!(
+                "{{\n  \"watcher\": \"{}\"\n}}\n",
+                platform_incompatible_watcher()
+            ),
+            expected_watcher: None,
+            expected_error: Some(format!(
+                "unsupported watcher backend `{}` on this platform",
+                platform_incompatible_watcher()
+            )),
+        },
+        WatcherSelectionCase {
+            name: "unsupported",
+            config: "{\n  \"watcher\": \"kqueue\"\n}\n".to_string(),
+            expected_watcher: None,
+            expected_error: Some("unsupported watcher backend `kqueue`".to_string()),
+        },
+    ]
+}
+
+fn platform_default_watcher() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "fsevents"
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "inotify"
+    }
+}
+
+fn platform_incompatible_watcher() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "inotify"
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "fsevents"
+    }
+}
+
+fn assert_selected_watcher(state: &mut ProtocolState, watch_root: &str, expected: &str) {
+    let root_status = state.handle_request(
+        &[json!("debug-root-status"), json!(watch_root)],
+        "/tmp/watchman.sock",
+    );
+    assert_eq!(
+        root_status[0]["root_status"]["watcher"].as_str(),
+        Some(expected)
+    );
+
+    let watcher_info = state.handle_request(
+        &[json!("debug-watcher-info"), json!(watch_root)],
+        "/tmp/watchman.sock",
+    );
+    assert_eq!(
+        watcher_info[0]["watcher-debug-info"]["watcher"].as_str(),
+        Some(expected)
+    );
+}
+
+fn assert_watcher_error(payload: &serde_json::Value, case_name: &str, expected_error: &str) {
+    let error = payload
+        .get("error")
+        .and_then(|value| value.as_str())
+        .unwrap_or_else(|| panic!("expected watcher selection error for {case_name}: {payload}"));
+    assert!(
+        error.contains(expected_error),
+        "expected watcher error containing `{expected_error}` for {case_name}, got: {error}"
+    );
 }
 
 fn with_watchman_config<T>(path: &PathBuf, f: impl FnOnce() -> T) -> T {

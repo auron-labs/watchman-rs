@@ -119,7 +119,10 @@ enum StringVariant {
 #[test]
 fn test_bunser_decodes_v1_fixture_payload() {
     assert_eq!(BASIC_V1_SERIALIZED[1], 1);
-    assert_eq!(i32::from_le_bytes(BASIC_V1_SERIALIZED[3..7].try_into().unwrap()), 51);
+    assert_eq!(
+        i32::from_le_bytes(BASIC_V1_SERIALIZED[3..7].try_into().unwrap()),
+        51
+    );
 
     let mut bunser = Bunser::new(SliceRead::new(&BASIC_V1_SERIALIZED[7..]));
 
@@ -142,11 +145,14 @@ fn test_bunser_decodes_v1_fixture_payload() {
         },
     };
 
-    assert_eq!(decoded, V1Fixture {
-        name: b"watchman".to_vec(),
-        values: vec![7, 42, 1024],
-        enabled: true,
-    });
+    assert_eq!(
+        decoded,
+        V1Fixture {
+            name: b"watchman".to_vec(),
+            values: vec![7, 42, 1024],
+            enabled: true,
+        }
+    );
     assert_eq!(bunser.read_count() as usize, BASIC_V1_SERIALIZED.len() - 7);
 }
 

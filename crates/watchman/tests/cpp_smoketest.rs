@@ -2716,7 +2716,11 @@ async fn run_smoke_scenario(implementation: Implementation) -> serde_json::Value
     let watch_list_after_del_all = request_json(&client, vec![json!("watch-list")]).await;
     let shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     drop(client);
     daemon.wait(Duration::from_secs(5));
@@ -2784,7 +2788,11 @@ async fn run_info_surface_scenario(implementation: Implementation) -> serde_json
 
     let shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     drop(client);
     daemon.wait(Duration::from_secs(5));
@@ -2877,7 +2885,11 @@ async fn run_get_config_surface_scenario(implementation: Implementation) -> serd
 
     let shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     drop(client);
     daemon.wait(Duration::from_secs(5));
@@ -2963,7 +2975,11 @@ async fn run_clock_surface_scenario(implementation: Implementation) -> serde_jso
 
     let shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     drop(client);
     daemon.wait(Duration::from_secs(5));
@@ -4318,7 +4334,11 @@ async fn run_trigger_execution_scenario(implementation: Implementation) -> serde
     .await;
     let shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     drop(client);
     daemon.wait(Duration::from_secs(5));
@@ -4451,7 +4471,11 @@ async fn run_watcher_runtime_scenario(implementation: Implementation) -> serde_j
 
     let shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     drop(client);
     daemon.wait(Duration::from_secs(5));
@@ -11132,7 +11156,11 @@ async fn run_request_id_surface_scenario(implementation: Implementation) -> serd
 
     let _shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     drop(client);
     daemon.wait(Duration::from_secs(5));
@@ -12908,7 +12936,11 @@ async fn run_hg_scm_subscription_scenario(implementation: Implementation) -> ser
 
     let shutdown = run_cli_json_request(
         implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "shutdown-server"],
+        &[
+            "--sockname",
+            paths.sock.to_str().unwrap(),
+            "shutdown-server",
+        ],
     );
     drop(stream);
     drop(client);
@@ -14062,12 +14094,9 @@ fn socket_json_request_collect_packets(
         }
         packets.push(value);
     };
-    while let Some(value) = try_wait_for_json_matching(
-        stream,
-        read_buffer,
-        |_| true,
-        Duration::from_millis(250),
-    ) {
+    while let Some(value) =
+        try_wait_for_json_matching(stream, read_buffer, |_| true, Duration::from_millis(250))
+    {
         packets.push(value);
     }
     (response, packets)
