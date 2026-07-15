@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use structopt::StructOpt;
 
 use crate::audit::AuditCmd;
+use crate::diag::DiagCmd;
 use crate::rage::RageCmd;
 
 pub const FOREGROUND: &str = "--foreground";
@@ -45,6 +46,7 @@ const JSON_COMMAND_SHORT: &str = "-j";
 #[derive(Debug)]
 pub enum Command {
     Audit(AuditCmd),
+    Diag(DiagCmd),
     Rage(RageCmd),
 }
 
@@ -106,6 +108,8 @@ pub struct Cli {
 enum CliCommand {
     #[structopt(name = "audit")]
     Audit(AuditCmd),
+    #[structopt(name = "diag")]
+    Diag(DiagCmd),
     #[structopt(name = "rage")]
     Rage(RageCmd),
 }
@@ -167,6 +171,7 @@ impl Cli {
 
                 Ok(Invocation::Command(match command {
                     CliCommand::Audit(cmd) => Command::Audit(cmd),
+                    CliCommand::Diag(cmd) => Command::Diag(cmd),
                     CliCommand::Rage(cmd) => Command::Rage(cmd),
                 }))
             }
@@ -1101,6 +1106,53 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_diag_subcommand() {
+        let cli = Cli::from_iter_safe(["watchman", "diag"]).expect("diag subcommand should parse");
+
+        let Invocation::Command(Command::Diag(_)) =
+            cli.into_invocation().expect("diag invocation should work")
+        else {
+            panic!("expected diag command invocation");
+        };
+    }
+
+    #[test]
+    fn cli_parses_diag_subcommand_overrides() {
+        let cli = Cli::from_iter_safe([
+            "watchman",
+            "diag",
+            "--socket",
+            "/tmp/watchman.sock",
+            "--watchman-cli-path",
+            "/tmp/watchman-cli",
+        ])
+        .expect("diag overrides should parse");
+
+        let Invocation::Command(Command::Diag(cmd)) =
+            cli.into_invocation().expect("diag invocation should work")
+        else {
+            panic!("expected diag command invocation");
+        };
+
+        assert_eq!(
+            cmd.socket_override(),
+            Some(PathBuf::from("/tmp/watchman.sock")).as_deref()
+        );
+        assert_eq!(
+            cmd.watchman_cli_path_override(),
+            Some(PathBuf::from("/tmp/watchman-cli")).as_deref()
+        );
+    }
+
+    #[test]
+    fn cli_recognizes_diag_help() {
+        let err = Cli::from_iter_safe(["watchman", "diag", "--help"])
+            .expect_err("diag help should be recognized");
+
+        assert!(err.to_string().contains("watchman diag"));
+    }
+
+    #[test]
     fn cli_rejects_mixing_subcommands_and_daemon_flags() {
         let err = Cli::from_iter_safe(["watchman", "audit", "/tmp/repo", "--foreground"])
             .expect_err("subcommands should not accept daemon flags");
@@ -1412,7 +1464,9 @@ mod tests {
 
     fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
@@ -1426,10 +1480,7 @@ mod tests {
             let args = Args::parse(["watchman", "--foreground"].into_iter().map(str::to_string))
                 .expect("foreground startup should default the socket path");
 
-            assert_eq!(
-                args.unix_listener_path,
-                runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
-            );
+            assert_eq!(args.unix_listener_path, super::default_socket_path());
         }
 
         let _ = std::fs::remove_dir_all(&runtime_dir);
@@ -1448,10 +1499,7 @@ mod tests {
                 panic!("expected daemon invocation");
             };
 
-            assert_eq!(
-                args.unix_listener_path,
-                runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
-            );
+            assert_eq!(args.unix_listener_path, super::default_socket_path());
         }
 
         let _ = std::fs::remove_dir_all(&runtime_dir);

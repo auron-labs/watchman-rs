@@ -180,7 +180,7 @@ impl Connector {
         self
     }
 
-    async fn resolve_unix_domain_path(&self) -> Result<PathBuf, Error> {
+    pub async fn resolve_unix_domain_path(&self) -> Result<PathBuf, Error> {
         if let Some(path) = self.unix_domain.as_ref() {
             Ok(path.clone())
         } else {

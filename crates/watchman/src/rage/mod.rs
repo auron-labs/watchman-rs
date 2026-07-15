@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::ffi::OsString;
 use std::fs::DirEntry;
 use std::fs::File;
 use std::io;
@@ -18,6 +19,8 @@ use crate::CanonicalPath;
 use crate::Client;
 use crate::Connector;
 use crate::ResolvedRoot;
+use crate::diag::WatchmanCli;
+use crate::diag::connector_from_cli_overrides;
 use crate::prelude::GetConfigRequest;
 use anyhow::Result;
 use duct::Expression;
@@ -83,14 +86,19 @@ fn getuid() -> nix::unistd::Uid {
 struct WatchmanRage {
     stream: Stream,
     connector: Connector,
+    watchman_cli: WatchmanCli,
 }
 
 impl WatchmanRage {
-    async fn new(connector: Connector) -> Self {
+    async fn new(connector: Connector, watchman_cli: WatchmanCli) -> Self {
         let hostname = System::host_name();
         let stream = Stream::new(hostname);
 
-        Self { stream, connector }
+        Self {
+            stream,
+            connector,
+            watchman_cli,
+        }
     }
 
     fn empty_line(&mut self) -> Result<()> {
@@ -412,7 +420,11 @@ impl WatchmanRage {
         }
 
         // TODO: connect timeself.stream
-        let client = self.connector.connect().await?;
+        let socket = self.connector.resolve_unix_domain_path().await?;
+        let client = Connector::default()
+            .unix_domain_socket(&socket)
+            .connect()
+            .await?;
         let version = client.version().await?;
 
         writeln!(self.stream, "Watchman service information:")?;
@@ -422,7 +434,8 @@ impl WatchmanRage {
         writeln!(
             self.stream,
             "{}",
-            cmd!("watchman", "--pretty", "debug-status").read()
+            self.read_watchman_debug_command(&socket, ["--pretty", "debug-status"])
+                .await
         )?;
 
         // TODO(zeyi): it's probably better if this can return `ResolvedRoot`
@@ -436,6 +449,7 @@ impl WatchmanRage {
             writeln!(self.stream)?;
 
             let option = AuditOption {
+                crawl_limit: Some(256),
                 silent: true,
                 ..Default::default()
             };
@@ -450,7 +464,7 @@ impl WatchmanRage {
             }
             writeln!(self.stream)?;
 
-            self.collect_watch_info(&client, watch).await.ok();
+            self.collect_watch_info(&socket, &client, watch).await.ok();
         }
 
         Ok(())
@@ -499,7 +513,12 @@ impl WatchmanRage {
         Ok(())
     }
 
-    async fn collect_watch_info(&mut self, client: &Client, repo: &Path) -> Result<()> {
+    async fn collect_watch_info(
+        &mut self,
+        socket: &Path,
+        client: &Client,
+        repo: &Path,
+    ) -> Result<()> {
         let root = match client
             .resolve_root(CanonicalPath::with_canonicalized_path(repo.into()))
             .await
@@ -543,7 +562,14 @@ impl WatchmanRage {
             writeln!(
                 self.stream,
                 "{}\n",
-                cmd!("watchman", "debug-contenthash", repo).read()
+                self.read_watchman_debug_command(
+                    socket,
+                    [
+                        OsString::from("debug-contenthash"),
+                        repo.as_os_str().to_os_string()
+                    ],
+                )
+                .await
             )?;
 
             writeln!(
@@ -554,7 +580,14 @@ impl WatchmanRage {
             writeln!(
                 self.stream,
                 "{}\n",
-                cmd!("watchman", "debug-symlink-target-cache", repo).read()
+                self.read_watchman_debug_command(
+                    socket,
+                    [
+                        OsString::from("debug-symlink-target-cache"),
+                        repo.as_os_str().to_os_string(),
+                    ],
+                )
+                .await
             )?;
         }
 
@@ -562,17 +595,42 @@ impl WatchmanRage {
         writeln!(
             self.stream,
             "{}\n",
-            cmd!("watchman", "debug-get-subscriptions", repo).read()
+            self.read_watchman_debug_command(
+                socket,
+                [
+                    OsString::from("debug-get-subscriptions"),
+                    repo.as_os_str().to_os_string(),
+                ],
+            )
+            .await
         )?;
 
         writeln!(self.stream, "Asserted states for {}", repo.display())?;
         writeln!(
             self.stream,
             "{}\n",
-            cmd!("watchman", "debug-get-asserted-states", repo).read()
+            self.read_watchman_debug_command(
+                socket,
+                [
+                    OsString::from("debug-get-asserted-states"),
+                    repo.as_os_str().to_os_string(),
+                ],
+            )
+            .await
         )?;
 
         Ok(())
+    }
+
+    async fn read_watchman_debug_command<I, S>(&self, socket: &Path, args: I) -> String
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.watchman_cli
+            .run_with_socket(socket, args)
+            .await
+            .map_or_else(|e| format!("{e:#}"), |x| x)
     }
 
     fn wait(self) {
@@ -614,19 +672,15 @@ where
 
 impl RageCmd {
     fn connector(&self) -> Connector {
-        let mut connector = if let Some(socket) = self.socket.as_ref() {
-            Connector::default().unix_domain_socket(socket)
-        } else {
-            Connector::new()
-        };
-        if let Some(path) = self.watchman_cli_path.as_ref() {
-            connector = connector.watchman_cli_path(path);
-        }
-        connector
+        connector_from_cli_overrides(self.socket.as_deref(), self.watchman_cli_path.as_deref())
     }
 
     pub async fn run(&self) -> Result<()> {
-        let mut rage = WatchmanRage::new(self.connector()).await;
+        let mut rage = WatchmanRage::new(
+            self.connector(),
+            WatchmanCli::new(self.watchman_cli_path.as_deref()),
+        )
+        .await;
         rage.run().await?;
         rage.wait();
 
@@ -689,7 +743,8 @@ mod tests {
         let bin_dir = temp_path("rage-bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let args_log = temp_path("rage.args");
-        write_watchman_cli(&bin_dir.join("watchman"), &sock, &args_log);
+        let cli_path = bin_dir.join("watchman");
+        write_watchman_cli(&cli_path, &sock, &args_log);
 
         let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
         let _path_guard = EnvVarGuard::set("PATH", prepend_path(&bin_dir));
@@ -698,9 +753,10 @@ mod tests {
             stream: Stream::new(None),
             connector: RageCmd {
                 socket: None,
-                watchman_cli_path: Some(bin_dir.join("watchman")),
+                watchman_cli_path: Some(cli_path.clone()),
             }
             .connector(),
+            watchman_cli: WatchmanCli::new(Some(cli_path.as_path())),
         };
         rage.print_watchman_service_info().await.unwrap();
 
@@ -741,6 +797,7 @@ mod tests {
                 watchman_cli_path: None,
             }
             .connector(),
+            watchman_cli: WatchmanCli::new(None),
         };
         rage.print_watchman_service_info().await.unwrap();
 

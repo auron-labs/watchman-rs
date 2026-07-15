@@ -51,6 +51,7 @@ fn should_print_version(argv: &[std::ffi::OsString]) -> bool {
 async fn dispatch(invocation: Invocation) -> anyhow::Result<()> {
     match invocation {
         Invocation::Command(Command::Audit(cmd)) => cmd.run().await,
+        Invocation::Command(Command::Diag(cmd)) => cmd.run().await,
         Invocation::Command(Command::Rage(cmd)) => cmd.run().await,
         Invocation::Request(request) => run_request(request),
         Invocation::Daemon(args) => {

@@ -66,6 +66,7 @@ pub mod cookie_sync;
 pub mod daemon;
 pub mod debug_cmds;
 pub mod delegate;
+pub mod diag;
 pub mod expr;
 pub mod fields;
 pub mod fs_detect;
