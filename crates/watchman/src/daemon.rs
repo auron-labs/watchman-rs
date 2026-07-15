@@ -9,6 +9,8 @@ use crate::args::Args;
 #[cfg(unix)]
 use crate::config::Configuration;
 use crate::logging;
+#[cfg(windows)]
+use crate::named_pipe::NamedPipeServer;
 use crate::process_lock::ProcessLock;
 use crate::protocol::{Encoding, ProtocolState};
 use crate::session::ClientSession;
@@ -30,6 +32,7 @@ use nix::unistd::Uid;
 use serde_json::json;
 use std::io::ErrorKind;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::fd::FromRawFd;
@@ -39,11 +42,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
 use std::sync::{Arc, Mutex};
-#[cfg(unix)]
 use std::thread;
 
 const BSER_INT8: u8 = 0x03;
@@ -53,7 +53,6 @@ const BSER_INT64: u8 = 0x06;
 #[cfg(unix)]
 const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
-#[cfg(unix)]
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(unix)]
@@ -89,7 +88,6 @@ pub fn set_unix_stream_write_timeout(
     apply_socket_timeout(stream.set_write_timeout(duration), "write")
 }
 
-#[cfg(unix)]
 struct SessionCleanup {
     state: Arc<Mutex<ProtocolState>>,
     session_id: u64,
@@ -101,7 +99,6 @@ enum ReadRequestResult {
     Closed,
 }
 
-#[cfg(unix)]
 impl Drop for SessionCleanup {
     fn drop(&mut self) {
         self.state
@@ -117,6 +114,7 @@ pub fn run_foreground(args: Args) -> anyhow::Result<()> {
     serve(args, None)
 }
 
+#[cfg(unix)]
 pub fn spawn_background(args: Args) -> anyhow::Result<()> {
     let process_lock = acquire_lock(&args)?;
     let (mut parent_pipe, mut child_fd) = startup_status_pipe()?;
@@ -167,6 +165,44 @@ pub fn spawn_background(args: Args) -> anyhow::Result<()> {
         let _ = write_startup_status(&mut child_fd, Err(anyhow!(err.to_string())));
     }
     result
+}
+
+#[cfg(windows)]
+pub fn spawn_background(args: Args) -> anyhow::Result<()> {
+    let pipe_path = args
+        .named_pipe_path
+        .as_deref()
+        .context("Windows daemon requires --named-pipe-path")?;
+    let executable = std::env::current_exe().context("resolving the watchman executable path")?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("--foreground")
+        .arg("--named-pipe-path")
+        .arg(pipe_path);
+    if let Some(logfile) = args.logfile {
+        command.arg("--logfile").arg(logfile);
+    }
+    if let Some(log_level) = args.log_level {
+        command.arg("--log-level").arg(log_level.as_str());
+    }
+    if let Some(statefile) = args.statefile {
+        command.arg("--statefile").arg(statefile);
+    }
+    if args.no_save_state {
+        command.arg("--no-save-state");
+    }
+    if let Some(pidfile) = args.pidfile {
+        command.arg("--pidfile").arg(pidfile);
+    }
+    command
+        .spawn()
+        .context("spawning the Windows watchman daemon")?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn spawn_background(args: Args) -> anyhow::Result<()> {
+    run_foreground(args)
 }
 
 fn acquire_lock(args: &Args) -> anyhow::Result<Option<ProcessLock>> {
@@ -440,7 +476,34 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
         let state = Arc::clone(&state);
         let sockname = sockname.clone();
         thread::spawn(move || {
-            if let Err(err) = handle_client(stream, state, &sockname) {
+            let result = (|| -> anyhow::Result<()> {
+                set_unix_stream_read_timeout(&stream, Some(std::time::Duration::from_millis(50)))?;
+                handle_client(
+                    stream,
+                    state,
+                    &sockname,
+                    |stream, state, request_bytes, request| {
+                        let should_proxy = {
+                            let state = state.lock().unwrap_or_else(|err| err.into_inner());
+                            state.should_proxy_saved_state_subscription(request)
+                        };
+                        if !should_proxy {
+                            return Ok(false);
+                        }
+                        let delegated = {
+                            let state = state.lock().unwrap_or_else(|err| err.into_inner());
+                            state.open_cpp_delegate_stream()?
+                        };
+                        let Some(mut delegated) = delegated else {
+                            return Ok(false);
+                        };
+                        delegated.write_all(request_bytes)?;
+                        proxy_connection(stream.try_clone()?, delegated)?;
+                        Ok(true)
+                    },
+                )
+            })();
+            if let Err(err) = result {
                 eprintln!("{err}");
             }
         });
@@ -455,9 +518,75 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn serve(args: Args, _startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
+    serve_named_pipe(args)
+}
+
+#[cfg(windows)]
+fn serve_named_pipe(args: Args) -> anyhow::Result<()> {
+    signals::install_signal_handlers();
+    logging::initialize(
+        args.logfile.as_deref(),
+        args.log_level.unwrap_or(logging::LogLevel::Err),
+    )?;
+    let pipe_path = args
+        .named_pipe_path
+        .as_deref()
+        .context("Windows daemon requires --named-pipe-path")?;
+    let statefile = if args.no_save_state {
+        None
+    } else {
+        args.statefile.clone()
+    };
+    let (state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
+    let state = Arc::new(Mutex::new(state));
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+
+    let mut pipe = NamedPipeServer::create(pipe_path)
+        .with_context(|| format!("creating named pipe {}", pipe_path.display()))?;
+    if std::env::var_os("WATCHMAN_RUST_EXIT_AFTER_BIND").is_some() {
+        return Ok(());
+    }
+
+    let sockname = pipe_path.display().to_string();
+    loop {
+        if signals::should_stop() {
+            break;
+        }
+        if !pipe.poll_connect()? {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            continue;
+        }
+
+        let stream = pipe.into_file();
+        // A named-pipe instance accepts only one client. Create the replacement before
+        // dispatching this client so another client can connect while it is being served.
+        pipe = NamedPipeServer::create(pipe_path)
+            .with_context(|| format!("creating named pipe {}", pipe_path.display()))?;
+        let state = Arc::clone(&state);
+        let sockname = sockname.clone();
+        thread::spawn(move || {
+            if let Err(err) =
+                handle_client(stream, state, &sockname, |_stream, _state, _, _| Ok(false))
+            {
+                eprintln!("{err}");
+            }
+        });
+    }
+
+    state
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .persist_and_sync()?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn serve(_args: Args, _startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
-    anyhow::bail!("watchman-rs daemon currently supports Unix only")
+    anyhow::bail!("watchman-rs daemon does not support this platform")
 }
 
 #[cfg(unix)]
@@ -550,13 +679,21 @@ fn publish_discovery_socket_path(socket_path: &std::path::Path) -> anyhow::Resul
     Ok(())
 }
 
-#[cfg(unix)]
-fn handle_client(
-    mut stream: UnixStream,
+fn handle_client<S, P>(
+    mut stream: S,
     state: Arc<Mutex<ProtocolState>>,
     sockname: &str,
-) -> anyhow::Result<()> {
-    set_unix_stream_read_timeout(&stream, Some(std::time::Duration::from_millis(50)))?;
+    mut proxy_request: P,
+) -> anyhow::Result<()>
+where
+    S: Read + Write,
+    P: FnMut(
+        &mut S,
+        &Arc<Mutex<ProtocolState>>,
+        &[u8],
+        &[serde_json::Value],
+    ) -> anyhow::Result<bool>,
+{
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let _cleanup = SessionCleanup {
         state: Arc::clone(&state),
@@ -597,20 +734,8 @@ fn handle_client(
             }
         };
         session_encoding = encoding;
-        let should_proxy = {
-            let state = state.lock().unwrap_or_else(|err| err.into_inner());
-            state.should_proxy_saved_state_subscription(&request)
-        };
-        if should_proxy {
-            let delegated = {
-                let state = state.lock().unwrap_or_else(|err| err.into_inner());
-                state.open_cpp_delegate_stream()?
-            };
-            if let Some(mut delegated) = delegated {
-                delegated.write_all(&buf)?;
-                proxy_connection(stream, delegated)?;
-                break;
-            }
+        if proxy_request(&mut stream, &state, &buf, &request)? {
+            break;
         }
         let response = {
             let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
@@ -1038,6 +1163,7 @@ fn normalize_bser_request(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     }
 }
 
+#[cfg(unix)]
 fn detach_stdio_to_dev_null() -> anyhow::Result<()> {
     let dev_null = std::fs::OpenOptions::new()
         .read(true)

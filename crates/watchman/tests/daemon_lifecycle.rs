@@ -24,7 +24,7 @@ use std::os::unix::net::UnixListener;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -2348,6 +2348,24 @@ fn binary_named_pipe_only_on_unix_uses_default_runtime_socket() {
     }
 
     let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_foreground_without_named_pipe_uses_default_named_pipe() {
+    let _guard = lifecycle_test_lock();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg("--foreground")
+        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+        .status()
+        .expect("watchman binary should launch with the default named pipe");
+    assert!(
+        status.success(),
+        "daemon should start with the default named pipe"
+    );
+
     signals::reset_stop_state_for_test();
 }
 

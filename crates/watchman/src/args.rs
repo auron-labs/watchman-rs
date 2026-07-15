@@ -8,6 +8,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+#[cfg(windows)]
+use anyhow::Context;
 use structopt::StructOpt;
 
 use crate::audit::AuditCmd;
@@ -218,7 +220,7 @@ impl DaemonArgs {
             args: Vec::new(),
             json_stdin: false,
             sockname,
-            named_pipe_path: self.named_pipe_path,
+            named_pipe_path: select_named_pipe_path(self.named_pipe_path)?,
             logfile: self.logfile,
             log_level: parse_startup_log_level(self.log_level)?,
             statefile: self.statefile,
@@ -257,7 +259,7 @@ impl TryFrom<DaemonArgs> for Args {
             inetd: args.inetd,
             no_site_spawner: args.no_site_spawner,
             unix_listener_path,
-            named_pipe_path: args.named_pipe_path,
+            named_pipe_path: select_named_pipe_path(args.named_pipe_path)?,
             logfile: args.logfile,
             log_level: parse_startup_log_level(args.log_level)?,
             statefile: args.statefile,
@@ -378,6 +380,7 @@ impl Args {
             (Some(unix_listener_path), _) => unix_listener_path,
             (None, _) => default_socket_path(),
         };
+        let named_pipe_path = select_named_pipe_path(named_pipe_path)?;
         let _ = no_spawn;
         Ok(Self {
             foreground,
@@ -661,6 +664,11 @@ where
         index += 1;
     }
 
+    let named_pipe_path = match select_named_pipe_path(named_pipe_path) {
+        Ok(path) => path,
+        Err(err) => return Some(Err(err)),
+    };
+
     if saw_daemon_flag {
         if !positionals.is_empty() {
             return Some(Err(anyhow::anyhow!(
@@ -798,6 +806,7 @@ fn parse_startup_log_level_value(value: &str) -> anyhow::Result<crate::logging::
         .ok_or_else(|| anyhow::anyhow!("invalid value for --log-level; use one of 0, 1 or 2"))
 }
 
+#[cfg(unix)]
 fn default_socket_path() -> PathBuf {
     let runtime_dir = if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         path.join("watchman")
@@ -806,6 +815,49 @@ fn default_socket_path() -> PathBuf {
     };
 
     runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
+}
+
+#[cfg(not(unix))]
+fn default_socket_path() -> PathBuf {
+    PathBuf::new()
+}
+
+fn select_named_pipe_path(named_pipe_path: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
+    #[cfg(windows)]
+    {
+        // Match upstream Watchman: every Windows user gets a stable default pipe,
+        // so requests and daemon startup work without --named-pipe-path.
+        Ok(Some(match named_pipe_path {
+            Some(path) => path,
+            None => default_named_pipe_path()?,
+        }))
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(named_pipe_path)
+    }
+}
+
+#[cfg(windows)]
+pub fn default_named_pipe_path() -> anyhow::Result<PathBuf> {
+    use winapi::shared::minwindef::DWORD;
+    use winapi::um::winbase::GetUserNameW;
+
+    // GetUserNameW returns the local account name, unlike USERNAME which can
+    // contain a domain-qualified value. This is the identity upstream uses.
+    let mut username = [0_u16; 256];
+    let mut length = username.len() as DWORD;
+    // SAFETY: `username` is writable for `length` UTF-16 code units, and
+    // `length` points to valid initialized storage as required by GetUserNameW.
+    let success = unsafe { GetUserNameW(username.as_mut_ptr(), &mut length) };
+    if success == 0 || length == 0 {
+        return Err(std::io::Error::last_os_error()).context("getting the Windows user name");
+    }
+
+    let username = String::from_utf16(&username[..length as usize - 1])
+        .context("decoding the Windows user name")?;
+    Ok(PathBuf::from(format!(r"\\.\pipe\watchman-{username}")))
 }
 
 #[cfg(test)]
@@ -1184,6 +1236,26 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn parse_preserves_explicit_named_pipe_path_on_windows() {
+        let args = Args::parse(
+            [
+                "watchman",
+                "--foreground",
+                r"--named-pipe-path=\\.\pipe\watchman-explicit-test",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("explicit named pipe path should be accepted");
+
+        assert_eq!(
+            args.named_pipe_path,
+            Some(PathBuf::from(r"\\.\pipe\watchman-explicit-test"))
+        );
+    }
+
     #[test]
     fn compat_parser_recognizes_request_mode() {
         let Some(Ok(Invocation::Request(request))) =
@@ -1503,5 +1575,17 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_selects_upstream_default_named_pipe_path_on_windows() {
+        let args = Args::parse(["watchman", "--foreground"].into_iter().map(str::to_string))
+            .expect("foreground startup should default the named pipe path");
+
+        assert_eq!(
+            args.named_pipe_path,
+            Some(super::default_named_pipe_path().expect("Windows user name should be available"))
+        );
     }
 }

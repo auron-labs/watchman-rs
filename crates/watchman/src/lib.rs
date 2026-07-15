@@ -71,6 +71,9 @@ pub mod expr;
 pub mod fields;
 pub mod fs_detect;
 pub mod logging;
+#[cfg(windows)]
+pub mod named_pipe;
+#[cfg(not(windows))]
 mod named_pipe;
 pub mod pdu;
 pub mod persistence;

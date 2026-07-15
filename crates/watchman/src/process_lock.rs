@@ -5,15 +5,23 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 pub struct ProcessLock {
     lock_file: std::fs::File,
 }
 
+#[cfg(not(unix))]
+pub struct ProcessLock;
+
+#[cfg(unix)]
 impl ProcessLock {
     pub fn try_acquire(pidfile: &Path) -> anyhow::Result<Self> {
         let lock_file = OpenOptions::new()
@@ -46,6 +54,17 @@ impl ProcessLock {
         self.lock_file.set_len(0)?;
         (&self.lock_file).write_all(std::process::id().to_string().as_bytes())?;
         self.lock_file.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+impl ProcessLock {
+    pub fn try_acquire(_pidfile: &Path) -> anyhow::Result<Self> {
+        anyhow::bail!("pidfile locks are not supported on this platform")
+    }
+
+    pub fn write_pid(&self) -> anyhow::Result<()> {
         Ok(())
     }
 }

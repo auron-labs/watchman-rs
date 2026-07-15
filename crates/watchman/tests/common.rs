@@ -8,13 +8,18 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::thread;
 
+#[cfg(unix)]
 use watchman::protocol::Encoding;
 
 pub fn env_lock() -> &'static Mutex<()> {
@@ -55,6 +60,7 @@ impl Drop for EnvVarGuard {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 pub enum DebugStatusBehavior {
     Success,
@@ -62,6 +68,7 @@ pub enum DebugStatusBehavior {
     FailWithSensitiveOutput,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 pub enum WatcherKind {
     Inotify,
@@ -69,6 +76,7 @@ pub enum WatcherKind {
     Eden,
 }
 
+#[cfg(unix)]
 impl WatcherKind {
     fn as_str(self) -> &'static str {
         match self {
@@ -89,6 +97,19 @@ pub fn temp_path(name: &str) -> PathBuf {
     path
 }
 
+#[cfg(windows)]
+pub fn named_pipe_path(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    PathBuf::from(format!(
+        r"\\.\pipe\watchman-rs-test-{name}-{}-{id}",
+        std::process::id()
+    ))
+}
+
+#[cfg(unix)]
 pub fn wait_for_socket(sock: &Path) {
     for _ in 0..50 {
         if sock.exists() {
@@ -99,6 +120,7 @@ pub fn wait_for_socket(sock: &Path) {
     panic!("socket was not created: {}", sock.display());
 }
 
+#[cfg(unix)]
 pub fn write_fake_watchman_cli(
     cli: &Path,
     sock: &Path,
@@ -134,6 +156,7 @@ pub fn write_fake_watchman_cli(
     fs::set_permissions(cli, perms).unwrap();
 }
 
+#[cfg(unix)]
 pub fn spawn_server(
     sock: &Path,
     root: &Path,
@@ -215,6 +238,7 @@ pub fn spawn_server(
     })
 }
 
+#[cfg(unix)]
 fn diag_query_result(root: &Path) -> serde_json::Value {
     let hello = query_file_entry(root, "hello.txt");
     let config = query_file_entry(root, ".watchmanconfig");
@@ -227,6 +251,7 @@ fn diag_query_result(root: &Path) -> serde_json::Value {
     })
 }
 
+#[cfg(unix)]
 fn query_file_entry(root: &Path, name: &str) -> serde_json::Value {
     let metadata = fs::metadata(root.join(name)).unwrap();
     #[cfg(unix)]
@@ -252,6 +277,7 @@ fn query_file_entry(root: &Path, name: &str) -> serde_json::Value {
     })
 }
 
+#[cfg(unix)]
 fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {

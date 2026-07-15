@@ -53,7 +53,20 @@ async fn dispatch(invocation: Invocation) -> anyhow::Result<()> {
         Invocation::Command(Command::Audit(cmd)) => cmd.run().await,
         Invocation::Command(Command::Diag(cmd)) => cmd.run().await,
         Invocation::Command(Command::Rage(cmd)) => cmd.run().await,
-        Invocation::Request(request) => run_request(request),
+        Invocation::Request(request) => {
+            #[cfg(unix)]
+            {
+                run_request(request)
+            }
+            #[cfg(windows)]
+            {
+                run_request(request).await
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                run_request(request)
+            }
+        }
         Invocation::Daemon(args) => {
             if args.foreground || args.inetd {
                 run_foreground(args)
@@ -234,6 +247,116 @@ fn spawn_requested_daemon(request: &RequestCommand) -> anyhow::Result<()> {
     })
 }
 
+#[cfg(windows)]
+async fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut request_value = build_request(&mut request)?;
+    if let Err(response) = validate_cli_request(&mut request_value) {
+        write_cli_responses(&request, vec![response])?;
+        std::process::exit(1);
+    }
+    let is_null_request = request_value.is_empty();
+    let pipe = request
+        .named_pipe_path
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(watchman::args::default_named_pipe_path)?;
+    // Pass the resolved default to the spawned daemon too, so it binds the
+    // same pipe that this request will retry.
+    request.named_pipe_path = Some(pipe.clone());
+    let allow_spawn = !request.no_spawn;
+
+    let mut stream = match watchman::named_pipe::NamedPipe::connect(pipe.clone()).await {
+        Ok(stream) => stream,
+        Err(err) if allow_spawn && error_allows_spawn(&err) => {
+            spawn_requested_daemon(&request)?;
+            if is_null_request {
+                return Ok(());
+            }
+            connect_spawned_named_pipe(pipe.clone())
+                .await
+                .context(format!(
+                    "spawned a background daemon for named pipe {}, but could not connect",
+                    pipe.display()
+                ))?
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if is_null_request {
+        return Ok(());
+    }
+
+    let payload = match request.server_encoding {
+        RequestServerEncoding::Json => {
+            let mut payload = serde_json::to_vec(&request_value)?;
+            payload.push(b'\n');
+            payload
+        }
+        RequestServerEncoding::Bser => serde_bser::serialize_v1(Vec::new(), &request_value)?,
+        RequestServerEncoding::BserV2 => serde_bser::ser::serialize(Vec::new(), &request_value)?,
+    };
+    stream.write_all(&payload).await?;
+    let (responses, closed) = match request.server_encoding {
+        RequestServerEncoding::Json => read_json_responses(&mut stream, request.persistent).await?,
+        RequestServerEncoding::Bser | RequestServerEncoding::BserV2 => {
+            read_bser_responses(&mut stream, request.persistent).await?
+        }
+    };
+    write_cli_responses(&request, responses)?;
+    if request.persistent && closed {
+        anyhow::bail!("watchman persistent session ended after server closed the named pipe");
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn connect_spawned_named_pipe(
+    pipe: std::path::PathBuf,
+) -> anyhow::Result<watchman::named_pipe::NamedPipe> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match watchman::named_pipe::NamedPipe::connect(pipe.clone()).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) if error_allows_spawn(&err) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn error_allows_spawn(err: &watchman::Error) -> bool {
+    matches!(err, watchman::Error::Connect { source, .. } if error_kind_allows_spawn(source))
+}
+
+#[cfg(windows)]
+fn error_kind_allows_spawn(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+#[cfg(windows)]
+fn spawn_requested_daemon(request: &RequestCommand) -> anyhow::Result<()> {
+    spawn_background(Args {
+        foreground: false,
+        inetd: false,
+        no_site_spawner: request.no_site_spawner,
+        unix_listener_path: request.sockname.clone().unwrap_or_default(),
+        named_pipe_path: request.named_pipe_path.clone(),
+        logfile: request.logfile.clone(),
+        log_level: request.log_level,
+        statefile: request.statefile.clone(),
+        no_save_state: request.no_save_state,
+        pidfile: request.pidfile.clone(),
+    })
+}
+
 #[cfg(unix)]
 fn request_socket_path(request: &RequestCommand) -> std::path::PathBuf {
     request
@@ -242,7 +365,7 @@ fn request_socket_path(request: &RequestCommand) -> std::path::PathBuf {
         .unwrap_or_else(watchman::daemon::default_socket_path)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn run_request(_request: RequestCommand) -> anyhow::Result<()> {
     anyhow::bail!("watchman CLI request mode currently supports Unix domain sockets only")
 }
@@ -288,7 +411,7 @@ fn build_request(request: &mut RequestCommand) -> anyhow::Result<Vec<serde_json:
     Ok(values)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn validate_cli_request(request: &mut [serde_json::Value]) -> Result<(), serde_json::Value> {
     let Some(command) = request.first().and_then(|value| value.as_str()) else {
         return Ok(());
@@ -315,7 +438,7 @@ fn validate_cli_request(request: &mut [serde_json::Value]) -> Result<(), serde_j
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn uses_cli_root_validator(command: &str) -> bool {
     matches!(
         command,
@@ -348,7 +471,7 @@ fn uses_cli_root_validator(command: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn cli_validation_error(message: &str) -> serde_json::Value {
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -478,7 +601,7 @@ fn write_local_client_mode_response(
     write_cli_responses(request, responses)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn write_cli_responses(
     request: &RequestCommand,
     responses: Vec<serde_json::Value>,
@@ -512,6 +635,58 @@ fn write_cli_responses(
     }
 
     Ok(())
+}
+
+#[cfg(windows)]
+async fn read_json_responses(
+    stream: &mut watchman::named_pipe::NamedPipe,
+    persistent: bool,
+) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = Vec::new();
+    let mut responses = Vec::new();
+    let mut chunk = [0; 4096];
+    let mut closed = false;
+    loop {
+        let timeout = if persistent {
+            None
+        } else if responses.is_empty() {
+            Some(std::time::Duration::from_secs(30))
+        } else {
+            Some(std::time::Duration::from_secs(2))
+        };
+        let read = match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, stream.read(&mut chunk)).await {
+                Ok(result) => result?,
+                Err(_) if responses.is_empty() => {
+                    anyhow::bail!("timed out waiting for a response from the watchman server")
+                }
+                Err(_) => break,
+            },
+            None => stream.read(&mut chunk).await?,
+        };
+        if read == 0 {
+            closed = true;
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+            let line = buffer.drain(..=newline).collect::<Vec<_>>();
+            let line = &line[..line.len() - 1];
+            if !line.is_empty() {
+                responses.push(serde_json::from_slice(line)?);
+            }
+        }
+    }
+
+    if !buffer.is_empty() {
+        responses.push(serde_json::from_slice(&buffer)?);
+    }
+    if responses.is_empty() {
+        anyhow::bail!("watchman server closed the named pipe without replying");
+    }
+    Ok((responses, closed))
 }
 
 #[cfg(unix)]
@@ -569,10 +744,10 @@ fn read_json_responses(
 mod tests {
     use serde_json::json;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use super::{cli_validation_error, validate_cli_request};
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn cli_validation_errors_include_cli_validated_marker() {
         let error = cli_validation_error("wrong number of arguments");
@@ -584,7 +759,7 @@ mod tests {
         assert_eq!(error["cli_validated"], true);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn cli_root_validator_rejects_missing_root_argument() {
         let mut request = vec![json!("get-config")];
@@ -595,6 +770,69 @@ mod tests {
         );
         assert_eq!(error["cli_validated"], true);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_named_pipe_allows_daemon_spawn() {
+        let error = watchman::Error::Connect {
+            endpoint: std::path::PathBuf::from(r"\\.\pipe\missing-watchman-test"),
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        };
+
+        assert!(super::error_allows_spawn(&error));
+    }
+}
+
+#[cfg(windows)]
+async fn read_bser_responses(
+    stream: &mut watchman::named_pipe::NamedPipe,
+    persistent: bool,
+) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = Vec::new();
+    let mut responses = Vec::new();
+    let mut chunk = [0; 4096];
+    let mut closed = false;
+    loop {
+        let timeout = if persistent {
+            None
+        } else if responses.is_empty() {
+            Some(std::time::Duration::from_secs(30))
+        } else {
+            Some(std::time::Duration::from_secs(2))
+        };
+        let read = match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, stream.read(&mut chunk)).await {
+                Ok(result) => result?,
+                Err(_) if responses.is_empty() => {
+                    anyhow::bail!("timed out waiting for a response from the watchman server")
+                }
+                Err(_) => break,
+            },
+            None => stream.read(&mut chunk).await?,
+        };
+        if read == 0 {
+            closed = true;
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        while let Some(frame_len) = bser_frame_len(&buffer) {
+            if buffer.len() < frame_len {
+                break;
+            }
+            let frame = buffer.drain(..frame_len).collect::<Vec<_>>();
+            responses.push(decode_bser_response(&frame)?);
+        }
+    }
+
+    if !buffer.is_empty() {
+        anyhow::bail!("watchman server returned an incomplete BSER response frame");
+    }
+    if responses.is_empty() {
+        anyhow::bail!("watchman server closed the named pipe without replying");
+    }
+    Ok((responses, closed))
 }
 
 #[cfg(unix)]
@@ -647,7 +885,7 @@ fn read_bser_responses(
     Ok((responses, closed))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn decode_bser_response(frame: &[u8]) -> anyhow::Result<serde_json::Value> {
     let normalized = match frame.get(..2) {
         Some([0, 1]) => {
@@ -664,7 +902,7 @@ fn decode_bser_response(frame: &[u8]) -> anyhow::Result<serde_json::Value> {
     bser_value_to_json(value)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn bser_frame_len(buffer: &[u8]) -> Option<usize> {
     if buffer.len() < 2 {
         return None;
@@ -681,7 +919,7 @@ fn bser_frame_len(buffer: &[u8]) -> Option<usize> {
     payload_offset.checked_add(payload_len as usize)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn parse_bser_int(buffer: &[u8], offset: usize) -> Option<(i64, usize)> {
     let opcode = *buffer.get(offset)?;
     match opcode {

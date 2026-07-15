@@ -973,8 +973,8 @@ fn is_sensitive_name(name: &str) -> bool {
         "COOKIE",
         "CREDENTIAL",
     ]
-        .iter()
-        .any(|needle| upper.contains(needle))
+    .iter()
+    .any(|needle| upper.contains(needle))
 }
 
 fn redact_watchman_env_value<'a>(key: &str, value: &'a str) -> Cow<'a, str> {
@@ -1344,9 +1344,8 @@ mod tests {
 
     #[test]
     fn state_log_section_without_socket_samples_files_and_keeps_probe_failures_in_report() {
-        let runtime_root = std::env::temp_dir().join(format!("watchman-{}", unsafe {
-            libc::geteuid()
-        }));
+        let runtime_root =
+            std::env::temp_dir().join(format!("watchman-{}", unsafe { libc::geteuid() }));
         fs::create_dir_all(&runtime_root).unwrap();
 
         let ok_state_dir = runtime_root.join("watchman-state");
@@ -1377,9 +1376,7 @@ mod tests {
             watchman_cli_path: None,
         };
 
-        let rendered = report
-            .state_log_section(None)
-            .unwrap();
+        let rendered = report.state_log_section(None).unwrap();
 
         assert!(rendered.contains("status: ok"), "{rendered}");
         assert!(
@@ -1460,7 +1457,10 @@ mod tests {
         assert!(rendered.contains("stdout: token=<redacted>"), "{rendered}");
         assert!(rendered.contains("keep=visible"), "{rendered}");
         assert!(rendered.contains("credentials: <redacted>"), "{rendered}");
-        assert!(rendered.contains(r#"stderr: {"cookie":"<redacted>","safe":"stderr ok"}"#), "{rendered}");
+        assert!(
+            rendered.contains(r#"stderr: {"cookie":"<redacted>","safe":"stderr ok"}"#),
+            "{rendered}"
+        );
         assert!(!rendered.contains("abc123"), "{rendered}");
         assert!(!rendered.contains("top-secret"), "{rendered}");
         assert!(!rendered.contains("crumb"), "{rendered}");
