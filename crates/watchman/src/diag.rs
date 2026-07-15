@@ -624,8 +624,9 @@ impl<'a, W: Write> DiagReport<'a, W> {
         result: anyhow::Result<Value>,
     ) -> anyhow::Result<()> {
         match result {
-            Ok(value) => {
+            Ok(mut value) => {
                 write!(body, "\n{label}: ok")?;
+                redact_json_value(&mut value);
                 let rendered = serde_json::to_string_pretty(&value)?;
                 for line in rendered.lines() {
                     write!(body, "\n  {line}")?;
@@ -862,7 +863,8 @@ fn redact_plaintext_line(line: &str) -> String {
             break;
         };
         let delim = cursor + relative_delim;
-        let key_start = match plaintext_key_start(line, delim) {
+        let key_end = line[..delim].trim_end_matches(char::is_whitespace).len();
+        let key_start = match plaintext_key_start(line, key_end) {
             Some(index) => index,
             None => {
                 out.push_str(&line[cursor..=delim]);
@@ -870,7 +872,7 @@ fn redact_plaintext_line(line: &str) -> String {
                 continue;
             }
         };
-        let key = line[key_start..delim]
+        let key = line[key_start..key_end]
             .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\''));
         if !is_sensitive_name(key) {
             out.push_str(&line[cursor..=delim]);
@@ -903,7 +905,7 @@ fn redact_plaintext_line(line: &str) -> String {
         }
 
         out.push_str("<redacted>");
-        cursor = unquoted_value_end(line, value_start);
+        cursor = sensitive_unquoted_value_end(line, value_start);
     }
 
     out
@@ -944,6 +946,19 @@ fn unquoted_value_end(line: &str, mut index: usize) -> usize {
         index += 1;
     }
     index
+}
+
+fn sensitive_unquoted_value_end(line: &str, value_start: usize) -> usize {
+    let value_end = unquoted_value_end(line, value_start);
+    if line[value_start..value_end].eq_ignore_ascii_case("bearer") {
+        let credential_start = line[value_end..]
+            .find(|ch: char| !ch.is_whitespace())
+            .map(|offset| value_end + offset);
+        if let Some(credential_start) = credential_start {
+            return unquoted_value_end(line, credential_start);
+        }
+    }
+    value_end
 }
 
 fn is_sensitive_name(name: &str) -> bool {
@@ -1257,9 +1272,11 @@ mod tests {
     #[test]
     fn redact_sample_line_redacts_sensitive_plaintext_and_json_values() {
         let auth_secret = "bearer-abc123";
+        let password_secret = "whitespace-password";
+        let bearer_secret = "Bearer abc123";
         let session_cookie = "session-cookie-value";
         let plain = format!(
-            "auth_token={auth_secret} keep=visible password: hunter2 credential=alpha credentials: beta"
+            "auth_token={auth_secret} keep=visible password: hunter2 password = {password_secret} Authorization: {bearer_secret} credential=alpha credentials: beta"
         );
         let json = format!(
             r#"{{"cookie":"{session_cookie}","safe":"ok","nested":{{"apiKey":"xyz","Credential":"alpha","credentials":"beta"}}}}"#
@@ -1269,9 +1286,13 @@ mod tests {
         assert!(plain_redacted.contains("auth_token=<redacted>"));
         assert!(plain_redacted.contains("keep=visible"));
         assert!(plain_redacted.contains("password: <redacted>"));
+        assert!(plain_redacted.contains("password = <redacted>"));
+        assert!(plain_redacted.contains("Authorization: <redacted>"));
         assert!(plain_redacted.contains("credential=<redacted>"));
         assert!(plain_redacted.contains("credentials: <redacted>"));
         assert!(!plain_redacted.contains(auth_secret));
+        assert!(!plain_redacted.contains(password_secret));
+        assert!(!plain_redacted.contains(bearer_secret));
         assert!(!plain_redacted.contains("alpha"));
         assert!(!plain_redacted.contains("beta"));
 
@@ -1285,6 +1306,40 @@ mod tests {
         assert!(!json_redacted.contains("xyz"));
         assert!(!json_redacted.contains("alpha"));
         assert!(!json_redacted.contains("beta"));
+    }
+
+    #[test]
+    fn watch_json_details_recursively_redact_sensitive_values() {
+        let mut out = Vec::new();
+        let report = DiagReport {
+            out: &mut out,
+            progress: None,
+            connector: Connector::new(),
+            watchman_cli_path: None,
+        };
+        let secret = "nested-config-secret";
+        let mut rendered = String::new();
+
+        report
+            .append_watch_json_detail(
+                &mut rendered,
+                "get-config",
+                Ok(serde_json::json!({
+                    "config": {
+                        "safe": "visible",
+                        "nested": [{"api_token": secret}],
+                    },
+                })),
+            )
+            .unwrap();
+
+        assert!(rendered.contains("get-config: ok"), "{rendered}");
+        assert!(rendered.contains("\"safe\": \"visible\""), "{rendered}");
+        assert!(
+            rendered.contains("\"api_token\": \"<redacted>\""),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(secret), "{rendered}");
     }
 
     #[test]
