@@ -1,0 +1,3 @@
+[submodule "alef"]
+	path = alef
+	url = git@github.com:auron-labs/alef.git
