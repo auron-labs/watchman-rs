@@ -189,7 +189,7 @@ pub fn directory_mode(access: SockAccess) -> u32 {
     if access.others {
         mode |= libc::S_IROTH | libc::S_IXOTH;
     }
-    mode
+    mode.into()
 }
 
 pub fn socket_mode(access: SockAccess) -> u32 {
@@ -200,7 +200,7 @@ pub fn socket_mode(access: SockAccess) -> u32 {
     if access.others {
         mode |= libc::S_IROTH | libc::S_IWOTH;
     }
-    mode
+    mode.into()
 }
 
 pub fn apply_mode(path: &Path, mode: u32) -> io::Result<()> {
