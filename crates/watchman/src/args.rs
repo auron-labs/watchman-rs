@@ -31,6 +31,7 @@ pub const NAMED_PIPE_PATH: &str = "--named-pipe-path";
 pub const LOGFILE: &str = "--logfile";
 pub const LOGFILE_SHORT: &str = "-o";
 pub const STARTUP_LOG_LEVEL: &str = "--log-level";
+pub const VERBOSE: &str = "--verbose";
 pub const STATEFILE: &str = "--statefile";
 pub const PIDFILE: &str = "--pidfile";
 pub const NO_SAVE_STATE: &str = "--no-save-state";
@@ -82,6 +83,7 @@ pub struct RequestCommand {
     pub named_pipe_path: Option<PathBuf>,
     pub logfile: Option<PathBuf>,
     pub log_level: Option<crate::logging::LogLevel>,
+    pub verbose: bool,
     pub statefile: Option<PathBuf>,
     pub no_save_state: bool,
     pub pidfile: Option<PathBuf>,
@@ -145,6 +147,9 @@ struct DaemonArgs {
     #[structopt(long = "log-level")]
     log_level: Option<u8>,
 
+    #[structopt(long = "verbose")]
+    verbose: bool,
+
     #[structopt(long = "statefile", parse(from_os_str))]
     statefile: Option<PathBuf>,
 
@@ -199,6 +204,7 @@ impl DaemonArgs {
             || self.named_pipe_path.is_some()
             || self.logfile.is_some()
             || self.log_level.is_some()
+            || self.verbose
             || self.statefile.is_some()
             || self.no_save_state
             || self.pidfile.is_some()
@@ -223,6 +229,7 @@ impl DaemonArgs {
             named_pipe_path: select_named_pipe_path(self.named_pipe_path)?,
             logfile: self.logfile,
             log_level: parse_startup_log_level(self.log_level)?,
+            verbose: self.verbose,
             statefile: self.statefile,
             no_save_state: self.no_save_state,
             pidfile: self.pidfile,
@@ -262,6 +269,7 @@ impl TryFrom<DaemonArgs> for Args {
             named_pipe_path: select_named_pipe_path(args.named_pipe_path)?,
             logfile: args.logfile,
             log_level: parse_startup_log_level(args.log_level)?,
+            verbose: args.verbose,
             statefile: args.statefile,
             no_save_state: args.no_save_state,
             pidfile: args.pidfile,
@@ -278,6 +286,7 @@ pub struct Args {
     pub named_pipe_path: Option<PathBuf>,
     pub logfile: Option<PathBuf>,
     pub log_level: Option<crate::logging::LogLevel>,
+    pub verbose: bool,
     pub statefile: Option<PathBuf>,
     pub no_save_state: bool,
     pub pidfile: Option<PathBuf>,
@@ -297,6 +306,7 @@ impl Args {
         let mut named_pipe_path = None;
         let mut logfile = None;
         let mut log_level = None;
+        let mut verbose = false;
         let mut statefile = None;
         let mut no_save_state = false;
         let mut pidfile = None;
@@ -320,6 +330,10 @@ impl Args {
             }
             if arg == NO_SAVE_STATE || arg == NO_SAVE_STATE_SHORT {
                 no_save_state = true;
+                continue;
+            }
+            if arg == VERBOSE {
+                verbose = true;
                 continue;
             }
             if arg == UNIX_LISTENER_PATH || arg == UNIX_LISTENER_PATH_SHORT {
@@ -390,6 +404,7 @@ impl Args {
             named_pipe_path,
             logfile,
             log_level,
+            verbose,
             statefile,
             no_save_state,
             pidfile,
@@ -422,6 +437,7 @@ where
     let mut named_pipe_path = None;
     let mut logfile = None;
     let mut log_level = None;
+    let mut verbose = false;
     let mut statefile = None;
     let mut no_save_state = false;
     let mut pidfile = None;
@@ -468,6 +484,11 @@ where
         }
         if arg == JSON_COMMAND || arg == JSON_COMMAND_SHORT {
             json_stdin = true;
+            index += 1;
+            continue;
+        }
+        if arg == VERBOSE {
+            verbose = true;
             index += 1;
             continue;
         }
@@ -625,6 +646,7 @@ where
             FOREGROUND | FOREGROUND_SHORT | INETD | NO_SITE_SPAWNER | NO_SITE_SPAWNER_SHORT => {
                 Some(0)
             }
+            VERBOSE => Some(0),
             UNIX_LISTENER_PATH
             | UNIX_LISTENER_PATH_SHORT
             | SOCKNAME
@@ -698,6 +720,7 @@ where
                 named_pipe_path,
                 logfile,
                 log_level,
+                verbose,
                 statefile,
                 no_save_state,
                 pidfile,
@@ -720,6 +743,7 @@ where
             named_pipe_path,
             logfile,
             log_level,
+            verbose,
             statefile,
             no_save_state,
             pidfile,
@@ -756,6 +780,7 @@ where
         named_pipe_path,
         logfile,
         log_level,
+        verbose,
         statefile,
         no_save_state,
         pidfile,

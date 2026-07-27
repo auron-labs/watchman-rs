@@ -9,7 +9,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LogLevel {
@@ -64,9 +64,10 @@ impl LogLevel {
 struct LoggingState {
     log_path: Option<PathBuf>,
     level: LogLevel,
+    verbose: bool,
 }
 
-pub fn initialize(log_path: Option<&Path>, level: LogLevel) -> io::Result<()> {
+pub fn initialize(log_path: Option<&Path>, level: LogLevel, verbose: bool) -> io::Result<()> {
     if let Some(path) = log_path {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -75,7 +76,12 @@ pub fn initialize(log_path: Option<&Path>, level: LogLevel) -> io::Result<()> {
     }
     let mut state = state().write().expect("logging state lock poisoned");
     state.log_path = log_path.map(Path::to_path_buf);
-    state.level = level;
+    state.level = if verbose && log_path.is_none() {
+        LogLevel::Debug
+    } else {
+        level
+    };
+    state.verbose = verbose;
     Ok(())
 }
 
@@ -96,25 +102,50 @@ pub fn set_log_level(level: LogLevel) {
     state.level = level;
 }
 
+pub fn is_verbose() -> bool {
+    state()
+        .read()
+        .expect("logging state lock poisoned")
+        .verbose
+}
+
 pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
-    let state = state().read().expect("logging state lock poisoned");
-    if !state.level.allows(level) {
+    let (path, verbose, current_level) = {
+        let state = state().read().expect("logging state lock poisoned");
+        (
+            state.log_path.clone(),
+            state.verbose,
+            state.level,
+        )
+    };
+    if !current_level.allows(level) {
         return Ok(());
     }
-    let Some(path) = state.log_path.clone() else {
-        return Ok(());
-    };
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "[{}] {text}", level.as_str())
+    let line = format!("[{}] {text}", level.as_str());
+    if let Some(path) = path {
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(file, "{line}")?;
+    }
+    if verbose {
+        let mut stderr = stderr_lock().lock().expect("stderr lock poisoned");
+        writeln!(stderr, "{line}")?;
+    }
+    Ok(())
 }
 
 pub fn reset_for_test() {
     let mut state = state().write().expect("logging state lock poisoned");
     state.log_path = None;
     state.level = LogLevel::Err;
+    state.verbose = false;
 }
 
 fn state() -> &'static RwLock<LoggingState> {
     static STATE: OnceLock<RwLock<LoggingState>> = OnceLock::new();
     STATE.get_or_init(|| RwLock::new(LoggingState::default()))
+}
+
+fn stderr_lock() -> &'static Mutex<std::io::Stderr> {
+    static STDERR_LOCK: OnceLock<Mutex<std::io::Stderr>> = OnceLock::new();
+    STDERR_LOCK.get_or_init(|| Mutex::new(std::io::stderr()))
 }

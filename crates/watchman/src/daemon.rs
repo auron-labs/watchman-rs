@@ -409,6 +409,7 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
     logging::initialize(
         args.logfile.as_deref(),
         args.log_level.unwrap_or(logging::LogLevel::Err),
+        args.verbose,
     )?;
     let owns_socket_path = !args.inetd;
     let socket_permissions = if owns_socket_path {
@@ -529,6 +530,7 @@ fn serve_named_pipe(args: Args) -> anyhow::Result<()> {
     logging::initialize(
         args.logfile.as_deref(),
         args.log_level.unwrap_or(logging::LogLevel::Err),
+        args.verbose,
     )?;
     let pipe_path = args
         .named_pipe_path

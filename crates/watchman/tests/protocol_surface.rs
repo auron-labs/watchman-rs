@@ -486,7 +486,7 @@ fn log_commands_validate_and_write_to_the_configured_logfile() {
     let _guard = protocol_surface_test_lock();
     watchman::logging::reset_for_test();
     let log_path = unique_temp_root("watchman-log-surface");
-    watchman::logging::initialize(Some(&log_path), watchman::logging::LogLevel::Err).unwrap();
+    watchman::logging::initialize(Some(&log_path), watchman::logging::LogLevel::Err, false).unwrap();
 
     let mut state = ProtocolState::default();
 
@@ -559,6 +559,52 @@ fn global_log_level_errors_use_global_command_name() {
         invalid_level[0]["error"],
         json!("invalid log level for 'global-log-level'")
     );
+}
+
+#[test]
+fn verbose_flag_implies_debug_level_when_no_logfile_is_set() {
+    let _guard = protocol_surface_test_lock();
+    watchman::logging::reset_for_test();
+    watchman::logging::initialize(None, watchman::logging::LogLevel::Err, true).unwrap();
+
+    assert!(watchman::logging::is_verbose());
+    assert_eq!(
+        watchman::logging::log_level(),
+        watchman::logging::LogLevel::Debug
+    );
+
+    watchman::logging::reset_for_test();
+}
+
+#[test]
+fn verbose_flag_keeps_explicit_log_level_when_logfile_is_set() {
+    let _guard = protocol_surface_test_lock();
+    watchman::logging::reset_for_test();
+    let log_path = unique_temp_root("watchman-verbose-logfile");
+    watchman::logging::initialize(
+        Some(&log_path),
+        watchman::logging::LogLevel::Err,
+        true,
+    )
+    .unwrap();
+
+    assert!(watchman::logging::is_verbose());
+    assert_eq!(
+        watchman::logging::log_level(),
+        watchman::logging::LogLevel::Err
+    );
+
+    watchman::logging::write_log(
+        watchman::logging::LogLevel::Err,
+        "verbose-with-logfile",
+    )
+    .unwrap();
+
+    let contents = std::fs::read_to_string(&log_path).unwrap();
+    assert!(contents.contains("verbose-with-logfile"));
+
+    watchman::logging::reset_for_test();
+    let _ = std::fs::remove_file(&log_path);
 }
 
 #[test]
