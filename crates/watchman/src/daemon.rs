@@ -157,7 +157,7 @@ pub fn spawn_background(args: Args) -> anyhow::Result<()> {
 
     let result = (|| -> anyhow::Result<()> {
         std::env::set_current_dir("/").context("failed to chdir to root")?;
-        detach_stdio_to_dev_null()?;
+        detach_stdio_to_dev_null(args.verbose)?;
         publish_pid(&args, process_lock.as_ref())?;
         serve(args, Some(&mut child_fd))
     })();
@@ -1166,7 +1166,7 @@ fn normalize_bser_request(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn detach_stdio_to_dev_null() -> anyhow::Result<()> {
+fn detach_stdio_to_dev_null(keep_stderr: bool) -> anyhow::Result<()> {
     let dev_null = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1175,8 +1175,10 @@ fn detach_stdio_to_dev_null() -> anyhow::Result<()> {
     unsafe {
         if libc::dup2(fd, libc::STDIN_FILENO) == -1
             || libc::dup2(fd, libc::STDOUT_FILENO) == -1
-            || libc::dup2(fd, libc::STDERR_FILENO) == -1
         {
+            return Err(std::io::Error::last_os_error()).context("failed to detach stdio");
+        }
+        if !keep_stderr && libc::dup2(fd, libc::STDERR_FILENO) == -1 {
             return Err(std::io::Error::last_os_error()).context("failed to detach stdio");
         }
     }
