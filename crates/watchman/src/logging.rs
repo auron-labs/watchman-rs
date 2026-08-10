@@ -103,20 +103,13 @@ pub fn set_log_level(level: LogLevel) {
 }
 
 pub fn is_verbose() -> bool {
-    state()
-        .read()
-        .expect("logging state lock poisoned")
-        .verbose
+    state().read().expect("logging state lock poisoned").verbose
 }
 
 pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
     let (path, verbose, current_level) = {
         let state = state().read().expect("logging state lock poisoned");
-        (
-            state.log_path.clone(),
-            state.verbose,
-            state.level,
-        )
+        (state.log_path.clone(), state.verbose, state.level)
     };
     if !current_level.allows(level) {
         return Ok(());

@@ -74,7 +74,10 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
     assert!(stdout.contains("asserted states: ok"), "{stdout}");
     assert!(stdout.contains("busy"), "{stdout}");
     assert!(stdout.contains("content-hash cache stats: ok"), "{stdout}");
-    assert!(stdout.contains("symlink-target cache stats: ok"), "{stdout}");
+    assert!(
+        stdout.contains("symlink-target cache stats: ok"),
+        "{stdout}"
+    );
     assert!(
         stdout.contains("mismatch summary: missing=1 phantom=0 mismatched=0"),
         "{stdout}"
@@ -139,7 +142,10 @@ fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
     assert!(stdout.contains("subscriptions: ok"), "{stdout}");
     assert!(stdout.contains("asserted states: ok"), "{stdout}");
     assert!(stdout.contains("content-hash cache stats: ok"), "{stdout}");
-    assert!(stdout.contains("symlink-target cache stats: ok"), "{stdout}");
+    assert!(
+        stdout.contains("symlink-target cache stats: ok"),
+        "{stdout}"
+    );
     assert!(stderr.contains("[watchman diag] discovery"), "{stderr}");
     assert!(stderr.contains("[watchman diag] version"), "{stderr}");
 

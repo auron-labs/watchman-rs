@@ -1173,9 +1173,7 @@ fn detach_stdio_to_dev_null(keep_stderr: bool) -> anyhow::Result<()> {
         .open("/dev/null")?;
     let fd = dev_null.as_raw_fd();
     unsafe {
-        if libc::dup2(fd, libc::STDIN_FILENO) == -1
-            || libc::dup2(fd, libc::STDOUT_FILENO) == -1
-        {
+        if libc::dup2(fd, libc::STDIN_FILENO) == -1 || libc::dup2(fd, libc::STDOUT_FILENO) == -1 {
             return Err(std::io::Error::last_os_error()).context("failed to detach stdio");
         }
         if !keep_stderr && libc::dup2(fd, libc::STDERR_FILENO) == -1 {
