@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-mod common;
+pub mod common;
 
 use watchman::config::{Configuration, DEFAULT_ROOT_FILES, reload_global_config};
 

@@ -9,7 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-mod common;
+pub mod common;
 
 use serde_json::json;
 use watchman::config::reload_global_config;

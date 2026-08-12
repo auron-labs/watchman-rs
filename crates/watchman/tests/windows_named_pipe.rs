@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use watchman::named_pipe::NamedPipe;
 
-mod common;
+pub mod common;
 
 struct Server {
     child: Child,

@@ -35,7 +35,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use watchman::pdu::GetSockNameResponse;
 
-mod common;
+pub mod common;
 
 use watchman::args::Args;
 use watchman::daemon::{run_foreground, spawn_background};

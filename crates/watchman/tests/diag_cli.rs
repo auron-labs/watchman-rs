@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-mod common;
+pub mod common;
 
 use std::fs;
 use std::process::Command;

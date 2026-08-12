@@ -13,7 +13,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 
-mod common;
+pub mod common;
 
 use watchman::protocol::ProtocolState;
 use watchman::session::ClientSession;
