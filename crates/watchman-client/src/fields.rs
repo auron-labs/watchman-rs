@@ -371,7 +371,7 @@ define_field!(
 ///
 /// ```
 /// use serde::Deserialize;
-/// use watchman::prelude::*;
+/// use watchman_client::prelude::*;
 ///
 /// query_result_type! {
 ///     struct NameAndHash {

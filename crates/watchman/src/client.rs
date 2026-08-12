@@ -68,7 +68,6 @@ use tokio_util::codec::Decoder;
 use tokio_util::codec::FramedRead;
 
 use crate::fields::QueryFieldList;
-use crate::pdu::*;
 use crate::prelude::*;
 use crate::protocol::COMMAND_SHUTDOWN_SERVER;
 

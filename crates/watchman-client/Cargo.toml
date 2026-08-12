@@ -10,5 +10,10 @@ documentation = "https://docs.rs/watchman-client"
 keywords = ["watchman", "filesystem", "bser", "api-bindings"]
 categories = ["filesystem", "api-bindings"]
 
+[dependencies]
+maplit = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_bser = { path = "../serde_bser" }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"] }

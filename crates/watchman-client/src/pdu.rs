@@ -513,7 +513,7 @@ pub enum ContentSha1Hex {
 ///
 /// ```
 /// use serde::Deserialize;
-/// use watchman::prelude::*;
+/// use watchman_client::prelude::*;
 /// #[derive(Deserialize, Debug, Clone)]
 /// struct NameAndType {
 ///     name: std::path::PathBuf,
@@ -582,14 +582,12 @@ mod tests {
     use serde_bser::value::Value;
 
     use super::*;
-    use crate::client::bunser;
-
     fn convert_bser_value<T>(input: Value) -> T
     where
         T: serde::de::DeserializeOwned,
     {
         let binary = serde_bser::ser::serialize(Vec::new(), input).unwrap();
-        bunser(&binary).unwrap()
+        serde_bser::from_slice(&binary).unwrap()
     }
 
     #[test]

@@ -67,15 +67,15 @@ pub mod daemon;
 pub mod debug_cmds;
 pub mod delegate;
 pub mod diag;
-pub mod expr;
-pub mod fields;
+pub use watchman_client::expr;
+pub use watchman_client::fields;
 pub mod fs_detect;
 pub mod logging;
 #[cfg(windows)]
 pub mod named_pipe;
 #[cfg(not(windows))]
 mod named_pipe;
-pub mod pdu;
+pub use watchman_client::pdu;
 pub mod persistence;
 pub mod poison;
 pub mod process_lock;
@@ -107,6 +107,7 @@ pub const BUILDINFO: &str = match option_env!("WATCHMAN_BUILDINFO") {
 
 pub use client::{CanonicalPath, Client, ConnectionLost, Connector, Error, ResolvedRoot};
 pub use client::{Subscription, SubscriptionData, Value};
+pub use watchman_client::query_result_type;
 
 /// `use watchman::prelude::*` for convenient access to the types
 /// provided by this crate.
