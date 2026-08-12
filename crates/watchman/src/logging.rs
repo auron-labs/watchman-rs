@@ -11,17 +11,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LogLevel {
     Off,
+    #[default]
     Err,
     Debug,
-}
-
-impl Default for LogLevel {
-    fn default() -> Self {
-        Self::Err
-    }
 }
 
 impl LogLevel {

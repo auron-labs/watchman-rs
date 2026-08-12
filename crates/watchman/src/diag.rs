@@ -726,7 +726,7 @@ fn socket_state_dir_for_root(socket: Option<&Path>, root: &Path) -> Option<PathB
     (socket.parent()? == root).then(|| {
         let stem = socket
             .file_stem()
-            .unwrap_or_else(|| socket.as_os_str())
+            .unwrap_or(socket.as_os_str())
             .to_string_lossy();
         root.join(format!("{stem}-state"))
     })

@@ -630,7 +630,7 @@ impl WatchmanRage {
         self.watchman_cli
             .run_with_socket(socket, args)
             .await
-            .map_or_else(|e| format!("{e:#}"), |x| x)
+            .unwrap_or_else(|e| format!("{e:#}"))
     }
 
     fn wait(self) {

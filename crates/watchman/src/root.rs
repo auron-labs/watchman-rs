@@ -315,7 +315,7 @@ impl WatchedRoot {
                 }
             }
             WatcherOutcome::DesyncedRecrawl { reason } => {
-                let warning = self.schedule_recrawl_warning(&reason);
+                let warning = self.schedule_recrawl_warning(reason);
                 self.view.mark_recrawl_with_warning(reason.clone(), warning);
                 self.cookie_sync.abort_all_cookies();
                 should_touch_activity = true;
