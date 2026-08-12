@@ -34,7 +34,6 @@ use winapi::um::winnt::GENERIC_READ;
 use winapi::um::winnt::GENERIC_WRITE;
 
 use crate::Error;
-use crate::client::ReadWriteStream;
 
 /// Wrapper around a tokio [`NamedPipeClient`]
 pub struct NamedPipe {
@@ -187,5 +186,3 @@ impl AsyncWrite for NamedPipe {
         AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().io), ctx)
     }
 }
-
-impl ReadWriteStream for NamedPipe {}

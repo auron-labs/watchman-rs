@@ -19,7 +19,7 @@
 //! current working directory:
 //!
 //! ```no_run
-//! use watchman::prelude::*;
+//! use watchman_client::prelude::*;
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut client = Connector::new().connect().await?;
@@ -67,9 +67,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::codec::Decoder;
 use tokio_util::codec::FramedRead;
 
+use crate::COMMAND_SHUTDOWN_SERVER;
+use crate::fields::NameOnly;
 use crate::fields::QueryFieldList;
-use crate::prelude::*;
-use crate::protocol::COMMAND_SHUTDOWN_SERVER;
+use crate::pdu::*;
 
 static SUB_ID: AtomicUsize = AtomicUsize::new(1);
 

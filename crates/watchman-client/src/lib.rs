@@ -7,9 +7,22 @@
 
 //! Rust client bindings for the Watchman filesystem watching service.
 
+mod client;
+
 pub mod expr;
 pub mod fields;
 pub mod pdu;
+
+#[doc(hidden)]
+pub mod test_support;
+
+pub use client::{
+    CanonicalPath, Client, ConnectionLost, Connector, Error, ResolvedRoot, Subscription,
+    SubscriptionData, Value,
+};
+
+#[doc(hidden)]
+pub const COMMAND_SHUTDOWN_SERVER: &str = "shutdown-server";
 
 /// `use watchman_client::prelude::*` for convenient access to the typed query
 /// API provided by this crate.
@@ -18,4 +31,5 @@ pub mod prelude {
     pub use crate::fields::*;
     pub use crate::pdu::*;
     pub use crate::query_result_type;
+    pub use crate::{CanonicalPath, Client, Connector, ResolvedRoot};
 }

@@ -109,7 +109,7 @@ pub const COMMAND_LOG: &str = "log";
 pub const COMMAND_LOG_LEVEL: &str = "log-level";
 pub const COMMAND_GLOBAL_LOG_LEVEL: &str = "global-log-level";
 pub const COMMAND_GET_LOG: &str = "get-log";
-pub const COMMAND_SHUTDOWN_SERVER: &str = "shutdown-server";
+pub use watchman_client::COMMAND_SHUTDOWN_SERVER;
 pub const COMMAND_SUBSCRIBE: &str = "subscribe";
 pub const COMMAND_UNSUBSCRIBE: &str = "unsubscribe";
 pub const COMMAND_FLUSH_SUBSCRIPTIONS: &str = "flush-subscriptions";

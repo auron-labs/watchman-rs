@@ -19,8 +19,8 @@ use anyhow::Context;
 use serde_json::Value;
 
 use crate::audit::{AuditOption, prepare_audit_repo, run_audit_sanity_check};
-use crate::client::{Client, Connector};
 use crate::watcher::{WatcherNameStatus, classify_watcher_name};
+use crate::{Client, Connector};
 
 const DIAG_SANITY_CRAWL_LIMIT: usize = 256;
 
@@ -309,7 +309,7 @@ impl<'a, W: Write> DiagReport<'a, W> {
 
     fn watch_list_section(
         &self,
-        watches: &Result<crate::pdu::WatchListResponse, crate::client::Error>,
+        watches: &Result<crate::pdu::WatchListResponse, crate::Error>,
     ) -> anyhow::Result<String> {
         let watches = match watches {
             Ok(watches) => watches,

@@ -60,7 +60,6 @@
 
 pub mod args;
 pub mod audit;
-mod client;
 pub mod config;
 pub mod cookie_sync;
 pub mod daemon;
@@ -105,9 +104,11 @@ pub const BUILDINFO: &str = match option_env!("WATCHMAN_BUILDINFO") {
     None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
 };
 
-pub use client::{CanonicalPath, Client, ConnectionLost, Connector, Error, ResolvedRoot};
-pub use client::{Subscription, SubscriptionData, Value};
 pub use watchman_client::query_result_type;
+pub use watchman_client::{
+    CanonicalPath, Client, ConnectionLost, Connector, Error, ResolvedRoot, Subscription,
+    SubscriptionData, Value,
+};
 
 /// `use watchman::prelude::*` for convenient access to the types
 /// provided by this crate.

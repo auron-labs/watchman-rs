@@ -20,9 +20,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::Connector;
-use crate::client::{Client, ResolvedRoot};
 use crate::diag::connector_from_cli_overrides;
 use crate::prelude::*;
+use crate::{Client, ResolvedRoot};
 use ahash::AHashMap;
 use jwalk::WalkDir;
 use serde::Deserialize;
