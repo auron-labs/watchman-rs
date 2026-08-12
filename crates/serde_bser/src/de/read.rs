@@ -33,10 +33,10 @@ struct ByteBuf<'a>(&'a [u8]);
 impl<'a> fmt::LowerHex for ByteBuf<'a> {
     fn fmt(&self, fmtr: &mut fmt::Formatter) -> result::Result<(), fmt::Error> {
         for byte in self.0 {
-            let val = byte.clone();
-            if (val >= b'-' && val <= b'9')
-                || (val >= b'A' && val <= b'Z')
-                || (val >= b'a' && val <= b'z')
+            let val = *byte;
+            if (b'-'..=b'9').contains(&val)
+                || val.is_ascii_uppercase()
+                || val.is_ascii_lowercase()
                 || val == b'_'
             {
                 fmtr.write_fmt(format_args!("{}", val as char))?;

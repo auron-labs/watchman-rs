@@ -33,6 +33,13 @@ pub struct SubscriptionEntry {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct SubscriptionPolicies {
+    pub defer: BTreeSet<String>,
+    pub drop: BTreeSet<String>,
+    pub defer_vcs: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SubscriptionRegistry {
     pub subscriptions: BTreeMap<String, SubscriptionEntry>,
 }
@@ -44,9 +51,7 @@ impl SubscriptionRegistry {
         root: String,
         query: Value,
         since: Value,
-        defer: BTreeSet<String>,
-        drop: BTreeSet<String>,
-        defer_vcs: bool,
+        policies: SubscriptionPolicies,
     ) -> Result<(), String> {
         if self.subscriptions.contains_key(name) {
             return Err(format!("subscription name '{}' is not unique", name));
@@ -65,9 +70,9 @@ impl SubscriptionRegistry {
                 deferred: false,
                 dropped: false,
                 debug_paused: false,
-                defer,
-                drop,
-                defer_vcs,
+                defer: policies.defer,
+                drop: policies.drop,
+                defer_vcs: policies.defer_vcs,
             },
         );
         Ok(())

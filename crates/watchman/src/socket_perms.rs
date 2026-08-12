@@ -141,10 +141,9 @@ impl DirectoryHandle {
 impl ResolvedGroup {
     pub fn from_name(name: &str) -> io::Result<Self> {
         if CString::new(name).is_err() {
-            return Err(io::Error::new(
-                ErrorKind::Other,
-                format!("getting gid for '{name}' failed: group name contains interior NUL byte"),
-            ));
+            return Err(io::Error::other(format!(
+                "getting gid for '{name}' failed: group name contains interior NUL byte"
+            )));
         }
 
         match Group::from_name(name) {
@@ -156,10 +155,9 @@ impl ResolvedGroup {
                 ErrorKind::NotFound,
                 format!("group '{name}' does not exist"),
             )),
-            Err(err) => Err(io::Error::new(
-                ErrorKind::Other,
-                format!("getting gid for '{name}' failed: {err}"),
-            )),
+            Err(err) => Err(io::Error::other(format!(
+                "getting gid for '{name}' failed: {err}"
+            ))),
         }
     }
 }
@@ -189,7 +187,14 @@ pub fn directory_mode(access: SockAccess) -> u32 {
     if access.others {
         mode |= libc::S_IROTH | libc::S_IXOTH;
     }
-    mode.into()
+    #[cfg(target_os = "macos")]
+    {
+        mode.into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mode
+    }
 }
 
 pub fn socket_mode(access: SockAccess) -> u32 {
@@ -200,7 +205,14 @@ pub fn socket_mode(access: SockAccess) -> u32 {
     if access.others {
         mode |= libc::S_IROTH | libc::S_IWOTH;
     }
-    mode.into()
+    #[cfg(target_os = "macos")]
+    {
+        mode.into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mode
+    }
 }
 
 pub fn apply_mode(path: &Path, mode: u32) -> io::Result<()> {
@@ -339,7 +351,7 @@ pub fn apply_secondary_group_acl_to_directory(
     write: bool,
     execute: bool,
 ) -> io::Result<()> {
-    let mode = directory.stat()?.st_mode as u32;
+    let mode = directory.stat()?.st_mode;
     let acl = build_secondary_group_acl(mode, group, read, write, execute);
 
     let result = unsafe {

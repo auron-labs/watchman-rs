@@ -24,7 +24,7 @@ use crate::root::{RootRegistry, RootResolution};
 use crate::scm::ScmQueryResult;
 use crate::session::{ClientSession, SessionResponse};
 use crate::signals;
-use crate::subscription::SubscriptionAction;
+use crate::subscription::{SubscriptionAction, SubscriptionPolicies};
 use crate::trigger::TriggerRegistry;
 use crate::view::QueryableView;
 use crate::watcher::WatcherOutcome;
@@ -302,6 +302,16 @@ pub struct ProtocolState {
     cpp_delegate: Option<CppDelegate>,
 }
 
+struct StateTransition<'a> {
+    root_name: &'a str,
+    root: &'a Path,
+    clock: &'a str,
+    name: &'a str,
+    metadata: Option<&'a Value>,
+    entering: bool,
+    asserted_states: &'a BTreeSet<String>,
+}
+
 impl ProtocolState {
     pub fn with_statefile(statefile: Option<PathBuf>) -> Self {
         Self {
@@ -497,9 +507,11 @@ impl ProtocolState {
                 root.root.canonical_path().display().to_string(),
                 query.clone(),
                 json!(root.root.current_clock_string()),
-                defer,
-                drop,
-                defer_vcs,
+                SubscriptionPolicies {
+                    defer,
+                    drop,
+                    defer_vcs,
+                },
             );
             let initial =
                 crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
@@ -622,15 +634,15 @@ impl ProtocolState {
                     }
                 }
                 if state_arg.notify_transition {
-                    self.queue_state_transition_for_daemon_sessions(
-                        &root_name,
-                        root.root.canonical_path(),
-                        &root.root.current_clock_string(),
-                        &state_arg.name,
-                        state_arg.metadata.clone(),
-                        true,
-                        &root.root.asserted_states(),
-                    );
+                    self.queue_state_transition_for_daemon_sessions(StateTransition {
+                        root_name: &root_name,
+                        root: root.root.canonical_path(),
+                        clock: &root.root.current_clock_string(),
+                        name: &state_arg.name,
+                        metadata: state_arg.metadata.as_ref(),
+                        entering: true,
+                        asserted_states: &root.root.asserted_states(),
+                    });
                 }
                 return SessionResponse::immediate(self.state_transition_response(
                     session,
@@ -668,15 +680,15 @@ impl ProtocolState {
                     return SessionResponse::immediate(vec![command_error(&err.to_string())]);
                 }
             }
-            self.queue_state_transition_for_daemon_sessions(
-                &root_name,
-                root.root.canonical_path(),
-                &root.root.current_clock_string(),
-                &state_arg.name,
-                state_arg.metadata.clone(),
-                false,
-                &root.root.asserted_states(),
-            );
+            self.queue_state_transition_for_daemon_sessions(StateTransition {
+                root_name: &root_name,
+                root: root.root.canonical_path(),
+                clock: &root.root.current_clock_string(),
+                name: &state_arg.name,
+                metadata: state_arg.metadata.as_ref(),
+                entering: false,
+                asserted_states: &root.root.asserted_states(),
+            });
             return SessionResponse::immediate(self.state_transition_response(
                 session,
                 root.root.canonical_path(),
@@ -1233,40 +1245,36 @@ impl ProtocolState {
         response
     }
 
-    fn queue_state_transition_for_daemon_sessions(
-        &mut self,
-        root_name: &str,
-        root: &std::path::Path,
-        clock: &str,
-        name: &str,
-        metadata: Option<Value>,
-        entering: bool,
-        asserted_states: &BTreeSet<String>,
-    ) {
+    fn queue_state_transition_for_daemon_sessions(&mut self, transition: StateTransition<'_>) {
         for (session_id, registry) in self.daemon_session_subscriptions.iter_mut() {
-            registry.recompute_policies_for_root(root_name, asserted_states, clock);
+            registry.recompute_policies_for_root(
+                transition.root_name,
+                transition.asserted_states,
+                transition.clock,
+            );
             let envelopes = registry
                 .subscriptions
                 .iter()
                 .filter(|(_, entry)| {
-                    entry.root == root_name
-                        && (entry.defer.contains(name) || entry.drop.contains(name))
+                    entry.root == transition.root_name
+                        && (entry.defer.contains(transition.name)
+                            || entry.drop.contains(transition.name))
                 })
                 .map(|(sub_name, _)| {
                     let mut pdu = json!({
                         "version": crate::PACKAGE_VERSION,
                         "subscription": sub_name,
-                        "root": root,
-                        "clock": clock,
+                        "root": transition.root,
+                        "clock": transition.clock,
                         "unilateral": true,
                     });
-                    if entering {
-                        pdu["state-enter"] = json!(name);
+                    if transition.entering {
+                        pdu["state-enter"] = json!(transition.name);
                     } else {
-                        pdu["state-leave"] = json!(name);
+                        pdu["state-leave"] = json!(transition.name);
                     }
-                    if let Some(metadata) = metadata.clone() {
-                        pdu["metadata"] = metadata;
+                    if let Some(metadata) = transition.metadata {
+                        pdu["metadata"] = metadata.clone();
                     }
                     pdu
                 })
@@ -1322,9 +1330,11 @@ impl ProtocolState {
             root.root.canonical_path().display().to_string(),
             query.clone(),
             scm.clock.clone(),
-            defer,
-            drop,
-            defer_vcs,
+            SubscriptionPolicies {
+                defer,
+                drop,
+                defer_vcs,
+            },
         );
         let initial = crate::query::execute_query(
             root.root.view(),
@@ -1817,15 +1827,15 @@ impl ProtocolState {
                 if let Ok(Some(root)) = self.roots.resolve_existing(&root_name) {
                     for state in states {
                         root.root.set_asserted_state(&state, false);
-                        self.queue_state_transition_for_daemon_sessions(
-                            &root_name,
-                            root.root.canonical_path(),
-                            &root.root.current_clock_string(),
-                            &state,
-                            None,
-                            false,
-                            &root.root.asserted_states(),
-                        );
+                        self.queue_state_transition_for_daemon_sessions(StateTransition {
+                            root_name: &root_name,
+                            root: root.root.canonical_path(),
+                            clock: &root.root.current_clock_string(),
+                            name: &state,
+                            metadata: None,
+                            entering: false,
+                            asserted_states: &root.root.asserted_states(),
+                        });
                     }
                 }
             }

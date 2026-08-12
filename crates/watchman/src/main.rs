@@ -576,7 +576,7 @@ fn error_allows_client_mode(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| error_kind_allows_spawn(io_err))
+            .is_some_and(error_kind_allows_spawn)
     })
 }
 
@@ -742,49 +742,6 @@ fn read_json_responses(
     Ok((responses, closed))
 }
 
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    #[cfg(any(unix, windows))]
-    use super::{cli_validation_error, validate_cli_request};
-
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn cli_validation_errors_include_cli_validated_marker() {
-        let error = cli_validation_error("wrong number of arguments");
-        assert_eq!(error["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(
-            error["error"],
-            "failed to validate command: wrong number of arguments"
-        );
-        assert_eq!(error["cli_validated"], true);
-    }
-
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn cli_root_validator_rejects_missing_root_argument() {
-        let mut request = vec![json!("get-config")];
-        let error = validate_cli_request(&mut request).unwrap_err();
-        assert_eq!(
-            error["error"],
-            "failed to validate command: wrong number of arguments"
-        );
-        assert_eq!(error["cli_validated"], true);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn missing_named_pipe_allows_daemon_spawn() {
-        let error = watchman::Error::Connect {
-            endpoint: std::path::PathBuf::from(r"\\.\pipe\missing-watchman-test"),
-            source: Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)),
-        };
-
-        assert!(super::error_allows_spawn(&error));
-    }
-}
-
 #[cfg(windows)]
 async fn read_bser_responses(
     stream: &mut watchman::named_pipe::NamedPipe,
@@ -945,5 +902,48 @@ fn parse_bser_int(buffer: &[u8], offset: usize) -> Option<(i64, usize)> {
             Some((i64::from_le_bytes(bytes), end))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[cfg(any(unix, windows))]
+    use super::{cli_validation_error, validate_cli_request};
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cli_validation_errors_include_cli_validated_marker() {
+        let error = cli_validation_error("wrong number of arguments");
+        assert_eq!(error["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            error["error"],
+            "failed to validate command: wrong number of arguments"
+        );
+        assert_eq!(error["cli_validated"], true);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cli_root_validator_rejects_missing_root_argument() {
+        let mut request = vec![json!("get-config")];
+        let error = validate_cli_request(&mut request).unwrap_err();
+        assert_eq!(
+            error["error"],
+            "failed to validate command: wrong number of arguments"
+        );
+        assert_eq!(error["cli_validated"], true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_named_pipe_allows_daemon_spawn() {
+        let error = watchman::Error::Connect {
+            endpoint: std::path::PathBuf::from(r"\\.\pipe\missing-watchman-test"),
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        };
+
+        assert!(super::error_allows_spawn(&error));
     }
 }

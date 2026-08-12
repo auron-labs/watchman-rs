@@ -174,9 +174,9 @@ pub fn execute_query(
         snapshot.is_fresh_instance = false;
         snapshot.since_tick = None;
     }
-    let files = if parsed.omit_changed_files {
-        vec![]
-    } else if snapshot.is_fresh_instance && parsed.empty_on_fresh_instance {
+    let files = if parsed.omit_changed_files
+        || (snapshot.is_fresh_instance && parsed.empty_on_fresh_instance)
+    {
         vec![]
     } else {
         render_files(
