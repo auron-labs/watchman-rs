@@ -1,10 +1,12 @@
 [workspace]
 members = [
   "crates/serde_bser",
+  "crates/watchman-client",
   "crates/watchman",
 ]
 default-members = [
   "crates/serde_bser",
+  "crates/watchman-client",
   "crates/watchman",
 ]
 resolver = "3"

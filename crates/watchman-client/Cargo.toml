@@ -1,0 +1,14 @@
+[package]
+name = "watchman-client"
+version = "0.1.0"
+edition = "2021"
+description = "Rust client bindings for the Watchman filesystem watching service"
+license = "MIT"
+repository = "https://github.com/auron-labs/watchman-rs"
+homepage = "https://github.com/auron-labs/watchman-rs"
+documentation = "https://docs.rs/watchman-client"
+keywords = ["watchman", "filesystem", "bser", "api-bindings"]
+categories = ["filesystem", "api-bindings"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"] }
