@@ -6,39 +6,19 @@
  */
 
 #![cfg(windows)]
-use core::ffi::c_void;
 use std::io::Error as IoError;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
-use std::path::PathBuf;
-use std::pin::Pin;
-use std::task::Context;
-use std::task::Poll;
 
-use tokio::io::AsyncRead;
-use tokio::io::AsyncWrite;
-use tokio::io::ReadBuf;
-use tokio::net::windows::named_pipe::NamedPipeClient;
+pub use watchman_client::named_pipe::NamedPipe;
 use winapi::shared::winerror::{ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING};
-use winapi::um::fileapi::CreateFileW;
-use winapi::um::fileapi::OPEN_EXISTING;
 use winapi::um::handleapi::INVALID_HANDLE_VALUE;
 use winapi::um::namedpipeapi::{ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState};
-use winapi::um::winbase::FILE_FLAG_OVERLAPPED;
 use winapi::um::winbase::{
     PIPE_ACCESS_DUPLEX, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT,
 };
-use winapi::um::winnt::GENERIC_READ;
-use winapi::um::winnt::GENERIC_WRITE;
-
-use crate::Error;
-
-/// Wrapper around a tokio [`NamedPipeClient`]
-pub struct NamedPipe {
-    io: NamedPipeClient,
-}
 
 /// A server-side named-pipe instance which can be polled for a client connection.
 pub(crate) struct NamedPipeServer {
@@ -117,72 +97,5 @@ impl NamedPipeServer {
 
     pub(crate) fn into_file(self) -> std::fs::File {
         self.file
-    }
-}
-
-impl NamedPipe {
-    pub async fn connect(path: PathBuf) -> Result<Self, Error> {
-        let win_path = path
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>();
-
-        let handle = unsafe {
-            CreateFileW(
-                win_path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            let err = IoError::last_os_error();
-            return Err(Error::Connect {
-                endpoint: path,
-                source: Box::new(err),
-            });
-        }
-
-        let io = unsafe {
-            NamedPipeClient::from_raw_handle(handle as *mut c_void).map_err(|err| {
-                Error::Connect {
-                    endpoint: path,
-                    source: Box::new(err),
-                }
-            })?
-        };
-        Ok(Self { io })
-    }
-}
-
-impl AsyncRead for NamedPipe {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        ctx: &mut Context,
-        buf: &mut ReadBuf,
-    ) -> Poll<Result<(), IoError>> {
-        AsyncRead::poll_read(Pin::new(&mut self.get_mut().io), ctx, buf)
-    }
-}
-
-impl AsyncWrite for NamedPipe {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        ctx: &mut Context,
-        buf: &[u8],
-    ) -> Poll<Result<usize, IoError>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().io), ctx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, ctx: &mut Context) -> Poll<Result<(), IoError>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().io), ctx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, ctx: &mut Context) -> Poll<Result<(), IoError>> {
-        AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().io), ctx)
     }
 }

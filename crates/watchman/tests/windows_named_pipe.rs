@@ -12,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use watchman::Connector;
 use watchman::named_pipe::NamedPipe;
 
 pub mod common;
@@ -105,6 +106,18 @@ async fn read_json_line(stream: &mut NamedPipe) -> serde_json::Value {
 async fn foreground_named_pipe_handles_framing_concurrent_clients_and_shutdown() {
     let pipe = common::named_pipe_path("integration");
     let mut server = Server::start(&pipe);
+
+    let client = Connector::new()
+        .unix_domain_socket(&pipe)
+        .connect()
+        .await
+        .expect("client connector should use the named-pipe transport");
+    let client_version = client
+        .version()
+        .await
+        .expect("client should receive a version response over the named pipe");
+    assert_eq!(client_version.version, env!("CARGO_PKG_VERSION"));
+    drop(client);
 
     let version = request_json(&pipe, serde_json::json!(["version"])).await;
     assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));

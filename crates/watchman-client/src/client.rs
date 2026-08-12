@@ -70,6 +70,8 @@ use tokio_util::codec::FramedRead;
 use crate::COMMAND_SHUTDOWN_SERVER;
 use crate::fields::NameOnly;
 use crate::fields::QueryFieldList;
+#[cfg(windows)]
+use crate::named_pipe::NamedPipe;
 use crate::pdu::*;
 
 static SUB_ID: AtomicUsize = AtomicUsize::new(1);
@@ -263,9 +265,7 @@ impl Connector {
             .map_err(Error::ConnectionError)?;
 
         #[cfg(windows)]
-        return Err(Error::UnsupportedPlatform(
-            "watchman-rs currently supports Unix domain socket connections only",
-        ));
+        let stream = NamedPipe::connect(sock_path).await?;
 
         let stream: Box<dyn ReadWriteStream> = Box::new(stream);
 

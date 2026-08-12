@@ -9,6 +9,9 @@
 
 mod client;
 
+#[cfg(windows)]
+pub mod named_pipe;
+
 pub mod expr;
 pub mod fields;
 pub mod pdu;
