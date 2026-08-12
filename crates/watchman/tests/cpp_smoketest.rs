@@ -19,8 +19,8 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -50,11 +50,9 @@ const SMOKE_CAPABILITIES: &[&str] = &[
     "cmd-watch-project",
 ];
 
-fn cpp_parity_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
+async fn cpp_parity_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
 }
 
 fn parity_retry_attempts() -> usize {
@@ -94,7 +92,7 @@ fn parity_shutdown_timeout() -> Duration {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_smoke_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -121,7 +119,7 @@ async fn cpp_and_rust_daemons_match_on_smoke_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_info_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -148,7 +146,7 @@ async fn cpp_and_rust_daemons_match_on_info_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_get_config_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -176,7 +174,7 @@ async fn cpp_and_rust_daemons_match_on_get_config_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_clock_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -203,7 +201,7 @@ async fn cpp_and_rust_daemons_match_on_clock_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watch_project_root_files_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -231,7 +229,7 @@ async fn cpp_and_rust_daemons_match_on_watch_project_root_files_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watch_identity_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -258,7 +256,7 @@ async fn cpp_and_rust_daemons_match_on_watch_identity_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watch_canonicalization_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -286,7 +284,7 @@ async fn cpp_and_rust_daemons_match_on_watch_canonicalization_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watch_admission_config_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -314,7 +312,7 @@ async fn cpp_and_rust_daemons_match_on_watch_admission_config_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_absolute_root_contract_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -342,7 +340,7 @@ async fn cpp_and_rust_daemons_match_on_absolute_root_contract_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_invalid_watchmanconfig_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -370,7 +368,7 @@ async fn cpp_and_rust_daemons_match_on_invalid_watchmanconfig_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watched_root_removal_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -398,7 +396,7 @@ async fn cpp_and_rust_daemons_match_on_watched_root_removal_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_ignore_behavior_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -424,7 +422,7 @@ async fn cpp_and_rust_daemons_match_on_ignore_behavior_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_case_change_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -434,7 +432,7 @@ async fn cpp_and_rust_daemons_match_on_case_change_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_idle_reap_reload_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -461,7 +459,7 @@ async fn cpp_and_rust_daemons_match_on_idle_reap_reload_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_idle_reap_blocker_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -489,7 +487,7 @@ async fn cpp_and_rust_daemons_match_on_idle_reap_blocker_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_log_validation_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -516,7 +514,7 @@ async fn cpp_and_rust_daemons_match_on_log_validation_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_log_session_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -544,7 +542,7 @@ async fn cpp_and_rust_daemons_match_on_log_session_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_gc_age_out_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -554,7 +552,7 @@ async fn cpp_and_rust_daemons_match_on_gc_age_out_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_execution_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -582,7 +580,7 @@ async fn cpp_and_rust_daemons_match_on_trigger_execution_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_capability_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -610,7 +608,7 @@ async fn cpp_and_rust_daemons_match_on_capability_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watcher_runtime_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -637,7 +635,7 @@ async fn cpp_and_rust_daemons_match_on_watcher_runtime_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_admin_debug_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -648,7 +646,7 @@ async fn cpp_and_rust_daemons_match_on_admin_debug_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_debug_subscription_poison_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -676,7 +674,7 @@ async fn cpp_and_rust_daemons_match_on_debug_subscription_poison_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_subscription_delivery_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -704,7 +702,7 @@ async fn cpp_and_rust_daemons_match_on_subscription_delivery_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_subscription_state_sync_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -732,7 +730,7 @@ async fn cpp_and_rust_daemons_match_on_subscription_state_sync_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_subscription_drop_state_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -760,7 +758,7 @@ async fn cpp_and_rust_daemons_match_on_subscription_drop_state_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_subscription_defer_vcs_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -788,7 +786,7 @@ async fn cpp_and_rust_daemons_match_on_subscription_defer_vcs_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_subscription_validation_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -816,7 +814,7 @@ async fn cpp_and_rust_daemons_match_on_subscription_validation_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_semantics_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -843,7 +841,7 @@ async fn cpp_and_rust_daemons_match_on_query_semantics_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_content_sha1hex_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -871,7 +869,7 @@ async fn cpp_and_rust_daemons_match_on_query_content_sha1hex_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_glob_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -899,7 +897,7 @@ async fn cpp_and_rust_daemons_match_on_query_glob_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_path_generator_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -927,7 +925,7 @@ async fn cpp_and_rust_daemons_match_on_query_path_generator_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_dedup_results_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -955,7 +953,7 @@ async fn cpp_and_rust_daemons_match_on_query_dedup_results_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_suffix_generator_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -983,7 +981,7 @@ async fn cpp_and_rust_daemons_match_on_query_suffix_generator_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_find_command_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1010,7 +1008,7 @@ async fn cpp_and_rust_daemons_match_on_find_command_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_find_pcre_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1020,7 +1018,7 @@ async fn cpp_and_rust_daemons_match_on_find_pcre_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_two_deep_find_metadata_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1047,7 +1045,7 @@ async fn cpp_and_rust_daemons_match_on_two_deep_find_metadata_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_empty_expression_deletion_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1062,7 +1060,7 @@ async fn cpp_and_rust_daemons_match_on_empty_expression_deletion_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_permission_denied_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1089,7 +1087,7 @@ async fn cpp_and_rust_daemons_match_on_permission_denied_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_fields_contract_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1100,7 +1098,7 @@ async fn cpp_and_rust_daemons_match_on_fields_contract_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_type_expression_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1126,7 +1124,7 @@ async fn cpp_and_rust_daemons_match_on_type_expression_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_size_expression_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1152,7 +1150,7 @@ async fn cpp_and_rust_daemons_match_on_size_expression_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_big_file_size_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1162,7 +1160,7 @@ async fn cpp_and_rust_daemons_match_on_big_file_size_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_big_query_payload_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1173,7 +1171,7 @@ async fn cpp_and_rust_daemons_match_on_big_query_payload_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_dirname_depth_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1199,7 +1197,7 @@ async fn cpp_and_rust_daemons_match_on_dirname_depth_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_remove_flow_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1225,7 +1223,7 @@ async fn cpp_and_rust_daemons_match_on_remove_flow_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_glob_mutation_validation_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1240,7 +1238,7 @@ async fn cpp_and_rust_daemons_match_on_glob_mutation_validation_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_binaries_match_on_unknown_command_pretty_cli_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1264,7 +1262,7 @@ async fn cpp_and_rust_binaries_match_on_unknown_command_pretty_cli_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_since_relative_root_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1291,7 +1289,7 @@ async fn cpp_and_rust_daemons_match_on_since_relative_root_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_path_churn_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1317,7 +1315,7 @@ async fn cpp_and_rust_daemons_match_on_path_churn_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_name_expression_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1345,7 +1343,7 @@ async fn cpp_and_rust_daemons_match_on_query_name_expression_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_match_expression_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1373,7 +1371,7 @@ async fn cpp_and_rust_daemons_match_on_query_match_expression_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_option_validation_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1401,7 +1399,7 @@ async fn cpp_and_rust_daemons_match_on_query_option_validation_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_invalid_expression_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1428,7 +1426,7 @@ async fn cpp_and_rust_daemons_match_on_query_invalid_expression_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_exists_and_multislash_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1456,7 +1454,7 @@ async fn cpp_and_rust_daemons_match_on_query_exists_and_multislash_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_local_saved_state_config_validation_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1485,7 +1483,7 @@ async fn cpp_and_rust_daemons_match_on_local_saved_state_config_validation_scena
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watch_del_all_teardown_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1513,7 +1511,7 @@ async fn cpp_and_rust_daemons_match_on_watch_del_all_teardown_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_definition_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1541,7 +1539,7 @@ async fn cpp_and_rust_daemons_match_on_trigger_definition_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_registration_validation_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1569,7 +1567,7 @@ async fn cpp_and_rust_daemons_match_on_trigger_registration_validation_scenario(
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_auth_drop_privs_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1596,7 +1594,7 @@ async fn cpp_and_rust_daemons_match_on_auth_drop_privs_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_since_env_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1624,7 +1622,7 @@ async fn cpp_and_rust_daemons_match_on_trigger_since_env_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_contract_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1652,7 +1650,7 @@ async fn cpp_and_rust_daemons_match_on_trigger_contract_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_since_command_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1680,7 +1678,7 @@ async fn cpp_and_rust_daemons_match_on_since_command_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_since_fresh_instance_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1708,7 +1706,7 @@ async fn cpp_and_rust_daemons_match_on_since_fresh_instance_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_named_cursor_contract_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1736,7 +1734,7 @@ async fn cpp_and_rust_daemons_match_on_named_cursor_contract_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_recrawl_warning_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1764,7 +1762,7 @@ async fn cpp_and_rust_daemons_match_on_query_recrawl_warning_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_force_recrawl_recovery_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1779,7 +1777,7 @@ async fn cpp_and_rust_daemons_match_on_force_recrawl_recovery_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_request_id_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1806,7 +1804,7 @@ async fn cpp_and_rust_daemons_match_on_request_id_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_query_debug_cookie_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1834,7 +1832,7 @@ async fn cpp_and_rust_daemons_match_on_query_debug_cookie_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_git_always_include_directories_scope_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1863,7 +1861,7 @@ async fn cpp_and_rust_daemons_match_on_git_always_include_directories_scope_scen
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_cli_request_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1890,7 +1888,7 @@ async fn cpp_and_rust_daemons_match_on_cli_request_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_json_command_stdin_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1918,7 +1916,7 @@ async fn cpp_and_rust_daemons_match_on_json_command_stdin_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_cli_autospawn_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1945,7 +1943,7 @@ async fn cpp_and_rust_daemons_match_on_cli_autospawn_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_short_alias_cli_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1972,7 +1970,7 @@ async fn cpp_and_rust_daemons_match_on_short_alias_cli_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_binaries_match_on_version_flag_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -1996,7 +1994,7 @@ async fn cpp_and_rust_binaries_match_on_version_flag_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_daemon_lifecycle_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2023,7 +2021,7 @@ async fn cpp_and_rust_daemons_match_on_daemon_lifecycle_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_inetd_lifecycle_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2050,7 +2048,7 @@ async fn cpp_and_rust_daemons_match_on_inetd_lifecycle_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_no_save_state_restart_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2078,7 +2076,7 @@ async fn cpp_and_rust_daemons_match_on_no_save_state_restart_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watch_del_no_save_state_persistence_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2107,7 +2105,7 @@ async fn cpp_and_rust_daemons_match_on_watch_del_no_save_state_persistence_scena
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_watch_del_all_no_save_state_persistence_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2138,7 +2136,7 @@ async fn cpp_and_rust_daemons_match_on_watch_del_all_no_save_state_persistence_s
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_error_surface_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2165,7 +2163,7 @@ async fn cpp_and_rust_daemons_match_on_error_surface_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_scm_saved_state_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     if !tool_available("git") {
         return;
     }
@@ -2196,7 +2194,7 @@ async fn cpp_and_rust_daemons_match_on_scm_saved_state_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_hg_scm_query_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2206,7 +2204,7 @@ async fn cpp_and_rust_daemons_match_on_hg_scm_query_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_hg_scm_subscription_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2221,7 +2219,7 @@ async fn cpp_and_rust_daemons_match_on_hg_scm_subscription_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_hg_scm_state_notification_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2236,7 +2234,7 @@ async fn cpp_and_rust_daemons_match_on_hg_scm_state_notification_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_subscription_disconnect_cleanup_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2264,7 +2262,7 @@ async fn cpp_and_rust_daemons_match_on_subscription_disconnect_cleanup_scenario(
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_subscription_recrawl_warning_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2292,7 +2290,7 @@ async fn cpp_and_rust_daemons_match_on_subscription_recrawl_warning_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_restart_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2319,7 +2317,7 @@ async fn cpp_and_rust_daemons_match_on_trigger_restart_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_del_persistence_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2347,7 +2345,7 @@ async fn cpp_and_rust_daemons_match_on_trigger_del_persistence_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_recrawl_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
@@ -2374,7 +2372,7 @@ async fn cpp_and_rust_daemons_match_on_trigger_recrawl_scenario() {
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_trigger_overlap_scenario() {
-    let _guard = cpp_parity_test_lock();
+    let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
     };
