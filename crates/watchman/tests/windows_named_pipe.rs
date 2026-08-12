@@ -108,7 +108,7 @@ async fn foreground_named_pipe_handles_framing_concurrent_clients_and_shutdown()
     let mut server = Server::start(&pipe);
 
     let client = Connector::new()
-        .unix_domain_socket(&pipe)
+        .named_pipe_path(&pipe)
         .connect()
         .await
         .expect("client connector should use the named-pipe transport");

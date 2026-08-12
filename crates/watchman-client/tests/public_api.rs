@@ -1,5 +1,5 @@
 use serde::Deserialize;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::PathBuf;
 use watchman_client::expr::Expr;
 use watchman_client::fields::{NameField, QueryFieldList};
@@ -23,6 +23,15 @@ fn modules_prelude_and_macro_are_public() {
     let _subscription = SubscribeRequest::default();
 
     assert_eq!(DirectPreludeResult::field_list(), ["name", "exists"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_named_pipe_client_api_remains_publicly_compatible() {
+    let pipe = PathBuf::from(r"\\.\pipe\watchman-client-public-api-test");
+    let _endpoint = Endpoint::NamedPipe(pipe.clone());
+    let _connector = Connector::new().named_pipe_path(&pipe);
+    let _: Option<watchman_client::named_pipe::NamedPipe> = None;
 }
 
 #[cfg(unix)]

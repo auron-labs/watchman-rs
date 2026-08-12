@@ -54,6 +54,20 @@ fn new_pdu_is_old(timeout: watchman_client::pdu::SyncTimeout) -> watchman::pdu::
     timeout
 }
 
+#[cfg(windows)]
+fn old_named_pipe_is_new(
+    pipe: watchman::named_pipe::NamedPipe,
+) -> watchman_client::named_pipe::NamedPipe {
+    pipe
+}
+
+#[cfg(windows)]
+fn new_named_pipe_is_old(
+    pipe: watchman_client::named_pipe::NamedPipe,
+) -> watchman::named_pipe::NamedPipe {
+    pipe
+}
+
 mod old_import_path {
     use serde::Deserialize;
     use watchman::prelude::*;
@@ -101,6 +115,13 @@ fn compatibility_exports_preserve_client_type_identity() {
     let _ =
         old_field_is_new as fn(watchman::fields::NameField) -> watchman_client::fields::NameField;
     let _ = new_pdu_is_old as fn(watchman_client::pdu::SyncTimeout) -> watchman::pdu::SyncTimeout;
+    #[cfg(windows)]
+    {
+        let _ = old_named_pipe_is_new
+            as fn(watchman::named_pipe::NamedPipe) -> watchman_client::named_pipe::NamedPipe;
+        let _ = new_named_pipe_is_old
+            as fn(watchman_client::named_pipe::NamedPipe) -> watchman::named_pipe::NamedPipe;
+    }
 
     assert_eq!(
         <old_import_path::ResultType as watchman::fields::QueryFieldList>::field_list(),

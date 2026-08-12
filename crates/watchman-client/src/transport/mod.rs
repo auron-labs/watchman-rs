@@ -11,6 +11,8 @@
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::NamedPipe;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
