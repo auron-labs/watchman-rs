@@ -23,14 +23,16 @@
 
 ## Project overview
 
-The workspace contains two crates:
+The workspace contains three crates:
 
-- `crates/watchman` → `watchman`, the daemon and Rust client API.
+- `crates/watchman` → `watchman`, the daemon and diagnostics CLI.
+- `crates/watchman-client` → `watchman_client`, the standalone Rust client API.
 - `crates/serde_bser` → BSER serialization/deserialization support.
 
 The source of truth for behavior lives in the crate sources and workspace files, especially:
 
 - `crates/watchman/src/*`
+- `crates/watchman-client/src/*`
 - `crates/serde_bser/src/*`
 - `Cargo.toml`
 - `mise.toml`
@@ -39,4 +41,4 @@ The source of truth for behavior lives in the crate sources and workspace files,
 
 - The repository documents `cargo build --workspace`, `cargo test --workspace`, `cargo fmt --check`, and `cargo clippy --workspace --all-targets -- -D warnings` as the primary verification commands.
 - Upstream parity requires a separate ignored smoke test because it depends on an installed C++ Watchman binary.
-- The current daemon/client transport is Unix domain sockets; `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored. Windows named-pipe transport is not yet implemented.
+- The daemon/client transport uses Unix domain sockets on Unix and named pipes on Windows; `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored there.

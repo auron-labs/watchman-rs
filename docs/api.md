@@ -1,12 +1,15 @@
 # API reference
 
-## `watchman`
+## `watchman-client`
 
-The `watchman` crate is the main Rust integration point for Watchman.
+The `watchman-client` crate is the main Rust integration point for Watchman.
+Use the import name `watchman_client`. The daemon crate temporarily re-exports
+this API through `watchman` for existing callers, but new code should depend on
+`watchman-client` directly.
 
 ### Key exports
 
-Use `watchman::prelude::*` for the common entry points:
+Use `watchman_client::prelude::*` for the common entry points:
 
 - `Connector`
 - `Client`
@@ -17,22 +20,23 @@ Use `watchman::prelude::*` for the common entry points:
 - `pdu::*`
 - `query_result_type!`
 
-`watchman::Value` re-exports `serde_bser::value::Value`.
+`watchman_client::Value` re-exports `serde_bser::value::Value`.
 
 ### Connection discovery
 
-`Connector::new()` uses `WATCHMAN_SOCK` if it is present. Otherwise it runs:
+`Connector::new()` initializes its endpoint from `WATCHMAN_SOCK` when present.
+Without an endpoint it runs:
 
 ```sh
 watchman --output-encoding bser-v2 get-sockname
 ```
 
-You can override discovery with:
+Builder methods can override those defaults with:
 
 - `Connector::watchman_cli_path(...)`
 - `Connector::unix_domain_socket(...)`
 
-The current public transport implementation is Unix domain sockets only.
+The public transport uses Unix domain sockets on Unix and named pipes on Windows.
 
 ### Common `Client` methods
 
@@ -54,12 +58,12 @@ The crate exposes ergonomic wrappers around the main Watchman commands, includin
 
 ### Typed query results
 
-Use `query_result_type!` with the field types in `watchman::fields` to define typed query results. The crate documents fields such as `NameField`, `ModeAndPermissionsField`, `MTimeField`, `SizeField`, and `InodeNumberField`.
+Use `query_result_type!` with the field types in `watchman_client::fields` to define typed query results. The crate documents fields such as `NameField`, `ModeAndPermissionsField`, `MTimeField`, `SizeField`, and `InodeNumberField`.
 
 Example from the crate docs:
 
 ```rust
-use watchman::prelude::*;
+use watchman_client::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -73,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### PDU types
 
-`watchman::pdu` contains request/response types such as:
+`watchman_client::pdu` contains request/response types such as:
 
 - `GetSockNameResponse`
 - `GetConfigResponse`

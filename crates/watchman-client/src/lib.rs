@@ -6,6 +6,32 @@
  */
 
 //! Rust client bindings for the Watchman filesystem watching service.
+//!
+//! Start with [`Connector`] and import [`prelude`] for typed query expressions,
+//! result fields, protocol data units, and [`query_result_type!`]. The client
+//! connects over Unix domain sockets on Unix and named pipes on Windows.
+//!
+//! ```
+//! use serde::Deserialize;
+//! use watchman_client::prelude::*;
+//!
+//! query_result_type! {
+//!     struct FileTimes {
+//!         name: NameField,
+//!         mtime_ns: MTimeInNanosecondsField,
+//!     }
+//! }
+//!
+//! let expression = Expr::IMatch(MatchTerm {
+//!     glob: "**/*.rs".into(),
+//!     wholename: true,
+//!     include_dot_files: false,
+//!     no_escape: false,
+//! });
+//!
+//! let _ = std::any::type_name::<FileTimes>();
+//! let _ = expression;
+//! ```
 
 mod client;
 

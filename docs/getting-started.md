@@ -6,7 +6,7 @@
 - `cargo`.
 - Optional: `mise`, which pins this repo to Rust `stable` via `mise.toml`.
 
-The currently supported daemon/client transport is Unix domain sockets. `watchman::Connector` still falls back to `watchman --output-encoding bser-v2 get-sockname`, and the same Rust `watchman` binary now serves that discovery flow once a daemon has published its socket path.
+The daemon and client use Unix domain sockets on Unix and named pipes on Windows. `watchman_client::Connector` falls back to `watchman --output-encoding bser-v2 get-sockname`, and the same Rust `watchman` binary now serves that discovery flow once a daemon has published its endpoint.
 
 ## Install and build
 

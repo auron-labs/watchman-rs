@@ -2,9 +2,10 @@
 
 ## Workspace layout
 
-The workspace in `Cargo.toml` contains two members:
+The workspace in `Cargo.toml` contains three members:
 
 - `crates/watchman` → `watchman`
+- `crates/watchman-client` → `watchman_client`
 - `crates/serde_bser` → `serde_bser`
 
 ## Runtime flow
@@ -18,14 +19,14 @@ The workspace in `Cargo.toml` contains two members:
 
 The daemon:
 
-- binds the resolved Unix socket path, defaulting to the runtime socket path when `--unix-listener-path` is omitted;
+- binds the resolved Unix socket path on Unix, defaulting to the runtime socket path when `--unix-listener-path` is omitted, or a named pipe on Windows;
 - optionally writes logs, state, and PID files;
 - restores persisted protocol state if a state file was supplied;
 - serves client requests over the socket.
 
 ### Client
 
-The `watchman` crate wraps the Watchman protocol in an async API in addition to the daemon implementation:
+The `watchman-client` crate wraps the Watchman protocol in an async API:
 
 - `Connector` handles discovery.
 - `Client` sends requests and receives responses.
@@ -45,5 +46,5 @@ The `watchman` crate wraps the Watchman protocol in an async API in addition to 
 ## Boundary notes
 
 - The daemon protocol and configuration live primarily under `crates/watchman/src/`.
-- The `watchman` crate can be embedded into other Rust applications for client access.
+- The `watchman-client` crate can be embedded into other Rust applications; `watchman` temporarily re-exports it for compatibility.
 - Release automation is separate from runtime behavior and is driven by `.github/workflows/release.yaml`, `release-please-config.json`, and `.goreleaser.yaml`.

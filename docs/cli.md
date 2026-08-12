@@ -53,7 +53,7 @@ watchman audit /path/to/repo
 
 ### Behavior
 
-- Resolves the target root through `watchman::Connector`.
+- Resolves the target root through `watchman_client::Connector` (re-exported by the daemon crate for compatibility).
 - Connection precedence is `--socket`, then `WATCHMAN_SOCK`, then `watchman --output-encoding bser-v2 get-sockname`.
 - Skips `.watchman-cookie-*` entries when comparing filesystem state.
 - Prints a diff between Watchman results and the filesystem.

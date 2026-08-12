@@ -17,14 +17,16 @@ This repo is useful if you want to:
 - embed Watchman client support in a Rust application, or
 - read and write BSER data in Rust.
 
-The workspace has two crates:
+The workspace has three crates:
 
-- `crates/watchman`: the `watchman` daemon binary and Rust client API
+- `crates/watchman`: the `watchman` daemon binary and diagnostics CLI
+- `crates/watchman-client`: the standalone `watchman_client` Rust client API
 - `crates/serde_bser`: serde support for Watchman's BSER encoding
 
 ## Rust client API highlights
 
-- `watchman::prelude::*` re-exports the query-expression builders and typed query-result fields.
+- `watchman_client::prelude::*` exposes the query-expression builders and typed query-result fields.
+- `watchman` temporarily re-exports the same client API for existing callers; new code should depend on `watchman-client`.
 - Query expressions include both the existing case-sensitive terms and the case-insensitive wrappers: `Expr::DirName`/`Expr::IDirName`, `Expr::Match`/`Expr::IMatch`, `Expr::Name`/`Expr::IName`, and `Expr::Pcre`/`Expr::IPcre`.
 - Query result fields are exposed as typed wrappers for `query_result_type!`, including integer timestamp fields such as `ATimeField`, `ATimeInMillisecondsField`, `ATimeInMicrosecondsField`, `ATimeInNanosecondsField`, `MTimeInMillisecondsField`, `MTimeInMicrosecondsField`, `MTimeInNanosecondsField`, `CTimeInMillisecondsField`, `CTimeInMicrosecondsField`, and `CTimeInNanosecondsField`.
 - You do not need to manually deserialize raw Watchman field names like `atime_ms` or `mtime_ns`; the provided field wrappers handle the serde mapping.
@@ -102,8 +104,8 @@ watchman rage
 
 - On Unix, omitting `--foreground` causes a double-fork daemon launch. Use `--foreground` when you want logs and startup errors in the current terminal.
 - Daemon mode and subcommand mode are separate. Do not combine daemon flags such as `--foreground` or `--unix-listener-path` with `audit` or `rage`.
-- The currently supported daemon and client transport is Unix domain sockets. `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored; Windows named-pipe transport is not yet implemented.
-- `watchman::Connector` checks an explicit `--socket` override first, then `WATCHMAN_SOCK`. If neither is set, it falls back to `watchman --output-encoding bser-v2 get-sockname`. `audit` and `rage` also accept `--watchman-cli-path` to override that fallback binary.
+- The daemon and client use Unix domain sockets on Unix and named pipes on Windows. `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored there.
+- `watchman_client::Connector::new()` initializes its endpoint from `WATCHMAN_SOCK` when set, and otherwise falls back to `watchman --output-encoding bser-v2 get-sockname`. Calling `unix_domain_socket` or `watchman_cli_path` on the builder overrides the corresponding default. The daemon's `audit` and `rage` subcommands expose these as `--socket` and `--watchman-cli-path`.
 - Root detection defaults to `.watchmanconfig`, `.hg`, `.git`, and `.svn`.
 
 ## Troubleshooting

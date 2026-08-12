@@ -24,7 +24,7 @@ watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 
 **Symptom:** CLI commands talk to an unexpected Watchman instance.
 
-**Cause:** `watchman::Connector::new()` uses `WATCHMAN_SOCK` first; otherwise it shells out to `watchman --output-encoding bser-v2 get-sockname`. `audit` and `rage` also accept explicit `--socket` and `--watchman-cli-path` overrides.
+**Cause:** `watchman_client::Connector::new()` uses `WATCHMAN_SOCK` first; otherwise it shells out to `watchman --output-encoding bser-v2 get-sockname`. `audit` and `rage` also accept explicit `--socket` and `--watchman-cli-path` overrides.
 
 **Fix:** Prefer the most specific override for your use case:
 

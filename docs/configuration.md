@@ -13,7 +13,7 @@
 | `--logfile=PATH` | no | Write daemon logs to this file. |
 | `--statefile=PATH` | no | Restore and persist protocol state from this file. |
 | `--pidfile=PATH` | no | Write the daemon PID through a process lock file. |
-| `--named-pipe-path=PATH` | no (no-op on Unix) | Accepted on Unix for CLI compatibility and ignored by the current Unix-domain transport implementation. Windows named-pipe transport is not yet implemented. |
+| `--named-pipe-path=PATH` | no (no-op on Unix) | Windows named-pipe path. It is accepted on Unix for CLI compatibility and ignored by the Unix-domain transport. |
 
 When `--unix-listener-path` is omitted for daemon startup, `watchman` binds the default per-user runtime socket path constructed by `default_socket_path()` in `crates/watchman/src/args.rs` and `crates/watchman/src/daemon.rs`: `$XDG_RUNTIME_DIR/watchman-<euid>.sock` (falling back to the system temp dir when `XDG_RUNTIME_DIR` is unset). An explicit `--unix-listener-path` or `--sockname` always wins over the default.
 
@@ -33,7 +33,7 @@ Config files must be valid JSON objects. If a file parses to anything else, star
 
 ### Client discovery
 
-`watchman::Connector::new()` in `crates/watchman/src/client.rs` uses `WATCHMAN_SOCK` first. If unset, it shells out to:
+`watchman_client::Connector::new()` in `crates/watchman-client/src/client.rs` uses `WATCHMAN_SOCK` first. If unset, it shells out to:
 
 ```sh
 watchman --output-encoding bser-v2 get-sockname
@@ -79,7 +79,7 @@ watchman --output-encoding bser-v2 get-sockname
 
 ### Other config data surfaced to clients
 
-`watchman::pdu::WatchmanConfig` currently models `ignore_dirs`, and `watchman audit` uses that list while diffing filesystem state.
+`watchman_client::pdu::WatchmanConfig` currently models `ignore_dirs`, and `watchman audit` uses that list while diffing filesystem state.
 
 ## Validation and failure modes
 
@@ -114,5 +114,5 @@ watchman --output-encoding bser-v2 get-sockname
 - `crates/watchman/src/config.rs` — load and merge config.
 - `crates/watchman/src/root.rs` — root admission, GC timers, idle reaping.
 - `crates/watchman/src/daemon.rs` — startup arguments and persisted state paths.
-- `crates/watchman/src/client.rs` — Unix socket connector discovery via `WATCHMAN_SOCK` or `watchman` CLI.
+- `crates/watchman-client/src/client.rs` — platform transport discovery via `WATCHMAN_SOCK` or `watchman` CLI.
 - `crates/watchman/src/audit.rs` — uses `ignore_dirs` while comparing Watchman state with the filesystem.
