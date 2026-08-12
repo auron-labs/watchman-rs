@@ -41,6 +41,7 @@ use std::io::Write;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -72,46 +73,63 @@ use crate::transport::ReadWriteStream;
 
 static SUB_ID: AtomicUsize = AtomicUsize::new(1);
 
-#[derive(Error, Debug)]
+#[derive(Error)]
 pub enum ConnectionLost {
     #[error("Client task exited")]
     ClientTaskExited,
 
-    #[error("Client task failed: {0}")]
+    #[error("Client task failed")]
     Error(String),
 }
 
-#[derive(Error, Debug)]
+impl std::fmt::Debug for ConnectionLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClientTaskExited => formatter.write_str("ClientTaskExited"),
+            Self::Error(_) => formatter.write_str("ClientTaskFailed"),
+        }
+    }
+}
+
+#[derive(Error)]
 pub enum Error {
     #[error("Unsupported platform: {0}")]
     UnsupportedPlatform(&'static str),
 
-    #[error("Failed to connect to Watchman: {0}")]
+    #[error("Failed to connect to Watchman")]
     ConnectionError(tokio::io::Error),
 
     #[error("Lost connection to watchman")]
     ConnectionLost(#[from] ConnectionLost),
 
-    #[error(
-        "While invoking the {watchman_path} CLI to discover the server connection details: {reason}, stderr=`{stderr}`"
-    )]
+    #[error("Watchman connection discovery failed")]
     ConnectionDiscovery {
+        /// The executable used for discovery. This remains available to callers
+        /// for targeted diagnostics, but is intentionally not rendered by this
+        /// error's `Display` or `Debug` implementations.
         watchman_path: PathBuf,
+        /// A stable, payload-free summary of the failure.
         reason: String,
+        /// The command's exit status, when the command was successfully
+        /// started. A spawn failure has no exit status.
+        status: Option<ExitStatus>,
+        /// The command's stderr, retained for callers that need diagnostics.
+        /// It is intentionally not rendered by this error's `Display` or
+        /// `Debug` implementations.
         stderr: String,
     },
-    #[error("The watchman server reported an error: \"{}\", while executing command: {}", .message, .command)]
+    #[error("The Watchman server reported an error")]
     WatchmanServerError { message: String, command: String },
-    #[error("The watchman server reported an error: \"{}\"", .message)]
+    #[error("The Watchman server reported an error")]
     WatchmanResponseError { message: String },
-    #[error("The watchman server didn't return a value for field `{}` in response to a `{}` command. {:?}", .fieldname, .command, .response)]
+    #[error("The Watchman server did not return `{fieldname}`")]
     MissingField {
         fieldname: &'static str,
         command: String,
         response: String,
     },
 
-    #[error("Deserialization error (data: {data:x?})")]
+    #[error("Failed to deserialize a Watchman response")]
     Deserialize {
         data: Vec<u8>,
         #[source]
@@ -124,12 +142,44 @@ pub enum Error {
         source: anyhow::Error,
     },
 
-    #[error("Failed to connect to {endpoint}")]
+    #[error("Failed to connect to Watchman")]
     Connect {
         endpoint: PathBuf,
         #[source]
         source: Box<std::io::Error>,
     },
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Errors often hold protocol bytes, server messages, or a path copied
+        // from the environment. Keep those values available as typed fields,
+        // but do not leak them through routine diagnostics.
+        match self {
+            Self::UnsupportedPlatform(platform) => formatter
+                .debug_tuple("UnsupportedPlatform")
+                .field(platform)
+                .finish(),
+            Self::ConnectionError(error) => formatter
+                .debug_struct("ConnectionError")
+                .field("kind", &error.kind())
+                .finish(),
+            Self::ConnectionLost(error) => formatter
+                .debug_tuple("ConnectionLost")
+                .field(error)
+                .finish(),
+            Self::ConnectionDiscovery { status, .. } => formatter
+                .debug_struct("ConnectionDiscovery")
+                .field("status", status)
+                .finish(),
+            Self::WatchmanServerError { .. } => formatter.write_str("WatchmanServerError"),
+            Self::WatchmanResponseError { .. } => formatter.write_str("WatchmanResponseError"),
+            Self::MissingField { .. } => formatter.write_str("MissingField"),
+            Self::Deserialize { .. } => formatter.write_str("Deserialize"),
+            Self::Serialize { .. } => formatter.write_str("Serialize"),
+            Self::Connect { .. } => formatter.write_str("Connect"),
+        }
+    }
 }
 
 /// A platform-native Watchman connection endpoint.
@@ -148,9 +198,9 @@ pub enum Endpoint {
     NamedPipe(PathBuf),
 }
 
-#[derive(Error, Debug)]
+#[derive(Error)]
 pub(crate) enum TaskError {
-    #[error("IO Error: {0}")]
+    #[error("I/O error while communicating with Watchman")]
     Io(#[from] std::io::Error),
 
     #[error("Task is shutting down")]
@@ -159,12 +209,26 @@ pub(crate) enum TaskError {
     #[error("EOF on Watchman socket")]
     Eof,
 
-    #[error("Deserialization error (data: {data:x?})")]
+    #[error("Failed to deserialize a Watchman response")]
     Deserialize {
         #[source]
         source: anyhow::Error,
         data: Vec<u8>,
     },
+}
+
+impl std::fmt::Debug for TaskError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => formatter
+                .debug_struct("Io")
+                .field("kind", &error.kind())
+                .finish(),
+            Self::Shutdown => formatter.write_str("Shutdown"),
+            Self::Eof => formatter.write_str("Eof"),
+            Self::Deserialize { .. } => formatter.write_str("Deserialize"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -237,39 +301,26 @@ impl Connector {
             .await
             .map_err(|source| Error::ConnectionDiscovery {
                 watchman_path: watchman_path.to_path_buf(),
-                reason: source.to_string(),
+                reason: format!("could not start Watchman CLI ({})", source.kind()),
+                status: None,
                 stderr: "".to_string(),
             })?;
 
         if !output.status.success() {
-            #[cfg(unix)]
-            let reason = format!(
-                "`watchman get-sockname` returned error code {} when called as user {}. Error: {}",
-                output.status.code().unwrap_or_default(),
-                unsafe { libc::geteuid() },
-                String::from_utf8_lossy(&output.stderr)
-            );
-            #[cfg(windows)]
-            let reason = format!(
-                "`watchman get-sockname` returned error code {}. Error: {}",
-                output.status.code().unwrap_or_default(),
-                String::from_utf8_lossy(&output.stderr)
-            );
-
             return Err(Error::ConnectionDiscovery {
                 watchman_path: watchman_path.to_path_buf(),
-                reason,
+                reason: "watchman get-sockname exited unsuccessfully".to_string(),
+                status: Some(output.status),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             });
         }
 
-        let info: GetSockNameResponse =
-            serde_bser::from_slice(&output.stdout).map_err(|source| {
-                Error::ConnectionDiscovery {
-                    watchman_path: watchman_path.to_path_buf(),
-                    reason: source.to_string(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                }
+        let info =
+            parse_discovery_response(&output.stdout).ok_or_else(|| Error::ConnectionDiscovery {
+                watchman_path: watchman_path.to_path_buf(),
+                reason: "watchman get-sockname emitted invalid protocol output".to_string(),
+                status: Some(output.status),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             })?;
 
         let debug = format!("{:#?}", info);
@@ -333,6 +384,21 @@ impl Connector {
 
         Ok(Client { inner })
     }
+}
+
+/// Discovery commands write a single BSER response to stdout. Treat all other
+/// stdout bytes as a protocol violation: accepting a valid frame surrounded by
+/// diagnostics would make endpoint discovery depend on incidental CLI output.
+fn parse_discovery_response(stdout: &[u8]) -> Option<GetSockNameResponse> {
+    let mut remaining = BytesMut::from(stdout);
+    let mut splitter = BserSplitter;
+    let frame = splitter.decode(&mut remaining).ok()??;
+
+    if !remaining.is_empty() {
+        return None;
+    }
+
+    serde_bser::from_slice(&frame).ok()
 }
 
 #[cfg(unix)]
@@ -1214,16 +1280,18 @@ mod tests {
             .expect_err("non-zero get-sockname exit should fail discovery");
 
         match err {
-            Error::ConnectionDiscovery { reason, stderr, .. } => {
+            Error::ConnectionDiscovery {
+                reason,
+                status,
+                stderr,
+                ..
+            } => {
                 assert_eq!(stderr, "boom on stderr\n");
                 assert!(
-                    reason.contains("`watchman get-sockname` returned error code 3"),
+                    reason.contains("exited unsuccessfully"),
                     "unexpected reason: {reason}"
                 );
-                assert!(
-                    reason.contains("boom on stderr"),
-                    "unexpected reason: {reason}"
-                );
+                assert_eq!(status.and_then(|status| status.code()), Some(3));
             }
             other => panic!("expected ConnectionDiscovery error, got {other:?}"),
         }

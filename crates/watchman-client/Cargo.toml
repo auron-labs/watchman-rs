@@ -21,9 +21,6 @@ thiserror = "2.0"
 tokio = { version = "1.45", features = ["io-util", "net", "process", "rt", "sync"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["fileapi", "handleapi", "winbase"] }
 

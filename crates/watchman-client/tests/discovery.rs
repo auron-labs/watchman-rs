@@ -86,14 +86,23 @@ impl Drop for TempDir {
 #[cfg(unix)]
 fn write_discovery_cli(path: &Path, response: serde_json::Value) {
     let payload = serde_bser::ser::serialize(Vec::new(), response).expect("serialize response");
-    let payload_hex = payload
+    write_discovery_cli_output(path, &payload, &[], 0);
+}
+
+#[cfg(unix)]
+fn write_discovery_cli_output(path: &Path, stdout: &[u8], stderr: &[u8], exit_status: i32) {
+    let stdout_hex = stdout
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let stderr_hex = stderr
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     std::fs::write(
         path,
         format!(
-            "#!/bin/sh\npython3 - <<'PY'\nimport sys\nsys.stdout.buffer.write(bytes.fromhex('{payload_hex}'))\nPY\n"
+            "#!/bin/sh\npython3 - <<'PY'\nimport sys\nsys.stdout.buffer.write(bytes.fromhex('{stdout_hex}'))\nsys.stderr.buffer.write(bytes.fromhex('{stderr_hex}'))\nsys.exit({exit_status})\nPY\n"
         ),
     )
     .expect("write discovery executable");
@@ -207,17 +216,7 @@ async fn discovery_error_retains_exit_status_and_stderr() {
     let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
     let dir = TempDir::new("cli-error");
     let cli = dir.path().join("failing-watchman");
-    std::fs::write(
-        &cli,
-        "#!/bin/sh\nprintf 'discovery failed\\n' >&2\nexit 23\n",
-    )
-    .expect("write failing discovery executable");
-    let mut permissions = std::fs::metadata(&cli)
-        .expect("read failing discovery executable metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions)
-        .expect("make failing discovery executable executable");
+    write_discovery_cli_output(&cli, &[], b"discovery stderr secret\n", 23);
 
     let error = Connector::new()
         .watchman_cli_path(&cli)
@@ -225,15 +224,174 @@ async fn discovery_error_retains_exit_status_and_stderr() {
         .await
         .expect_err("a non-zero discovery command should fail");
 
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+
     match error {
-        Error::ConnectionDiscovery { reason, stderr, .. } => {
+        Error::ConnectionDiscovery {
+            watchman_path,
+            reason,
+            status,
+            stderr,
+        } => {
+            assert_eq!(watchman_path, cli);
             assert!(
-                reason.contains("error code 23"),
+                reason.contains("exited unsuccessfully"),
                 "unexpected reason: {reason}"
             );
-            assert_eq!(stderr, "discovery failed\n");
+            assert_eq!(status.and_then(|status| status.code()), Some(23));
+            assert_eq!(stderr, "discovery stderr secret\n");
         }
         other => panic!("expected ConnectionDiscovery, got {other:?}"),
+    }
+    assert!(!display.contains("discovery stderr secret"));
+    assert!(!debug.contains("discovery stderr secret"));
+    assert!(!debug.contains(&cli.display().to_string()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn discovery_rejects_stdout_before_a_valid_bser_frame() {
+    let _lock = environment_lock();
+    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
+    let dir = TempDir::new("diagnostic-prefix");
+    let cli = dir.path().join("watchman");
+    let mut stdout = b"diagnostic stdout before protocol\n".to_vec();
+    stdout.extend(
+        serde_bser::ser::serialize(
+            Vec::new(),
+            serde_json::json!({"sockname": "/tmp/discovery-secret.sock"}),
+        )
+        .expect("serialize response"),
+    );
+    write_discovery_cli_output(&cli, &stdout, &[], 0);
+
+    let error = Connector::new()
+        .watchman_cli_path(&cli)
+        .resolve_endpoint()
+        .await
+        .expect_err("diagnostic stdout must not precede a BSER response");
+
+    assert_invalid_discovery_stdout(
+        error,
+        "diagnostic stdout before protocol",
+        "/tmp/discovery-secret.sock",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn discovery_rejects_stdout_after_a_valid_bser_frame() {
+    let _lock = environment_lock();
+    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
+    let dir = TempDir::new("diagnostic-suffix");
+    let cli = dir.path().join("watchman");
+    let mut stdout = serde_bser::ser::serialize(
+        Vec::new(),
+        serde_json::json!({"sockname": "/tmp/discovery-secret.sock"}),
+    )
+    .expect("serialize response");
+    stdout.extend(b"\ndiagnostic stdout after protocol\n");
+    write_discovery_cli_output(&cli, &stdout, &[], 0);
+
+    let error = Connector::new()
+        .watchman_cli_path(&cli)
+        .resolve_endpoint()
+        .await
+        .expect_err("diagnostic stdout must not follow a BSER response");
+
+    assert_invalid_discovery_stdout(
+        error,
+        "diagnostic stdout after protocol",
+        "/tmp/discovery-secret.sock",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn discovery_rejects_malformed_stdout() {
+    let _lock = environment_lock();
+    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
+    let dir = TempDir::new("malformed-stdout");
+    let cli = dir.path().join("watchman");
+    write_discovery_cli_output(&cli, b"not a BSER response", &[], 0);
+
+    let error = Connector::new()
+        .watchman_cli_path(&cli)
+        .resolve_endpoint()
+        .await
+        .expect_err("malformed stdout must not be treated as a BSER response");
+
+    assert_invalid_discovery_stdout(error, "not a BSER response", "");
+}
+
+#[cfg(unix)]
+fn assert_invalid_discovery_stdout(error: Error, diagnostic: &str, protocol_value: &str) {
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    match error {
+        Error::ConnectionDiscovery {
+            reason,
+            status,
+            stderr,
+            ..
+        } => {
+            assert_eq!(
+                reason,
+                "watchman get-sockname emitted invalid protocol output"
+            );
+            assert_eq!(status.and_then(|status| status.code()), Some(0));
+            assert!(stderr.is_empty());
+        }
+        other => panic!("expected ConnectionDiscovery, got {other:?}"),
+    }
+    assert!(!display.contains(diagnostic));
+    assert!(!debug.contains(diagnostic));
+    if !protocol_value.is_empty() {
+        assert!(!display.contains(protocol_value));
+        assert!(!debug.contains(protocol_value));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn public_errors_do_not_render_protocol_or_endpoint_payloads() {
+    let errors = [
+        Error::MissingField {
+            fieldname: "sockname",
+            command: "get-sockname --raw-command".to_string(),
+            response: "raw protocol response".to_string(),
+        },
+        Error::Deserialize {
+            data: b"raw protocol bytes".to_vec(),
+            source: std::io::Error::other("raw parser source").into(),
+        },
+        Error::Connect {
+            endpoint: PathBuf::from("/tmp/raw-environment-endpoint"),
+            source: Box::new(std::io::Error::other("raw connection source")),
+        },
+    ];
+
+    for error in errors {
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        for secret in [
+            "raw-command",
+            "raw protocol response",
+            "raw protocol bytes",
+            "raw parser source",
+            "raw-environment-endpoint",
+            "raw connection source",
+        ] {
+            assert!(
+                !display.contains(secret),
+                "display leaked {secret}: {display}"
+            );
+            assert!(!debug.contains(secret), "debug leaked {secret}: {debug}");
+        }
     }
 }
 
