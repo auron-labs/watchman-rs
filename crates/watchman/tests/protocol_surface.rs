@@ -443,6 +443,7 @@ fn get_config_returns_only_local_watchmanconfig_or_empty_object() {
     let empty_root = unique_temp_root("watchman-get-config-empty");
     let _ = std::fs::remove_dir_all(&empty_root);
     std::fs::create_dir_all(&empty_root).unwrap();
+    std::fs::write(empty_root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let configured_root = unique_temp_root("watchman-get-config-local");
     let _ = std::fs::remove_dir_all(&configured_root);
@@ -454,7 +455,16 @@ fn get_config_returns_only_local_watchmanconfig_or_empty_object() {
     .unwrap();
 
     let mut state = ProtocolState::default();
-    state.handle_request(&[json!("watch-project"), json!(empty_root)], "/tmp/sock");
+    let empty_watch =
+        state.handle_request(&[json!("watch-project"), json!(empty_root)], "/tmp/sock");
+    assert_eq!(
+        empty_watch[0]["watch"],
+        empty_root
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
     state.handle_request(
         &[json!("watch-project"), json!(configured_root)],
         "/tmp/sock",
@@ -1090,6 +1100,7 @@ fn capability_advertisement_remains_platform_driven_after_configured_watcher_sel
     let root = unique_temp_root("watchman-protocol-capability-platform-driven-root");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     let watch = state.handle_request(&[json!("watch-project"), json!(root.clone())], "/tmp/sock");
     let error = watch[0]["error"].as_str().unwrap();
     assert!(error.contains(&format!(
