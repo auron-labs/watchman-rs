@@ -8,10 +8,9 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use serde::Deserialize;
-use watchman::prelude::*;
+use watchman_client::prelude::*;
 
-/// Perform a glob query for a path, using watchman
+/// Exercise the state-enter and state-leave commands
 #[derive(Debug, Parser)]
 struct Cli {
     #[arg(default_value = ".")]
@@ -37,28 +36,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("resolved watch to {:?}", resolved);
 
-    // Basic globs -> names
-    let files = client.glob(&resolved, &["**/*.rs"]).await?;
-    println!("files: {:#?}", files);
-
-    query_result_type! {
-        struct NameAndHash {
-            name: NameField,
-            hash: ContentSha1HexField,
-        }
-    }
-
-    let response: QueryResult<NameAndHash> = client
-        .query(
-            &resolved,
-            QueryRequestCommon {
-                glob: Some(vec!["**/*.rs".to_string()]),
-                expression: Some(Expr::Not(Box::new(Expr::Empty))),
-                ..Default::default()
-            },
-        )
+    let asserted_states = client.get_asserted_states(&resolved).await?;
+    println!("Asserted states: {:?}", asserted_states);
+    client
+        .state_enter(&resolved, "woot", SyncTimeout::Default, None)
         .await?;
-    println!("response: {:#?}", response);
-
+    println!("asserted woot state");
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    let asserted_states = client.get_asserted_states(&resolved).await?;
+    println!("Asserted states: {:?}", asserted_states);
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    client
+        .state_leave(&resolved, "woot", SyncTimeout::Default, None)
+        .await?;
+    println!("vacated woot state");
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    let asserted_states = client.get_asserted_states(&resolved).await?;
+    println!("Asserted states: {:?}", asserted_states);
     Ok(())
 }

@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use watchman::prelude::*;
+use watchman_client::prelude::*;
 
 /// Query files changed since a timestamp
 #[derive(Debug, Parser)]
@@ -48,7 +48,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let clock_spec = if opt.unix_timestamp {
         // it is better to use watchman's clock rather than Unix timestamp.
-        // see `watchman::pdu::ClockSpec::unix_timestamp` for details.
+        // see `watchman_client::pdu::ClockSpec::unix_timestamp` for details.
         ClockSpec::UnixTimestamp(opt.clock.parse()?)
     } else {
         ClockSpec::StringClock(opt.clock)

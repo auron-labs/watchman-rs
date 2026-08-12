@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use watchman::prelude::*;
+use watchman_client::prelude::*;
 
 /// Subscribe to watchman and stream file changes for a path
 #[derive(Debug, Parser)]

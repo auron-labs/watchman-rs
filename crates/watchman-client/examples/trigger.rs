@@ -11,7 +11,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use clap::Parser;
-use watchman::prelude::*;
+use watchman_client::prelude::*;
 
 /// Interact with watchman triggers.
 #[derive(Debug, Parser)]
