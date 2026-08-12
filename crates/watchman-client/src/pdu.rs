@@ -257,6 +257,7 @@ pub struct QueryDebugInfo {
 
 /// Holds the result of a query.
 #[derive(Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "F: Deserialize<'de>"))]
 pub struct QueryResult<F>
 where
     F: std::fmt::Debug + Clone,
@@ -264,6 +265,7 @@ where
     pub version: String,
     #[serde(default)]
     pub is_fresh_instance: bool,
+    #[serde(default)]
     pub files: Option<Vec<F>>,
     pub clock: Clock,
     #[serde(rename = "state-enter")]

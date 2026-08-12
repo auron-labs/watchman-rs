@@ -98,6 +98,18 @@ Public API from `crates/serde_bser/src/lib.rs`:
 - `ser`
 - `value`
 
+## `unison-fsmonitor`
+
+`unison-fsmonitor` is an executable protocol helper, rather than a Rust API
+that applications should embed. It implements Unison's V1 stdin/stdout
+filesystem-monitor protocol and keeps stdout protocol-only. Its library target
+(`unison_fsmonitor`) exposes the typed codec, monitor state, backend trait,
+and watch registry for tests and backend integrations.
+
+Use `UNISON_FSMONITOR_BACKEND=auto` (default), `watchman`, or `notify` to
+select the backend. `auto` chooses only once at the first watch and never
+silently replaces the active backend.
+
 ## Notes
 
 - `watchman` accepts `--named-pipe-path` on Unix for CLI compatibility and ignores it; Unix domain socket startup uses `--unix-listener-path` or the default per-user runtime socket path when omitted.

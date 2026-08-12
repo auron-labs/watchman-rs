@@ -1,25 +1,22 @@
-# Orqen configuration
-# scope: global
-# agent: claude-code
-# marketplace: skillsmp
-# destination: ./.agent/skills
-# skills:
-#   - source: https://github.com/example/ai-assets
-#     branch: main
-#     ref: v1.2.3
-#     skills: "*"
-# mcps:
-#   - source: https://github.com/example/mcp-packs
-#     mcps: "*"
+agent:
+    - opencode
+    - crush
+    - codex
+    - command-code
 scope: project
-agent: opencode
-
 skills:
-  - source: https://github.com/jeffallan/claude-skills
-    skills:
-      - rust-engineer
-      - code-documenter
-      - code-reviewer
-      - cli-developer
-      - debugging-wizard
-      - legacy-modernizer
+    - source: https://github.com/jeffallan/claude-skills
+      skills:
+        - cli-developer
+        - javascript-pro
+        - rust-engineer
+        - typescript-pro
+        - code-documenter
+        - architecture-designer
+        - code-documenter
+        - code-reviewer
+        - security-reviewer
+        - test-master
+        - the-fool
+    - source: https://github.com/mattpocock/skills
+      skills: '*'

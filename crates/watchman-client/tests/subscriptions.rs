@@ -43,3 +43,23 @@ fn subscription_command_and_unilateral_response_use_public_types() {
         PathBuf::from("changed.rs")
     );
 }
+
+#[test]
+fn empty_unilateral_response_without_files_is_valid() {
+    let mut encoded = Vec::new();
+    serde_bser::ser::serialize(
+        &mut encoded,
+        json!({
+            "version": "1.0",
+            "clock": "c:1:1",
+            "subscription": "client-test",
+            "unilateral": true,
+            "is_fresh_instance": true,
+        }),
+    )
+    .expect("serialize empty unilateral response");
+
+    let response: QueryResult<NameOnly> =
+        serde_bser::from_slice(&encoded).expect("decode empty unilateral response");
+    assert!(response.files.is_none());
+}

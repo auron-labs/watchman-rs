@@ -1,6 +1,8 @@
 # watchman-rs docs
 
-`watchman-rs` is a Rust workspace for a Watchman-compatible daemon, diagnostic subcommands, and a BSER codec crate.
+`watchman-rs` is a Rust workspace for a Watchman-compatible daemon, Rust
+client API, Unison filesystem-monitor helper, diagnostic subcommands, and a
+BSER codec crate.
 
 ## What these docs cover
 
@@ -23,10 +25,11 @@
 
 ## Project overview
 
-The workspace contains three crates:
+The workspace contains four crates:
 
 - `crates/watchman` → `watchman`, the daemon and diagnostics CLI.
 - `crates/watchman-client` → `watchman_client`, the standalone Rust client API.
+- `crates/unison-fsmonitor` → `unison-fsmonitor`, the Unison V1 helper.
 - `crates/serde_bser` → BSER serialization/deserialization support.
 
 The source of truth for behavior lives in the crate sources and workspace files, especially:

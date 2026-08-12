@@ -10,6 +10,8 @@
   "skip-changelog": true,
   "packages": {
     "crates/serde_bser": {},
+    "crates/unison-fsmonitor": {},
+    "crates/watchman-client": {},
     "crates/watchman": {
       "include-component-in-tag": false
     }

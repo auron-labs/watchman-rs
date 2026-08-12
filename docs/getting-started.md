@@ -16,6 +16,7 @@ If you want the binaries on your `PATH` from this checkout, install them with Ca
 
 ```sh
 cargo install --path crates/watchman
+cargo install --path crates/unison-fsmonitor
 ```
 
 If you just want to build the workspace locally:
@@ -53,6 +54,22 @@ watchman audit --socket=/tmp/watchman-rs.sock /path/to/repo
 ```
 
 `watchman rage --socket=/tmp/watchman-rs.sock` is available for diagnostics from the same binary as the daemon. For request-style compatibility commands such as `watchman get-sockname`, the client will reuse that published socket path and auto-spawn a background daemon if discovery is missing unless `--no-spawn` is passed.
+
+## Use with Unison
+
+Install `unison-fsmonitor` on every machine where Unison hosts a local
+replica. Put it beside `unison` or on `PATH`; Unison falls back from a
+versioned helper name to the generic `unison-fsmonitor` binary.
+
+The helper writes only V1 protocol messages to stdout and diagnostics to
+stderr. Its first `START` prefers Watchman (`WATCHMAN_SOCK`,
+`UNISON_FSMONITOR_WATCHMAN`, sibling `watchman`, then `PATH`) and falls back
+to native recursive notifications only before a backend is active. Set
+`UNISON_FSMONITOR_BACKEND=watchman` or `notify` to require a backend.
+
+For a bounded verification, run
+`unison /path/to/a /path/to/b -batch -repeat watch`, modify a file, and
+confirm it synchronizes without restarting Unison.
 
 ## Verify the setup
 

@@ -1,0 +1,304 @@
+use std::process::Stdio;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_v1_command_succeeds_in_a_helper_process() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!(
+        "unison-fsmonitor-protocol-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos()
+    ));
+    let root = base.join("root");
+    let target = base.join("target");
+    std::fs::create_dir_all(&root).expect("create replica root");
+    std::fs::create_dir_all(&target).expect("create link target");
+    symlink(&target, root.join("linked")).expect("create followed link");
+
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let input = format!(
+        "VERSION 1\nSTART replica {} .\nDEBUG\nDIR .\nLINK linked\nDONE\nWAIT replica\nCHANGES replica\nRESET replica\n",
+        root.display()
+    );
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(input.as_bytes())
+        .await
+        .expect("write protocol input");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.first().map(String::as_str), Some("VERSION 1"));
+    assert_eq!(lines.iter().filter(|line| line.as_str() == "OK").count(), 3);
+    assert_eq!(lines.last().map(String::as_str), Some("DONE"));
+    assert!(lines.iter().all(|line| {
+        matches!(
+            line.as_str(),
+            "VERSION 1" | "OK" | "DONE" | "CHANGES replica" | "RECURSIVE "
+        )
+    }));
+    std::fs::remove_dir_all(base).expect("remove fixture");
+}
+
+#[tokio::test]
+async fn invalid_state_returns_a_protocol_error() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(b"DIR .\n")
+        .await
+        .expect("write invalid-state command");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "ERROR invalid%20command%20state\n"
+    );
+}
+
+#[tokio::test]
+async fn every_v1_wrong_arity_is_a_protocol_error_in_a_process() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    for input in [
+        b"VERSION\n".as_slice(),
+        b"DEBUG extra\n".as_slice(),
+        b"START replica /root\n".as_slice(),
+        b"DIR\n".as_slice(),
+        b"LINK\n".as_slice(),
+        b"DONE extra\n".as_slice(),
+        b"WAIT\n".as_slice(),
+        b"CHANGES\n".as_slice(),
+        b"RESET\n".as_slice(),
+    ] {
+        let mut child = Command::new(executable)
+            .env("UNISON_FSMONITOR_BACKEND", "notify")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start helper");
+        child
+            .stdin
+            .as_mut()
+            .expect("child stdin")
+            .write_all(input)
+            .await
+            .expect("write wrong-arity input");
+        drop(child.stdin.take());
+        let output = child.wait_with_output().await.expect("wait helper");
+        assert!(!output.status.success(), "input: {input:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "ERROR bad%20command%20arity\n",
+            "input: {input:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsupported_version_and_unknown_command_are_protocol_errors_in_a_process() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    for (input, expected) in [
+        (
+            b"VERSION 2\n".as_slice(),
+            "unsupported%20protocol%20version",
+        ),
+        (b"BOGUS\n".as_slice(), "unknown%20command"),
+    ] {
+        let mut child = Command::new(executable)
+            .env("UNISON_FSMONITOR_BACKEND", "notify")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start helper");
+        child
+            .stdin
+            .as_mut()
+            .expect("child stdin")
+            .write_all(input)
+            .await
+            .expect("write invalid command");
+        drop(child.stdin.take());
+        let output = child.wait_with_output().await.expect("wait helper");
+        assert!(!output.status.success(), "input: {input:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("ERROR {expected}\n"),
+            "input: {input:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_protocol_lines_and_arguments_are_rejected_in_a_process() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let oversized_line = format!("DEBUG {}\n", "x".repeat(64 * 1024));
+    let oversized_argument = format!("DIR {}\n", "x".repeat(16 * 1024 + 1));
+    for (input, expected) in [
+        (oversized_line, "line%20exceeds%20maximum%20length"),
+        (oversized_argument, "argument%20exceeds%20maximum%20length"),
+    ] {
+        let mut child = Command::new(executable)
+            .env("UNISON_FSMONITOR_BACKEND", "notify")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start helper");
+        child
+            .stdin
+            .as_mut()
+            .expect("child stdin")
+            .write_all(input.as_bytes())
+            .await
+            .expect("write oversized protocol input");
+        drop(child.stdin.take());
+        let output = child.wait_with_output().await.expect("wait helper");
+        assert!(!output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("ERROR {expected}\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn version_start_changes_and_reset_keep_stdout_protocol_only() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let root = std::env::current_dir().expect("current directory");
+    let input = format!(
+        "VERSION 1\nSTART replica {} .\nDEBUG\nCHANGES replica\nRESET replica\n",
+        root.display()
+    );
+    stdin
+        .write_all(input.as_bytes())
+        .await
+        .expect("write protocol input");
+    drop(stdin);
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .expect("child stdout")
+        .read_to_string(&mut stdout)
+        .await
+        .expect("read stdout");
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.first(), Some(&"VERSION 1"));
+    assert_eq!(lines.get(1), Some(&"OK"));
+    assert_eq!(lines.last(), Some(&"DONE"));
+    assert!(
+        lines
+            .iter()
+            .all(|line| matches!(*line, "VERSION 1" | "OK" | "DONE")
+                || line.starts_with("RECURSIVE "))
+    );
+}
+
+#[tokio::test]
+async fn malformed_input_returns_protocol_error_and_fails() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let output = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .output()
+        .await
+        .expect("start helper without input");
+    assert!(output.status.success());
+
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(b"START %GG /tmp .\n")
+        .await
+        .expect("write invalid protocol input");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "ERROR invalid%20percent%20encoding\n"
+    );
+}
+
+#[tokio::test]
+async fn forced_watchman_does_not_fall_back_after_start() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let root = std::env::current_dir().expect("current directory");
+    let input = format!("START replica {} .\n", root.display());
+    let output = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "watchman")
+        .env("UNISON_FSMONITOR_WATCHMAN", "/definitely/no/watchman")
+        .env("WATCHMAN_SOCK", "/definitely/no/watchman.sock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    let mut child = output;
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(input.as_bytes())
+        .await
+        .expect("write start command");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "ERROR backend%20error\n"
+    );
+}

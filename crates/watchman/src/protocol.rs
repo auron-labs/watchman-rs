@@ -1919,6 +1919,10 @@ impl ProtocolState {
                 );
             }
         }
+        // This method is also the synchronous watcher-event seam used by
+        // embedders and tests. Its event must wake live subscriptions just as
+        // an outcome consumed by `poll_runtime_activity` does.
+        self.queue_live_subscription_updates_for_root(&root.root);
         Ok(true)
     }
 
@@ -2278,7 +2282,16 @@ impl ProtocolState {
                 has_pending_triggers && self.triggers.has_running(root.canonical_path());
             let test_seam_ready = !root.has_backend() && has_pending_triggers;
             let warning_update_ready = saw_watcher_outcome && root.warning().is_some();
-            if settle_ready || trigger_overlap_ready || test_seam_ready || warning_update_ready {
+            // A regular watcher event must wake subscriptions on its own.
+            // Previously only settle/trigger/warning paths emitted updates,
+            // which could leave a successfully established subscription
+            // silent forever after an ordinary filesystem change.
+            if saw_watcher_outcome
+                || settle_ready
+                || trigger_overlap_ready
+                || test_seam_ready
+                || warning_update_ready
+            {
                 if let Err(err) = self
                     .triggers
                     .execute_pending(root.canonical_path(), root.view())
@@ -3204,6 +3217,7 @@ mod tests {
     use super::{parse_flush_subscriptions_sync_timeout, parse_sync_timeout_option};
     use crate::delegate::CppDelegate;
     use crate::session::ClientSession;
+    use crate::watcher::{FileChange, FileChangeKind, WatcherOutcome};
     use serde_json::json;
 
     #[test]
@@ -3593,6 +3607,58 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0]["subscription"], json!("sub"));
         assert_eq!(queued[0]["state-enter"], json!("busy"));
+    }
+
+    #[test]
+    fn ordinary_watcher_changes_queue_live_subscription_updates() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-live-subscription-change-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::write(root.join(".watchmanconfig"), "{}\n").expect("write root marker");
+
+        let mut state = super::ProtocolState::default();
+        let mut subscriber = ClientSession::default();
+        let _ = state.handle_request_for_session(
+            &mut subscriber,
+            &[json!("watch-project"), json!(root)],
+            "/tmp/sock",
+        );
+        let _ = state.handle_request_for_session(
+            &mut subscriber,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!("sub"),
+                json!({"fields": ["name"]}),
+            ],
+            "/tmp/sock",
+        );
+        state.reconcile_daemon_session_subscriptions(1, &mut subscriber);
+        std::fs::write(root.join("changed.txt"), b"changed")
+            .expect("create changed file before applying its watcher event");
+        let _ = state.apply_watcher_outcome_for_test(
+            &root,
+            WatcherOutcome::ApplyEvents(vec![FileChange {
+                path: root.join("changed.txt"),
+                kind: FileChangeKind::Create,
+            }]),
+        );
+        state.poll_runtime_activity();
+        state.drain_daemon_session_unilateral(1, &mut subscriber);
+        let queued = subscriber.poll_unilateral();
+        // The real native watcher can report the write as well as this
+        // explicit outcome. Duplicates are safe; missing the change is not.
+        assert!(queued.iter().any(|envelope| {
+            envelope["subscription"] == json!("sub") && envelope["files"] == json!(["changed.txt"])
+        }));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

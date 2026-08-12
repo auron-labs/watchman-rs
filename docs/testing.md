@@ -20,7 +20,10 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-CI runs build/test on Linux and macOS, then adds a dedicated Ubuntu parity job for the ignored Rust-vs-upstream C++ smoke test.
+CI runs workspace build/test on Linux, macOS, and Windows, then adds a
+dedicated Ubuntu parity job for the ignored Rust-vs-upstream C++ smoke test.
+The separate Unison job runs the helper and real `-repeat watch` acceptance in
+both forced native and forced Watchman modes on Linux and macOS.
 
 ## What the tests cover
 
@@ -37,5 +40,11 @@ From the source tree, tests are concentrated around:
 
 - Many tests mutate environment variables such as `WATCHMAN_SOCK` and `WATCHMAN_RUST_EXIT_AFTER_BIND`, so follow the existing locking patterns in test helpers when adding new env-sensitive tests.
 - If a test depends on root discovery, create a `.watchmanconfig` file in the temp root.
+- Helper protocol and native-notification coverage lives in
+  `crates/unison-fsmonitor/tests`; its Watchman test creates an isolated daemon
+  and marked runtime directory.
+- To run real Unison acceptance locally, use
+  `UNISON_BIN="$(command -v unison)" cargo test -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1`.
+  Set `UNISON_FSMONITOR_BACKEND=notify` or `watchman` to match either CI mode.
 - If you are debugging a failing `audit`, remember that exit code `2` means the Watchman query failed, while `1` means the diff found filesystem differences.
 - To run the parity smoke test locally, install an upstream `watchman` binary and run `WATCHMAN_CPP_BIN="$(command -v watchman)" cargo test -p watchman --test cpp_smoketest -- --ignored`.

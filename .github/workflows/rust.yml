@@ -35,6 +35,7 @@ jobs:
         os:
           - ubuntu-22.04
           - macos-latest
+          - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -59,3 +60,31 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y watchman
       - name: Run Rust vs C++ parity smoke test
         run: WATCHMAN_CPP_BIN="$(command -v watchman)" cargo test -p watchman --test cpp_smoketest -- --ignored
+
+  unison:
+    strategy:
+      matrix:
+        os:
+          - ubuntu-22.04
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Install Unison on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y unison
+      - name: Install Unison on macOS
+        if: runner.os == 'macOS'
+        run: brew install unison
+      - name: Test helper protocol and native backend
+        run: cargo test -p unison-fsmonitor -- --test-threads=1
+      - name: Build isolated Watchman daemon for acceptance
+        run: cargo build -p watchman
+      - name: Prove real Unison native watch mode
+        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=notify cargo test -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
+      - name: Prove real Unison Watchman watch mode
+        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman cargo test -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1

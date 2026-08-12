@@ -1,0 +1,29 @@
+[package]
+name = "unison-fsmonitor"
+version = "0.1.0"
+edition = "2021"
+description = "Unison V1 filesystem-monitor helper backed by Watchman or native notifications"
+license = "MIT"
+repository = "https://github.com/auron-labs/watchman-rs"
+homepage = "https://github.com/auron-labs/watchman-rs"
+keywords = ["unison", "watchman", "filesystem", "notify"]
+categories = ["command-line-utilities", "filesystem"]
+
+[[bin]]
+name = "unison-fsmonitor"
+path = "src/main.rs"
+
+[dependencies]
+notify = "8.2.0"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+watchman-client = { version = "0.1.0", path = "../watchman-client" }
+
+[dev-dependencies]
+tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"] }

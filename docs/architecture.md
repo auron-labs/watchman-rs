@@ -2,10 +2,11 @@
 
 ## Workspace layout
 
-The workspace in `Cargo.toml` contains three members:
+The workspace in `Cargo.toml` contains four members:
 
 - `crates/watchman` → `watchman`
 - `crates/watchman-client` → `watchman_client`
+- `crates/unison-fsmonitor` → `unison-fsmonitor`
 - `crates/serde_bser` → `serde_bser`
 
 ## Runtime flow
@@ -35,6 +36,11 @@ The `watchman-client` crate wraps the Watchman protocol in an async API:
 ### Diagnostics
 
 `watchman` also includes diagnostic subcommands over the shared client and filesystem flows:
+
+`unison-fsmonitor` remains a separate process because Unison discovers it by
+executable name. It owns the V1 protocol state and stdout in one task, sharing
+physical watches through logical-owner reference counts. It uses Watchman
+subscriptions when selected, otherwise recursive native notifications.
 
 - `audit` compares Watchman output with the filesystem.
 - `rage` collects diagnostic information from a running Watchman installation.

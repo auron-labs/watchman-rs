@@ -34,6 +34,32 @@ watchman rage --watchman-cli-path=/path/to/watchman
 WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
 ```
 
+## Unison cannot find `unison-fsmonitor`
+
+Install the helper on every machine hosting a replica and put it beside
+`unison` or on `PATH`. Unison may attempt a versioned name first, then falls
+back to `unison-fsmonitor`.
+
+For a missing Watchman daemon, leave `UNISON_FSMONITOR_BACKEND` at `auto` to
+fall back before the first watch, or force native notifications with `notify`.
+Forced `watchman` mode intentionally returns an error rather than silently
+changing an active backend; set `UNISON_FSMONITOR_WATCHMAN=/path/to/watchman`
+when discovery needs an explicit executable.
+
+## Watchman recovery is exhausted
+
+**Symptom:** Unison receives `ERROR backend%20error` after an established
+Watchman-backed helper loses its daemon connection.
+
+**Cause:** The helper does not silently switch a live watch to native
+notifications. It first queues a conservative root rescan and retries the
+same Watchman endpoint after 100 ms, 500 ms, and 2 s.
+
+**Fix:** Restore the daemon and restart the helper/Unison invocation. To run
+without a daemon, start a new invocation with
+`UNISON_FSMONITOR_BACKEND=notify`; `auto` performs that fallback only before
+the first watch is activated.
+
 ## Daemon flags cannot be mixed with subcommands
 
 **Symptom:** `watchman audit ...` or `watchman rage ...` fails with `daemon flags cannot be combined with subcommands`.

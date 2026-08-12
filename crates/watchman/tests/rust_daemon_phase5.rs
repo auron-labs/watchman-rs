@@ -611,7 +611,10 @@ async fn rust_daemon_phase5_query_and_clock_contract() {
             }),
         ])
         .await;
-    let suffix_glob_error = format!("{}", raw_suffix_glob_conflict.unwrap_err());
+    let suffix_glob_error = match raw_suffix_glob_conflict.unwrap_err() {
+        watchman::Error::WatchmanServerError { message, .. } => message,
+        other => panic!("expected WatchmanServerError, got {other:?}"),
+    };
     assert!(
         suffix_glob_error.contains("'suffix' cannot be used together with the 'glob' generator")
     );
@@ -626,7 +629,10 @@ async fn rust_daemon_phase5_query_and_clock_contract() {
             }),
         ])
         .await;
-    let absolute_glob_error = format!("{}", raw_absolute_glob.unwrap_err());
+    let absolute_glob_error = match raw_absolute_glob.unwrap_err() {
+        watchman::Error::WatchmanServerError { message, .. } => message,
+        other => panic!("expected WatchmanServerError, got {other:?}"),
+    };
     assert!(absolute_glob_error.contains("is an absolute path"));
 
     let clock1 = client

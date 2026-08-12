@@ -36,8 +36,6 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::io;
-use std::io::Write;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::path::PathBuf;
@@ -215,6 +213,9 @@ pub(crate) enum TaskError {
         source: anyhow::Error,
         data: Vec<u8>,
     },
+
+    #[error("Watchman response frame exceeds the maximum size")]
+    FrameTooLarge,
 }
 
 impl std::fmt::Debug for TaskError {
@@ -227,11 +228,12 @@ impl std::fmt::Debug for TaskError {
             Self::Shutdown => formatter.write_str("Shutdown"),
             Self::Eof => formatter.write_str("Eof"),
             Self::Deserialize { .. } => formatter.write_str("Deserialize"),
+            Self::FrameTooLarge => formatter.write_str("FrameTooLarge"),
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Connector {
     watchman_cli_path: Option<PathBuf>,
     endpoint: Option<Endpoint>,
@@ -375,9 +377,9 @@ impl Connector {
             subscriptions: HashMap::new(),
         };
         tokio::spawn(async move {
-            if let Err(err) = task.run().await {
-                let _ignored = writeln!(io::stderr(), "watchman client task failed: {}", err);
-            }
+            // `ClientTask::run` delivers terminal failures to pending callers.
+            // Library code must not write to a process-owned stderr stream.
+            let _result = task.run().await;
         });
 
         let inner = Arc::new(Mutex::new(ClientInner { request_tx }));
@@ -499,6 +501,7 @@ enum SubscriptionNotification {
 enum TaskItem {
     QueueRequest(SendRequest),
     RegisterSubscription(String, UnboundedSender<SubscriptionNotification>),
+    RemoveSubscription(String),
 }
 
 pub(crate) struct BserSplitter;
@@ -508,6 +511,11 @@ impl Decoder for BserSplitter {
     type Error = TaskError;
 
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+        if buf.len() > MAX_FRAME_BYTES {
+            return Err(TaskError::FrameTooLarge);
+        }
         let mut bunser = Bunser::new(SliceRead::new(buf.as_ref()));
 
         let pdu = match bunser.read_pdu() {
@@ -531,6 +539,10 @@ impl Decoder for BserSplitter {
 
         let total_size = (pdu.start + pdu.len) as usize;
 
+        if total_size > MAX_FRAME_BYTES {
+            return Err(TaskError::FrameTooLarge);
+        }
+
         let missing = total_size.saturating_sub(buf.len());
         if missing > 0 {
             buf.reserve(missing);
@@ -542,6 +554,7 @@ impl Decoder for BserSplitter {
     }
 }
 
+#[derive(Clone)]
 pub struct Client {
     inner: Arc<Mutex<ClientInner>>,
 }
@@ -591,6 +604,9 @@ impl ClientTask {
                         Some(TaskItem::RegisterSubscription(name, tx)) => {
                             self.register_subscription(name, tx)
                         }
+                        Some(TaskItem::RemoveSubscription(name)) => {
+                            self.subscriptions.remove(&name);
+                        }
                         None => {
                             if let Err(err) = self.writer.shutdown().await {
                                 if !matches!(
@@ -623,6 +639,9 @@ impl ClientTask {
     fn fail_all(&mut self, err: &TaskError) {
         while let Some(request) = self.request_queue.pop_front() {
             request.respond(Err(err.to_string()));
+        }
+        for (_, subscription) in self.subscriptions.drain() {
+            let _ignored = subscription.send(SubscriptionNotification::Canceled);
         }
     }
 
@@ -784,6 +803,7 @@ where
     inner: Arc<Mutex<ClientInner>>,
     root: ResolvedRoot,
     responses: UnboundedReceiver<SubscriptionNotification>,
+    canceled: bool,
     _phantom: PhantomData<F>,
 }
 
@@ -823,12 +843,16 @@ where
             }
             SubscriptionNotification::Canceled => {
                 self.responses.close();
+                self.canceled = true;
                 Ok(SubscriptionData::Canceled)
             }
         }
     }
 
     pub async fn cancel(self) -> Result<(), Error> {
+        if self.canceled {
+            return Ok(());
+        }
         let mut inner = self.inner.lock().await;
         let _: UnsubscribeResponse = inner
             .generic_request(Unsubscribe("unsubscribe", self.root.root, self.name))
@@ -980,10 +1004,21 @@ impl Client {
             inner: Arc::clone(&self.inner),
             root: root.clone(),
             responses,
+            canceled: false,
             _phantom: PhantomData,
         };
 
-        let response: SubscribeResponse = self.generic_request(query).await?;
+        let response: SubscribeResponse = match self.generic_request(query).await {
+            Ok(response) => response,
+            Err(error) => {
+                let inner = self.inner.lock().await;
+                let _ignored = inner
+                    .request_tx
+                    .send(TaskItem::RemoveSubscription(subscription.name.clone()))
+                    .await;
+                return Err(error);
+            }
+        };
 
         Ok((subscription, response))
     }
@@ -1165,6 +1200,38 @@ mod tests {
         bytes.extend_from_slice(&[0; 10]);
         let r1 = BserSplitter.decode(&mut bytes);
         assert!(r1.is_err());
+    }
+
+    #[test]
+    fn decoder_rejects_oversized_frames_before_reserving_memory() {
+        let mut bytes = BytesMut::from(vec![0_u8; 16 * 1024 * 1024 + 1].as_slice());
+        assert!(matches!(
+            BserSplitter.decode(&mut bytes),
+            Err(TaskError::FrameTooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancel_after_server_cancellation_does_not_send_unsubscribe() {
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
+        let (_notification_tx, notification_rx) = tokio::sync::mpsc::unbounded_channel();
+        let subscription = Subscription::<NameOnly> {
+            name: "already-canceled".to_owned(),
+            inner: Arc::new(Mutex::new(ClientInner { request_tx })),
+            root: ResolvedRoot {
+                root: PathBuf::from("/root"),
+                relative: None,
+                watcher: "test".to_owned(),
+            },
+            responses: notification_rx,
+            canceled: true,
+            _phantom: PhantomData,
+        };
+        subscription
+            .cancel()
+            .await
+            .expect("cancellation is idempotent");
+        assert!(request_rx.try_recv().is_err());
     }
 
     #[test]

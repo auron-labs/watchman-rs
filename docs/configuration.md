@@ -6,6 +6,31 @@
 
 `watchman` parses these command-line arguments in `crates/watchman/src/args.rs`:
 
+## `unison-fsmonitor`
+
+`unison-fsmonitor` has no normal command-line flags because Unison starts it
+and controls it over stdin/stdout. Its stdout is reserved for the V1 protocol;
+set `RUST_LOG` only for diagnostics written to stderr.
+
+| Variable | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `UNISON_FSMONITOR_BACKEND` | `auto`, `watchman`, `notify` | `auto` | Select or require a backend. |
+| `UNISON_FSMONITOR_WATCHMAN` | executable path | unset | Watchman discovery executable. |
+| `WATCHMAN_SOCK` | endpoint path | unset | Direct daemon endpoint. |
+| `RUST_LOG` | tracing filter | `warn` | Send helper diagnostics to stderr. |
+
+Selection is delayed until the first `START`: `auto` tries the endpoint,
+explicit executable, sibling `watchman`, and then `PATH`; it uses recursive
+native notifications only when that initial Watchman selection fails. An
+active backend is never replaced at runtime.
+
+The helper bounds a protocol line to 64 KiB, an individual decoded argument
+to 16 KiB, its backend event queue to 256 events, and its pending-path set to
+4,096 entries. Exceeding an event or pending-path limit schedules a whole
+replica rescan rather than dropping a change. A lost Watchman connection marks
+the replica dirty, retries after 100 ms, 500 ms, and 2 s, and exits with a V1
+protocol error only if recovery is exhausted.
+
 | Argument | Required | Purpose |
 | --- | --- | --- |
 | `--foreground` | no | Keep the daemon in the foreground instead of double-forking. |

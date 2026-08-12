@@ -14,11 +14,22 @@ builds:
       - x86_64-unknown-linux-gnu
       - x86_64-apple-darwin
       - aarch64-apple-darwin
+  - id: unison-fsmonitor
+    builder: rust
+    dir: crates/unison-fsmonitor
+    binary: unison-fsmonitor
+    tool: cargo
+    command: zigbuild
+    targets:
+      - x86_64-unknown-linux-gnu
+      - x86_64-apple-darwin
+      - aarch64-apple-darwin
 
 archives:
   - id: daemon-archives
     ids:
       - daemon
+      - unison-fsmonitor
     formats:
       - tar.gz
     name_template: >-
@@ -42,5 +53,7 @@ brews:
     license: "MIT"
     ids:
       - daemon
+      - unison-fsmonitor
     install: |
       bin.install "watchman"
+      bin.install "unison-fsmonitor"

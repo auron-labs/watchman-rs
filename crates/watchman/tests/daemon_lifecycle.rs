@@ -46,12 +46,16 @@ use watchman::socket_perms::ensure_runtime_directory;
 
 fn unique_path(name: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    static RUNTIME_DIR: OnceLock<PathBuf> = OnceLock::new();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!("watchman-tests-{}", std::process::id()));
-    #[cfg(unix)]
-    ensure_runtime_directory(&base, Uid::current()).unwrap();
-    #[cfg(not(unix))]
-    let _ = std::fs::create_dir_all(&base);
+    let base = RUNTIME_DIR.get_or_init(|| {
+        let base = std::env::temp_dir().join(format!("watchman-tests-{}", std::process::id()));
+        #[cfg(unix)]
+        ensure_runtime_directory(&base, Uid::current()).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    });
     base.join(format!("watchman-{name}-{}-{id}", std::process::id()))
 }
 

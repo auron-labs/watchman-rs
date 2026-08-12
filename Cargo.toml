@@ -2,11 +2,13 @@
 members = [
   "crates/serde_bser",
   "crates/watchman-client",
+  "crates/unison-fsmonitor",
   "crates/watchman",
 ]
 default-members = [
   "crates/serde_bser",
   "crates/watchman-client",
+  "crates/unison-fsmonitor",
   "crates/watchman",
 ]
 resolver = "3"

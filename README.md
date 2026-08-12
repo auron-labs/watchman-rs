@@ -21,6 +21,7 @@ The workspace has three crates:
 
 - `crates/watchman`: the `watchman` daemon binary and diagnostics CLI
 - `crates/watchman-client`: the standalone `watchman_client` Rust client API
+- `crates/unison-fsmonitor`: the `unison-fsmonitor` V1 helper for Unison
 - `crates/serde_bser`: serde support for Watchman's BSER encoding
 
 ## Rust client API highlights
@@ -53,11 +54,30 @@ If you want the binary on your `PATH` from this checkout:
 
 ```sh
 cargo install --path crates/watchman
+cargo install --path crates/unison-fsmonitor
 ```
 
 ### 2. Start the daemon
 
 `watchman` daemonizes by default on Unix. Without `--unix-listener-path`, it binds the default per-user runtime socket (`$XDG_RUNTIME_DIR/watchman-<euid>.sock`):
+
+### Use with Unison
+
+Install `unison-fsmonitor` on every machine hosting a local Unison replica,
+then place it beside `unison` or on `PATH`. It speaks only the V1 helper
+protocol on stdout; diagnostics are sent to stderr.
+
+By default the helper tries Watchman when its first watch is requested, then
+uses native recursive notifications if Watchman is unavailable. Set
+`UNISON_FSMONITOR_BACKEND=watchman` or `notify` to require one backend, and
+set `UNISON_FSMONITOR_WATCHMAN=/path/to/watchman` to select a daemon CLI. The
+Watchman discovery order is `WATCHMAN_SOCK`, this explicit executable, a
+sibling `watchman` binary, then `PATH`.
+
+For a bounded local smoke check, run Unison with `-repeat watch`, edit a file,
+and confirm one synchronization occurs without restarting Unison. Linux and
+macOS archives include both binaries. Windows is built and tested as a
+workspace platform, but no Windows release artifact is published yet.
 
 ```sh
 watchman --foreground

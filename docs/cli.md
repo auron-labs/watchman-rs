@@ -6,6 +6,13 @@ The `watchman` binary carries the daemon entrypoint, diagnostic subcommands, and
 
 The binary in `crates/watchman/src/main.rs` exposes two diagnostic subcommands in addition to daemon startup flags:
 
+## `unison-fsmonitor`
+
+The `unison-fsmonitor` binary takes no normal command-line arguments. Unison
+finds it by executable name and sends V1 commands on stdin. Do not invoke it
+through a shell wrapper that writes stdout: its stdout is reserved for
+protocol replies, while all diagnostics use stderr.
+
 - `audit`
 - `rage`
 
