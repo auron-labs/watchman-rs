@@ -1324,7 +1324,7 @@ mod tests {
 
     #[test]
     fn rejects_non_array_bser_v1_requests_with_upstream_validation_message() {
-        let frame = serde_bser::serialize_v1(Vec::new(), &json!({"command":"version"})).unwrap();
+        let frame = serde_bser::serialize_v1(Vec::new(), json!({"command":"version"})).unwrap();
         let (encoding, response) = decode_and_validate_request(&frame).unwrap_err();
 
         assert!(matches!(encoding, Encoding::BserV1));
@@ -1655,14 +1655,6 @@ mod tests {
             "malformed BSER v2 should produce no response, got {} bytes",
             response.len()
         );
-    }
-
-    #[cfg(unix)]
-    fn decode_bser_v1_response(frame: &[u8]) -> serde_json::Value {
-        let mut normalized = Vec::with_capacity(frame.len() + 4);
-        normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
-        normalized.extend_from_slice(&frame[2..]);
-        serde_bser::from_slice(&normalized).unwrap()
     }
 
     #[cfg(unix)]

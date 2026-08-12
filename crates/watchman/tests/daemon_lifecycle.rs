@@ -1475,7 +1475,7 @@ fn binary_cli_request_mode_accepts_bser_json_command_stdin_and_defaults_output_t
     wait_for_socket(&socket);
     wait_for_file(&pidfile);
 
-    let request = serde_bser::ser::serialize(Vec::new(), &vec![json!("get-sockname")])
+    let request = serde_bser::ser::serialize(Vec::new(), vec![json!("get-sockname")])
         .expect("bser request should serialize");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
