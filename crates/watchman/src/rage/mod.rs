@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use crate::CanonicalPath;
 use crate::Client;
 use crate::Connector;
+use crate::Endpoint;
 use crate::ResolvedRoot;
 use crate::diag::WatchmanCli;
 use crate::diag::connector_from_cli_overrides;
@@ -420,9 +421,10 @@ impl WatchmanRage {
         }
 
         // TODO: connect timeself.stream
-        let socket = self.connector.resolve_unix_domain_path().await?;
+        let endpoint = self.connector.resolve_endpoint().await?;
+        let socket = endpoint_path(&endpoint);
         let client = Connector::default()
-            .unix_domain_socket(&socket)
+            .endpoint(endpoint.clone())
             .connect()
             .await?;
         let version = client.version().await?;
@@ -434,7 +436,7 @@ impl WatchmanRage {
         writeln!(
             self.stream,
             "{}",
-            self.read_watchman_debug_command(&socket, ["--pretty", "debug-status"])
+            self.read_watchman_debug_command(socket, ["--pretty", "debug-status"])
                 .await
         )?;
 
@@ -464,7 +466,7 @@ impl WatchmanRage {
             }
             writeln!(self.stream)?;
 
-            self.collect_watch_info(&socket, &client, watch).await.ok();
+            self.collect_watch_info(socket, &client, watch).await.ok();
         }
 
         Ok(())
@@ -635,6 +637,15 @@ impl WatchmanRage {
 
     fn wait(self) {
         self.stream.wait();
+    }
+}
+
+fn endpoint_path(endpoint: &Endpoint) -> &Path {
+    match endpoint {
+        #[cfg(unix)]
+        Endpoint::UnixSocket(path) => path,
+        #[cfg(windows)]
+        Endpoint::NamedPipe(path) => path,
     }
 }
 

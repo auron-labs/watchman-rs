@@ -297,9 +297,13 @@ impl Connector {
 
     /// Resolve a Unix domain socket path.
     ///
-    /// This compatibility helper remains available until the next client API
-    /// hardening slice. New code should use [`Connector::resolve_endpoint`].
+    /// This compatibility helper remains available for one client release.
+    /// New code should use [`Connector::resolve_endpoint`].
     #[cfg(unix)]
+    #[deprecated(
+        since = "0.1.0",
+        note = "use `Connector::resolve_endpoint` to support platform-native Watchman endpoints"
+    )]
     pub async fn resolve_unix_domain_path(&self) -> Result<PathBuf, Error> {
         match self.resolve_endpoint().await? {
             Endpoint::UnixSocket(path) => Ok(path),
@@ -1130,7 +1134,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn resolve_unix_domain_path_prefers_unix_domain_field() {
+    async fn resolve_endpoint_prefers_unix_domain_field() {
         let unique = format!(
             "watchman-client-discovery-{}-{}",
             std::process::id(),
@@ -1178,13 +1182,16 @@ mod tests {
             std::fs::set_permissions(&script, perms).unwrap();
         }
 
-        let path = Connector::new()
+        let endpoint = Connector::new()
             .watchman_cli_path(&script)
-            .resolve_unix_domain_path()
+            .resolve_endpoint()
             .await
             .unwrap();
 
-        assert_eq!(path, PathBuf::from("/tmp/preferred.sock"));
+        assert_eq!(
+            endpoint,
+            Endpoint::UnixSocket(PathBuf::from("/tmp/preferred.sock"))
+        );
         assert_eq!(
             std::fs::read_to_string(&args_log).unwrap().trim(),
             "--output-encoding bser-v2 get-sockname"
@@ -1197,7 +1204,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn resolve_unix_domain_path_reports_non_zero_get_sockname_exit() {
+    async fn resolve_endpoint_reports_non_zero_get_sockname_exit() {
         let unique = format!(
             "watchman-client-discovery-error-{}-{}",
             std::process::id(),
@@ -1226,7 +1233,7 @@ mod tests {
 
         let err = Connector::new()
             .watchman_cli_path(&script)
-            .resolve_unix_domain_path()
+            .resolve_endpoint()
             .await
             .expect_err("non-zero get-sockname exit should fail discovery");
 

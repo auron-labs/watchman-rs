@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::audit::{AuditOption, prepare_audit_repo, run_audit_sanity_check};
 use crate::watcher::{WatcherNameStatus, classify_watcher_name};
-use crate::{Client, Connector};
+use crate::{Client, Connector, Endpoint};
 
 const DIAG_SANITY_CRAWL_LIMIT: usize = 256;
 
@@ -29,7 +29,7 @@ pub(crate) fn connector_from_cli_overrides(
     watchman_cli_path: Option<&Path>,
 ) -> Connector {
     let mut connector = if let Some(socket) = socket {
-        Connector::default().unix_domain_socket(socket)
+        Connector::default().endpoint(endpoint_from_socket_path(socket))
     } else {
         Connector::new()
     };
@@ -37,6 +37,27 @@ pub(crate) fn connector_from_cli_overrides(
         connector = connector.watchman_cli_path(path);
     }
     connector
+}
+
+fn endpoint_from_socket_path(socket: &Path) -> Endpoint {
+    #[cfg(unix)]
+    {
+        Endpoint::UnixSocket(socket.to_path_buf())
+    }
+
+    #[cfg(windows)]
+    {
+        Endpoint::NamedPipe(socket.to_path_buf())
+    }
+}
+
+fn endpoint_path(endpoint: &Endpoint) -> &Path {
+    match endpoint {
+        #[cfg(unix)]
+        Endpoint::UnixSocket(path) => path,
+        #[cfg(windows)]
+        Endpoint::NamedPipe(path) => path,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,10 +205,13 @@ impl<'a, W: Write> DiagReport<'a, W> {
         writeln!(self.out)?;
 
         self.progress("discovery")?;
-        let socket = match self.connector.resolve_unix_domain_path().await {
-            Ok(socket) => {
-                self.write_section("discovery", Ok(self.discovery_section(&socket)))?;
-                Some(socket)
+        let endpoint = match self.connector.resolve_endpoint().await {
+            Ok(endpoint) => {
+                self.write_section(
+                    "discovery",
+                    Ok(self.discovery_section(endpoint_path(&endpoint))),
+                )?;
+                Some(endpoint)
             }
             Err(err) => {
                 self.write_section("discovery", Err(err.into()))?;
@@ -202,18 +226,22 @@ impl<'a, W: Write> DiagReport<'a, W> {
         self.write_section("environment", Ok(self.watchman_env_section()))?;
 
         self.progress("state-log")?;
-        self.write_section("state-log", self.state_log_section(socket.as_deref()))?;
+        self.write_section(
+            "state-log",
+            self.state_log_section(endpoint.as_ref().map(endpoint_path)),
+        )?;
 
-        if let Some(socket) = socket {
+        if let Some(endpoint) = endpoint {
+            let socket = endpoint_path(&endpoint);
             self.progress("debug-status")?;
             self.write_section(
                 "debug-status",
-                self.run_cli_probe(&socket, &["--pretty", "debug-status"])
+                self.run_cli_probe(socket, &["--pretty", "debug-status"])
                     .await,
             )?;
 
             match Connector::default()
-                .unix_domain_socket(&socket)
+                .endpoint(endpoint.clone())
                 .connect()
                 .await
             {

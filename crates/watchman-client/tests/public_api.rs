@@ -24,3 +24,17 @@ fn modules_prelude_and_macro_are_public() {
 
     assert_eq!(DirectPreludeResult::field_list(), ["name", "exists"]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(deprecated)]
+async fn deprecated_unix_resolver_remains_publicly_compatible() {
+    let socket = PathBuf::from("/tmp/watchman-client-compat.sock");
+    let resolved = Connector::new()
+        .unix_domain_socket(&socket)
+        .resolve_unix_domain_path()
+        .await
+        .expect("an explicit Unix socket should not require discovery");
+
+    assert_eq!(resolved, socket);
+}
