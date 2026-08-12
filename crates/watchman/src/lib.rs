@@ -113,12 +113,5 @@ pub use watchman_client::{
 /// `use watchman::prelude::*` for convenient access to the types
 /// provided by this crate.
 pub mod prelude {
-    pub use crate::CanonicalPath;
-    pub use crate::Client;
-    pub use crate::Connector;
-    pub use crate::ResolvedRoot;
-    pub use crate::expr::*;
-    pub use crate::fields::*;
-    pub use crate::pdu::*;
-    pub use crate::query_result_type;
+    pub use watchman_client::prelude::*;
 }
