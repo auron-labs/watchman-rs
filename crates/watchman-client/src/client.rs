@@ -53,11 +53,7 @@ use serde_bser::de::Bunser;
 use serde_bser::de::SliceRead;
 pub use serde_bser::value::Value;
 use thiserror::Error;
-use tokio::io::AsyncRead;
-use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
@@ -70,9 +66,9 @@ use tokio_util::codec::FramedRead;
 use crate::COMMAND_SHUTDOWN_SERVER;
 use crate::fields::NameOnly;
 use crate::fields::QueryFieldList;
-#[cfg(windows)]
-use crate::named_pipe::NamedPipe;
 use crate::pdu::*;
+use crate::transport;
+use crate::transport::ReadWriteStream;
 
 static SUB_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -312,20 +308,7 @@ impl Connector {
 
     pub async fn connect(&self) -> Result<Client, Error> {
         let endpoint = self.resolve_endpoint().await?;
-
-        #[cfg(unix)]
-        let stream = match endpoint {
-            Endpoint::UnixSocket(path) => UnixStream::connect(path)
-                .await
-                .map_err(Error::ConnectionError)?,
-        };
-
-        #[cfg(windows)]
-        let stream = match endpoint {
-            Endpoint::NamedPipe(path) => NamedPipe::connect(path).await?,
-        };
-
-        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
+        let stream = transport::connect(endpoint).await?;
 
         let (reader, writer) = tokio::io::split(stream);
 
@@ -429,13 +412,6 @@ impl ResolvedRoot {
         self.relative.as_ref().map(PathBuf::as_ref)
     }
 }
-
-pub(crate) trait ReadWriteStream:
-    AsyncRead + AsyncWrite + std::marker::Unpin + Send
-{
-}
-
-impl<T> ReadWriteStream for T where T: AsyncRead + AsyncWrite + std::marker::Unpin + Send {}
 
 struct SendRequest {
     buf: Vec<u8>,

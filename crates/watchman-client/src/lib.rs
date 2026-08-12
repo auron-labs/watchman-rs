@@ -34,6 +34,7 @@
 //! ```
 
 mod client;
+mod transport;
 
 #[cfg(windows)]
 pub mod named_pipe;

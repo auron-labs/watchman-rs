@@ -236,3 +236,20 @@ async fn discovery_error_retains_exit_status_and_stderr() {
         other => panic!("expected ConnectionDiscovery, got {other:?}"),
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connector_opens_an_explicit_unix_socket() {
+    let dir = TempDir::new("unix-connect");
+    let socket = dir.path().join("watchman.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind test Unix socket");
+
+    let client = Connector::default()
+        .endpoint(Endpoint::UnixSocket(socket))
+        .connect()
+        .await
+        .expect("connect to explicit Unix socket");
+    let (_stream, _) = listener.accept().await.expect("accept client connection");
+
+    drop(client);
+}
