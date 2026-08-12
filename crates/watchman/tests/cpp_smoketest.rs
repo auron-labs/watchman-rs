@@ -10024,14 +10024,14 @@ async fn run_trigger_since_env_scenario(implementation: Implementation) -> serde
 
     wait_for_file_contains(&paths.base.join("trigger-output.txt"), "since_set=");
     let first_invocation = parse_trigger_since_lines(
-        &fs::read_to_string(&paths.base.join("trigger-output.txt")).unwrap(),
+        &fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
     );
 
     fs::write(paths.root.join("nested/updated.rs"), b"fn updated() {}\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "nested/updated.rs").await;
     wait_for_file_contains(&paths.base.join("trigger-output.txt"), "since_set=true");
     let all_invocations = parse_trigger_since_lines(
-        &fs::read_to_string(&paths.base.join("trigger-output.txt")).unwrap(),
+        &fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
     );
 
     let trigger_delete = request_json(
@@ -11400,7 +11400,7 @@ async fn run_cli_request_scenario(implementation: Implementation) -> serde_json:
         ],
     );
 
-    let bser_stdin_request = serde_bser::ser::serialize(Vec::new(), &vec![json!("get-sockname")])
+    let bser_stdin_request = serde_bser::ser::serialize(Vec::new(), vec![json!("get-sockname")])
         .expect("BSER stdin request should serialize");
     let json_command_bser_stdin = run_cli_bser_stdin_command(
         implementation.bin(),
@@ -11568,7 +11568,7 @@ async fn run_json_command_stdin_surface_scenario(
         b"[\n\"get-sockname\"\n]\n",
     ));
 
-    let bser_stdin_request = serde_bser::ser::serialize(Vec::new(), &vec![json!("get-sockname")])
+    let bser_stdin_request = serde_bser::ser::serialize(Vec::new(), vec![json!("get-sockname")])
         .expect("BSER stdin request should serialize");
     let bser_input = summarize_bser_sockname_response(run_cli_bser_stdin_command(
         implementation.bin(),
@@ -15466,7 +15466,7 @@ fn scm_command(program: &str, cwd: &Path) -> Command {
 
 fn decode_bser_v1_response(frame: &[u8]) -> serde_json::Value {
     assert!(
-        frame.len() >= 2 && &frame[..2] == [0, 1],
+        frame.len() >= 2 && frame[..2] == [0, 1],
         "expected BSER v1 header, got: {frame:?}"
     );
     let mut normalized = Vec::with_capacity(frame.len() + 4);
