@@ -136,6 +136,22 @@ pub enum Error {
     },
 }
 
+/// A platform-native Watchman connection endpoint.
+///
+/// Watchman uses Unix domain sockets on Unix platforms and named pipes on
+/// Windows.  This type lets callers choose an endpoint without making the
+/// connection and discovery APIs platform-specific.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Endpoint {
+    /// A Unix domain socket path.
+    #[cfg(unix)]
+    UnixSocket(PathBuf),
+
+    /// A Windows named-pipe path.
+    #[cfg(windows)]
+    NamedPipe(PathBuf),
+}
+
 #[derive(Error, Debug)]
 pub(crate) enum TaskError {
     #[error("IO Error: {0}")]
@@ -158,17 +174,19 @@ pub(crate) enum TaskError {
 #[derive(Default)]
 pub struct Connector {
     watchman_cli_path: Option<PathBuf>,
-    unix_domain: Option<PathBuf>,
+    endpoint: Option<Endpoint>,
+    watchman_sock: Option<Endpoint>,
 }
 
 impl Connector {
     pub fn new() -> Self {
-        let connector = Self::default();
-
-        if let Some(val) = std::env::var_os("WATCHMAN_SOCK") {
-            connector.unix_domain_socket(val)
-        } else {
-            connector
+        Self {
+            // Keep this eager read for compatibility with the existing
+            // builder: the environment at construction time is the one a
+            // Connector observes.  It remains distinct from an explicitly
+            // configured endpoint so a later builder call can override it.
+            watchman_sock: std::env::var_os("WATCHMAN_SOCK").map(endpoint_from_path),
+            ..Self::default()
         }
     }
 
@@ -177,95 +195,131 @@ impl Connector {
         self
     }
 
-    pub fn unix_domain_socket<P: AsRef<Path>>(mut self, path: P) -> Self {
-        self.unix_domain = Some(path.as_ref().to_path_buf());
+    /// Use this endpoint instead of environment or command-line discovery.
+    pub fn endpoint(mut self, endpoint: Endpoint) -> Self {
+        self.endpoint = Some(endpoint);
         self
     }
 
-    pub async fn resolve_unix_domain_path(&self) -> Result<PathBuf, Error> {
-        if let Some(path) = self.unix_domain.as_ref() {
-            Ok(path.clone())
-        } else {
-            let watchman_path = self
-                .watchman_cli_path
-                .as_ref()
-                .map_or_else(|| Path::new("watchman"), |p| p.as_ref());
+    /// Use a Unix domain socket instead of environment or command-line
+    /// discovery.
+    #[cfg(unix)]
+    pub fn unix_domain_socket<P: AsRef<Path>>(self, path: P) -> Self {
+        self.endpoint(Endpoint::UnixSocket(path.as_ref().to_path_buf()))
+    }
 
-            let mut cmd = Command::new(watchman_path);
-            cmd.args(["--output-encoding", "bser-v2", "get-sockname"]);
+    /// Use a Windows named pipe instead of environment or command-line
+    /// discovery.
+    #[cfg(windows)]
+    pub fn named_pipe_path<P: AsRef<Path>>(self, path: P) -> Self {
+        self.endpoint(Endpoint::NamedPipe(path.as_ref().to_path_buf()))
+    }
 
+    /// Resolve the endpoint used to connect to Watchman.
+    ///
+    /// Resolution prefers a configured endpoint, then the `WATCHMAN_SOCK`
+    /// value captured by [`Connector::new`], an explicitly configured
+    /// Watchman executable, and finally `watchman` found through `PATH`.
+    pub async fn resolve_endpoint(&self) -> Result<Endpoint, Error> {
+        if let Some(endpoint) = self.endpoint.as_ref().or(self.watchman_sock.as_ref()) {
+            return Ok(endpoint.clone());
+        }
+
+        let watchman_path = self
+            .watchman_cli_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new("watchman"));
+
+        let mut cmd = Command::new(watchman_path);
+        cmd.args(["--output-encoding", "bser-v2", "get-sockname"]);
+
+        #[cfg(windows)]
+        cmd.creation_flags(winapi::um::winbase::CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|source| Error::ConnectionDiscovery {
+                watchman_path: watchman_path.to_path_buf(),
+                reason: source.to_string(),
+                stderr: "".to_string(),
+            })?;
+
+        if !output.status.success() {
+            #[cfg(unix)]
+            let reason = format!(
+                "`watchman get-sockname` returned error code {} when called as user {}. Error: {}",
+                output.status.code().unwrap_or_default(),
+                unsafe { libc::geteuid() },
+                String::from_utf8_lossy(&output.stderr)
+            );
             #[cfg(windows)]
-            cmd.creation_flags(winapi::um::winbase::CREATE_NO_WINDOW);
+            let reason = format!(
+                "`watchman get-sockname` returned error code {}. Error: {}",
+                output.status.code().unwrap_or_default(),
+                String::from_utf8_lossy(&output.stderr)
+            );
 
-            let output = cmd
-                .output()
-                .await
-                .map_err(|source| Error::ConnectionDiscovery {
+            return Err(Error::ConnectionDiscovery {
+                watchman_path: watchman_path.to_path_buf(),
+                reason,
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+
+        let info: GetSockNameResponse =
+            serde_bser::from_slice(&output.stdout).map_err(|source| {
+                Error::ConnectionDiscovery {
                     watchman_path: watchman_path.to_path_buf(),
                     reason: source.to_string(),
-                    stderr: "".to_string(),
-                })?;
-
-            if !output.status.success() {
-                #[cfg(unix)]
-                let reason = format!(
-                    "`watchman get-sockname` returned error code {} when called as user {}. Error: {}",
-                    output.status.code().unwrap_or_default(),
-                    unsafe { libc::geteuid() },
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                #[cfg(windows)]
-                let reason = format!(
-                    "`watchman get-sockname` returned error code {}. Error: {}",
-                    output.status.code().unwrap_or_default(),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-
-                return Err(Error::ConnectionDiscovery {
-                    watchman_path: watchman_path.to_path_buf(),
-                    reason,
                     stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                });
-            }
+                }
+            })?;
 
-            let info: GetSockNameResponse =
-                serde_bser::from_slice(&output.stdout).map_err(|source| {
-                    Error::ConnectionDiscovery {
-                        watchman_path: watchman_path.to_path_buf(),
-                        reason: source.to_string(),
-                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                    }
-                })?;
+        let debug = format!("{:#?}", info);
 
-            let debug = format!("{:#?}", info);
+        if let Some(message) = info.error {
+            return Err(Error::WatchmanServerError {
+                message,
+                command: "get-sockname".into(),
+            });
+        }
 
-            if let Some(message) = info.error {
-                return Err(Error::WatchmanServerError {
-                    message,
-                    command: "get-sockname".into(),
-                });
-            }
+        info.unix_domain
+            .or(info.sockname)
+            .map(endpoint_from_path)
+            .ok_or_else(|| Error::MissingField {
+                fieldname: "sockname",
+                command: "get-sockname".into(),
+                response: debug,
+            })
+    }
 
-            info.unix_domain
-                .or(info.sockname)
-                .ok_or_else(|| Error::MissingField {
-                    fieldname: "sockname",
-                    command: "get-sockname".into(),
-                    response: debug,
-                })
+    /// Resolve a Unix domain socket path.
+    ///
+    /// This compatibility helper remains available until the next client API
+    /// hardening slice. New code should use [`Connector::resolve_endpoint`].
+    #[cfg(unix)]
+    pub async fn resolve_unix_domain_path(&self) -> Result<PathBuf, Error> {
+        match self.resolve_endpoint().await? {
+            Endpoint::UnixSocket(path) => Ok(path),
         }
     }
 
     pub async fn connect(&self) -> Result<Client, Error> {
-        let sock_path = self.resolve_unix_domain_path().await?;
+        let endpoint = self.resolve_endpoint().await?;
 
         #[cfg(unix)]
-        let stream = UnixStream::connect(sock_path)
-            .await
-            .map_err(Error::ConnectionError)?;
+        let stream = match endpoint {
+            Endpoint::UnixSocket(path) => UnixStream::connect(path)
+                .await
+                .map_err(Error::ConnectionError)?,
+        };
 
         #[cfg(windows)]
-        let stream = NamedPipe::connect(sock_path).await?;
+        let stream = match endpoint {
+            Endpoint::NamedPipe(path) => NamedPipe::connect(path).await?,
+        };
 
         let stream: Box<dyn ReadWriteStream> = Box::new(stream);
 
@@ -292,6 +346,16 @@ impl Connector {
 
         Ok(Client { inner })
     }
+}
+
+#[cfg(unix)]
+fn endpoint_from_path(path: impl Into<PathBuf>) -> Endpoint {
+    Endpoint::UnixSocket(path.into())
+}
+
+#[cfg(windows)]
+fn endpoint_from_path(path: impl Into<PathBuf>) -> Endpoint {
+    Endpoint::NamedPipe(path.into())
 }
 
 #[derive(Debug, Clone)]
@@ -996,10 +1060,14 @@ mod tests {
         value: i32,
     }
 
+    #[cfg(unix)]
     #[test]
     fn connection_builder_paths() {
         let builder = Connector::new().unix_domain_socket("/some/path");
-        assert_eq!(builder.unix_domain, Some(PathBuf::from("/some/path")));
+        assert_eq!(
+            builder.endpoint,
+            Some(Endpoint::UnixSocket(PathBuf::from("/some/path")))
+        );
     }
 
     #[tokio::test]
@@ -1060,6 +1128,7 @@ mod tests {
         assert_bounds::<TaskError>();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_unix_domain_path_prefers_unix_domain_field() {
         let unique = format!(
@@ -1126,6 +1195,7 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_unix_domain_path_reports_non_zero_get_sockname_exit() {
         let unique = format!(

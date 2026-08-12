@@ -18,6 +18,10 @@ fn old_root_is_new(root: watchman::ResolvedRoot) -> watchman_client::ResolvedRoo
     root
 }
 
+fn new_endpoint_is_old(endpoint: watchman_client::Endpoint) -> watchman::Endpoint {
+    endpoint
+}
+
 fn new_path_is_old(path: watchman_client::CanonicalPath) -> watchman::CanonicalPath {
     path
 }
@@ -82,6 +86,7 @@ fn compatibility_exports_preserve_client_type_identity() {
         as fn(watchman::ConnectionLost) -> watchman_client::ConnectionLost;
     let _ = new_error_is_old as fn(watchman_client::Error) -> watchman::Error;
     let _ = old_root_is_new as fn(watchman::ResolvedRoot) -> watchman_client::ResolvedRoot;
+    let _ = new_endpoint_is_old as fn(watchman_client::Endpoint) -> watchman::Endpoint;
     let _ = new_path_is_old as fn(watchman_client::CanonicalPath) -> watchman::CanonicalPath;
     let _ = old_subscription_is_new
         as fn(

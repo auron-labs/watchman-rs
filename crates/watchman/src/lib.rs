@@ -60,7 +60,7 @@ pub const BUILDINFO: &str = match option_env!("WATCHMAN_BUILDINFO") {
 
 pub use watchman_client::query_result_type;
 pub use watchman_client::{
-    CanonicalPath, Client, ConnectionLost, Connector, Error, ResolvedRoot, Subscription,
+    CanonicalPath, Client, ConnectionLost, Connector, Endpoint, Error, ResolvedRoot, Subscription,
     SubscriptionData, Value,
 };
 

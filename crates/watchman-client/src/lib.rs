@@ -46,7 +46,7 @@ pub mod pdu;
 pub mod test_support;
 
 pub use client::{
-    CanonicalPath, Client, ConnectionLost, Connector, Error, ResolvedRoot, Subscription,
+    CanonicalPath, Client, ConnectionLost, Connector, Endpoint, Error, ResolvedRoot, Subscription,
     SubscriptionData, Value,
 };
 
@@ -60,5 +60,5 @@ pub mod prelude {
     pub use crate::fields::*;
     pub use crate::pdu::*;
     pub use crate::query_result_type;
-    pub use crate::{CanonicalPath, Client, Connector, ResolvedRoot};
+    pub use crate::{CanonicalPath, Client, Connector, Endpoint, ResolvedRoot};
 }

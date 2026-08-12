@@ -1,4 +1,6 @@
 use serde::Deserialize;
+#[cfg(unix)]
+use std::path::PathBuf;
 use watchman_client::expr::Expr;
 use watchman_client::fields::{NameField, QueryFieldList};
 use watchman_client::pdu::{QueryRequestCommon, SubscribeRequest};
@@ -14,6 +16,8 @@ query_result_type! {
 #[test]
 fn modules_prelude_and_macro_are_public() {
     let _connector = Connector::new();
+    #[cfg(unix)]
+    let _endpoint = Endpoint::UnixSocket(PathBuf::from("/tmp/watchman.sock"));
     let _expression = Expr::True;
     let _query = QueryRequestCommon::default();
     let _subscription = SubscribeRequest::default();
