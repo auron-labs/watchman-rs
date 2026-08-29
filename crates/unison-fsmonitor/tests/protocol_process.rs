@@ -2,6 +2,7 @@ use std::process::Stdio;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use unison_fsmonitor::protocol::MAX_LINE_BYTES;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -191,6 +192,44 @@ async fn oversized_protocol_lines_and_arguments_are_rejected_in_a_process() {
             format!("ERROR {expected}\n")
         );
     }
+}
+
+#[tokio::test]
+async fn overlong_unterminated_line_is_rejected_before_stdin_closes() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    stdin
+        .write_all(&vec![b'x'; MAX_LINE_BYTES + 1])
+        .await
+        .expect("write overlong protocol input");
+
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await {
+        Ok(status) => status.expect("wait helper"),
+        Err(_) => {
+            child.kill().await.expect("kill stuck helper");
+            let _ = child.wait().await;
+            panic!("helper buffered an overlong unterminated line");
+        }
+    };
+    drop(stdin);
+
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("child stdout")
+        .read_to_end(&mut stdout)
+        .await
+        .expect("read helper stdout");
+    assert!(!status.success());
+    assert_eq!(stdout, b"ERROR line%20exceeds%20maximum%20length\n");
 }
 
 #[tokio::test]
