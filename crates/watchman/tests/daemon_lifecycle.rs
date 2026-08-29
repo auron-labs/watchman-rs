@@ -2674,6 +2674,64 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
 
 #[cfg(unix)]
 #[test]
+fn oversized_daemon_peer_is_rejected_without_affecting_valid_peer() {
+    const MAX_REQUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("bounded-request.sock");
+    let pidfile = unique_path("bounded-request.pid");
+    let args = Args {
+        foreground: true,
+        inetd: false,
+        no_site_spawner: false,
+        unix_listener_path: socket.clone(),
+        named_pipe_path: None,
+        logfile: None,
+        log_level: None,
+        verbose: false,
+        statefile: None,
+        no_save_state: false,
+        pidfile: Some(pidfile.clone()),
+    };
+
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    let mut oversized = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    oversized
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("stream timeout should be configurable");
+    let mut frame = vec![0, 2, 0, 0, 0, 0, 0x05];
+    frame.extend_from_slice(&(MAX_REQUEST_FRAME_BYTES as i32).to_le_bytes());
+    oversized
+        .write_all(&frame)
+        .expect("oversized declaration write should succeed");
+
+    let mut probe = [0; 1];
+    assert_eq!(
+        oversized
+            .read(&mut probe)
+            .expect("oversized peer should be closed"),
+        0
+    );
+
+    let response = send_json_request(&socket, &json!(["get-pid"]));
+    assert!(response["pid"].as_u64().is_some());
+
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn sighup_does_not_stop_foreground_daemon() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock().lock().unwrap();

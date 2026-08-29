@@ -50,6 +50,7 @@ const BSER_INT8: u8 = 0x03;
 const BSER_INT16: u8 = 0x04;
 const BSER_INT32: u8 = 0x05;
 const BSER_INT64: u8 = 0x06;
+const MAX_REQUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(unix)]
 const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -774,7 +775,14 @@ fn read_request(
         }
 
         let mut chunk = [0; 4096];
-        match stream.read(&mut chunk) {
+        let read_len = MAX_REQUEST_FRAME_BYTES
+            .checked_sub(pending.len())
+            .ok_or_else(|| anyhow!("request frame exceeds maximum size"))?
+            .min(chunk.len());
+        if read_len == 0 {
+            return Err(anyhow!("request frame exceeds maximum size"));
+        }
+        match stream.read(&mut chunk[..read_len]) {
             Ok(0) if pending.is_empty() => return Ok(ReadRequestResult::Closed),
             Ok(0) => return Err(anyhow!("client disconnected mid-request")),
             Ok(n) => pending.extend_from_slice(&chunk[..n]),
@@ -1077,10 +1085,17 @@ fn try_split_request(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
     if *first == 0 {
         return parse_bser_request_len(buffer);
     }
-    Ok(buffer
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .map(|idx| idx + 1))
+    let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') else {
+        if buffer.len() >= MAX_REQUEST_FRAME_BYTES {
+            return Err(anyhow!("request frame exceeds maximum size"));
+        }
+        return Ok(None);
+    };
+    let request_len = newline + 1;
+    if request_len > MAX_REQUEST_FRAME_BYTES {
+        return Err(anyhow!("request frame exceeds maximum size"));
+    }
+    Ok(Some(request_len))
 }
 
 fn parse_bser_request_len(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
@@ -1100,9 +1115,14 @@ fn parse_bser_request_len(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
             "invalid negative BSER payload length: {payload_len}"
         ));
     }
+    let payload_len = usize::try_from(payload_len)
+        .map_err(|_| anyhow!("invalid BSER payload length overflow"))?;
     let total_len = payload_offset
-        .checked_add(payload_len as usize)
-        .ok_or_else(|| anyhow!("invalid BSER payload length overflow: {payload_len}"))?;
+        .checked_add(payload_len)
+        .ok_or_else(|| anyhow!("invalid BSER payload length overflow"))?;
+    if total_len > MAX_REQUEST_FRAME_BYTES {
+        return Err(anyhow!("request frame exceeds maximum size"));
+    }
     if buffer.len() < total_len {
         return Ok(None);
     }
@@ -1222,6 +1242,8 @@ enum DecodeRequestError {
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
+    const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
     use std::io::{Cursor, Error, ErrorKind, Read};
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -1350,7 +1372,68 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_incomplete_huge_bser_frame() {
+    fn accepts_exactly_maximum_sized_json_frame() {
+        let mut frame = vec![b'x'; MAX_FRAME_BYTES - 1];
+        frame.push(b'\n');
+
+        assert_eq!(try_split_request(&frame).unwrap(), Some(frame.len()));
+    }
+
+    #[test]
+    fn rejects_oversized_json_frame() {
+        let mut frame = vec![b'x'; MAX_FRAME_BYTES];
+        frame.push(b'\n');
+
+        assert!(try_split_request(&frame).is_err());
+    }
+
+    #[test]
+    fn accepts_exactly_maximum_sized_bser_v1_frame() {
+        let mut frame = bser_frame_prefix(1, (MAX_FRAME_BYTES - 7) as i32);
+        frame.resize(MAX_FRAME_BYTES, 0);
+
+        assert_eq!(parse_bser_request_len(&frame).unwrap(), Some(frame.len()));
+    }
+
+    #[test]
+    fn rejects_oversized_bser_v1_declaration() {
+        let frame = bser_frame_prefix(1, (MAX_FRAME_BYTES - 7 + 1) as i32);
+
+        assert!(parse_bser_request_len(&frame).is_err());
+    }
+
+    #[test]
+    fn accepts_exactly_maximum_sized_bser_v2_frame() {
+        let mut frame = bser_frame_prefix(2, (MAX_FRAME_BYTES - 11) as i32);
+        frame.resize(MAX_FRAME_BYTES, 0);
+
+        assert_eq!(parse_bser_request_len(&frame).unwrap(), Some(frame.len()));
+    }
+
+    #[test]
+    fn rejects_oversized_bser_v2_declaration() {
+        let frame = bser_frame_prefix(2, (MAX_FRAME_BYTES - 11 + 1) as i32);
+
+        assert!(parse_bser_request_len(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_bser_length_declaration() {
+        let frame = [0, 2, 0, 0, 0, 0, 0xff];
+
+        assert!(parse_bser_request_len(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_overflowing_bser_length_declaration() {
+        let mut frame = vec![0, 2, 0, 0, 0, 0, super::BSER_INT64];
+        frame.extend_from_slice(&i64::MAX.to_le_bytes());
+
+        assert!(parse_bser_request_len(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_incomplete_bser_frame() {
         let frame = [
             0,
             2,
@@ -1368,7 +1451,17 @@ mod tests {
             0xff,
             0x7f,
         ];
-        assert_eq!(parse_bser_request_len(&frame).unwrap(), None);
+        assert!(parse_bser_request_len(&frame).is_err());
+    }
+
+    fn bser_frame_prefix(version: u8, payload_len: i32) -> Vec<u8> {
+        let mut frame = match version {
+            1 => vec![0, 1, super::BSER_INT32],
+            2 => vec![0, 2, 0, 0, 0, 0, super::BSER_INT32],
+            _ => panic!("unsupported BSER version: {version}"),
+        };
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame
     }
 
     #[test]
