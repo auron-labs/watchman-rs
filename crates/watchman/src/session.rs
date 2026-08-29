@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use crate::subscription::SubscriptionRegistry;
 
+pub(crate) const MAX_PENDING_UNILATERAL: usize = 256;
+
 #[derive(Debug)]
 pub struct ClientSession {
     seen_subscriptions: HashSet<String>,
@@ -102,7 +104,15 @@ impl ClientSession {
     }
 
     pub fn queue_unilateral(&mut self, payload: Value) {
+        let _ = self.try_queue_unilateral(payload);
+    }
+
+    pub(crate) fn try_queue_unilateral(&mut self, payload: Value) -> bool {
+        if self.unilateral_queue.len() >= MAX_PENDING_UNILATERAL {
+            return false;
+        }
         self.unilateral_queue.push(payload);
+        true
     }
 
     pub fn poll_unilateral(&mut self) -> Vec<Value> {

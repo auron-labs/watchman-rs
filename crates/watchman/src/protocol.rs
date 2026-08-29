@@ -296,6 +296,7 @@ pub struct ProtocolState {
     daemon_session_subscriptions: BTreeMap<u64, crate::subscription::SubscriptionRegistry>,
     daemon_session_asserted_states: BTreeMap<u64, BTreeMap<String, BTreeSet<String>>>,
     daemon_session_unilateral: BTreeMap<u64, Vec<Value>>,
+    daemon_session_overflowed: BTreeSet<u64>,
     pending_subscription_roots: BTreeSet<String>,
     triggers: TriggerRegistry,
     statefile: Option<PathBuf>,
@@ -1246,6 +1247,7 @@ impl ProtocolState {
     }
 
     fn queue_state_transition_for_daemon_sessions(&mut self, transition: StateTransition<'_>) {
+        let mut queued = Vec::new();
         for (session_id, registry) in self.daemon_session_subscriptions.iter_mut() {
             registry.recompute_policies_for_root(
                 transition.root_name,
@@ -1278,13 +1280,51 @@ impl ProtocolState {
                     }
                     pdu
                 })
+                .take(crate::session::MAX_PENDING_UNILATERAL + 1)
                 .collect::<Vec<_>>();
             if !envelopes.is_empty() {
-                self.daemon_session_unilateral
-                    .entry(*session_id)
-                    .or_default()
-                    .extend(envelopes);
+                queued.push((*session_id, envelopes));
             }
+        }
+        for (session_id, envelopes) in queued {
+            self.queue_daemon_session_unilateral(session_id, envelopes);
+        }
+    }
+
+    fn queue_daemon_session_unilateral(
+        &mut self,
+        session_id: u64,
+        envelopes: impl IntoIterator<Item = Value>,
+    ) {
+        if self.daemon_session_overflowed.contains(&session_id) {
+            return;
+        }
+
+        let pending = self
+            .daemon_session_unilateral
+            .get(&session_id)
+            .map_or(0, Vec::len);
+        let capacity = crate::session::MAX_PENDING_UNILATERAL.saturating_sub(pending);
+        let mut envelopes = envelopes.into_iter();
+        let mut accepted = Vec::with_capacity(capacity.saturating_add(1));
+        while accepted.len() <= capacity {
+            let Some(envelope) = envelopes.next() else {
+                break;
+            };
+            accepted.push(envelope);
+        }
+
+        if accepted.len() > capacity {
+            self.clear_daemon_session_subscriptions(session_id);
+            self.daemon_session_overflowed.insert(session_id);
+            return;
+        }
+
+        if !accepted.is_empty() {
+            self.daemon_session_unilateral
+                .entry(session_id)
+                .or_default()
+                .extend(accepted);
         }
     }
 
@@ -1819,6 +1859,7 @@ impl ProtocolState {
     }
 
     pub fn clear_daemon_session_subscriptions(&mut self, session_id: u64) {
+        self.daemon_session_overflowed.remove(&session_id);
         self.daemon_session_roots.remove(&session_id);
         self.daemon_session_subscriptions.remove(&session_id);
         self.daemon_session_unilateral.remove(&session_id);
@@ -1856,7 +1897,10 @@ impl ProtocolState {
         &mut self,
         session_id: u64,
         session: &mut ClientSession,
-    ) {
+    ) -> bool {
+        if self.daemon_session_overflowed.contains(&session_id) {
+            return true;
+        }
         if let Some(subscriptions) = self.daemon_session_subscriptions.get(&session_id).cloned() {
             session.replace_subscriptions(subscriptions);
         }
@@ -1865,8 +1909,11 @@ impl ProtocolState {
             .remove(&session_id)
             .unwrap_or_default()
         {
-            session.queue_unilateral(envelope);
+            if !session.try_queue_unilateral(envelope) {
+                return true;
+            }
         }
+        false
     }
 
     #[cfg(test)]
@@ -1939,6 +1986,7 @@ impl ProtocolState {
             .map(|(session_id, _)| *session_id)
             .collect::<Vec<_>>();
 
+        let mut queued = Vec::new();
         for session_id in session_ids {
             let Some(registry) = self.daemon_session_subscriptions.get_mut(&session_id) else {
                 continue;
@@ -2024,15 +2072,18 @@ impl ProtocolState {
                         response["warning"] = warning;
                     }
                     envelopes.push(response);
+                    if envelopes.len() > crate::session::MAX_PENDING_UNILATERAL {
+                        break;
+                    }
                 }
             }
 
             if !envelopes.is_empty() {
-                self.daemon_session_unilateral
-                    .entry(session_id)
-                    .or_default()
-                    .extend(envelopes);
+                queued.push((session_id, envelopes));
             }
+        }
+        for (session_id, envelopes) in queued {
+            self.queue_daemon_session_unilateral(session_id, envelopes);
         }
     }
 
@@ -2096,36 +2147,39 @@ impl ProtocolState {
             .collect::<Vec<_>>();
 
         for session_id in session_ids {
-            let Some(registry) = self.daemon_session_subscriptions.get_mut(&session_id) else {
-                continue;
+            let (removed, registry_empty) = {
+                let Some(registry) = self.daemon_session_subscriptions.get_mut(&session_id) else {
+                    continue;
+                };
+                let removed = registry
+                    .subscriptions
+                    .iter()
+                    .filter(|(_, entry)| entry.root == root_name)
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>();
+                registry
+                    .subscriptions
+                    .retain(|_, entry| entry.root != root_name);
+                (removed, registry.subscriptions.is_empty())
             };
-            let removed = registry
-                .subscriptions
-                .iter()
-                .filter(|(_, entry)| entry.root == root_name)
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            registry
-                .subscriptions
-                .retain(|_, entry| entry.root != root_name);
 
             if removed.is_empty() {
                 continue;
             }
 
-            self.daemon_session_unilateral
-                .entry(session_id)
-                .or_default()
-                .extend(removed.iter().map(|name| {
+            self.queue_daemon_session_unilateral(
+                session_id,
+                removed.iter().map(|name| {
                     json!({
                         "version": crate::PACKAGE_VERSION,
                         "subscription": name,
                         "unilateral": true,
                         "canceled": true,
                     })
-                }));
+                }),
+            );
 
-            if registry.subscriptions.is_empty() {
+            if registry_empty {
                 self.daemon_session_subscriptions.remove(&session_id);
             }
         }
@@ -3711,5 +3765,42 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0]["subscription"], json!("sub"));
         assert_eq!(queued[0]["state-leave"], json!("busy"));
+    }
+
+    #[test]
+    fn daemon_session_delivery_overflow_terminates_only_slow_session() {
+        let mut state = super::ProtocolState::default();
+        state
+            .daemon_session_subscriptions
+            .insert(1, Default::default());
+        state
+            .daemon_session_subscriptions
+            .insert(2, Default::default());
+
+        state.queue_daemon_session_unilateral(
+            1,
+            (0..crate::session::MAX_PENDING_UNILATERAL).map(|index| json!({"index": index})),
+        );
+        state.queue_daemon_session_unilateral(2, vec![json!({"index": 1})]);
+        assert_eq!(
+            state
+                .daemon_session_unilateral
+                .get(&1)
+                .expect("slow session queue")
+                .len(),
+            crate::session::MAX_PENDING_UNILATERAL
+        );
+
+        state.queue_daemon_session_unilateral(1, vec![json!({"index": 256})]);
+        assert!(state.daemon_session_overflowed.contains(&1));
+        assert!(!state.daemon_session_overflowed.contains(&2));
+
+        let mut slow = ClientSession::default();
+        assert!(state.drain_daemon_session_unilateral(1, &mut slow));
+
+        state.queue_daemon_session_unilateral(2, vec![json!({"index": 2})]);
+        let mut healthy = ClientSession::default();
+        assert!(!state.drain_daemon_session_unilateral(2, &mut healthy));
+        assert_eq!(healthy.poll_unilateral().len(), 2);
     }
 }

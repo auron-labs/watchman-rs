@@ -57,8 +57,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::codec::Decoder;
 use tokio_util::codec::FramedRead;
 
@@ -70,6 +69,8 @@ use crate::transport;
 use crate::transport::ReadWriteStream;
 
 static SUB_ID: AtomicUsize = AtomicUsize::new(1);
+const MAX_PENDING_SUBSCRIPTION_DATA: usize = 256;
+const SUBSCRIPTION_CHANNEL_CAPACITY: usize = MAX_PENDING_SUBSCRIPTION_DATA + 1;
 
 #[derive(Error)]
 pub enum ConnectionLost {
@@ -498,9 +499,14 @@ enum SubscriptionNotification {
     Canceled,
 }
 
+struct SubscriptionChannel {
+    tx: Sender<SubscriptionNotification>,
+    terminal: tokio::sync::mpsc::OwnedPermit<SubscriptionNotification>,
+}
+
 enum TaskItem {
     QueueRequest(SendRequest),
-    RegisterSubscription(String, UnboundedSender<SubscriptionNotification>),
+    RegisterSubscription(String, Sender<SubscriptionNotification>),
     RemoveSubscription(String),
 }
 
@@ -566,7 +572,7 @@ struct ClientTask {
     request_queue: VecDeque<SendRequest>,
     waiting_response: bool,
     expecting_disconnect: bool,
-    subscriptions: HashMap<String, UnboundedSender<SubscriptionNotification>>,
+    subscriptions: HashMap<String, SubscriptionChannel>,
 }
 
 impl Drop for ClientTask {
@@ -602,7 +608,7 @@ impl ClientTask {
                     match task {
                         Some(TaskItem::QueueRequest(request)) => self.queue_request(request).await?,
                         Some(TaskItem::RegisterSubscription(name, tx)) => {
-                            self.register_subscription(name, tx)
+                            self.register_subscription(name, tx).await
                         }
                         Some(TaskItem::RemoveSubscription(name)) => {
                             self.subscriptions.remove(&name);
@@ -628,12 +634,12 @@ impl ClientTask {
         Ok(())
     }
 
-    fn register_subscription(
-        &mut self,
-        name: String,
-        tx: UnboundedSender<SubscriptionNotification>,
-    ) {
-        self.subscriptions.insert(name, tx);
+    async fn register_subscription(&mut self, name: String, tx: Sender<SubscriptionNotification>) {
+        let Ok(terminal) = tx.clone().reserve_owned().await else {
+            return;
+        };
+        self.subscriptions
+            .insert(name, SubscriptionChannel { tx, terminal });
     }
 
     fn fail_all(&mut self, err: &TaskError) {
@@ -641,7 +647,9 @@ impl ClientTask {
             request.respond(Err(err.to_string()));
         }
         for (_, subscription) in self.subscriptions.drain() {
-            let _ignored = subscription.send(SubscriptionNotification::Canceled);
+            subscription
+                .terminal
+                .send(SubscriptionNotification::Canceled);
         }
     }
 
@@ -679,15 +687,28 @@ impl ClientTask {
         }
 
         if let Ok(unilateral) = bunser::<Unilateral>(&pdu) {
-            if let Some(subscription) = self.subscriptions.get_mut(&unilateral.subscription) {
-                let msg = if unilateral.canceled {
-                    SubscriptionNotification::Canceled
-                } else {
-                    SubscriptionNotification::Pdu(pdu)
-                };
-
-                if subscription.send(msg).is_err() || unilateral.canceled {
-                    self.subscriptions.remove(&unilateral.subscription);
+            if unilateral.canceled {
+                if let Some(subscription) = self.subscriptions.remove(&unilateral.subscription) {
+                    subscription
+                        .terminal
+                        .send(SubscriptionNotification::Canceled);
+                }
+            } else if let Some(subscription) = self.subscriptions.get_mut(&unilateral.subscription)
+            {
+                match subscription.tx.try_send(SubscriptionNotification::Pdu(pdu)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        let subscription = self
+                            .subscriptions
+                            .remove(&unilateral.subscription)
+                            .expect("subscription remains registered");
+                        subscription
+                            .terminal
+                            .send(SubscriptionNotification::Canceled);
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        self.subscriptions.remove(&unilateral.subscription);
+                    }
                 }
             }
         } else if self.waiting_response {
@@ -802,7 +823,7 @@ where
     name: String,
     inner: Arc<Mutex<ClientInner>>,
     root: ResolvedRoot,
-    responses: UnboundedReceiver<SubscriptionNotification>,
+    responses: Receiver<SubscriptionNotification>,
     canceled: bool,
     _phantom: PhantomData<F>,
 }
@@ -988,7 +1009,7 @@ impl Client {
             },
         );
 
-        let (tx, responses) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, responses) = tokio::sync::mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
 
         {
             let inner = self.inner.lock().await;
@@ -1214,7 +1235,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_after_server_cancellation_does_not_send_unsubscribe() {
         let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
-        let (_notification_tx, notification_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_notification_tx, notification_rx) = tokio::sync::mpsc::channel(1);
         let subscription = Subscription::<NameOnly> {
             name: "already-canceled".to_owned(),
             inner: Arc::new(Mutex::new(ClientInner { request_tx })),
@@ -1232,6 +1253,69 @@ mod tests {
             .await
             .expect("cancellation is idempotent");
         assert!(request_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn subscription_overflow_cancels_after_accepted_notifications_drain() {
+        let (stream, _peer) = duplex(64);
+        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
+        let (reader, writer) = tokio::io::split(stream);
+        let (request_tx, request_rx) = tokio::sync::mpsc::channel(1);
+        let mut task = ClientTask {
+            writer,
+            reader: FramedRead::new(reader, BserSplitter),
+            request_rx,
+            request_queue: VecDeque::new(),
+            waiting_response: false,
+            expecting_disconnect: false,
+            subscriptions: HashMap::new(),
+        };
+
+        let (notification_tx, notification_rx) =
+            tokio::sync::mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
+        task.register_subscription("sub".to_owned(), notification_tx)
+            .await;
+        let mut subscription = Subscription::<NameOnly> {
+            name: "sub".to_owned(),
+            inner: Arc::new(Mutex::new(ClientInner { request_tx })),
+            root: ResolvedRoot {
+                root: PathBuf::from("/root"),
+                relative: None,
+                watcher: "test".to_owned(),
+            },
+            responses: notification_rx,
+            canceled: false,
+            _phantom: PhantomData,
+        };
+
+        let pdu = serde_bser::ser::serialize(
+            Vec::new(),
+            serde_json::json!({
+                "version": "0.1.0",
+                "subscription": "sub",
+                "unilateral": true,
+                "clock": "c:1:1",
+                "files": [],
+            }),
+        )
+        .expect("serialize subscription notification");
+        for _ in 0..=MAX_PENDING_SUBSCRIPTION_DATA {
+            task.process_pdu(Bytes::from(pdu.clone()))
+                .await
+                .expect("process subscription notification");
+        }
+        assert!(task.subscriptions.is_empty());
+
+        for _ in 0..MAX_PENDING_SUBSCRIPTION_DATA {
+            assert!(matches!(
+                subscription.next().await.expect("accepted notification"),
+                SubscriptionData::FilesChanged(_)
+            ));
+        }
+        assert!(matches!(
+            subscription.next().await.expect("overflow cancellation"),
+            SubscriptionData::Canceled
+        ));
     }
 
     #[test]

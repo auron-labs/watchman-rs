@@ -712,12 +712,16 @@ where
         let buf = match read_request(&mut stream, &mut pending)? {
             ReadRequestResult::Request(buf) => buf,
             ReadRequestResult::Idle => {
-                let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
-                for error in state.poll_runtime_activity() {
-                    eprintln!("{error}");
+                let overloaded = {
+                    let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+                    for error in state.poll_runtime_activity() {
+                        eprintln!("{error}");
+                    }
+                    state.drain_daemon_session_unilateral(session_id, &mut session)
+                };
+                if overloaded {
+                    break;
                 }
-                state.drain_daemon_session_unilateral(session_id, &mut session);
-                drop(state);
                 for envelope in session.poll_unilateral() {
                     write_envelope(&mut stream, session_encoding, &envelope)?;
                 }
@@ -750,12 +754,15 @@ where
         for envelope in envelopes {
             write_envelope(&mut stream, encoding, &envelope)?;
         }
-        {
+        let overloaded = {
             let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
             for error in state.poll_runtime_activity() {
                 eprintln!("{error}");
             }
-            state.drain_daemon_session_unilateral(session_id, &mut session);
+            state.drain_daemon_session_unilateral(session_id, &mut session)
+        };
+        if overloaded {
+            break;
         }
         for envelope in session.poll_unilateral() {
             write_envelope(&mut stream, encoding, &envelope)?;
