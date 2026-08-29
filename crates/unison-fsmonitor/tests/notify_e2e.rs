@@ -219,6 +219,11 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
     // Draining the first replica must not consume the second replica's
     // independent pending change.
     stdin
+        .write_all(b"WAIT second\n")
+        .await
+        .expect("wait for second create");
+    assert_eq!(next_line(&mut stdout).await, "CHANGES second");
+    stdin
         .write_all(b"CHANGES second\n")
         .await
         .expect("drain second create");
