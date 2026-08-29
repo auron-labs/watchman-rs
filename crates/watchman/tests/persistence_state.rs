@@ -113,7 +113,7 @@ fn restore_continues_after_invalid_root_or_trigger_entries() {
 }
 
 #[test]
-fn restore_skips_malformed_root_entries_without_losing_valid_state() {
+fn restore_skips_corrupt_statefile_without_partial_restore() {
     let valid_root = temp_root("restore-malformed-valid");
     let statefile = temp_root("restore-malformed-state").join("state.json");
 
@@ -150,11 +150,14 @@ fn restore_skips_malformed_root_entries_without_losing_valid_state() {
         report
             .warnings
             .iter()
-            .any(|warning| warning.contains("failed to restore watched root entry"))
+            .any(|warning| warning.contains("failed to parse statefile"))
     );
-    let valid_root = std::fs::canonicalize(valid_root).unwrap();
-    assert_eq!(roots.list_roots(), vec![valid_root.clone()]);
-    assert_eq!(triggers.list(&valid_root).len(), 1);
+    assert_eq!(roots.list_roots(), Vec::<std::path::PathBuf>::new());
+    assert!(
+        triggers
+            .list(&std::fs::canonicalize(valid_root).unwrap())
+            .is_empty()
+    );
 }
 
 #[test]
@@ -239,6 +242,51 @@ fn restore_treats_corrupt_statefile_as_warning_instead_of_fatal_error() {
             .list(std::path::Path::new("/tmp/missing"))
             .is_empty()
     );
+}
+
+#[test]
+fn restore_treats_unreadable_statefile_as_warning_instead_of_fatal_error() {
+    let statefile = temp_root("restore-unreadable-state");
+
+    let mut roots = RootRegistry::default();
+    let mut triggers = TriggerRegistry::default();
+    let report = restore_statefile(&statefile, &mut roots, &mut triggers).unwrap();
+
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("failed to read statefile"))
+    );
+    assert_eq!(roots.list_roots(), Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+fn restore_skips_unsupported_state_version_without_restoring() {
+    let root = temp_root("restore-unsupported-root");
+    let statefile = temp_root("restore-unsupported-state").join("state.json");
+
+    fs::write(
+        &statefile,
+        serde_json::to_vec_pretty(&json!({
+            "version": "0.2",
+            "watched": [{"path": root, "triggers": []}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut roots = RootRegistry::default();
+    let mut triggers = TriggerRegistry::default();
+    let report = restore_statefile(&statefile, &mut roots, &mut triggers).unwrap();
+
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unsupported statefile version '0.2'"))
+    );
+    assert_eq!(roots.list_roots(), Vec::<std::path::PathBuf>::new());
 }
 
 fn temp_root(name: &str) -> PathBuf {

@@ -15,6 +15,8 @@ use serde_json::Value;
 use crate::root::RootRegistry;
 use crate::trigger::TriggerRegistry;
 
+const CURRENT_STATE_VERSION: &str = "0.1";
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RestoreReport {
     pub warnings: Vec<String>,
@@ -43,7 +45,7 @@ pub fn snapshot(roots: &RootRegistry, triggers: &TriggerRegistry) -> PersistedSt
         })
         .collect();
     PersistedState {
-        version: "0.1".to_string(),
+        version: CURRENT_STATE_VERSION.to_string(),
         watched,
     }
 }
@@ -71,12 +73,9 @@ pub fn restore_statefile(
     triggers: &mut TriggerRegistry,
 ) -> io::Result<RestoreReport> {
     let mut report = RestoreReport::default();
-    if !statefile.exists() {
-        return Ok(report);
-    }
-
     let data = match fs::read(statefile) {
         Ok(data) => data,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(report),
         Err(err) => {
             report.warnings.push(format!(
                 "failed to read statefile {}: {}",
@@ -86,7 +85,7 @@ pub fn restore_statefile(
             return Ok(report);
         }
     };
-    let doc: Value = match serde_json::from_slice(&data) {
+    let doc: PersistedState = match serde_json::from_slice(&data) {
         Ok(doc) => doc,
         Err(err) => {
             report.warnings.push(format!(
@@ -98,30 +97,17 @@ pub fn restore_statefile(
         }
     };
 
-    let Some(watched) = doc.get("watched") else {
-        return Ok(report);
-    };
-    let Some(watched) = watched.as_array() else {
+    if doc.version != CURRENT_STATE_VERSION {
         report.warnings.push(format!(
-            "failed to parse statefile {}: 'watched' must be an array",
-            statefile.display()
+            "unsupported statefile version '{}' in {} (expected '{}')",
+            doc.version,
+            statefile.display(),
+            CURRENT_STATE_VERSION,
         ));
         return Ok(report);
-    };
+    }
 
-    for (index, entry) in watched.iter().enumerate() {
-        let root: PersistedRoot = match serde_json::from_value(entry.clone()) {
-            Ok(root) => root,
-            Err(err) => {
-                report.warnings.push(format!(
-                    "failed to restore watched root entry {} from {}: {}",
-                    index,
-                    statefile.display(),
-                    err
-                ));
-                continue;
-            }
-        };
+    for root in doc.watched {
         let restored = match roots.watch_path(&root.path) {
             Ok(root_ref) => root_ref,
             Err(err) => {

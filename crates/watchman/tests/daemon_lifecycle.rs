@@ -118,6 +118,30 @@ fn foreground_mode_writes_pid() {
 
 #[cfg(unix)]
 #[test]
+fn foreground_startup_continues_after_corrupt_statefile() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("corrupt-state.sock");
+    let pidfile = unique_path("corrupt-state.pid");
+    let statefile = unique_path("corrupt-state.state");
+    std::fs::write(&statefile, b"{not-json\n").unwrap();
+    let _bind_exit_guard = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
+
+    let mut args = socket_args(socket.clone(), pidfile.clone());
+    args.statefile = Some(statefile.clone());
+    run_foreground(args).expect("corrupt optional state should not prevent startup");
+
+    assert!(socket.exists(), "startup should bind before exiting");
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&pidfile);
+    let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn foreground_startup_rejects_socket_directory_not_owned_by_user() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();

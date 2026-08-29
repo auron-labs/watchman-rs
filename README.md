@@ -98,6 +98,11 @@ Useful optional paths:
 - `--statefile=/path/to/state.json`
 - `--pidfile=/path/to/watchman.pid`
 
+`--statefile` is optional disposable, best-effort convenience state. Unreadable,
+corrupt, or unsupported files are skipped with a warning and do not block
+daemon startup; the operator may safely remove the file. Crash durability,
+backups, and transactional mutation rollback are not provided.
+
 ### 3. Talk to that daemon
 
 If you started the daemon with the default socket, client commands discover it automatically:
