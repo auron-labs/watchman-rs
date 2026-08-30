@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -27,10 +28,22 @@ impl SockAccess {
             return Ok(Self::default());
         };
 
-        Ok(Self {
-            group: bool_field(&value, "sock_access", "group")?.unwrap_or(false),
-            others: bool_field(&value, "sock_access", "others")?.unwrap_or(false),
-        })
+        let group = bool_field(&value, "sock_access", "group")?.unwrap_or(false);
+        if group {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "sock_access.group requests group access, but runtime sockets are owner-only",
+            ));
+        }
+        let others = bool_field(&value, "sock_access", "others")?.unwrap_or(false);
+        if others {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "sock_access.others requests other access, but runtime sockets are owner-only",
+            ));
+        }
+
+        Ok(Self { group, others })
     }
 }
 
@@ -68,6 +81,10 @@ impl DirectoryHandle {
         &self.path
     }
 
+    pub(crate) fn as_raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+
     fn stat(&self) -> io::Result<libc::stat> {
         let mut stat = MaybeUninit::<libc::stat>::zeroed();
         let result = unsafe { libc::fstat(self.file.as_raw_fd(), stat.as_mut_ptr()) };
@@ -75,6 +92,32 @@ impl DirectoryHandle {
             return Err(io::Error::last_os_error());
         }
         Ok(unsafe { stat.assume_init() })
+    }
+
+    pub(crate) fn stat_entry(&self, path: &Path) -> io::Result<libc::stat> {
+        let path = path_to_cstring(path)?;
+        let mut stat = MaybeUninit::<libc::stat>::zeroed();
+        let result = unsafe {
+            libc::fstatat(
+                self.as_raw_fd(),
+                path.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { stat.assume_init() })
+    }
+
+    pub(crate) fn remove_entry(&self, path: &Path) -> io::Result<()> {
+        let path = path_to_cstring(path)?;
+        let result = unsafe { libc::unlinkat(self.as_raw_fd(), path.as_ptr(), 0) };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub fn has_runtime_marker(&self, expected_uid: Uid) -> io::Result<bool> {
@@ -288,6 +331,93 @@ pub fn validate_directory_handle(directory: &DirectoryHandle, expected_uid: Uid)
         ));
     }
     Ok(())
+}
+
+pub(crate) fn validate_socket_with_display(
+    path: &Path,
+    display_path: &Path,
+    expected_uid: Uid,
+) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    validate_socket_attributes(
+        display_path,
+        metadata.mode() & libc::S_IFMT,
+        metadata.uid(),
+        metadata.mode(),
+        expected_uid,
+    )
+}
+
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn validate_socket_fd(
+    fd: RawFd,
+    display_path: &Path,
+    expected_uid: Uid,
+) -> io::Result<()> {
+    let mut stat = MaybeUninit::<libc::stat>::zeroed();
+    let result = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    let mode = stat.st_mode as u32;
+    let uid = stat.st_uid as u32;
+    // The path is used only to make errors actionable. The FD is the authority
+    // for the socket type, owner, and permission bits.
+    validate_socket_attributes(display_path, mode & libc::S_IFMT, uid, mode, expected_uid)
+}
+
+fn validate_socket_attributes(
+    path: &Path,
+    file_type: u32,
+    uid: u32,
+    mode: u32,
+    expected_uid: Uid,
+) -> io::Result<()> {
+    if file_type != libc::S_IFSOCK {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a Unix socket", path.display()),
+        ));
+    }
+    if uid != expected_uid.as_raw() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "the owner of socket {} is uid {} and doesn't match your euid {}",
+                path.display(),
+                uid,
+                expected_uid.as_raw()
+            ),
+        ));
+    }
+    if mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "the permissions on socket {} allow group or others to write to it. Verify that you own the socket and then fix its permissions by running `chmod 0600 '{}'`",
+                path.display(),
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn owner_only_access(config: &Configuration) -> io::Result<SockAccess> {
+    let access = SockAccess::from_config(config)?;
+    for (key, kind) in [
+        ("sock_group", "group"),
+        ("secondary_sock_group", "secondary-group"),
+    ] {
+        if !config.get_string(key, "")?.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("{key} requests {kind} access, but runtime sockets are owner-only"),
+            ));
+        }
+    }
+    Ok(access)
 }
 
 pub fn ensure_runtime_directory(path: &Path, expected_uid: Uid) -> io::Result<DirectoryHandle> {
@@ -512,6 +642,7 @@ fn push_acl_entry(buffer: &mut Vec<u8>, tag: u16, perm: u16, id: u32) {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
     fn config(value: serde_json::Value) -> Configuration {
         Configuration::from_local(serde_json::from_value(value).unwrap())
@@ -526,24 +657,45 @@ mod tests {
     }
 
     #[test]
-    fn sock_access_parses_group_and_others_booleans() {
-        let access = SockAccess::from_config(&config(json!({
+    fn sock_access_rejects_group_and_other_access() {
+        let err = SockAccess::from_config(&config(json!({
             "sock_access": {
                 "group": true,
                 "others": true,
             }
         })))
-        .unwrap();
+        .unwrap_err();
 
-        assert_eq!(
-            access,
-            SockAccess {
-                group: true,
-                others: true
-            }
-        );
-        assert_eq!(directory_mode(access), 0o2755);
-        assert_eq!(socket_mode(access), 0o666);
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("sock_access.group"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_fd_validation_uses_fd_metadata() {
+        let path = std::env::temp_dir().join(format!(
+            "watchman-socket-fd-validation-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o666) }, 0);
+
+        let err = validate_socket_fd(listener.as_raw_fd(), &path, Uid::effective()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("allow group or others to write"));
+
+        assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) }, 0);
+
+        validate_socket_fd(listener.as_raw_fd(), &path, Uid::effective()).unwrap();
+
+        drop(listener);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

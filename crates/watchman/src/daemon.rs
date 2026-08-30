@@ -17,13 +17,9 @@ use crate::session::ClientSession;
 use crate::signals;
 #[cfg(unix)]
 use crate::socket_perms::{
-    DirectoryHandle, ResolvedGroup, SockAccess, apply_group_to_directory, apply_mode,
-    apply_mode_to_directory, directory_group, directory_mode, ensure_runtime_directory,
-    socket_file_group, socket_mode, validate_socket_group,
-};
-#[cfg(target_os = "linux")]
-use crate::socket_perms::{
-    apply_secondary_group_acl, apply_secondary_group_acl_to_directory, secondary_socket_group,
+    DirectoryHandle, SockAccess, apply_mode, apply_mode_to_directory, directory_mode,
+    ensure_runtime_directory, owner_only_access, socket_mode, validate_directory_handle,
+    validate_socket_fd, validate_socket_with_display,
 };
 use anyhow::Context;
 use anyhow::anyhow;
@@ -39,7 +35,7 @@ use std::os::fd::FromRawFd;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -246,7 +242,7 @@ fn runtime_dir() -> std::path::PathBuf {
 #[cfg(unix)]
 fn ensure_discovery_runtime_dir() -> anyhow::Result<DirectoryHandle> {
     let path = runtime_dir();
-    ensure_runtime_directory(&path, Uid::current())
+    ensure_runtime_directory(&path, Uid::effective())
         .with_context(|| format!("preparing discovery runtime directory {}", path.display()))
 }
 
@@ -304,22 +300,14 @@ pub fn read_discovery_socket_path() -> anyhow::Result<std::path::PathBuf> {
 #[cfg(unix)]
 struct SocketPermissions {
     access: SockAccess,
-    socket_group: Option<ResolvedGroup>,
-    #[cfg(target_os = "linux")]
-    secondary_socket_group: Option<ResolvedGroup>,
+    directory: DirectoryHandle,
 }
 
 #[cfg(unix)]
-fn prepare_socket_path(socket_path: &std::path::Path) -> anyhow::Result<SocketPermissions> {
-    let config = Configuration::global().context("loading global watchman config")?;
-    let access = SockAccess::from_config(&config).context("parsing sock_access config")?;
-    let directory_group =
-        directory_group(&config).context("resolving sock_group for socket directory")?;
-    let socket_group =
-        socket_file_group(&config).context("resolving sock_group for socket file")?;
-    #[cfg(target_os = "linux")]
-    let secondary_socket_group =
-        secondary_socket_group(&config).context("resolving secondary_sock_group for Linux ACLs")?;
+fn prepare_socket_path(
+    socket_path: &std::path::Path,
+    access: SockAccess,
+) -> anyhow::Result<SocketPermissions> {
     let directory_path = socket_path.parent().ok_or_else(|| {
         anyhow!(
             "socket path '{}' must include a parent directory",
@@ -328,22 +316,12 @@ fn prepare_socket_path(socket_path: &std::path::Path) -> anyhow::Result<SocketPe
     })?;
 
     let directory =
-        ensure_runtime_directory(directory_path, Uid::current()).with_context(|| {
+        ensure_runtime_directory(directory_path, Uid::effective()).with_context(|| {
             format!(
                 "refusing to use socket directory {}",
                 directory_path.display()
             )
         })?;
-
-    if let Some(group) = directory_group.as_ref() {
-        apply_group_to_directory(&directory, group).with_context(|| {
-            format!(
-                "setting group {} on socket directory {}",
-                group.name,
-                directory.path().display()
-            )
-        })?;
-    }
 
     apply_mode_to_directory(&directory, directory_mode(access)).with_context(|| {
         format!(
@@ -352,56 +330,19 @@ fn prepare_socket_path(socket_path: &std::path::Path) -> anyhow::Result<SocketPe
         )
     })?;
 
-    #[cfg(target_os = "linux")]
-    if let Some(group) = secondary_socket_group.as_ref() {
-        apply_secondary_group_acl_to_directory(&directory, group, true, false, true).with_context(
-            || {
-                format!(
-                    "setting secondary ACL group {} on socket directory {}",
-                    group.name,
-                    directory.path().display()
-                )
-            },
-        )?;
-    }
-
-    Ok(SocketPermissions {
-        access,
-        socket_group,
-        #[cfg(target_os = "linux")]
-        secondary_socket_group,
-    })
+    Ok(SocketPermissions { access, directory })
 }
 
 #[cfg(unix)]
 fn configure_socket_file(
     socket_path: &std::path::Path,
+    display_path: &std::path::Path,
     permissions: &SocketPermissions,
 ) -> anyhow::Result<()> {
     apply_mode(socket_path, socket_mode(permissions.access))
-        .with_context(|| format!("setting permissions on socket {}", socket_path.display()))?;
-
-    #[cfg(target_os = "linux")]
-    if let Some(group) = permissions.secondary_socket_group.as_ref() {
-        apply_secondary_group_acl(socket_path, group, true, true, false).with_context(|| {
-            format!(
-                "setting secondary ACL group {} on socket {}",
-                group.name,
-                socket_path.display()
-            )
-        })?;
-    }
-
-    if let Some(group) = permissions.socket_group.as_ref() {
-        validate_socket_group(socket_path, group).with_context(|| {
-            format!(
-                "validating group {} on socket {}",
-                group.name,
-                socket_path.display()
-            )
-        })?;
-    }
-    Ok(())
+        .with_context(|| format!("setting permissions on socket {}", display_path.display()))?;
+    validate_socket_with_display(socket_path, display_path, Uid::effective())
+        .with_context(|| format!("validating owner-only socket {}", display_path.display()))
 }
 
 #[cfg(unix)]
@@ -413,25 +354,23 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
         args.verbose,
     )?;
     let owns_socket_path = !args.inetd;
+    let config = Configuration::global().context("loading global watchman config")?;
+    let access =
+        owner_only_access(&config).context("validating owner-only runtime socket configuration")?;
     let socket_permissions = if owns_socket_path {
-        Some(prepare_socket_path(&args.unix_listener_path)?)
+        Some(prepare_socket_path(&args.unix_listener_path, access)?)
     } else {
         None
     };
-    if owns_socket_path {
-        let _ = std::fs::remove_file(&args.unix_listener_path);
-    }
     let listener = if args.inetd {
-        inherited_inetd_listener()?
+        inherited_inetd_listener(&args.unix_listener_path)?
     } else {
-        let listener = UnixListener::bind(&args.unix_listener_path)?;
-        configure_socket_file(
+        bind_owned_socket(
             &args.unix_listener_path,
             socket_permissions
                 .as_ref()
                 .expect("owned socket path should have prepared permissions"),
-        )?;
-        listener
+        )?
     };
     listener.set_nonblocking(true)?;
     let statefile = if args.no_save_state {
@@ -593,12 +532,226 @@ fn serve(_args: Args, _startup_status: Option<&mut std::fs::File>) -> anyhow::Re
 }
 
 #[cfg(unix)]
-fn inherited_inetd_listener() -> anyhow::Result<UnixListener> {
+fn validate_socket_directory(socket_path: &std::path::Path) -> anyhow::Result<DirectoryHandle> {
+    let directory_path = socket_path.parent().ok_or_else(|| {
+        anyhow!(
+            "socket path '{}' must include a parent directory",
+            socket_path.display()
+        )
+    })?;
+    let directory = DirectoryHandle::open(directory_path).with_context(|| {
+        format!(
+            "refusing to use socket directory {}",
+            directory_path.display()
+        )
+    })?;
+    validate_directory_handle(&directory, Uid::effective()).with_context(|| {
+        format!(
+            "refusing to use socket directory {}",
+            directory_path.display()
+        )
+    })?;
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn validate_existing_socket_path(
+    socket_path: &std::path::Path,
+    display_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(_) => validate_socket_with_display(socket_path, display_path, Uid::effective())
+            .with_context(|| {
+                format!(
+                    "refusing to replace insecure socket {}",
+                    display_path.display()
+                )
+            }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("checking existing socket {}", display_path.display()))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn validate_inherited_listener_path(
+    listener: &UnixListener,
+    socket_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let bound_path = listener
+        .local_addr()
+        .context("reading inherited listener address")?
+        .as_pathname()
+        .map(std::path::Path::to_path_buf);
+    match bound_path {
+        Some(bound_path) if bound_path == socket_path => {}
+        Some(bound_path) => anyhow::bail!(
+            "configured socket path {} does not match inherited listener path {}",
+            socket_path.display(),
+            bound_path.display()
+        ),
+        None => anyhow::bail!(
+            "inherited listener has no filesystem socket path; expected {}",
+            socket_path.display()
+        ),
+    }
+
+    let directory = validate_socket_directory(socket_path)?;
+    let socket_name = socket_path.file_name().ok_or_else(|| {
+        anyhow!(
+            "socket path '{}' must include a file name",
+            socket_path.display()
+        )
+    })?;
+    let socket_name = std::path::Path::new(socket_name);
+    let directory_stat = directory
+        .stat_entry(socket_name)
+        .with_context(|| format!("checking inherited socket {}", socket_path.display()))?;
+    let socket_mode = directory_stat.st_mode as u32;
+    if socket_mode & libc::S_IFMT != libc::S_IFSOCK {
+        anyhow::bail!(
+            "configured socket path {} is not a Unix socket",
+            socket_path.display()
+        );
+    }
+
+    let path_metadata = std::fs::symlink_metadata(socket_path)
+        .with_context(|| format!("checking inherited socket {}", socket_path.display()))?;
+    if path_metadata.dev() != directory_stat.st_dev as u64
+        || path_metadata.ino() != directory_stat.st_ino as u64
+    {
+        anyhow::bail!(
+            "configured socket path {} changed while validating the inherited listener",
+            socket_path.display()
+        );
+    }
+
+    // Linux gives a bound Unix socket FD a synthetic sockfs device/inode, so it
+    // cannot be numerically compared with the pathname's filesystem entry. The
+    // FD's bound address proves the association; the directory-relative stat
+    // and path stat prove that the configured name resolves to one stable entry.
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn bind_owned_socket(
+    socket_path: &std::path::Path,
+    permissions: &SocketPermissions,
+) -> anyhow::Result<UnixListener> {
+    let socket_name = socket_path.file_name().ok_or_else(|| {
+        anyhow!(
+            "socket path '{}' must include a file name",
+            socket_path.display()
+        )
+    })?;
+    let socket_name = std::path::Path::new(socket_name);
+    let bind_path = descriptor_relative_socket_path(
+        permissions.directory.as_raw_fd(),
+        socket_path,
+        socket_name,
+    );
+
+    // Unix has no bindat(2). Resolve the bind path through the open, validated
+    // directory descriptor so an untrusted user cannot redirect it between the
+    // validation, unlink, and bind operations. The remaining unlink-to-bind
+    // interval is fail-closed: group/other users cannot create a replacement,
+    // while the trusted owner racing itself can only make bind fail with
+    // address-in-use.
+    replace_owned_socket(&bind_path, socket_name, socket_path, permissions)
+}
+
+#[cfg(target_os = "macos")]
+fn bind_owned_socket(
+    socket_path: &std::path::Path,
+    permissions: &SocketPermissions,
+) -> anyhow::Result<UnixListener> {
+    let socket_name = socket_path.file_name().ok_or_else(|| {
+        anyhow!(
+            "socket path '{}' must include a file name",
+            socket_path.display()
+        )
+    })?;
+    let socket_name = std::path::Path::new(socket_name);
+    let current_directory = DirectoryHandle::open(std::path::Path::new("."))
+        .context("opening current directory before binding socket")?;
+    if unsafe { libc::fchdir(permissions.directory.as_raw_fd()) } == -1 {
+        return Err(std::io::Error::last_os_error())
+            .context("entering validated socket directory before binding socket");
+    }
+
+    // macOS does not guarantee that /dev/fd/<dirfd>/<name> is traversable.
+    // Unix has no bindat(2), so bind the basename while the validated directory
+    // is the working directory, then restore it before returning on every path.
+    // The remaining unlink-to-bind interval is fail-closed: group/other users
+    // cannot create a replacement, while the trusted owner racing itself can
+    // only make bind fail with address-in-use.
+    let result = replace_owned_socket(socket_name, socket_name, socket_path, permissions);
+    let restore_result = unsafe { libc::fchdir(current_directory.as_raw_fd()) };
+    if restore_result == -1 {
+        return Err(std::io::Error::last_os_error())
+            .context("restoring current directory after binding socket");
+    }
+    result
+}
+
+#[cfg(unix)]
+fn replace_owned_socket(
+    bind_path: &std::path::Path,
+    socket_name: &std::path::Path,
+    display_path: &std::path::Path,
+    permissions: &SocketPermissions,
+) -> anyhow::Result<UnixListener> {
+    validate_existing_socket_path(bind_path, display_path)?;
+    match permissions.directory.remove_entry(socket_name) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("removing existing socket {}", display_path.display()));
+        }
+    }
+
+    let listener = UnixListener::bind(bind_path)
+        .with_context(|| format!("binding socket {}", display_path.display()))?;
+    configure_socket_file(bind_path, display_path, permissions)?;
+    Ok(listener)
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_relative_socket_path(
+    directory_fd: std::os::fd::RawFd,
+    _socket_path: &std::path::Path,
+    socket_name: &std::path::Path,
+) -> std::path::PathBuf {
+    std::path::PathBuf::from("/proc/self/fd")
+        .join(directory_fd.to_string())
+        .join(socket_name)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn descriptor_relative_socket_path(
+    _directory_fd: std::os::fd::RawFd,
+    socket_path: &std::path::Path,
+    _socket_name: &std::path::Path,
+) -> std::path::PathBuf {
+    socket_path.to_path_buf()
+}
+
+#[cfg(unix)]
+fn inherited_inetd_listener(socket_path: &std::path::Path) -> anyhow::Result<UnixListener> {
     let fd = unsafe { libc::dup(libc::STDIN_FILENO) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).context("failed to dup inetd listener fd");
     }
     let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    validate_socket_fd(listener.as_raw_fd(), socket_path, Uid::effective()).with_context(|| {
+        format!(
+            "refusing to use inherited listener for socket {}",
+            socket_path.display()
+        )
+    })?;
+    validate_inherited_listener_path(&listener, socket_path)?;
     Ok(listener)
 }
 
@@ -1253,7 +1406,7 @@ mod tests {
 
     use std::io::{Cursor, Error, ErrorKind, Read};
     #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[cfg(unix)]
     use std::os::unix::net::UnixStream;
@@ -1272,9 +1425,7 @@ mod tests {
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
     #[cfg(unix)]
-    use crate::socket_perms::{ResolvedGroup, SockAccess};
-    #[cfg(unix)]
-    use nix::unistd::Gid;
+    use crate::socket_perms::{DirectoryHandle, SockAccess};
     use serde_json::json;
 
     #[test]
@@ -1652,7 +1803,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn configure_socket_file_rejects_gid_mismatch() {
+    fn configure_socket_file_enforces_owner_only_permissions() {
         let socket_path = std::env::temp_dir().join(format!(
             "watchman-configure-socket-file-{}-{}.sock",
             std::process::id(),
@@ -1664,26 +1815,18 @@ mod tests {
         let _ = std::fs::remove_file(&socket_path);
 
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
-        let socket_gid = std::fs::metadata(&socket_path).unwrap().gid();
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).unwrap();
         let permissions = SocketPermissions {
             access: SockAccess::default(),
-            socket_group: Some(ResolvedGroup {
-                name: "test-mismatch".to_owned(),
-                gid: Gid::from_raw(socket_gid.saturating_add(1)),
-            }),
-            #[cfg(target_os = "linux")]
-            secondary_socket_group: None,
+            directory: DirectoryHandle::open(socket_path.parent().unwrap()).unwrap(),
         };
 
-        let err = configure_socket_file(&socket_path, &permissions)
-            .expect_err("socket gid mismatch should be rejected");
-        let message = format!("{err:#}");
-        assert!(message.contains("validating group test-mismatch on socket"));
-        assert!(message.contains(&format!(
-            "gid {} doesn't match expected gid {}",
-            socket_gid,
-            socket_gid.saturating_add(1)
-        )));
+        configure_socket_file(&socket_path, &socket_path, &permissions)
+            .expect("socket configuration should restore owner-only permissions");
+        assert_eq!(
+            std::fs::metadata(&socket_path).unwrap().mode() & 0o777,
+            0o600
+        );
 
         drop(listener);
         let _ = std::fs::remove_file(&socket_path);

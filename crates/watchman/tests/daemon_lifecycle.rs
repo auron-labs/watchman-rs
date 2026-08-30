@@ -6,13 +6,9 @@
  */
 
 #[cfg(unix)]
-use nix::unistd::getgroups;
-#[cfg(unix)]
-use nix::unistd::{Gid, Group, Uid};
+use nix::unistd::Uid;
 #[cfg(unix)]
 use serde_json::json;
-#[cfg(unix)]
-use std::collections::HashSet;
 #[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -51,7 +47,7 @@ fn unique_path(name: &str) -> PathBuf {
     let base = RUNTIME_DIR.get_or_init(|| {
         let base = std::env::temp_dir().join(format!("watchman-tests-{}", std::process::id()));
         #[cfg(unix)]
-        ensure_runtime_directory(&base, Uid::current()).unwrap();
+        ensure_runtime_directory(&base, Uid::effective()).unwrap();
         #[cfg(not(unix))]
         std::fs::create_dir_all(&base).unwrap();
         base
@@ -266,82 +262,6 @@ fn foreground_startup_accepts_symlinked_watchman_runtime_directory() {
 
 #[cfg(unix)]
 #[test]
-fn foreground_startup_rejects_existing_unmanaged_socket_directory() {
-    let _guard = lifecycle_test_lock();
-    let _env_guard = common::env_lock_guard();
-    signals::reset_stop_state_for_test();
-
-    let runtime_dir = unique_path("unmanaged-runtime");
-    std::fs::create_dir_all(&runtime_dir).unwrap();
-    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-    let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("unmanaged-runtime.pid");
-
-    let err = run_foreground(socket_args(socket, pidfile.clone()))
-        .expect_err("startup should refuse to mutate pre-existing unmanaged socket directories");
-    let message = format!("{err:#}");
-    assert!(message.contains("refusing to use socket directory"));
-    assert!(message.contains("not a watchman-managed runtime directory"));
-
-    let _ = std::fs::remove_file(&pidfile);
-    let _ = std::fs::remove_dir_all(&runtime_dir);
-    signals::reset_stop_state_for_test();
-}
-
-#[cfg(unix)]
-#[test]
-fn foreground_startup_applies_socket_mode_and_gid_from_config() {
-    let _guard = lifecycle_test_lock();
-    let _env_guard = common::env_lock_guard();
-    signals::reset_stop_state_for_test();
-
-    let runtime_dir = secure_runtime_dir("sock-perms-runtime");
-
-    let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("sock-perms.pid");
-    let config = unique_path("sock-perms.json");
-    let group = current_group();
-    std::fs::write(
-        &config,
-        format!(
-            "{{\n  \"sock_group\": \"{}\",\n  \"sock_access\": {{ \"group\": true }}\n}}\n",
-            group.name,
-        ),
-    )
-    .unwrap();
-    let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
-    let _bind_exit_guard = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
-
-    let args = Args {
-        foreground: true,
-        inetd: false,
-        no_site_spawner: false,
-        unix_listener_path: socket.clone(),
-        named_pipe_path: None,
-        logfile: None,
-        log_level: None,
-        verbose: false,
-        statefile: None,
-        no_save_state: false,
-        pidfile: Some(pidfile.clone()),
-    };
-
-    run_foreground(args).expect("startup should apply socket permissions");
-
-    let metadata = std::fs::metadata(&socket).expect("socket should exist after bind exit hook");
-    assert_eq!(metadata.mode() & 0o777, 0o660);
-    assert_eq!(metadata.gid(), group.gid.as_raw());
-
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&pidfile);
-    let _ = std::fs::remove_file(&config);
-    cleanup_runtime_dir(&runtime_dir);
-    signals::reset_stop_state_for_test();
-}
-
-#[cfg(unix)]
-#[test]
 fn discovery_reader_rejects_symlinked_discovery_file() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();
@@ -349,7 +269,7 @@ fn discovery_reader_rejects_symlinked_discovery_file() {
     let runtime_base = secure_runtime_dir("discovery-symlink-runtime");
     let _runtime_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_base);
     let runtime_dir = runtime_base.join("watchman");
-    ensure_runtime_directory(&runtime_dir, Uid::current()).unwrap();
+    ensure_runtime_directory(&runtime_dir, Uid::effective()).unwrap();
 
     let discovery_path = watchman::daemon::discovery_file_path();
     let target = unique_path("discovery-symlink-target");
@@ -389,11 +309,8 @@ fn foreground_startup_uses_default_socket_permissions() {
     let directory = std::fs::metadata(&runtime_dir).expect("socket directory should exist");
     let socket_metadata =
         std::fs::metadata(&socket).expect("socket should exist after bind exit hook");
-    let group = current_group();
     assert_eq!(directory.mode() & 0o7777, 0o2700);
-    assert_eq!(directory.gid(), group.gid.as_raw());
     assert_eq!(socket_metadata.mode() & 0o777, 0o600);
-    assert_eq!(socket_metadata.gid(), group.gid.as_raw());
 
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(&pidfile);
@@ -403,293 +320,232 @@ fn foreground_startup_uses_default_socket_permissions() {
 
 #[cfg(unix)]
 #[test]
-fn foreground_startup_rejects_invalid_sock_group() {
+fn foreground_startup_rejects_existing_unmanaged_socket_directory() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();
     signals::reset_stop_state_for_test();
 
-    let runtime_dir = secure_runtime_dir("invalid-sock-group-runtime");
+    let runtime_dir = unique_path("unmanaged-runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
     let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("invalid-sock-group.pid");
-    let config = unique_path("invalid-sock-group.json");
-    let group_name = format!(
-        "watchman-missing-group-{}",
-        unique_path("invalid-group-name")
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-    );
-    std::fs::write(
-        &config,
-        format!("{{\n  \"sock_group\": \"{group_name}\"\n}}\n"),
-    )
-    .unwrap();
-    let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
+    let pidfile = unique_path("unmanaged-runtime.pid");
 
     let err = run_foreground(socket_args(socket, pidfile.clone()))
-        .expect_err("startup should reject an unknown sock_group");
+        .expect_err("startup should refuse to mutate pre-existing unmanaged socket directories");
     let message = format!("{err:#}");
-    assert!(
-        message.contains("resolving sock_group for socket directory"),
-        "unexpected error: {message}"
-    );
-    assert!(
-        message.contains(&format!("group '{group_name}' does not exist")),
-        "unexpected error: {message}"
-    );
+    assert!(message.contains("refusing to use socket directory"));
+    assert!(message.contains("not a watchman-managed runtime directory"));
 
     let _ = std::fs::remove_file(&pidfile);
-    let _ = std::fs::remove_file(&config);
-    cleanup_runtime_dir(&runtime_dir);
+    let _ = std::fs::remove_dir_all(&runtime_dir);
     signals::reset_stop_state_for_test();
 }
 
 #[cfg(unix)]
 #[test]
-fn foreground_startup_rejects_sock_group_when_user_is_not_a_member() {
+fn default_startup_rejects_group_or_world_writable_runtime_directory() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();
     signals::reset_stop_state_for_test();
 
-    let Some(group) = non_member_group(current_group().gid.as_raw()) else {
-        eprintln!("skipping non-member sock_group lifecycle test: no suitable group found");
-        return;
-    };
+    let runtime_base = unique_path("insecure-default-runtime-base");
+    std::fs::create_dir_all(&runtime_base).unwrap();
+    let runtime_dir = runtime_base.join("watchman");
+    ensure_runtime_directory(&runtime_dir, Uid::effective()).unwrap();
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
 
-    let runtime_dir = secure_runtime_dir("non-member-sock-group-runtime");
-    let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("non-member-sock-group.pid");
-    let config = unique_path("non-member-sock-group.json");
-    std::fs::write(
-        &config,
-        format!("{{\n  \"sock_group\": \"{}\"\n}}\n", group.name),
-    )
-    .unwrap();
+    let _runtime_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_base);
+    let config = unique_path("insecure-default-runtime.json");
+    std::fs::write(&config, b"{}\n").unwrap();
     let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
+    let err = run_foreground(socket_args(
+        watchman::daemon::default_socket_path(),
+        unique_path("insecure-default-runtime.pid"),
+    ))
+    .expect_err("default startup should reject an insecure runtime directory");
 
-    let err = run_foreground(socket_args(socket, pidfile.clone()))
-        .expect_err("startup should reject sock_group values for non-member groups");
     let message = format!("{err:#}");
+    assert!(message.contains("refusing to use socket directory"));
+    assert!(message.contains("allow group or others to write to it"));
+
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_dir_all(&runtime_base);
+    let _ = std::fs::remove_file(&config);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_startup_rejects_an_insecure_existing_socket() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("insecure-existing-socket-runtime");
+    let socket = runtime_dir.join("watchman.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+    drop(listener);
+
+    let config = unique_path("insecure-existing-socket.json");
+    std::fs::write(&config, b"{}\n").unwrap();
+    let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
+    let err = run_foreground(socket_args(
+        socket.clone(),
+        unique_path("insecure-existing-socket.pid"),
+    ))
+    .expect_err("explicit startup should reject an insecure existing socket");
+
+    let message = format!("{err:#}");
+    assert!(message.contains("refusing to replace insecure socket"));
+    assert!(message.contains("allow group or others to write to it"));
+    assert!(socket.exists(), "rejected sockets must not be removed");
+
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&config);
+    cleanup_runtime_dir(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_startup_rejects_insecure_socket_and_directory() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let config = unique_path("insecure-inherited.json");
+    std::fs::write(&config, b"{}\n").unwrap();
+
+    let socket_runtime = secure_runtime_dir("insecure-inherited-socket-runtime");
+    let socket = socket_runtime.join("watchman.sock");
+
+    let output = run_inetd_startup(&socket, &config, 0o666);
     assert!(
-        message.contains(&format!("setting group {} on socket directory", group.name)),
-        "unexpected error: {message}"
+        !output.status.success(),
+        "insecure inherited socket must fail"
+    );
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("refusing to use inherited listener"),
+        "{message}"
     );
     assert!(
-        message.contains("Operation not permitted") || message.contains("permission denied"),
-        "unexpected error: {message}"
+        message.contains("allow group or others to write to it"),
+        "{message}"
+    );
+    let _ = std::fs::remove_file(&socket);
+    cleanup_runtime_dir(&socket_runtime);
+
+    let directory_runtime = secure_runtime_dir("insecure-inherited-directory-runtime");
+    let directory_socket = directory_runtime.join("watchman.sock");
+    std::fs::set_permissions(&directory_runtime, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let output = run_inetd_startup(&directory_socket, &config, 0o600);
+    assert!(
+        !output.status.success(),
+        "insecure inherited directory must fail"
+    );
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("refusing to use socket directory"),
+        "{message}"
+    );
+    assert!(
+        message.contains("allow group or others to write to it"),
+        "{message}"
     );
 
-    let _ = std::fs::remove_file(&pidfile);
+    std::fs::set_permissions(&directory_runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_file(&directory_socket);
+    cleanup_runtime_dir(&directory_runtime);
     let _ = std::fs::remove_file(&config);
-    cleanup_runtime_dir(&runtime_dir);
     signals::reset_stop_state_for_test();
 }
 
 #[cfg(unix)]
 #[test]
-fn foreground_startup_applies_explicit_current_sock_group() {
+fn inherited_startup_rejects_socket_path_mismatch() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();
     signals::reset_stop_state_for_test();
 
-    let runtime_dir = secure_runtime_dir("explicit-current-group-runtime");
-    let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("explicit-current-group.pid");
-    let config = unique_path("explicit-current-group.json");
-    let group = current_group();
-    std::fs::write(
-        &config,
-        format!("{{\n  \"sock_group\": \"{}\"\n}}\n", group.name),
-    )
-    .unwrap();
-    let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
-    let _bind_exit_guard = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
+    let config = unique_path("inherited-mismatch.json");
+    std::fs::write(&config, b"{}\n").unwrap();
+    let runtime_dir = secure_runtime_dir("inherited-mismatch-runtime");
+    let bound_socket = runtime_dir.join("socket-a");
+    let configured_socket = runtime_dir.join("socket-b");
 
-    run_foreground(socket_args(socket.clone(), pidfile.clone()))
-        .expect("startup should apply an explicit current sock_group");
+    let output = run_inetd_startup_with_path(&bound_socket, &configured_socket, &config, 0o600);
+    assert!(!output.status.success(), "mismatched socket path must fail");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("does not match inherited listener path"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&configured_socket.display().to_string()),
+        "{message}"
+    );
+    assert!(
+        message.contains(&bound_socket.display().to_string()),
+        "{message}"
+    );
 
-    let directory = std::fs::metadata(&runtime_dir).expect("socket directory should exist");
-    let socket_metadata =
-        std::fs::metadata(&socket).expect("socket should exist after bind exit hook");
-    assert_eq!(directory.gid(), group.gid.as_raw());
-    assert_eq!(socket_metadata.gid(), group.gid.as_raw());
-
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&pidfile);
-    let _ = std::fs::remove_file(&config);
+    let _ = std::fs::remove_file(&bound_socket);
+    let _ = std::fs::remove_file(&configured_socket);
     cleanup_runtime_dir(&runtime_dir);
+    let _ = std::fs::remove_file(&config);
     signals::reset_stop_state_for_test();
 }
 
 #[cfg(unix)]
 #[test]
-fn foreground_startup_applies_sock_access_group_permissions() {
+fn startup_rejects_non_owner_socket_access_configuration() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();
     signals::reset_stop_state_for_test();
 
-    let runtime_dir = secure_runtime_dir("sock-access-group-runtime");
-    let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("sock-access-group.pid");
-    let config = unique_path("sock-access-group.json");
-    std::fs::write(&config, "{\n  \"sock_access\": { \"group\": true }\n}\n").unwrap();
-    let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
-    let _bind_exit_guard = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
+    let cases = [
+        (
+            "sock-access-group.json",
+            b"{\"sock_access\":{\"group\":true}}\n" as &[u8],
+            "sock_access.group requests group access",
+        ),
+        (
+            "sock-access-others.json",
+            b"{\"sock_access\":{\"others\":true}}\n",
+            "sock_access.others requests other access",
+        ),
+        (
+            "sock-group.json",
+            b"{\"sock_group\":\"root\"}\n",
+            "sock_group requests group access",
+        ),
+        (
+            "secondary-sock-group.json",
+            b"{\"secondary_sock_group\":\"root\"}\n",
+            "secondary_sock_group requests secondary-group access",
+        ),
+    ];
 
-    run_foreground(socket_args(socket.clone(), pidfile.clone()))
-        .expect("startup should widen socket permissions for group access");
+    for (name, contents, expected) in cases {
+        let config = unique_path(name);
+        std::fs::write(&config, contents).unwrap();
+        let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
+        let err = run_foreground(socket_args(
+            unique_path("insecure-config.sock"),
+            unique_path("insecure-config.pid"),
+        ))
+        .expect_err("non-owner socket access configuration must fail startup");
 
-    let directory = std::fs::metadata(&runtime_dir).expect("socket directory should exist");
-    let socket_metadata =
-        std::fs::metadata(&socket).expect("socket should exist after bind exit hook");
-    assert_eq!(directory.mode() & 0o7777, 0o2750);
-    assert_eq!(socket_metadata.mode() & 0o777, 0o660);
-
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&pidfile);
-    let _ = std::fs::remove_file(&config);
-    cleanup_runtime_dir(&runtime_dir);
-    signals::reset_stop_state_for_test();
-}
-
-#[cfg(unix)]
-#[test]
-fn foreground_startup_applies_sock_access_group_and_other_permissions() {
-    let _guard = lifecycle_test_lock();
-    let _env_guard = common::env_lock_guard();
-    signals::reset_stop_state_for_test();
-
-    let runtime_dir = secure_runtime_dir("sock-access-others-runtime");
-    let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("sock-access-others.pid");
-    let config = unique_path("sock-access-others.json");
-    std::fs::write(
-        &config,
-        "{\n  \"sock_access\": { \"group\": true, \"others\": true }\n}\n",
-    )
-    .unwrap();
-    let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
-    let _bind_exit_guard = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
-
-    run_foreground(socket_args(socket.clone(), pidfile.clone()))
-        .expect("startup should widen socket permissions for group and others");
-
-    let directory = std::fs::metadata(&runtime_dir).expect("socket directory should exist");
-    let socket_metadata =
-        std::fs::metadata(&socket).expect("socket should exist after bind exit hook");
-    assert_eq!(directory.mode() & 0o7777, 0o2755);
-    assert_eq!(socket_metadata.mode() & 0o777, 0o666);
-
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&pidfile);
-    let _ = std::fs::remove_file(&config);
-    cleanup_runtime_dir(&runtime_dir);
-    signals::reset_stop_state_for_test();
-}
-
-#[cfg(unix)]
-#[test]
-fn foreground_startup_updates_existing_socket_directory_group() {
-    let _guard = lifecycle_test_lock();
-    let _env_guard = common::env_lock_guard();
-    signals::reset_stop_state_for_test();
-
-    let current = current_group();
-    let Some(group) = supplementary_member_group(current.gid.as_raw()) else {
-        eprintln!("skipping sock_group change lifecycle test: no supplementary group found");
-        return;
-    };
-
-    let runtime_dir = secure_runtime_dir("sock-group-change-runtime");
-    let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("sock-group-change.pid");
-    let config = unique_path("sock-group-change.json");
-    std::fs::write(
-        &config,
-        format!("{{\n  \"sock_group\": \"{}\"\n}}\n", group.name),
-    )
-    .unwrap();
-    let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
-    let _bind_exit_guard = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
-
-    run_foreground(socket_args(socket.clone(), pidfile.clone()))
-        .expect("startup should update an existing directory to the configured sock_group");
-
-    let directory = std::fs::metadata(&runtime_dir).expect("socket directory should exist");
-    let socket_metadata =
-        std::fs::metadata(&socket).expect("socket should exist after bind exit hook");
-    assert_eq!(directory.gid(), group.gid.as_raw());
-    assert_eq!(socket_metadata.gid(), group.gid.as_raw());
-    assert_ne!(group.gid.as_raw(), current.gid.as_raw());
-
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&pidfile);
-    let _ = std::fs::remove_file(&config);
-    cleanup_runtime_dir(&runtime_dir);
-    signals::reset_stop_state_for_test();
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn foreground_startup_applies_secondary_sock_group_acl_when_supported() {
-    let _guard = lifecycle_test_lock();
-    let _env_guard = common::env_lock_guard();
-    signals::reset_stop_state_for_test();
-
-    if let Err(reason) = require_getfacl() {
-        eprintln!("skipping ACL lifecycle test: {reason}");
-        return;
+        let message = format!("{err:#}");
+        assert!(message.contains(expected), "unexpected error: {message}");
+        let _ = std::fs::remove_file(&config);
     }
 
-    let runtime_dir = secure_runtime_dir("sock-acl-runtime");
-
-    let socket = runtime_dir.join("watchman.sock");
-    let pidfile = unique_path("sock-acl.pid");
-    let config = unique_path("sock-acl.json");
-    let group = alternate_group(current_group().gid.as_raw());
-    std::fs::write(
-        &config,
-        format!("{{\n  \"secondary_sock_group\": \"{}\"\n}}\n", group.name),
-    )
-    .unwrap();
-    let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
-    let _bind_exit_guard = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
-
-    let args = Args {
-        foreground: true,
-        inetd: false,
-        no_site_spawner: false,
-        unix_listener_path: socket.clone(),
-        named_pipe_path: None,
-        logfile: None,
-        log_level: None,
-        verbose: false,
-        statefile: None,
-        no_save_state: false,
-        pidfile: Some(pidfile.clone()),
-    };
-
-    match run_foreground(args) {
-        Ok(()) => {}
-        Err(err) if acl_is_unsupported(&err) => {
-            eprintln!("skipping ACL lifecycle test: {err:#}");
-            let _ = std::fs::remove_file(&socket);
-            let _ = std::fs::remove_file(&pidfile);
-            let _ = std::fs::remove_file(&config);
-            cleanup_runtime_dir(&runtime_dir);
-            signals::reset_stop_state_for_test();
-            return;
-        }
-        Err(err) => panic!("startup should apply ACLs: {err:#}"),
-    }
-
-    assert_acl_effective_permissions(&runtime_dir, &group.name, "r-x", "r-x");
-    assert_acl_effective_permissions(&socket, &group.name, "rw-", "rw-");
-
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&pidfile);
-    let _ = std::fs::remove_file(&config);
-    cleanup_runtime_dir(&runtime_dir);
     signals::reset_stop_state_for_test();
 }
 
@@ -776,6 +632,9 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     let discovery = watchman::daemon::discovery_file_path();
 
     let listener = UnixListener::bind(&socket).expect("inetd listener should bind");
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .expect("inetd listener should be owner-only");
+    assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) }, 0);
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
     let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
@@ -2178,16 +2037,9 @@ impl Drop for EnvVarGuard {
 }
 
 #[cfg(unix)]
-fn current_group() -> Group {
-    Group::from_gid(Gid::from_raw(unsafe { libc::getegid() }))
-        .expect("primary group lookup should succeed")
-        .expect("primary group should exist")
-}
-
-#[cfg(unix)]
 fn secure_runtime_dir(name: &str) -> PathBuf {
     let path = unique_path(name);
-    ensure_runtime_directory(&path, Uid::current()).unwrap();
+    ensure_runtime_directory(&path, Uid::effective()).unwrap();
     path
 }
 
@@ -2214,108 +2066,43 @@ fn socket_args(socket: PathBuf, pidfile: PathBuf) -> Args {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn require_getfacl() -> Result<(), &'static str> {
-    match Command::new("getfacl")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => Ok(()),
-        Ok(_) => Err("getfacl is installed but not runnable"),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("getfacl is not installed"),
-        Err(_) => Err("getfacl could not be executed"),
-    }
+#[cfg(unix)]
+fn run_inetd_startup(
+    socket: &std::path::Path,
+    config: &std::path::Path,
+    socket_mode: u32,
+) -> std::process::Output {
+    run_inetd_startup_with_path(socket, socket, config, socket_mode)
 }
 
-#[cfg(target_os = "linux")]
-fn acl_is_unsupported(err: &anyhow::Error) -> bool {
-    let message = format!("{err:#}").to_ascii_lowercase();
-    message.contains("operation not supported")
-        || message.contains("not supported")
-        || message.contains("no data available")
-}
+#[cfg(unix)]
+fn run_inetd_startup_with_path(
+    bound_socket: &std::path::Path,
+    configured_socket: &std::path::Path,
+    config: &std::path::Path,
+    socket_mode: u32,
+) -> std::process::Output {
+    let listener = UnixListener::bind(bound_socket).unwrap();
+    std::fs::set_permissions(bound_socket, std::fs::Permissions::from_mode(socket_mode)).unwrap();
+    let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
+    assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
+    assert_eq!(unsafe { libc::fchmod(stdin_fd, socket_mode) }, 0);
+    let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
 
-#[cfg(target_os = "linux")]
-fn assert_acl_effective_permissions(
-    path: &std::path::Path,
-    group_name: &str,
-    permissions: &str,
-    effective_permissions: &str,
-) {
-    let output = Command::new("getfacl")
-        .args(["-c", "-e"])
-        .arg(path)
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--foreground",
+            "--inetd",
+            "--unix-listener-path",
+            configured_socket.to_str().unwrap(),
+        ])
+        .env("WATCHMAN_CONFIG_FILE", config)
+        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
+        .stdin(Stdio::from(stdin_file))
         .output()
-        .expect("getfacl should execute for ACL assertions");
-    assert!(
-        output.status.success(),
-        "getfacl should succeed for {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).expect("getfacl output should be utf-8");
-    let expected_entry_prefix = format!("group:{group_name}:{permissions}");
-    let expected_effective = format!("#effective:{effective_permissions}");
-    let matching_entry = stdout
-        .lines()
-        .find(|line| line.starts_with(&expected_entry_prefix))
-        .unwrap_or_else(|| {
-            panic!(
-                "expected ACL entry {expected_entry_prefix} for {} but got:\n{stdout}",
-                path.display()
-            )
-        });
-
-    assert!(
-        matching_entry.contains(&expected_effective),
-        "expected ACL effective permissions {expected_effective} for {} but got entry:\n{matching_entry}\nfull getfacl output:\n{stdout}",
-        path.display(),
-    );
-}
-
-#[cfg(unix)]
-fn alternate_group(current_gid: u32) -> Group {
-    for name in ["root", "daemon", "nogroup", "nobody", "wheel", "staff"] {
-        if let Ok(Some(group)) = Group::from_name(name) {
-            if group.gid.as_raw() != current_gid {
-                return group;
-            }
-        }
-    }
-
-    panic!("expected at least one system group with gid different from {current_gid}");
-}
-
-#[cfg(unix)]
-fn supplementary_member_group(current_gid: u32) -> Option<Group> {
-    getgroups().ok()?.into_iter().find_map(|gid| {
-        (gid.as_raw() != current_gid)
-            .then(|| Group::from_gid(gid).ok().flatten())
-            .flatten()
-    })
-}
-
-#[cfg(unix)]
-fn non_member_group(current_gid: u32) -> Option<Group> {
-    let mut member_gids = HashSet::from([current_gid]);
-    if let Ok(groups) = getgroups() {
-        member_gids.extend(groups.into_iter().map(|gid| gid.as_raw()));
-    }
-
-    for name in [
-        "root", "daemon", "nogroup", "nobody", "bin", "sys", "wheel", "staff", "adm", "www-data",
-        "users",
-    ] {
-        if let Ok(Some(group)) = Group::from_name(name) {
-            if !member_gids.contains(&group.gid.as_raw()) {
-                return Some(group);
-            }
-        }
-    }
-
-    None
+        .expect("watchman inetd daemon should launch");
+    drop(listener);
+    output
 }
 
 #[cfg(unix)]
@@ -2558,6 +2345,40 @@ fn shutdown_server_cleans_runtime_artifacts() {
     wait_for_socket(&socket);
     send_shutdown_server(&socket);
 
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_owner_only_startup_accepts_real_client_request() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("foreground-owner-only.sock");
+    let pidfile = unique_path("foreground-owner-only.pid");
+    let args = socket_args(socket.clone(), pidfile.clone());
+    let handle = std::thread::spawn(move || run_foreground(args));
+
+    wait_for_socket(&socket);
+    let directory = std::fs::metadata(socket.parent().unwrap()).unwrap();
+    let socket_metadata = std::fs::metadata(&socket).unwrap();
+    assert_eq!(directory.uid(), Uid::effective().as_raw());
+    assert_eq!(directory.mode() & 0o7777, 0o2700);
+    assert_eq!(socket_metadata.uid(), Uid::effective().as_raw());
+    assert_eq!(socket_metadata.mode() & 0o777, 0o600);
+
+    let response = send_json_request(&socket, &json!(["get-sockname"]));
+    assert_eq!(response["sockname"], json!(socket.display().to_string()));
+
+    send_shutdown_server(&socket);
     handle
         .join()
         .expect("foreground thread join should succeed")

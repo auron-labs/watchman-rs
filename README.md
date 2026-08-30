@@ -92,6 +92,11 @@ watchman \
   --logfile=/tmp/watchman-rs.log
 ```
 
+On Unix, runtime directories and sockets are owner-only for the supported
+single-user daemon mode. Group-sharing settings (`sock_access.group`,
+`sock_access.others`, `sock_group`, and `secondary_sock_group`) are unsupported
+and cause startup to fail.
+
 Useful optional paths:
 
 - `--logfile=/path/to/watchman.log`
