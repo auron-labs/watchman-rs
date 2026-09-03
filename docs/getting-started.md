@@ -53,7 +53,11 @@ In another shell, point client commands at that socket:
 watchman audit --socket=/tmp/watchman-rs.sock /path/to/repo
 ```
 
-`watchman rage --socket=/tmp/watchman-rs.sock` is available for diagnostics from the same binary as the daemon. For request-style compatibility commands such as `watchman get-sockname`, the client will reuse that published socket path and auto-spawn a background daemon if discovery is missing unless `--no-spawn` is passed.
+`watchman diag --socket=/tmp/watchman-rs.sock` collects shareable diagnostics
+from the same binary as the daemon. For request-style compatibility commands
+such as `watchman get-sockname`, the client will reuse that published socket
+path and auto-spawn a background daemon if discovery is missing unless
+`--no-spawn` is passed.
 
 ## Use with Unison
 
@@ -88,5 +92,5 @@ cargo test --workspace
 ## Common next steps
 
 - Read [Configuration](configuration.md) before changing startup or root-admission behavior.
-- Read [CLI reference](cli.md) if you want to use `watchman audit` or `watchman rage` directly.
+- Read [CLI reference](cli.md) if you want to use `watchman audit` or `watchman diag` directly.
 - Read [API reference](api.md) if you want to embed the client or BSER crate in another Rust project.

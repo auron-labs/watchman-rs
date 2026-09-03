@@ -66,7 +66,7 @@ Config files must be valid JSON objects. If a file parses to anything else, star
 watchman --output-encoding bser-v2 get-sockname
 ```
 
-`watchman audit` and `watchman rage` add per-command overrides:
+`watchman audit` and `watchman diag` add per-command overrides:
 
 - `--socket=PATH` overrides `WATCHMAN_SOCK`.
 - `--watchman-cli-path=PATH` overrides the fallback CLI path without changing `PATH`.

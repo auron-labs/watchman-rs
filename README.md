@@ -13,7 +13,7 @@ If you are here to try the daemon locally, start with the quick start below. If 
 This repo is useful if you want to:
 
 - run a Rust-native Watchman-compatible daemon,
-- inspect a Watchman instance with `watchman audit` and `watchman rage`,
+- inspect a Watchman instance with `watchman audit` and `watchman diag`,
 - embed Watchman client support in a Rust application, or
 - read and write BSER data in Rust.
 
@@ -124,25 +124,29 @@ WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
 
 `watchman audit` compares the filesystem against Watchman's view of a repository root.
 
-To collect diagnostics instead:
+To collect shareable diagnostics instead:
 
 ```sh
-watchman rage
+watchman diag
 ```
+
+`watchman diag` reports daemon and client health and failure summaries without
+printing raw configuration, environment values, command output, state or log
+contents, or full local paths.
 
 ## A few things worth knowing up front
 
 - On Unix, omitting `--foreground` causes a double-fork daemon launch. Use `--foreground` when you want logs and startup errors in the current terminal.
-- Daemon mode and subcommand mode are separate. Do not combine daemon flags such as `--foreground` or `--unix-listener-path` with `audit` or `rage`.
+- Daemon mode and subcommand mode are separate. Do not combine daemon flags such as `--foreground` or `--unix-listener-path` with `audit` or `diag`.
 - The daemon and client use Unix domain sockets on Unix and named pipes on Windows. `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored there.
-- `watchman_client::Connector::new()` initializes its endpoint from `WATCHMAN_SOCK` when set, and otherwise falls back to `watchman --output-encoding bser-v2 get-sockname`. Calling `unix_domain_socket` or `watchman_cli_path` on the builder overrides the corresponding default. The daemon's `audit` and `rage` subcommands expose these as `--socket` and `--watchman-cli-path`.
+- `watchman_client::Connector::new()` initializes its endpoint from `WATCHMAN_SOCK` when set, and otherwise falls back to `watchman --output-encoding bser-v2 get-sockname`. Calling `unix_domain_socket` or `watchman_cli_path` on the builder overrides the corresponding default. The daemon's `audit` and `diag` subcommands expose these as `--socket` and `--watchman-cli-path`.
 - Root detection defaults to `.watchmanconfig`, `.hg`, `.git`, and `.svn`.
 
 ## Troubleshooting
 
 - If the daemon appears to start and then disappear, pass `--foreground` once to surface startup errors in the current terminal.
 - If binding the socket fails, make sure the parent directory already exists and is writable. When omitting `--unix-listener-path`, ensure `XDG_RUNTIME_DIR` points to a writable directory.
-- If `audit` or `rage` talks to the wrong server, pass `--socket=/path/to/socket` or set `WATCHMAN_SOCK` explicitly. Use `--watchman-cli-path=/path/to/watchman` if fallback discovery should use a non-default CLI.
+- If `audit` or `diag` talks to the wrong server, pass `--socket=/path/to/socket` or set `WATCHMAN_SOCK` explicitly. Use `--watchman-cli-path=/path/to/watchman` if fallback discovery should use a non-default CLI.
 - If root resolution fails in tests or local experiments, create a `.watchmanconfig` file in the repository root you want to watch, or run `watch-project` from a directory containing one of the configured root markers.
 
 More detailed failure modes live in [`docs/troubleshooting.md`](docs/troubleshooting.md).

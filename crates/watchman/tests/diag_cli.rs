@@ -54,9 +54,11 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
     assert!(stdout.contains("watchman diag report"), "{stdout}");
     assert!(stdout.contains("## discovery"), "{stdout}");
     assert!(
-        stdout.contains(&format!("resolved socket: {}", sock.display())),
+        stdout.contains("endpoint: unix socket (path withheld)"),
         "{stdout}"
     );
+    assert!(!stdout.contains(&sock.display().to_string()), "{stdout}");
+    assert!(!stdout.contains(&cli.display().to_string()), "{stdout}");
     assert!(stdout.contains("cli version: 0.1.0"), "{stdout}");
     assert!(stdout.contains("## system"), "{stdout}");
     assert!(stdout.contains("platform: "), "{stdout}");
@@ -65,14 +67,16 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
     assert!(stdout.contains("## debug-status"), "{stdout}");
     assert!(stdout.contains("status: failed"), "{stdout}");
     assert!(
-        stdout.contains("stderr: debug-status probe failed"),
+        stdout.contains("Watchman diagnostic probe failed with status Some(7)"),
         "{stdout}"
     );
-    assert!(stdout.contains("## watch: "), "{stdout}");
+    assert!(stdout.contains("## watch 1"), "{stdout}");
+    assert!(!stdout.contains(&root.display().to_string()), "{stdout}");
+    assert!(!stderr.contains(&root.display().to_string()), "{stderr}");
     assert!(stdout.contains("subscriptions: ok"), "{stdout}");
-    assert!(stdout.contains("sub-main"), "{stdout}");
+    assert!(stdout.contains("subscriptions count: 1"), "{stdout}");
     assert!(stdout.contains("asserted states: ok"), "{stdout}");
-    assert!(stdout.contains("busy"), "{stdout}");
+    assert!(stdout.contains("asserted states count: 1"), "{stdout}");
     assert!(stdout.contains("content-hash cache stats: ok"), "{stdout}");
     assert!(
         stdout.contains("symlink-target cache stats: ok"),
@@ -128,9 +132,11 @@ fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
     assert!(stdout.contains("watchman diag report"), "{stdout}");
     assert!(stdout.contains("## discovery"), "{stdout}");
     assert!(
-        stdout.contains(&format!("resolved socket: {}", sock.display())),
+        stdout.contains("endpoint: unix socket (path withheld)"),
         "{stdout}"
     );
+    assert!(!stdout.contains(&sock.display().to_string()), "{stdout}");
+    assert!(!stdout.contains(&cli.display().to_string()), "{stdout}");
     assert!(stdout.contains("cli version: 0.1.0"), "{stdout}");
     assert!(stdout.contains("## system"), "{stdout}");
     assert!(stdout.contains("## debug-status"), "{stdout}");
@@ -140,12 +146,17 @@ fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
     assert!(stdout.contains("## version"), "{stdout}");
     assert!(stdout.contains("version: 0.1.0"), "{stdout}");
     assert!(stdout.contains("subscriptions: ok"), "{stdout}");
+    assert!(stdout.contains("subscriptions count: 1"), "{stdout}");
     assert!(stdout.contains("asserted states: ok"), "{stdout}");
+    assert!(stdout.contains("asserted states count: 1"), "{stdout}");
     assert!(stdout.contains("content-hash cache stats: ok"), "{stdout}");
     assert!(
         stdout.contains("symlink-target cache stats: ok"),
         "{stdout}"
     );
+    assert!(stdout.contains("## watch 1"), "{stdout}");
+    assert!(!stdout.contains(&root.display().to_string()), "{stdout}");
+    assert!(!stderr.contains(&root.display().to_string()), "{stderr}");
     assert!(stderr.contains("[watchman diag] discovery"), "{stderr}");
     assert!(stderr.contains("[watchman diag] version"), "{stderr}");
 
@@ -162,7 +173,7 @@ fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
 }
 
 #[test]
-fn diag_binary_redacts_sensitive_failed_probe_output() {
+fn diag_binary_omits_sensitive_failed_probe_output() {
     let _guard = env_lock_guard();
 
     let root = temp_path("diag-cli-redacted-root");
@@ -186,6 +197,7 @@ fn diag_binary_redacts_sensitive_failed_probe_output() {
     );
 
     let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
+    let _token_guard = EnvVarGuard::set("WATCHMAN_AUTH_TOKEN", "diag-env-secret");
 
     let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
         .args([
@@ -201,16 +213,52 @@ fn diag_binary_redacts_sensitive_failed_probe_output() {
     assert!(output.status.success(), "{:?}", output);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("stdout: token=<redacted>"), "{stdout}");
-    assert!(stdout.contains("keep=visible"), "{stdout}");
-    assert!(stdout.contains("credentials: <redacted>"), "{stdout}");
+    assert!(stdout.contains("## debug-status"), "{stdout}");
+    assert!(stdout.contains("status: failed"), "{stdout}");
     assert!(
-        stdout.contains(r#"stderr: {"cookie":"<redacted>","safe":"stderr ok"}"#),
+        stdout.contains("Watchman diagnostic probe failed with status Some(7)"),
         "{stdout}"
     );
     assert!(!stdout.contains("abc123"), "{stdout}");
     assert!(!stdout.contains("top-secret"), "{stdout}");
     assert!(!stdout.contains("crumb"), "{stdout}");
+    assert!(
+        stdout.contains("WATCHMAN_AUTH_TOKEN (value withheld)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("diag-env-secret"), "{stdout}");
+    assert!(!stdout.contains("/home/identifying-user"), "{stdout}");
+    assert!(!stdout.contains("/srv/private"), "{stdout}");
 
     server.join().unwrap();
+}
+
+#[cfg(not(feature = "fb"))]
+#[test]
+fn rage_non_facebook_build_redirects_to_diag_without_collecting_local_data() {
+    let _guard = env_lock_guard();
+    let identifying_path = "/home/identifying-user/private-watchman-state";
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "rage",
+            "--socket",
+            identifying_path,
+            "--watchman-cli-path",
+            "/srv/private/watchman",
+        ])
+        .env("WATCHMAN_SOCK", identifying_path)
+        .env("WATCHMAN_SECRET", "rage-secret")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let rendered = format!("{stdout}{stderr}");
+    assert!(rendered.contains("watchman diag"), "{rendered}");
+    assert!(!rendered.contains(identifying_path), "{rendered}");
+    assert!(!rendered.contains("/srv/private/watchman"), "{rendered}");
+    assert!(!rendered.contains("rage-secret"), "{rendered}");
+    assert!(!rendered.contains("State information"), "{rendered}");
+    assert!(!rendered.contains("Log samples"), "{rendered}");
 }

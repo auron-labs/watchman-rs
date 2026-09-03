@@ -43,7 +43,10 @@ physical watches through logical-owner reference counts. It uses Watchman
 subscriptions when selected, otherwise recursive native notifications.
 
 - `audit` compares Watchman output with the filesystem.
-- `rage` collects diagnostic information from a running Watchman installation.
+- `diag` collects shareable health and failure summaries from a running Watchman
+  installation without emitting raw local state.
+- `rage` is retained only as a Facebook-build legacy entry point; other builds
+  direct users to `diag`.
 
 ### BSER
 

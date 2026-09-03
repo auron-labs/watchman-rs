@@ -138,7 +138,7 @@ pub fn write_fake_watchman_cli(
         }
         DebugStatusBehavior::Fail => "printf 'debug-status probe failed\\n' >&2\nexit 7\n",
         DebugStatusBehavior::FailWithSensitiveOutput => {
-            "printf 'token=abc123\\nkeep=visible\\ncredentials: top-secret\\n'\nprintf '{\"cookie\":\"crumb\",\"safe\":\"stderr ok\"}\\n' >&2\nexit 7\n"
+            "printf 'token=abc123\\nkeep=visible\\ncredentials: top-secret\\npath=/home/identifying-user/project\\n'\nprintf '{\"cookie\":\"crumb\",\"safe\":\"stderr ok\",\"path\":\"/srv/private/config.json\"}\\n' >&2\nexit 7\n"
         }
     };
     fs::write(

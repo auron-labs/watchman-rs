@@ -5,46 +5,69 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#[cfg(feature = "fb")]
 use std::ffi::OsString;
+#[cfg(feature = "fb")]
 use std::fs::DirEntry;
+#[cfg(feature = "fb")]
 use std::fs::File;
+#[cfg(feature = "fb")]
 use std::io;
+#[cfg(feature = "fb")]
 use std::io::BufRead;
+#[cfg(feature = "fb")]
 use std::io::BufReader;
+#[cfg(feature = "fb")]
 use std::io::Write;
+#[cfg(feature = "fb")]
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(feature = "fb")]
 use crate::CanonicalPath;
+#[cfg(feature = "fb")]
 use crate::Client;
+#[cfg(feature = "fb")]
 use crate::Connector;
+#[cfg(feature = "fb")]
 use crate::Endpoint;
+#[cfg(feature = "fb")]
 use crate::ResolvedRoot;
+#[cfg(feature = "fb")]
 use crate::diag::WatchmanCli;
+#[cfg(feature = "fb")]
 use crate::diag::connector_from_cli_overrides;
+#[cfg(feature = "fb")]
 use crate::prelude::GetConfigRequest;
 use anyhow::Result;
+#[cfg(feature = "fb")]
 use duct::Expression;
 use structopt::StructOpt;
+#[cfg(feature = "fb")]
 use sysinfo::System;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "fb", target_os = "linux"))]
 use tabular::Table;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "fb", target_os = "linux"))]
 use tabular::row;
 
 #[cfg(feature = "fb")]
 mod facebook;
+#[cfg(feature = "fb")]
 mod stream;
 
+#[cfg(feature = "fb")]
 use self::stream::Stream;
+#[cfg(feature = "fb")]
 use crate::audit::AuditOption;
 
+#[cfg(feature = "fb")]
 // Wrapper type around [`duct::Expression`] to provide better error messages
 struct RageExpression {
     expr: Expression,
     cmd: &'static str,
 }
 
+#[cfg(feature = "fb")]
 impl RageExpression {
     fn new(expr: Expression, cmd: &'static str) -> Self {
         Self {
@@ -73,6 +96,7 @@ impl RageExpression {
     }
 }
 
+#[cfg(feature = "fb")]
 macro_rules! cmd {
     ($program:expr $(, $arg:expr )* $(,)? ) => {
         RageExpression::new(duct::cmd!($program, $($arg),*), stringify!($program $($arg)*))
@@ -80,16 +104,19 @@ macro_rules! cmd {
 }
 
 #[cfg(unix)]
+#[cfg(feature = "fb")]
 fn getuid() -> nix::unistd::Uid {
     nix::unistd::getuid()
 }
 
+#[cfg(feature = "fb")]
 struct WatchmanRage {
     stream: Stream,
     connector: Connector,
     watchman_cli: WatchmanCli,
 }
 
+#[cfg(feature = "fb")]
 impl WatchmanRage {
     async fn new(connector: Connector, watchman_cli: WatchmanCli) -> Self {
         let hostname = System::host_name();
@@ -640,6 +667,7 @@ impl WatchmanRage {
     }
 }
 
+#[cfg(feature = "fb")]
 fn endpoint_path(endpoint: &Endpoint) -> &Path {
     match endpoint {
         #[cfg(unix)]
@@ -653,7 +681,7 @@ fn endpoint_path(endpoint: &Endpoint) -> &Path {
 #[structopt(
     name = "rage",
     bin_name = "watchman rage",
-    about = "Collect diagnostic information about the running Watchman service"
+    about = "Legacy diagnostic command; use `watchman diag` for shareable diagnostics"
 )]
 pub struct RageCmd {
     #[structopt(long = "socket", parse(from_os_str))]
@@ -663,6 +691,7 @@ pub struct RageCmd {
     watchman_cli_path: Option<PathBuf>,
 }
 
+#[cfg(feature = "fb")]
 fn package_query<T>(packages: &[&'static str], query: T) -> String
 where
     T: Fn(&'static str) -> String,
@@ -682,10 +711,21 @@ where
 }
 
 impl RageCmd {
+    #[cfg(feature = "fb")]
     fn connector(&self) -> Connector {
         connector_from_cli_overrides(self.socket.as_deref(), self.watchman_cli_path.as_deref())
     }
 
+    #[cfg(not(feature = "fb"))]
+    pub async fn run(&self) -> Result<()> {
+        let _ = (&self.socket, &self.watchman_cli_path);
+        println!(
+            "watchman rage is unavailable in this build; use `watchman diag` for shareable diagnostics."
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "fb")]
     pub async fn run(&self) -> Result<()> {
         let mut rage = WatchmanRage::new(
             self.connector(),
@@ -699,7 +739,7 @@ impl RageCmd {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fb"))]
 mod tests {
     use super::*;
 

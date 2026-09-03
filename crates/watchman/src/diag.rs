@@ -8,11 +8,11 @@
 use structopt::StructOpt;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -60,6 +60,15 @@ fn endpoint_path(endpoint: &Endpoint) -> &Path {
     }
 }
 
+fn endpoint_kind(endpoint: &Endpoint) -> &'static str {
+    match endpoint {
+        #[cfg(unix)]
+        Endpoint::UnixSocket(_) => "unix socket",
+        #[cfg(windows)]
+        Endpoint::NamedPipe(_) => "named pipe",
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WatchmanCli {
     watchman_cli_path: Option<PathBuf>,
@@ -97,41 +106,18 @@ impl WatchmanCli {
         #[cfg(windows)]
         cmd.creation_flags(winapi::um::winbase::CREATE_NO_WINDOW);
 
-        let rendered_args = args
-            .iter()
-            .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>();
-
-        let output = cmd.output().await.with_context(|| {
-            format!(
-                "failed to execute {} {}",
-                watchman_path.display(),
-                rendered_args.join(" ")
-            )
-        })?;
+        let output = cmd
+            .output()
+            .await
+            .context("failed to execute Watchman diagnostic probe")?;
 
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = redact_sample_text(&stdout);
-        let stderr = redact_sample_text(&stderr);
         anyhow::bail!(
-            "command `{}` failed with status {:?}{}{}",
-            format!("{} {}", watchman_path.display(), rendered_args.join(" ")).trim(),
-            output.status.code(),
-            if stdout.is_empty() {
-                String::new()
-            } else {
-                format!("\nstdout: {stdout}")
-            },
-            if stderr.is_empty() {
-                String::new()
-            } else {
-                format!("\nstderr: {stderr}")
-            }
+            "Watchman diagnostic probe failed with status {:?}",
+            output.status.code()
         )
     }
 }
@@ -207,10 +193,7 @@ impl<'a, W: Write> DiagReport<'a, W> {
         self.progress("discovery")?;
         let endpoint = match self.connector.resolve_endpoint().await {
             Ok(endpoint) => {
-                self.write_section(
-                    "discovery",
-                    Ok(self.discovery_section(endpoint_path(&endpoint))),
-                )?;
+                self.write_section("discovery", Ok(self.discovery_section(&endpoint)))?;
                 Some(endpoint)
             }
             Err(err) => {
@@ -253,10 +236,10 @@ impl<'a, W: Write> DiagReport<'a, W> {
                     let watches = client.watch_list().await;
                     self.write_section("watch-list", self.watch_list_section(&watches))?;
                     if let Ok(watches) = watches {
-                        for root in watches.roots {
-                            let title = format!("watch: {}", root.display());
+                        for (index, root) in watches.roots.iter().enumerate() {
+                            let title = format!("watch {}", index + 1);
                             self.progress(&title)?;
-                            self.write_section(&title, self.watch_section(&client, &root).await)?;
+                            self.write_section(&title, self.watch_section(&client, root).await)?;
                         }
                     }
                 }
@@ -282,18 +265,18 @@ impl<'a, W: Write> DiagReport<'a, W> {
         match result {
             Ok(body) if body.trim().is_empty() => writeln!(self.out, "(empty)")?,
             Ok(body) => writeln!(self.out, "{body}")?,
-            Err(err) => writeln!(self.out, "status: failed\n{err:#}")?,
+            Err(err) => writeln!(self.out, "status: failed\n{}", redact_error(&err))?,
         }
         writeln!(self.out)?;
         Ok(())
     }
 
-    fn discovery_section(&self, socket: &Path) -> String {
+    fn discovery_section(&self, endpoint: &Endpoint) -> String {
         format!(
-            "status: ok\nresolved socket: {}\ncli version: {}\ncli buildinfo: {}",
-            socket.display(),
+            "status: ok\nendpoint: {} (path withheld)\ncli version: {}\ncli buildinfo: {}",
+            endpoint_kind(endpoint),
             crate::PACKAGE_VERSION,
-            crate::BUILDINFO,
+            redact_diagnostic_text(crate::BUILDINFO),
         )
     }
 
@@ -303,13 +286,9 @@ impl<'a, W: Write> DiagReport<'a, W> {
             std::env::consts::OS,
             std::env::consts::ARCH,
             crate::PACKAGE_VERSION,
-            crate::BUILDINFO,
+            redact_diagnostic_text(crate::BUILDINFO),
             std::process::id(),
         );
-
-        if let Ok(exe) = std::env::current_exe() {
-            write!(&mut body, "\nexecutable: {}", exe.display())?;
-        }
 
         #[cfg(unix)]
         {
@@ -328,9 +307,16 @@ impl<'a, W: Write> DiagReport<'a, W> {
 
     async fn version_section(&self, client: &Client) -> anyhow::Result<String> {
         let version = client.version().await?;
-        let mut body = format!("status: ok\nversion: {}", version.version);
+        let mut body = format!(
+            "status: ok\nversion: {}",
+            redact_diagnostic_text(&version.version)
+        );
         if let Some(buildinfo) = version.buildinfo {
-            write!(&mut body, "\nbuildinfo: {buildinfo}")?;
+            write!(
+                &mut body,
+                "\nbuildinfo: {}",
+                redact_diagnostic_text(&buildinfo)
+            )?;
         }
         Ok(body)
     }
@@ -349,71 +335,62 @@ impl<'a, W: Write> DiagReport<'a, W> {
             return Ok(body);
         }
 
-        body.push_str("\nroots:");
-        for root in &watches.roots {
-            write!(&mut body, "\n- {}", root.display())?;
-        }
+        write!(&mut body, "\nroots: {}", watches.roots.len())?;
         Ok(body)
     }
 
     fn watchman_env_section(&self) -> String {
-        let mut vars = std::env::vars()
+        let vars = std::env::vars()
             .filter(|(key, _)| key.starts_with("WATCHMAN_"))
-            .collect::<BTreeMap<_, _>>();
+            .map(|(key, _)| key)
+            .collect::<BTreeSet<_>>();
 
         if vars.is_empty() {
             return String::from("status: ok\nvariables: (none)");
         }
 
-        let mut body = String::from("status: ok\nvariables:");
-        for (key, value) in vars.iter_mut() {
-            let rendered = redact_watchman_env_value(key, value);
-            let _ = write!(&mut body, "\n- {key}={rendered}");
+        let mut body = format!("status: ok\nvariables set: {}\nvariable names:", vars.len());
+        for key in vars {
+            let _ = write!(&mut body, "\n- {key} (value withheld)");
         }
         body
     }
 
     fn state_log_section(&self, socket: Option<&Path>) -> anyhow::Result<String> {
         let mut body = String::from("status: ok");
-        let mut found_any = false;
+        let mut roots_checked = 0;
+        let mut state_dirs_found = 0;
 
         for root in state_log_runtime_roots(socket) {
             if !root.exists() {
                 continue;
             }
+            roots_checked += 1;
 
             let state_dirs = match state_log_probe_dirs(&root, socket) {
                 Ok(state_dirs) => state_dirs,
                 Err(err) => {
-                    found_any = true;
                     write!(
                         &mut body,
-                        "\nruntime root: {}\nprobe: failed\nerror: {}",
-                        root.display(),
-                        err
+                        "\nstate directory probe: failed\nerror: {}",
+                        redact_diagnostic_text(&err.to_string())
                     )?;
                     continue;
                 }
             };
 
             for state_dir in state_dirs {
-                found_any = true;
-                self.append_state_log_probe(&mut body, &state_dir)?;
+                state_dirs_found += 1;
+                append_state_log_probe(&mut body, &state_dir)?;
             }
         }
 
-        if !found_any {
-            body.push_str("\nsamples: (none)");
-        }
+        write!(
+            &mut body,
+            "\nruntime roots checked: {roots_checked}\nstate directories found: {state_dirs_found}"
+        )?;
 
         Ok(body)
-    }
-
-    fn append_state_log_probe(&self, body: &mut String, state_dir: &Path) -> anyhow::Result<()> {
-        write!(body, "\nlocation: {}", state_dir.display())?;
-        append_utf8_sample(body, "state", &state_dir.join("state"))?;
-        append_log_sample(body, "log", &state_dir.join("log"))?;
-        Ok(())
     }
 
     async fn watch_section(&self, client: &Client, root: &Path) -> anyhow::Result<String> {
@@ -421,24 +398,10 @@ impl<'a, W: Write> DiagReport<'a, W> {
         let resolved = prepared.resolved();
         let project_root = resolved.project_root();
         let is_eden = resolved.watcher() == "eden";
+        let watcher_name = redact_diagnostic_text(resolved.watcher());
 
         let mut body = String::from("status: ok");
-        write!(&mut body, "\nrequested root: {}", root.display())?;
-        write!(
-            &mut body,
-            "\nproject root: {}",
-            resolved.project_root().display()
-        )?;
-        write!(&mut body, "\nresolved path: {}", resolved.path().display())?;
-        match resolved.project_relative_path() {
-            Some(relative) => write!(&mut body, "\nproject relative path: {}", relative.display())?,
-            None => body.push_str("\nproject relative path: (none)"),
-        }
-        write!(&mut body, "\nwatcher: {}", resolved.watcher())?;
-        body.push_str("\nignore_dirs:");
-        for ignore_dir in prepared.ignore_dirs() {
-            write!(&mut body, "\n- {}", ignore_dir.display())?;
-        }
+        write!(&mut body, "\nwatcher: {watcher_name}")?;
 
         self.append_watch_json_detail(
             &mut body,
@@ -550,15 +513,18 @@ impl<'a, W: Write> DiagReport<'a, W> {
                 write!(
                     &mut body,
                     "\nquery metadata: fresh_instance={} clock={} version={}",
-                    report.is_fresh_instance, report.clock, report.version
+                    report.is_fresh_instance,
+                    redact_diagnostic_text(&report.clock),
+                    redact_diagnostic_text(&report.version)
                 )?;
                 if report.cookie_files.is_empty() {
-                    body.push_str("\nquery debug cookie files: (none)");
+                    body.push_str("\nquery debug cookie files: 0");
                 } else {
-                    body.push_str("\nquery debug cookie files:");
-                    for cookie in report.cookie_files {
-                        write!(&mut body, "\n- {}", cookie.display())?;
-                    }
+                    write!(
+                        &mut body,
+                        "\nquery debug cookie files: {}",
+                        report.cookie_files.len()
+                    )?;
                 }
                 write!(&mut body, "\ndiff duration: {:?}", report.diff_duration)?;
                 write!(
@@ -574,28 +540,13 @@ impl<'a, W: Write> DiagReport<'a, W> {
                 {
                     body.push_str("\nsanity result: no mismatches detected");
                 } else {
-                    if !report.missing.is_empty() {
-                        body.push_str("\nmissing from watchman:");
-                        for path in report.missing {
-                            write!(&mut body, "\n- {}", path.display())?;
-                        }
-                    }
-                    if !report.phantoms.is_empty() {
-                        body.push_str("\nphantom watchman entries:");
-                        for path in report.phantoms {
-                            write!(&mut body, "\n- {}", path.display())?;
-                        }
-                    }
-                    if !report.mismatches.is_empty() {
-                        body.push_str("\nmetadata mismatches:");
-                        for mismatch in report.mismatches {
-                            write!(&mut body, "\n- {}", mismatch.path.display())?;
-                            for diff in mismatch.diffs {
-                                write!(&mut body, "\n  - {}", diff)?;
-                            }
-                            write!(&mut body, "\n  - oclock {}", mismatch.oclock)?;
-                        }
-                    }
+                    write!(
+                        &mut body,
+                        "\nmissing entries: {}\nphantom entries: {}\nmetadata mismatches: {}",
+                        report.missing.len(),
+                        report.phantoms.len(),
+                        report.mismatches.len()
+                    )?;
                 }
             }
             WatcherNameStatus::KnownButUnimplemented if resolved.watcher() == "eden" => {
@@ -607,7 +558,7 @@ impl<'a, W: Write> DiagReport<'a, W> {
                 write!(
                     &mut body,
                     "\nreason: watcher backend `{}` is not supported on this platform by this binary",
-                    resolved.watcher()
+                    watcher_name
                 )?;
             }
             WatcherNameStatus::KnownButUnimplemented => {
@@ -615,7 +566,7 @@ impl<'a, W: Write> DiagReport<'a, W> {
                 write!(
                     &mut body,
                     "\nreason: watcher backend `{}` is known but not implemented in this binary",
-                    resolved.watcher()
+                    watcher_name
                 )?;
             }
             WatcherNameStatus::Unknown => {
@@ -623,7 +574,7 @@ impl<'a, W: Write> DiagReport<'a, W> {
                 write!(
                     &mut body,
                     "\nreason: watcher backend `{}` is unknown to this binary",
-                    resolved.watcher()
+                    watcher_name
                 )?;
             }
         }
@@ -635,7 +586,12 @@ impl<'a, W: Write> DiagReport<'a, W> {
         let stdout = WatchmanCli::new(self.watchman_cli_path.as_deref())
             .run_with_socket(socket, args.iter().copied())
             .await?;
-        Ok(format!("status: ok\n{stdout}"))
+        let details = summarize_probe_output(&stdout);
+        if details.is_empty() {
+            Ok(String::from("status: ok"))
+        } else {
+            Ok(format!("status: ok\n{details}"))
+        }
     }
 
     async fn watch_debug_value(&self, client: &Client, request: &[Value]) -> anyhow::Result<Value> {
@@ -652,17 +608,35 @@ impl<'a, W: Write> DiagReport<'a, W> {
         result: anyhow::Result<Value>,
     ) -> anyhow::Result<()> {
         match result {
-            Ok(mut value) => {
+            Ok(value) => {
                 write!(body, "\n{label}: ok")?;
-                redact_json_value(&mut value);
-                let rendered = serde_json::to_string_pretty(&value)?;
-                for line in rendered.lines() {
-                    write!(body, "\n  {line}")?;
+                match label {
+                    "subscriptions" => {
+                        if let Some(count) = value.get("subscriptions").and_then(Value::as_array) {
+                            write!(body, "\nsubscriptions count: {}", count.len())?;
+                        }
+                    }
+                    "asserted states" => {
+                        if let Some(count) = value.get("states").and_then(Value::as_array) {
+                            write!(body, "\nasserted states count: {}", count.len())?;
+                        }
+                    }
+                    "content-hash cache stats" | "symlink-target cache stats" => {
+                        let fields = ["items", "maxItems", "hits", "misses", "evictions"]
+                            .iter()
+                            .filter_map(|field| value.get(*field).map(|value| (*field, value)));
+                        for (field, value) in fields {
+                            if let Some(value) = value.as_u64() {
+                                write!(body, "\n{label} {field}: {value}")?;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Err(err) => {
                 write!(body, "\n{label}: failed")?;
-                write!(body, "\n{label} error: {err:#}")?;
+                write!(body, "\n{label} error: {}", redact_error(&err))?;
             }
         }
         Ok(())
@@ -770,77 +744,55 @@ fn is_watchman_runtime_dir(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn append_utf8_sample(body: &mut String, label: &str, path: &Path) -> anyhow::Result<()> {
-    write!(body, "\n{label} file: {}", path.display())?;
-    match fs::read_to_string(path) {
-        Ok(content) => {
-            write!(body, "\n{label}: ok")?;
-            append_sample_lines(body, &format!("{label} sample"), content.lines())?;
-        }
-        Err(err) => {
-            write!(body, "\n{label}: failed\n{label} error: {err}")?;
-        }
-    }
+fn append_state_log_probe(body: &mut String, state_dir: &Path) -> anyhow::Result<()> {
+    body.push_str("\nstate directory: found");
+    append_file_status(body, "state", &state_dir.join("state"))?;
+    append_file_status(body, "log", &state_dir.join("log"))?;
     Ok(())
 }
 
-fn append_log_sample(body: &mut String, label: &str, path: &Path) -> anyhow::Result<()> {
-    write!(body, "\n{label} file: {}", path.display())?;
-    let lines = match File::open(path).and_then(|file| {
-        BufReader::new(file)
-            .split(b'\n')
-            .collect::<io::Result<Vec<_>>>()
-    }) {
-        Ok(lines) => lines,
-        Err(err) => {
-            write!(body, "\n{label}: failed\n{label} error: {err}")?;
-            return Ok(());
-        }
+fn append_file_status(body: &mut String, label: &str, path: &Path) -> anyhow::Result<()> {
+    let status = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => "present",
+        Ok(_) => "unavailable",
+        Err(err) if err.kind() == io::ErrorKind::NotFound => "absent",
+        Err(_) => "unavailable",
     };
-
-    write!(body, "\n{label}: ok")?;
-    let rendered = lines
-        .iter()
-        .rev()
-        .take(40)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|line| String::from_utf8_lossy(line).trim().to_owned())
-        .collect::<Vec<_>>();
-    append_sample_lines(body, &format!("{label} sample"), rendered)?;
+    write!(body, "\n{label}: {status}")?;
     Ok(())
 }
 
-fn append_sample_lines<I, S>(body: &mut String, label: &str, lines: I) -> anyhow::Result<()>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let lines = lines.into_iter().take(40).collect::<Vec<_>>();
-    if lines.is_empty() {
-        write!(body, "\n{label}: (empty)")?;
-        return Ok(());
+fn summarize_probe_output(output: &str) -> String {
+    let mut details = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line
+            .chars()
+            .any(|character| matches!(character, '{' | '}' | '[' | ']' | '"'))
+        {
+            continue;
+        }
+        let Some((key, _)) = line.split_once([':', '=']) else {
+            continue;
+        };
+        let key = key.trim().trim_matches(['"', '\'']);
+        if matches!(key, "status" | "threads") {
+            details.push(redact_diagnostic_text(line));
+        }
     }
-
-    write!(body, "\n{label}:")?;
-    for line in lines {
-        let line = redact_sample_line(line.as_ref());
-        write!(body, "\n  {line}")?;
-    }
-    Ok(())
+    details.join("\n")
 }
 
 fn redact_sample_line(line: &str) -> Cow<'_, str> {
     if let Ok(mut value) = serde_json::from_str::<Value>(line) {
         if redact_json_value(&mut value) {
-            return Cow::Owned(
-                serde_json::to_string(&value).unwrap_or_else(|_| String::from("<redacted>")),
-            );
+            let rendered =
+                serde_json::to_string(&value).unwrap_or_else(|_| String::from("<redacted>"));
+            return Cow::Owned(redact_local_paths(&rendered));
         }
     }
 
-    let redacted = redact_plaintext_line(line);
+    let redacted = redact_local_paths(&redact_plaintext_line(line));
     if redacted == line {
         Cow::Borrowed(line)
     } else {
@@ -853,6 +805,73 @@ fn redact_sample_text(text: &str) -> String {
         .map(|line| redact_sample_line(line).into_owned())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn redact_diagnostic_text(text: &str) -> String {
+    redact_sample_text(text)
+}
+
+fn redact_error(error: &anyhow::Error) -> String {
+    let rendered = redact_diagnostic_text(&format!("{error:#}"));
+    if rendered.trim().is_empty() {
+        String::from("<redacted diagnostic error>")
+    } else {
+        rendered
+    }
+}
+
+fn redact_local_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut rendered = String::with_capacity(text.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if is_local_path_start(bytes, index) {
+            rendered.push_str("<path>");
+            index = local_path_end(bytes, index);
+            continue;
+        }
+
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("path redaction index must be on a character boundary");
+        rendered.push(ch);
+        index += ch.len_utf8();
+    }
+
+    rendered
+}
+
+fn is_local_path_start(bytes: &[u8], index: usize) -> bool {
+    match bytes.get(index) {
+        Some(b'/') => bytes.get(index + 1) != Some(&b'/'),
+        Some(b'\\') => bytes.get(index + 1) == Some(&b'\\'),
+        Some(byte) if byte.is_ascii_alphabetic() => {
+            matches!(bytes.get(index + 1..index + 3), Some([b':', b'/' | b'\\']))
+        }
+        _ => false,
+    }
+}
+
+fn local_path_end(bytes: &[u8], start: usize) -> usize {
+    let quoted = start > 0 && matches!(bytes[start - 1], b'"' | b'\'');
+    let quote = quoted.then(|| bytes[start - 1]);
+    let mut index = start;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if quote == Some(byte)
+            || (!quoted
+                && (byte.is_ascii_whitespace()
+                    || matches!(byte, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')))
+        {
+            break;
+        }
+        index += 1;
+    }
+
+    index
 }
 
 fn redact_json_value(value: &mut Value) -> bool {
@@ -1005,14 +1024,6 @@ fn is_sensitive_name(name: &str) -> bool {
     .any(|needle| upper.contains(needle))
 }
 
-fn redact_watchman_env_value<'a>(key: &str, value: &'a str) -> Cow<'a, str> {
-    if is_sensitive_name(key) {
-        Cow::Borrowed("<redacted>")
-    } else {
-        Cow::Borrowed(value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,9 +1103,10 @@ mod tests {
         assert!(report.contains("watchman diag report"), "{report}");
         assert!(report.contains("## discovery"), "{report}");
         assert!(
-            report.contains(&format!("resolved socket: {}", sock.display())),
+            report.contains("endpoint: unix socket (path withheld)"),
             "{report}"
         );
+        assert!(!report.contains(&sock.display().to_string()), "{report}");
         assert!(
             report.contains(&format!("cli version: {}", crate::PACKAGE_VERSION)),
             "{report}"
@@ -1118,20 +1130,15 @@ mod tests {
         assert!(report.contains("## version"), "{report}");
         assert!(report.contains("version: 0.1.0"), "{report}");
         assert!(report.contains("## watch-list"), "{report}");
-        assert!(
-            report.contains(&format!("- {}", root.display())),
-            "{report}"
-        );
-        assert!(
-            report.contains(&format!("## watch: {}", root.display())),
-            "{report}"
-        );
+        assert!(report.contains("roots: 1"), "{report}");
+        assert!(report.contains("## watch 1"), "{report}");
+        assert!(!report.contains(&root.display().to_string()), "{report}");
         assert!(report.contains("watcher: inotify"), "{report}");
         assert!(report.contains("get-config: ok"), "{report}");
         assert!(report.contains("subscriptions: ok"), "{report}");
-        assert!(report.contains("sub-main"), "{report}");
+        assert!(report.contains("subscriptions count: 1"), "{report}");
         assert!(report.contains("asserted states: ok"), "{report}");
-        assert!(report.contains("busy"), "{report}");
+        assert!(report.contains("asserted states count: 1"), "{report}");
         assert!(report.contains("content-hash cache stats: ok"), "{report}");
         assert!(
             report.contains("symlink-target cache stats: ok"),
@@ -1147,23 +1154,23 @@ mod tests {
             report.contains("mismatch summary: missing=1 phantom=0 mismatched=0"),
             "{report}"
         );
-        assert!(report.contains("missing from watchman:"), "{report}");
-        assert!(report.contains("- missing.txt"), "{report}");
+        assert!(report.contains("missing entries: 1"), "{report}");
         assert!(report.contains("## debug-status"), "{report}");
         assert!(report.contains("status: failed"), "{report}");
         assert!(
-            report.contains("stderr: debug-status probe failed"),
+            report.contains("Watchman diagnostic probe failed with status Some(7)"),
             "{report}"
         );
         assert!(report.contains("## state-log"), "{report}");
+        assert!(report.contains("state directories found: 1"), "{report}");
+        assert!(report.contains("state: present"), "{report}");
+        assert!(report.contains("log: present"), "{report}");
         assert!(
-            report.contains(&format!("location: {}", state_dir.display())),
+            !report.contains(&state_dir.display().to_string()),
             "{report}"
         );
-        assert!(report.contains("state sample:"), "{report}");
-        assert!(report.contains("pid=123"), "{report}");
-        assert!(report.contains("log sample:"), "{report}");
-        assert!(report.contains("second"), "{report}");
+        assert!(!report.contains("pid=123"), "{report}");
+        assert!(!report.contains("second"), "{report}");
 
         let logged_args = fs::read_to_string(&args_log).unwrap();
         let lines = logged_args.lines().collect::<Vec<_>>();
@@ -1199,10 +1206,8 @@ mod tests {
         cmd.run_to(&mut out).await.unwrap();
 
         let report = String::from_utf8(out).unwrap();
-        assert!(
-            report.contains(&format!("## watch: {}", root.display())),
-            "{report}"
-        );
+        assert!(report.contains("## watch 1"), "{report}");
+        assert!(!report.contains(&root.display().to_string()), "{report}");
         assert!(report.contains("watcher: eden"), "{report}");
         assert!(report.contains("get-config: ok"), "{report}");
         assert!(report.contains("subscriptions: ok"), "{report}");
@@ -1218,7 +1223,7 @@ mod tests {
         assert!(report.contains("sanity check: skipped"), "{report}");
         assert!(report.contains("reason: EdenFS root"), "{report}");
         assert!(!report.contains("corrupt"), "{report}");
-        assert!(!report.contains("missing from watchman:"), "{report}");
+        assert!(!report.contains("missing entries:"), "{report}");
 
         server.join().unwrap();
     }
@@ -1259,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn watchman_env_section_redacts_sensitive_values() {
+    fn watchman_env_section_withholds_all_values() {
         let _lock = crate::test_support::env_lock().lock().unwrap();
         let _token_guard = EnvVarGuard::set("WATCHMAN_AUTH_TOKEN", "super-secret-token");
         let _sock_guard = EnvVarGuard::set("WATCHMAN_SOCK", "/tmp/watchman.sock");
@@ -1275,26 +1280,15 @@ mod tests {
         let rendered = report.watchman_env_section();
         assert!(rendered.contains("status: ok"), "{rendered}");
         assert!(
-            rendered.contains("WATCHMAN_SOCK=/tmp/watchman.sock"),
+            rendered.contains("WATCHMAN_SOCK (value withheld)"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("WATCHMAN_AUTH_TOKEN=<redacted>"),
+            rendered.contains("WATCHMAN_AUTH_TOKEN (value withheld)"),
             "{rendered}"
         );
+        assert!(!rendered.contains("/tmp/watchman.sock"), "{rendered}");
         assert!(!rendered.contains("super-secret-token"), "{rendered}");
-    }
-
-    #[test]
-    fn redact_watchman_env_value_only_redacts_sensitive_names() {
-        assert_eq!(
-            redact_watchman_env_value("WATCHMAN_SECRET_KEY", "shh"),
-            "<redacted>"
-        );
-        assert_eq!(
-            redact_watchman_env_value("WATCHMAN_SOCK", "/tmp/watchman.sock"),
-            "/tmp/watchman.sock"
-        );
     }
 
     #[test]
@@ -1337,7 +1331,29 @@ mod tests {
     }
 
     #[test]
-    fn watch_json_details_recursively_redact_sensitive_values() {
+    fn redact_sample_line_withholds_local_paths() {
+        let rendered = redact_sample_line(
+            r#"path=/home/identifying-user/project config-file=/srv/private/config.json"#,
+        );
+
+        assert!(rendered.contains("path=<path>"), "{rendered}");
+        assert!(rendered.contains("config-file=<path>"), "{rendered}");
+        assert!(!rendered.contains("/home/identifying-user"), "{rendered}");
+        assert!(!rendered.contains("/srv/private"), "{rendered}");
+    }
+
+    #[test]
+    fn summarize_probe_output_keeps_health_fields_without_raw_payloads() {
+        let rendered = summarize_probe_output(
+            "status: ok\nthreads: 2\nconfig: secret-value\n{\"status\":\"ok\",\"token\":\"secret\"}",
+        );
+
+        assert_eq!(rendered, "status: ok\nthreads: 2");
+        assert!(!rendered.contains("secret"));
+    }
+
+    #[test]
+    fn watch_json_details_withhold_raw_configuration_values() {
         let mut out = Vec::new();
         let report = DiagReport {
             out: &mut out,
@@ -1355,6 +1371,7 @@ mod tests {
                 Ok(serde_json::json!({
                     "config": {
                         "safe": "visible",
+                        "path": "/home/identifying-user/project",
                         "nested": [{"api_token": secret}],
                     },
                 })),
@@ -1362,16 +1379,13 @@ mod tests {
             .unwrap();
 
         assert!(rendered.contains("get-config: ok"), "{rendered}");
-        assert!(rendered.contains("\"safe\": \"visible\""), "{rendered}");
-        assert!(
-            rendered.contains("\"api_token\": \"<redacted>\""),
-            "{rendered}"
-        );
+        assert!(!rendered.contains("visible"), "{rendered}");
         assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains("/home/identifying-user"), "{rendered}");
     }
 
     #[test]
-    fn state_log_section_without_socket_samples_files_and_keeps_probe_failures_in_report() {
+    fn state_log_section_without_socket_reports_file_availability_without_contents() {
         let runtime_root =
             std::env::temp_dir().join(format!("watchman-{}", unsafe { libc::geteuid() }));
         fs::create_dir_all(&runtime_root).unwrap();
@@ -1408,26 +1422,25 @@ mod tests {
 
         assert!(rendered.contains("status: ok"), "{rendered}");
         assert!(
-            rendered.contains(&format!("location: {}", ok_state_dir.display())),
+            rendered.contains("state directories found: 2"),
             "{rendered}"
         );
-        assert!(rendered.contains("state: ok"), "{rendered}");
-        assert!(rendered.contains("state sample:"), "{rendered}");
-        assert!(rendered.contains("clock=c:1:1"), "{rendered}");
-        assert!(rendered.contains("auth_token=<redacted>"), "{rendered}");
+        assert!(rendered.contains("state: present"), "{rendered}");
+        assert!(rendered.contains("log: present"), "{rendered}");
+        assert!(rendered.contains("state: absent"), "{rendered}");
+        assert!(rendered.contains("log: absent"), "{rendered}");
+        assert!(
+            !rendered.contains(&ok_state_dir.display().to_string()),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(&missing_state_dir.display().to_string()),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("clock=c:1:1"), "{rendered}");
+        assert!(!rendered.contains("auth_token"), "{rendered}");
         assert!(!rendered.contains(state_secret));
-        assert!(rendered.contains("log: ok"), "{rendered}");
-        assert!(
-            rendered.contains(r#"{"cookie":"<redacted>","safe":"line two"}"#),
-            "{rendered}"
-        );
         assert!(!rendered.contains(log_secret));
-        assert!(
-            rendered.contains(&format!("location: {}", missing_state_dir.display())),
-            "{rendered}"
-        );
-        assert!(rendered.contains("state: failed"), "{rendered}");
-        assert!(rendered.contains("log: failed"), "{rendered}");
     }
 
     #[test]
@@ -1460,17 +1473,19 @@ mod tests {
             .state_log_section(Some(&runtime_root.join("diag.sock")))
             .unwrap();
 
-        assert!(rendered.contains(&format!("location: {}", related_state_dir.display())));
-        assert!(!rendered.contains(&format!("location: {}", unrelated_state_dir.display())));
+        assert!(rendered.contains("state directories found: 1"));
+        assert!(!rendered.contains(&related_state_dir.display().to_string()));
+        assert!(!rendered.contains(&unrelated_state_dir.display().to_string()));
+        assert!(!rendered.contains("secret=other"));
     }
 
     #[tokio::test]
-    async fn failed_cli_probe_redacts_sensitive_stdout_and_stderr() {
+    async fn failed_cli_probe_omits_command_output() {
         let socket = temp_path("diag-redact-probe.sock");
         let cli = temp_path("diag-redact-probe-watchman");
         fs::write(
             &cli,
-            "#!/bin/sh\nif [ \"$1\" = \"--pretty\" ] && [ \"$2\" = \"debug-status\" ]; then\nprintf 'token=abc123\\nkeep=visible\\ncredentials: top-secret\\n'\nprintf '{\"cookie\":\"crumb\",\"safe\":\"stderr ok\"}\\n' >&2\nexit 7\nfi\nprintf 'unexpected args: %s\\n' \"$*\" >&2\nexit 1\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--pretty\" ] && [ \"$2\" = \"debug-status\" ]; then\nprintf 'token=abc123\\nkeep=visible\\ncredentials: top-secret\\npath=/home/identifying-user/project\\n'\nprintf '{\"cookie\":\"crumb\",\"safe\":\"stderr ok\",\"path\":\"/srv/private/config.json\"}\\n' >&2\nexit 7\nfi\nprintf 'unexpected args: %s\\n' \"$*\" >&2\nexit 1\n",
         )
         .unwrap();
         let mut perms = fs::metadata(&cli).unwrap().permissions();
@@ -1482,16 +1497,15 @@ mod tests {
             .await
             .unwrap_err();
         let rendered = format!("{err:#}");
-        assert!(rendered.contains("stdout: token=<redacted>"), "{rendered}");
-        assert!(rendered.contains("keep=visible"), "{rendered}");
-        assert!(rendered.contains("credentials: <redacted>"), "{rendered}");
         assert!(
-            rendered.contains(r#"stderr: {"cookie":"<redacted>","safe":"stderr ok"}"#),
+            rendered.contains("Watchman diagnostic probe failed with status Some(7)"),
             "{rendered}"
         );
         assert!(!rendered.contains("abc123"), "{rendered}");
         assert!(!rendered.contains("top-secret"), "{rendered}");
         assert!(!rendered.contains("crumb"), "{rendered}");
+        assert!(!rendered.contains("/home/identifying-user"), "{rendered}");
+        assert!(!rendered.contains("/srv/private"), "{rendered}");
     }
 
     #[test]

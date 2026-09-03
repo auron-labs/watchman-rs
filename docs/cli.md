@@ -4,7 +4,7 @@ The `watchman` binary carries the daemon entrypoint, diagnostic subcommands, and
 
 ## `watchman`
 
-The binary in `crates/watchman/src/main.rs` exposes two diagnostic subcommands in addition to daemon startup flags:
+The binary in `crates/watchman/src/main.rs` exposes diagnostic subcommands in addition to daemon startup flags:
 
 ## `unison-fsmonitor`
 
@@ -13,6 +13,7 @@ finds it by executable name and sends V1 commands on stdin. Do not invoke it
 through a shell wrapper that writes stdout: its stdout is reserved for
 protocol replies, while all diagnostics use stderr.
 
+- `diag`
 - `audit`
 - `rage`
 
@@ -71,6 +72,27 @@ watchman audit /path/to/repo
 - `1` — filesystem differences were found.
 - `2` — the Watchman query failed, including timeout-style failures.
 
+## `watchman diag`
+
+Defined in `crates/watchman/src/diag.rs`.
+
+```sh
+watchman diag
+```
+
+Use `watchman diag` when collecting diagnostics to share with a support or
+development team. It reports daemon discovery, client connection, watcher,
+query, and failure summaries while withholding endpoint and repository paths,
+configuration and environment values, command output, and state or log file
+contents.
+
+### Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--socket=PATH` | unset | Connect to this Unix socket instead of using `WATCHMAN_SOCK` or CLI discovery. The path is not printed in the report. |
+| `--watchman-cli-path=PATH` | unset | Use this `watchman` binary for `get-sockname` fallback discovery. The path is not printed in the report. |
+
 ## `watchman rage`
 
 Defined in `crates/watchman/src/rage/mod.rs`.
@@ -86,11 +108,14 @@ watchman rage
 | `--socket=PATH` | unset | Connect to this Unix socket instead of using `WATCHMAN_SOCK` or CLI discovery. |
 | `--watchman-cli-path=PATH` | unset | Use this `watchman` binary for `get-sockname` fallback discovery. |
 
-`rage` collects diagnostic output and waits for the helper commands to finish. It shells out to `watchman`, including `get-sockname`, `debug-status`, `debug-get-subscriptions`, and `debug-get-asserted-states`.
+`rage` is a legacy diagnostic entry point for Facebook builds. In non-Facebook
+builds it does not inspect local state; it prints a short redirect to
+`watchman diag` instead. Use `watchman diag` for the supported shareable
+diagnostic report in all builds.
 
 ## Notes
 
-- If the first argument is not `audit` or `rage`, `watchman` falls back to the daemon startup parser in `crates/watchman/src/args.rs`.
+- If the first argument is not `audit`, `diag`, or `rage`, `watchman` falls back to the daemon startup parser in `crates/watchman/src/args.rs`.
 - In compatibility request mode, the client resolves sockets in this order: `--sockname`, `WATCHMAN_SOCK`, published discovery file, then background auto-spawn unless `--no-spawn` is present.
 - Invoking `watchman` with no command now follows the upstream null-command behavior: it connects to the daemon, spawning it if needed, and exits successfully without printing a response.
 - The upstream short aliases `-U` / `-u` / `-o` / `-f` are accepted for compatibility alongside `--sockname`, `--unix-listener-path`, `--logfile`, and `--foreground`.

@@ -24,13 +24,13 @@ watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 
 **Symptom:** CLI commands talk to an unexpected Watchman instance.
 
-**Cause:** `watchman_client::Connector::new()` uses `WATCHMAN_SOCK` first; otherwise it shells out to `watchman --output-encoding bser-v2 get-sockname`. `audit` and `rage` also accept explicit `--socket` and `--watchman-cli-path` overrides.
+**Cause:** `watchman_client::Connector::new()` uses `WATCHMAN_SOCK` first; otherwise it shells out to `watchman --output-encoding bser-v2 get-sockname`. `audit` and `diag` also accept explicit `--socket` and `--watchman-cli-path` overrides.
 
 **Fix:** Prefer the most specific override for your use case:
 
 ```sh
 watchman audit --socket=/tmp/watchman-rs.sock /path/to/repo
-watchman rage --watchman-cli-path=/path/to/watchman
+watchman diag --watchman-cli-path=/path/to/watchman
 WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman audit /path/to/repo
 ```
 
@@ -62,7 +62,7 @@ the first watch is activated.
 
 ## Daemon flags cannot be mixed with subcommands
 
-**Symptom:** `watchman audit ...` or `watchman rage ...` fails with `daemon flags cannot be combined with subcommands`.
+**Symptom:** `watchman audit ...` or `watchman diag ...` fails with `daemon flags cannot be combined with subcommands`.
 
 **Cause:** `crates/watchman/src/args.rs` rejects invocations that combine daemon flags such as `--foreground` or `--unix-listener-path` with a subcommand.
 
@@ -71,15 +71,20 @@ the first watch is activated.
 - daemon mode: `watchman --foreground` (or `watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock`)
 - command mode: `watchman audit /path/to/repo`
 
-## `watchman rage` cannot gather diagnostics
+## Shareable diagnostics are unavailable
 
-**Symptom:** `rage` fails while running helper commands.
+**Symptom:** `watchman diag` cannot complete one or more report sections.
 
-**Cause:** The command shells out to `watchman` and expects the CLI to be available.
+**Cause:** The report keeps going when a daemon or diagnostic probe fails, but
+some sections require a reachable service or the `watchman` executable for
+discovery.
 
-**Fix:** Install a compatible `watchman` CLI or adjust `PATH`.
+**Fix:** Start a compatible Watchman service and ensure `watchman` is on
+`PATH`, or pass `--socket=PATH` and `--watchman-cli-path=PATH` explicitly.
+Share the resulting `watchman diag` report rather than raw logs, state files,
+configuration, environment values, command arguments, or local paths.
 
-**Related code:** `crates/watchman/src/rage/mod.rs`.
+**Related code:** `crates/watchman/src/diag.rs`.
 
 ## Root resolution fails
 
@@ -128,11 +133,7 @@ Recent protocol errors also mention the requested path, suggest `watch-project`,
 
 ## When source does not explain the failure
 
-If a failure mode is not covered by the code or these docs, capture:
-
-- the exact command,
-- the full error text,
-- the relevant config files,
-- whether `WATCHMAN_SOCK` or `WATCHMAN_CONFIG_FILE` was set.
-
-That information is the best starting point for debugging the next issue.
+If a failure mode is not covered by the code or these docs, capture the output
+of `watchman diag`. Do not attach raw configuration, environment values, logs,
+state files, command arguments, or full local paths; the diagnostic report is
+the supported shareable representation.
