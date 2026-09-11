@@ -21,7 +21,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 CI runs workspace build/test on Linux, macOS, and Windows, then adds a
-dedicated Ubuntu parity job for the ignored Rust-vs-upstream C++ smoke test.
+dedicated Ubuntu parity job for the pinned, ignored Rust-vs-upstream C++ smoke
+test. The parity wrapper validates the full profile, rejects an absent or
+mismatched oracle, and requires exactly the declared scenario set.
 The separate Unison job runs the helper and real `-repeat watch` acceptance in
 both forced native and forced Watchman modes on Linux and macOS.
 
@@ -48,4 +50,8 @@ From the source tree, tests are concentrated around:
   `UNISON_BIN="$(command -v unison)" cargo test -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1`.
   Set `UNISON_FSMONITOR_BACKEND=notify` or `watchman` to match either CI mode.
 - If you are debugging a failing `audit`, remember that exit code `2` means the Watchman query failed, while `1` means the diff found filesystem differences.
-- To run the parity smoke test locally, install an upstream `watchman` binary and run `WATCHMAN_CPP_BIN="$(command -v watchman)" cargo test -p watchman --test cpp_smoketest -- --ignored`.
+- To run the required parity gate locally, provide the absolute path to the
+  executable matching [`compatibility-profile.json`](compatibility-profile.json)
+  and run `WATCHMAN_CPP_BIN=/absolute/path/to/watchman bash
+  scripts/run-compatibility-parity.sh`. Semantic scenarios run once; only
+  readiness polling is bounded and retried.

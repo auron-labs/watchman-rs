@@ -59,7 +59,7 @@ cargo install --path crates/unison-fsmonitor
 
 ### 2. Start the daemon
 
-`watchman` daemonizes by default on Unix. Without `--unix-listener-path`, it binds the default per-user runtime socket (`$XDG_RUNTIME_DIR/watchman-<euid>.sock`):
+`watchman` daemonizes by default on Unix. Without `--unix-listener-path`, it binds the default per-user runtime socket (`$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`):
 
 ### Use with Unison
 
@@ -169,9 +169,12 @@ Without `mise`, run the same `cargo` commands directly.
 For upstream Watchman parity, there is also a dedicated smoke test:
 
 ```sh
-WATCHMAN_CPP_BIN="$(command -v watchman)" \
-  mise exec -- cargo test -p watchman --test cpp_smoketest -- --ignored
+WATCHMAN_CPP_BIN=/absolute/path/to/pinned/watchman \
+  mise exec -- bash scripts/run-compatibility-parity.sh
 ```
+
+The pinned oracle, supported boundary, and evidence rules are documented in
+[`docs/compatibility.md`](docs/compatibility.md).
 
 ## Documentation
 

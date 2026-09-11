@@ -57,5 +57,8 @@ meantime.
 ## What is and is not documented
 
 - The repository documents build, test, formatting, lint, and parity-check commands.
-- The Rust-vs-upstream parity smoke test is intentionally isolated behind `--ignored` and has its own CI job because it requires an installed C++ Watchman binary.
+- The Rust-vs-upstream parity suite is intentionally isolated behind
+  `--ignored`; use `scripts/run-compatibility-parity.sh` so the pinned oracle,
+  one-attempt semantic policy, and required-scenario gate are applied. See
+  [`compatibility.md`](compatibility.md) for the bounded claim.
 - If you add a new developer workflow, update this folder and the relevant crate source so the docs stay grounded.

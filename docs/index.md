@@ -21,7 +21,8 @@ BSER codec crate.
 5. [API reference](api.md)
 6. [Development](development.md)
 7. [Testing](testing.md)
-8. [Troubleshooting](troubleshooting.md)
+8. [Compatibility profile](compatibility.md)
+9. [Troubleshooting](troubleshooting.md)
 
 ## Project overview
 
@@ -43,5 +44,7 @@ The source of truth for behavior lives in the crate sources and workspace files,
 ## Known limitations
 
 - The repository documents `cargo build --workspace`, `cargo test --workspace`, `cargo fmt --check`, and `cargo clippy --workspace --all-targets -- -D warnings` as the primary verification commands.
-- Upstream parity requires a separate ignored smoke test because it depends on an installed C++ Watchman binary.
+- Upstream parity uses a separate ignored gate with a pinned C++ Watchman
+  executable; an absent or mismatched oracle is a failure, not a successful
+  skip.
 - The daemon/client transport uses Unix domain sockets on Unix and named pipes on Windows; `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored there.

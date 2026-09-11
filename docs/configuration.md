@@ -40,7 +40,7 @@ protocol error only if recovery is exhausted.
 | `--pidfile=PATH` | no | Write the daemon PID through a process lock file. |
 | `--named-pipe-path=PATH` | no (no-op on Unix) | Windows named-pipe path. It is accepted on Unix for CLI compatibility and ignored by the Unix-domain transport. |
 
-When `--unix-listener-path` is omitted for daemon startup, `watchman` binds the default per-user runtime socket path constructed by `default_socket_path()` in `crates/watchman/src/args.rs` and `crates/watchman/src/daemon.rs`: `$XDG_RUNTIME_DIR/watchman-<euid>.sock` (falling back to the system temp dir when `XDG_RUNTIME_DIR` is unset). An explicit `--unix-listener-path` or `--sockname` always wins over the default.
+When `--unix-listener-path` is omitted for daemon startup, `watchman` binds the default per-user runtime socket path constructed by `default_socket_path()` in `crates/watchman/src/args.rs` and `crates/watchman/src/daemon.rs`: `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock` (falling back to `$TMP/watchman-<euid>/watchman-<euid>.sock` when `XDG_RUNTIME_DIR` is unset). An explicit `--unix-listener-path` or `--sockname` always wins over the default.
 
 Persisted protocol state is a disposable, best-effort convenience state file. If it is unusable, the daemon starts without restoring it, and the file may be safely removed. It is not crash-durable and does not provide backups or transactional mutation rollback.
 

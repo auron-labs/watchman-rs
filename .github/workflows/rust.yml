@@ -49,17 +49,24 @@ jobs:
         run: cargo test --workspace
 
   parity:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
-      - name: Install upstream Watchman
-        run: sudo apt-get update && sudo apt-get install -y watchman
-      - name: Run Rust vs C++ parity smoke test
-        run: WATCHMAN_CPP_BIN="$(command -v watchman)" cargo test -p watchman --test cpp_smoketest -- --ignored
+      - name: Install pinned upstream Watchman
+        run: |
+          curl --fail --location --retry 3 \
+            --output /tmp/watchman.deb \
+            https://archive.ubuntu.com/ubuntu/pool/universe/w/watchman/watchman_4.9.0-7build4_amd64.deb
+          echo 'b043bdeaef144ea68fe8423d2e19fa7c3c9b40789609d8bdc3925d62af144ec2  /tmp/watchman.deb' | sha256sum --check
+          sudo apt-get update
+          sudo apt-get install -y /tmp/watchman.deb
+          echo '2200f65fcfe997b91648ea44c003037fce03105368b599489f7c9c3c1d87410f  /usr/bin/watchman' | sha256sum --check
+      - name: Run Rust vs pinned upstream parity gate
+        run: WATCHMAN_CPP_BIN=/usr/bin/watchman bash scripts/run-compatibility-parity.sh
 
   unison:
     strategy:

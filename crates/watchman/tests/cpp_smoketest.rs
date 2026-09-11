@@ -8,6 +8,8 @@
 #![cfg(unix)]
 #![recursion_limit = "256"]
 
+use std::any::Any;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
@@ -19,11 +21,12 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
+use serde::Deserialize;
 use serde_json::json;
 use watchman::CanonicalPath;
 use watchman::Connector;
@@ -50,20 +53,417 @@ const SMOKE_CAPABILITIES: &[&str] = &[
     "cmd-watch-project",
 ];
 
+const COMPATIBILITY_PROFILE: &str = include_str!("../../../docs/compatibility-profile.json");
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompatibilityProfile {
+    schema_version: u64,
+    profile: String,
+    claim: String,
+    oracle: OracleProfile,
+    supported_hosts: Vec<CompatibilityHost>,
+    evidence_hosts: Vec<CompatibilityEvidenceHost>,
+    rust_revision: RustRevision,
+    relevant_defaults: RelevantDefaults,
+    protocol: ProtocolProfile,
+    test_configuration: TestConfiguration,
+    explicit_exclusions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OracleProfile {
+    project: String,
+    version: String,
+    source_revision: String,
+    buildinfo: String,
+    build_features: Vec<String>,
+    distribution: String,
+    package_sha256: String,
+    executable_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompatibilityHost {
+    os: String,
+    architecture: String,
+    watcher: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompatibilityEvidenceHost {
+    os: String,
+    architecture: String,
+    runner: String,
+    oracle: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RustRevision {
+    source_revision: String,
+    toolchain: String,
+    build_features: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelevantDefaults {
+    root_files: Vec<String>,
+    default_socket: String,
+    statefile: String,
+    query_lock_timeout_ms: u64,
+    sync_timeout_ms: u64,
+    max_request_frame_bytes: u64,
+    pending_unilateral_events: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtocolProfile {
+    encodings: Vec<String>,
+    supported_commands: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestConfiguration {
+    harness: String,
+    oracle_environment: String,
+    command: String,
+    cargo_command: String,
+    semantic_attempts: u64,
+    readiness_timeout_seconds: u64,
+    socket_response_timeout_seconds: u64,
+    shutdown_timeout_seconds: u64,
+    required_scenarios: Vec<String>,
+    approved_skips: Vec<String>,
+    first_failure_trace: String,
+}
+
+#[test]
+#[ignore = "requires the pinned upstream Watchman executable"]
+fn compatibility_profile_gate() {
+    validate_configured_parity_binaries();
+}
+
+fn required_cpp_bin() -> PathBuf {
+    let value = std::env::var_os("WATCHMAN_CPP_BIN")
+        .expect("WATCHMAN_CPP_BIN must name the pinned upstream executable");
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_absolute(),
+        "WATCHMAN_CPP_BIN must be an absolute path: {}",
+        path.display()
+    );
+    assert!(
+        path.is_file(),
+        "WATCHMAN_CPP_BIN is not an executable file: {}",
+        path.display()
+    );
+    assert!(
+        fs::metadata(&path)
+            .expect("WATCHMAN_CPP_BIN metadata should be readable")
+            .permissions()
+            .mode()
+            & 0o111
+            != 0,
+        "WATCHMAN_CPP_BIN is not executable: {}",
+        path.display()
+    );
+    path
+}
+
+fn validate_parity_binaries(
+    oracle: &Path,
+    rust_bin: &Path,
+    expected_digest: &str,
+) -> Result<(), String> {
+    if !oracle.is_absolute() {
+        return Err("oracle path must be absolute".to_string());
+    }
+    if !oracle.is_file() {
+        return Err(format!("oracle path is not a file: {}", oracle.display()));
+    }
+    if !rust_bin.is_file() {
+        return Err(format!(
+            "Rust executable under test is not a file: {}",
+            rust_bin.display()
+        ));
+    }
+    if fs::metadata(rust_bin)
+        .map_err(|error| format!("cannot inspect Rust executable: {error}"))?
+        .permissions()
+        .mode()
+        & 0o111
+        == 0
+    {
+        return Err(format!(
+            "Rust executable under test is not executable: {}",
+            rust_bin.display()
+        ));
+    }
+
+    let oracle_canonical =
+        fs::canonicalize(oracle).map_err(|error| format!("cannot canonicalize oracle: {error}"))?;
+    let rust_canonical = fs::canonicalize(rust_bin)
+        .map_err(|error| format!("cannot canonicalize Rust executable: {error}"))?;
+    if oracle_canonical == rust_canonical {
+        return Err("oracle is the Rust executable under test".to_string());
+    }
+
+    let actual_digest = executable_sha256(oracle)?;
+    if actual_digest != expected_digest {
+        return Err(format!(
+            "oracle digest mismatch: expected {expected_digest}, got {actual_digest}"
+        ));
+    }
+    if executable_sha256(rust_bin)? == actual_digest {
+        return Err("Rust executable under test has the oracle digest".to_string());
+    }
+    Ok(())
+}
+
+fn executable_sha256(path: &Path) -> Result<String, String> {
+    let (tool, args) = if cfg!(target_os = "macos") {
+        ("shasum", vec!["-a", "256"])
+    } else {
+        ("sha256sum", Vec::new())
+    };
+    let output = Command::new(tool)
+        .args(args)
+        .arg(path)
+        .output()
+        .map_err(|error| format!("failed to run {tool}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{tool} failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{tool} returned no digest for {}", path.display()))
+}
+
+#[test]
+fn compatibility_profile_is_complete() {
+    let profile = compatibility_profile();
+    validate_compatibility_profile(&profile);
+
+    println!(
+        "COMPATIBILITY_ORACLE_SHA256: {}",
+        profile.oracle.executable_sha256
+    );
+    for scenario in &profile.test_configuration.required_scenarios {
+        println!("COMPATIBILITY_REQUIRED_SCENARIO: {scenario}");
+    }
+}
+
+fn compatibility_profile() -> CompatibilityProfile {
+    serde_json::from_str(COMPATIBILITY_PROFILE)
+        .expect("compatibility profile should be valid machine-readable JSON")
+}
+
+fn validate_compatibility_profile(profile: &CompatibilityProfile) {
+    assert_eq!(
+        profile.schema_version, 1,
+        "unsupported compatibility profile schema"
+    );
+    assert_nonempty("profile", &profile.profile);
+    assert_nonempty("claim", &profile.claim);
+
+    assert_nonempty("oracle.project", &profile.oracle.project);
+    assert_nonempty("oracle.version", &profile.oracle.version);
+    assert_nonempty("oracle.source_revision", &profile.oracle.source_revision);
+    assert_nonempty("oracle.buildinfo", &profile.oracle.buildinfo);
+    assert_nonempty("oracle.distribution", &profile.oracle.distribution);
+    assert!(!profile.oracle.build_features.is_empty());
+    for feature in &profile.oracle.build_features {
+        assert_nonempty("oracle.build_features", feature);
+    }
+    assert_sha256("oracle.package_sha256", &profile.oracle.package_sha256);
+    assert_sha256(
+        "oracle.executable_sha256",
+        &profile.oracle.executable_sha256,
+    );
+
+    assert!(
+        !profile.supported_hosts.is_empty(),
+        "supported_hosts must not be empty"
+    );
+    for host in &profile.supported_hosts {
+        assert_nonempty("supported_hosts.os", &host.os);
+        assert_nonempty("supported_hosts.architecture", &host.architecture);
+        assert_nonempty("supported_hosts.watcher", &host.watcher);
+    }
+    assert!(
+        profile
+            .supported_hosts
+            .iter()
+            .any(|host| host.os == "linux" && host.architecture == "x86_64"),
+        "supported_hosts must include Linux x86_64"
+    );
+    assert!(
+        profile
+            .supported_hosts
+            .iter()
+            .any(|host| host.os == "macos"),
+        "supported_hosts must include macOS"
+    );
+
+    assert!(
+        !profile.evidence_hosts.is_empty(),
+        "evidence_hosts must not be empty"
+    );
+    for host in &profile.evidence_hosts {
+        assert_nonempty("evidence_hosts.os", &host.os);
+        assert_nonempty("evidence_hosts.architecture", &host.architecture);
+        assert_nonempty("evidence_hosts.runner", &host.runner);
+        assert_nonempty("evidence_hosts.oracle", &host.oracle);
+    }
+    assert!(
+        profile.evidence_hosts.iter().any(|host| {
+            host.os == "linux" && host.architecture == "x86_64" && host.runner == "ubuntu-24.04"
+        }),
+        "evidence_hosts must include the pinned Ubuntu parity runner"
+    );
+
+    assert_nonempty(
+        "rust_revision.source_revision",
+        &profile.rust_revision.source_revision,
+    );
+    assert_nonempty("rust_revision.toolchain", &profile.rust_revision.toolchain);
+    assert!(
+        profile.rust_revision.build_features.is_empty()
+            || profile
+                .rust_revision
+                .build_features
+                .iter()
+                .all(|feature| !feature.is_empty()),
+        "rust_revision.build_features contains an empty feature"
+    );
+
+    assert!(!profile.relevant_defaults.root_files.is_empty());
+    for root_file in &profile.relevant_defaults.root_files {
+        assert_nonempty("relevant_defaults.root_files", root_file);
+    }
+    assert_nonempty(
+        "relevant_defaults.default_socket",
+        &profile.relevant_defaults.default_socket,
+    );
+    assert_nonempty(
+        "relevant_defaults.statefile",
+        &profile.relevant_defaults.statefile,
+    );
+    assert!(profile.relevant_defaults.query_lock_timeout_ms > 0);
+    assert!(profile.relevant_defaults.sync_timeout_ms > 0);
+    assert!(profile.relevant_defaults.max_request_frame_bytes > 0);
+    assert!(profile.relevant_defaults.pending_unilateral_events > 0);
+
+    assert!(!profile.protocol.encodings.is_empty());
+    assert!(!profile.protocol.supported_commands.is_empty());
+    for encoding in &profile.protocol.encodings {
+        assert_nonempty("protocol.encodings", encoding);
+    }
+    for command in &profile.protocol.supported_commands {
+        assert_nonempty("protocol.supported_commands", command);
+    }
+
+    let configuration = &profile.test_configuration;
+    assert_nonempty("test_configuration.harness", &configuration.harness);
+    assert_nonempty(
+        "test_configuration.oracle_environment",
+        &configuration.oracle_environment,
+    );
+    assert_nonempty("test_configuration.command", &configuration.command);
+    assert_nonempty(
+        "test_configuration.cargo_command",
+        &configuration.cargo_command,
+    );
+    assert_eq!(configuration.semantic_attempts, 1);
+    assert!(configuration.readiness_timeout_seconds > 0);
+    assert!(configuration.socket_response_timeout_seconds > 0);
+    assert!(configuration.shutdown_timeout_seconds > 0);
+    assert!(!configuration.required_scenarios.is_empty());
+    assert!(configuration.approved_skips.is_empty());
+    assert_nonempty(
+        "test_configuration.first_failure_trace",
+        &configuration.first_failure_trace,
+    );
+
+    let mut scenarios = HashSet::with_capacity(configuration.required_scenarios.len());
+    for scenario in &configuration.required_scenarios {
+        assert!(
+            scenario.starts_with("cpp_and_rust_"),
+            "required scenario is not a parity test: {scenario}"
+        );
+        assert!(
+            scenarios.insert(scenario),
+            "required scenario is duplicated: {scenario}"
+        );
+    }
+    assert!(!profile.explicit_exclusions.is_empty());
+    for exclusion in &profile.explicit_exclusions {
+        assert_nonempty("explicit_exclusions", exclusion);
+    }
+}
+
+fn assert_nonempty(field: &str, value: &str) {
+    assert!(!value.is_empty(), "{field} must not be empty");
+}
+
+fn assert_sha256(field: &str, value: &str) {
+    assert!(
+        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{field} must be a 64-character hexadecimal SHA-256 digest"
+    );
+}
+
+#[test]
+fn parity_gate_rejects_same_and_mismatched_oracle_binaries() {
+    let rust_bin = std::env::current_exe().expect("test executable should be available");
+    let same = validate_parity_binaries(&rust_bin, &rust_bin, "unused").unwrap_err();
+    assert!(same.contains("Rust executable under test"));
+
+    let paths = scenario_paths("oracle-mismatch");
+    let oracle = paths.base.join("oracle");
+    fs::copy(&rust_bin, &oracle).expect("test executable should be copyable");
+    let mismatch = validate_parity_binaries(&oracle, &rust_bin, "0".repeat(64).as_str())
+        .expect_err("a copied test executable must not match the pinned oracle digest");
+    assert!(mismatch.contains("digest mismatch"));
+}
+
 async fn cpp_parity_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    validate_configured_parity_binaries();
+    install_parity_trace_hook();
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     LOCK.lock().await
 }
 
-fn parity_retry_attempts() -> usize {
-    static VALUE: OnceLock<usize> = OnceLock::new();
-    *VALUE.get_or_init(|| {
-        std::env::var("WATCHMAN_PARITY_RETRY_ATTEMPTS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(2)
-    })
+fn validate_configured_parity_binaries() {
+    static VALIDATION: OnceLock<Result<(), String>> = OnceLock::new();
+    let result = VALIDATION.get_or_init(|| {
+        let oracle = required_cpp_bin();
+        let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                "cargo should provide CARGO_BIN_EXE_watchman for integration tests".to_string()
+            })?;
+        let profile = compatibility_profile();
+        validate_compatibility_profile(&profile);
+
+        validate_parity_binaries(&oracle, &rust_bin, &profile.oracle.executable_sha256)
+    });
+    if let Err(error) = result {
+        panic!("compatibility profile gate failed: {error}");
+    }
 }
 
 fn parity_timeout_env(name: &str, default_secs: u64) -> Duration {
@@ -2164,9 +2564,10 @@ async fn cpp_and_rust_daemons_match_on_error_surface_scenario() {
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
 async fn cpp_and_rust_daemons_match_on_scm_saved_state_scenario() {
     let _guard = cpp_parity_test_lock().await;
-    if !tool_available("git") {
-        return;
-    }
+    assert!(
+        tool_available("git"),
+        "PARITY_SKIP: required SCM scenario needs git"
+    );
 
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
@@ -2504,6 +2905,114 @@ impl Implementation {
     }
 }
 
+type TraceValue = serde_json::Value;
+
+static PARITY_TRACES: OnceLock<Mutex<HashMap<String, Vec<TraceValue>>>> = OnceLock::new();
+static CURRENT_PARITY_TRACE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PARITY_TRACE_HOOK: OnceLock<()> = OnceLock::new();
+static PARITY_TRACE_HOOK_EMITTED: OnceLock<()> = OnceLock::new();
+
+fn trace_bytes(bytes: &[u8]) -> TraceValue {
+    json!({"$bytes": bytes})
+}
+
+fn begin_parity_trace(implementation: &Implementation, paths: &ScenarioPaths) {
+    let key = format!("{}:{}", implementation.name(), paths.base.display());
+    let traces = PARITY_TRACES.get_or_init(|| Mutex::new(HashMap::new()));
+    if matches!(implementation, Implementation::Rust { .. }) {
+        traces
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+    traces
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(key.clone())
+        .or_default();
+    *CURRENT_PARITY_TRACE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(key);
+}
+
+fn record_parity_trace(operation: &str, request: TraceValue, response: TraceValue) {
+    // Keep trace calls explicit at each protocol seam so a failure identifies
+    // the operation and preserves its particular raw request/response shape.
+    let key = CURRENT_PARITY_TRACE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let Some(key) = key else {
+        return;
+    };
+    let traces = PARITY_TRACES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut traces = traces.lock().unwrap_or_else(|error| error.into_inner());
+    let entries = traces.entry(key).or_default();
+    if entries.len() < 512 {
+        entries.push(json!({
+            "operation": operation,
+            "request": request,
+            "wire_response": response,
+        }));
+    }
+}
+
+fn parity_trace_report() -> String {
+    let traces = PARITY_TRACES.get_or_init(|| Mutex::new(HashMap::new()));
+    let traces = traces.lock().unwrap_or_else(|error| error.into_inner());
+    if traces.is_empty() {
+        return String::new();
+    }
+    serde_json::to_string_pretty(&*traces)
+        .unwrap_or_else(|error| format!("trace encoding failed: {error}"))
+}
+
+fn install_parity_trace_hook() {
+    PARITY_TRACE_HOOK.get_or_init(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            previous(info);
+            if PARITY_TRACE_HOOK_EMITTED.set(()).is_ok() {
+                let report = parity_trace_report();
+                if !report.is_empty() {
+                    eprintln!("first-failure operation and wire traces:\n{report}");
+                }
+            }
+        }));
+    });
+}
+
+fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|value| (*value).to_string())
+        })
+        .unwrap_or_else(|| "non-string panic payload".to_string())
+}
+
+fn assert_parity_snapshots(
+    label: &str,
+    rust_snapshot: &serde_json::Value,
+    cpp_snapshot: &serde_json::Value,
+) {
+    if rust_snapshot == cpp_snapshot {
+        return;
+    }
+    let traces = parity_trace_report();
+    panic!(
+        "normalized {label} snapshots differed\nRust: {}\nC++: {}\nfirst-failure operation and wire traces:\n{}",
+        serde_json::to_string_pretty(rust_snapshot).unwrap(),
+        serde_json::to_string_pretty(cpp_snapshot).unwrap(),
+        traces
+    );
+}
+
 async fn assert_cpp_rust_scenario_matches<F, Fut>(label: &str, cpp_bin: std::ffi::OsString, run: F)
 where
     F: Fn(Implementation) -> Fut + Copy,
@@ -2513,49 +3022,25 @@ where
         .map(PathBuf::from)
         .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
     let cpp_bin = PathBuf::from(cpp_bin);
-    let mut last_mismatch = None;
-    let max_attempts = parity_retry_attempts();
-
-    for attempt in 1..=max_attempts {
-        let rust_result = std::panic::AssertUnwindSafe(run(Implementation::Rust {
-            bin: rust_bin.clone(),
-        }))
+    let rust_result = std::panic::AssertUnwindSafe(run(Implementation::Rust { bin: rust_bin }))
         .catch_unwind()
         .await;
-        let cpp_result = std::panic::AssertUnwindSafe(run(Implementation::Cpp {
-            bin: cpp_bin.clone(),
-        }))
+    let cpp_result = std::panic::AssertUnwindSafe(run(Implementation::Cpp { bin: cpp_bin }))
         .catch_unwind()
         .await;
 
-        match (rust_result, cpp_result) {
-            (Ok(rust_snapshot), Ok(cpp_snapshot)) => {
-                if rust_snapshot == cpp_snapshot {
-                    return;
-                }
-                last_mismatch = Some((rust_snapshot, cpp_snapshot));
-            }
-            (Err(payload), _) | (_, Err(payload)) => {
-                if attempt == max_attempts {
-                    std::panic::resume_unwind(payload);
-                }
-            }
+    match (rust_result, cpp_result) {
+        (Ok(rust_snapshot), Ok(cpp_snapshot)) => {
+            assert_parity_snapshots(label, &rust_snapshot, &cpp_snapshot);
         }
-
-        if attempt < max_attempts {
-            std::thread::sleep(Duration::from_millis(100));
+        (Err(payload), _) | (_, Err(payload)) => {
+            panic!(
+                "{label} semantic scenario failed on its single attempt: {}\nfirst-failure operation and wire traces:\n{}",
+                panic_payload_message(payload.as_ref()),
+                parity_trace_report()
+            );
         }
     }
-
-    let (rust_snapshot, cpp_snapshot) =
-        last_mismatch.expect("retry loop should record the last snapshot mismatch");
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized {label} snapshots differed after retries\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
 }
 
 struct ScenarioPaths {
@@ -13666,6 +14151,8 @@ fn spawn_daemon_with_env(
     args: Vec<String>,
     envs: &[(&str, &Path)],
 ) -> ChildGuard {
+    begin_parity_trace(implementation, paths);
+    prepare_socket_parent(implementation, paths);
     let child = Command::new(implementation.bin())
         .args(args)
         .envs(envs.iter().map(|(key, value)| (*key, value.as_os_str())))
@@ -13692,6 +14179,8 @@ fn spawn_daemon_with_args(
     paths: &ScenarioPaths,
     args: Vec<String>,
 ) -> ChildGuard {
+    begin_parity_trace(implementation, paths);
+    prepare_socket_parent(implementation, paths);
     let child = Command::new(implementation.bin())
         .args(args)
         .stdout(Stdio::null())
@@ -13712,11 +14201,39 @@ fn spawn_daemon_with_args(
     }
 }
 
+fn prepare_socket_parent(implementation: &Implementation, paths: &ScenarioPaths) {
+    if !matches!(implementation, Implementation::Cpp { .. }) {
+        return;
+    }
+    fs::create_dir_all(
+        paths
+            .sock
+            .parent()
+            .expect("socket path should have a parent"),
+    )
+    .expect("upstream socket parent should be creatable");
+    let mut permissions = fs::metadata(paths.sock.parent().unwrap())
+        .expect("upstream socket parent should be readable")
+        .permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(paths.sock.parent().unwrap(), permissions)
+        .expect("upstream socket parent permissions should be settable");
+}
+
 fn run_cli_json_request(bin: &Path, args: &[&str]) -> serde_json::Value {
     let output = Command::new(bin)
         .args(args)
         .output()
         .unwrap_or_else(|err| panic!("CLI request {:?} failed to launch: {err}", args));
+    record_parity_trace(
+        "cli.json_request.wire",
+        json!({"args": args}),
+        json!({
+            "status": output.status.code(),
+            "stdout": trace_bytes(&output.stdout),
+            "stderr": trace_bytes(&output.stderr),
+        }),
+    );
     assert!(
         output.status.success(),
         "CLI request {:?} failed: stdout={:?} stderr={:?}",
@@ -13724,8 +14241,10 @@ fn run_cli_json_request(bin: &Path, args: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|err| panic!("CLI JSON decode failed for {:?}: {err}", args))
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("CLI JSON decode failed for {:?}: {err}", args));
+    record_parity_trace("cli.json_request", json!({"args": args}), value.clone());
+    value
 }
 
 fn run_cli_json_request_in_dir(bin: &Path, args: &[&str], cwd: &Path) -> serde_json::Value {
@@ -13740,6 +14259,15 @@ fn run_cli_json_request_in_dir(bin: &Path, args: &[&str], cwd: &Path) -> serde_j
                 cwd.display()
             )
         });
+    record_parity_trace(
+        "cli.json_request_in_dir.wire",
+        json!({"args": args, "cwd": cwd.display().to_string()}),
+        json!({
+            "status": output.status.code(),
+            "stdout": trace_bytes(&output.stdout),
+            "stderr": trace_bytes(&output.stderr),
+        }),
+    );
     assert!(
         output.status.success(),
         "CLI request {:?} in {} failed: stdout={:?} stderr={:?}",
@@ -13748,13 +14276,19 @@ fn run_cli_json_request_in_dir(bin: &Path, args: &[&str], cwd: &Path) -> serde_j
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
         panic!(
             "CLI JSON decode failed for {:?} in {}: {err}",
             args,
             cwd.display()
         )
-    })
+    });
+    record_parity_trace(
+        "cli.json_request_in_dir",
+        json!({"args": args, "cwd": cwd.display().to_string()}),
+        value.clone(),
+    );
+    value
 }
 
 fn run_cli_raw_request(bin: &Path, args: &[&str]) -> serde_json::Value {
@@ -13762,6 +14296,15 @@ fn run_cli_raw_request(bin: &Path, args: &[&str]) -> serde_json::Value {
         .args(args)
         .output()
         .unwrap_or_else(|err| panic!("CLI raw request {:?} failed to launch: {err}", args));
+    record_parity_trace(
+        "cli.raw_request.wire",
+        json!({"args": args}),
+        json!({
+            "status": output.status.code(),
+            "stdout": trace_bytes(&output.stdout),
+            "stderr": trace_bytes(&output.stderr),
+        }),
+    );
     assert!(
         output.status.success(),
         "CLI raw request {:?} failed: stdout={:?} stderr={:?}",
@@ -13770,11 +14313,13 @@ fn run_cli_raw_request(bin: &Path, args: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&output.stderr),
     );
     let stdout = String::from_utf8(output.stdout).expect("CLI raw output should be UTF-8");
-    json!({
+    let value = json!({
         "compact": !stdout.contains("\n  "),
         "decoded": serde_json::from_str::<serde_json::Value>(stdout.trim())
             .expect("CLI raw JSON decode should succeed"),
-    })
+    });
+    record_parity_trace("cli.raw_request", json!({"args": args}), value.clone());
+    value
 }
 
 fn run_cli_json_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
@@ -13795,6 +14340,15 @@ fn run_cli_json_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::
     let output = child
         .wait_with_output()
         .expect("json-command wait_with_output should succeed");
+    record_parity_trace(
+        "cli.json_command.wire",
+        json!({"args": args, "stdin": trace_bytes(stdin)}),
+        json!({
+            "status": output.status.code(),
+            "stdout": trace_bytes(&output.stdout),
+            "stderr": trace_bytes(&output.stderr),
+        }),
+    );
     assert!(
         output.status.success(),
         "CLI json-command {:?} failed: stdout={:?} stderr={:?}",
@@ -13802,8 +14356,14 @@ fn run_cli_json_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|err| panic!("CLI json-command decode failed for {:?}: {err}", args))
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("CLI json-command decode failed for {:?}: {err}", args));
+    record_parity_trace(
+        "cli.json_command",
+        json!({"args": args, "stdin": String::from_utf8_lossy(stdin)}),
+        value.clone(),
+    );
+    value
 }
 
 fn run_cli_bser_stdin_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
@@ -13824,6 +14384,15 @@ fn run_cli_bser_stdin_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_
     let output = child
         .wait_with_output()
         .expect("BSER stdin command wait_with_output should succeed");
+    record_parity_trace(
+        "cli.bser_stdin.wire",
+        json!({"args": args, "stdin": trace_bytes(stdin)}),
+        json!({
+            "status": output.status.code(),
+            "stdout": trace_bytes(&output.stdout),
+            "stderr": trace_bytes(&output.stderr),
+        }),
+    );
     assert!(
         output.status.success(),
         "CLI BSER stdin command {:?} failed: stdout={:?} stderr={:?}",
@@ -13832,7 +14401,7 @@ fn run_cli_bser_stdin_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_
         String::from_utf8_lossy(&output.stderr),
     );
 
-    json!({
+    let value = json!({
         "uses_v1_framing": output.stdout.starts_with(&[0, 1]),
         "uses_v2_framing": output.stdout.starts_with(&[0, 2]),
         "decoded": if output.stdout.starts_with(&[0, 1]) {
@@ -13840,7 +14409,9 @@ fn run_cli_bser_stdin_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_
         } else {
             decode_bser_response(&output.stdout).expect("BSER stdin response should decode")
         },
-    })
+    });
+    record_parity_trace("cli.bser_stdin", json!({"args": args}), value.clone());
+    value
 }
 
 fn run_cli_json_command_failure(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
@@ -13861,6 +14432,15 @@ fn run_cli_json_command_failure(bin: &Path, args: &[&str], stdin: &[u8]) -> serd
     let output = child
         .wait_with_output()
         .expect("json-command wait_with_output should succeed");
+    record_parity_trace(
+        "cli.json_command_failure.wire",
+        json!({"args": args, "stdin": trace_bytes(stdin)}),
+        json!({
+            "status": output.status.code(),
+            "stdout": trace_bytes(&output.stdout),
+            "stderr": trace_bytes(&output.stderr),
+        }),
+    );
     assert!(
         !output.status.success(),
         "CLI json-command failure {:?} unexpectedly succeeded: stdout={:?} stderr={:?}",
@@ -13881,6 +14461,15 @@ fn run_cli_bser_request(bin: &Path, args: &[&str], v1: bool) -> serde_json::Valu
         .args(args)
         .output()
         .unwrap_or_else(|err| panic!("CLI BSER request {:?} failed to launch: {err}", args));
+    record_parity_trace(
+        "cli.bser_request.wire",
+        json!({"args": args, "v1": v1}),
+        json!({
+            "status": output.status.code(),
+            "stdout": trace_bytes(&output.stdout),
+            "stderr": trace_bytes(&output.stderr),
+        }),
+    );
     assert!(
         output.status.success(),
         "CLI BSER request {:?} failed: stdout={:?} stderr={:?}",
@@ -13888,12 +14477,14 @@ fn run_cli_bser_request(bin: &Path, args: &[&str], v1: bool) -> serde_json::Valu
         output.stdout,
         String::from_utf8_lossy(&output.stderr),
     );
-    if v1 {
+    let value = if v1 {
         decode_bser_v1_response(&output.stdout)
     } else {
         decode_bser_response(&output.stdout)
             .unwrap_or_else(|err| panic!("CLI BSER decode failed for {:?}: {err}", args))
-    }
+    };
+    record_parity_trace("cli.bser_request", json!({"args": args}), value.clone());
+    value
 }
 
 fn run_cli_request_failure(bin: &Path, args: &[&str]) -> serde_json::Value {
@@ -13901,6 +14492,15 @@ fn run_cli_request_failure(bin: &Path, args: &[&str]) -> serde_json::Value {
         .args(args)
         .output()
         .unwrap_or_else(|err| panic!("CLI failure request {:?} failed to launch: {err}", args));
+    record_parity_trace(
+        "cli.failure_request.wire",
+        json!({"args": args}),
+        json!({
+            "status": output.status.code(),
+            "stdout": trace_bytes(&output.stdout),
+            "stderr": trace_bytes(&output.stderr),
+        }),
+    );
     assert!(
         !output.status.success(),
         "CLI failure request {:?} unexpectedly succeeded: stdout={:?} stderr={:?}",
@@ -13926,7 +14526,8 @@ fn run_socket_bser_command(sock: &Path, request: &[u8], v1: bool) -> serde_json:
         .unwrap_or_else(|err| panic!("socket BSER write failed: {err}"));
 
     match read_bser_frame(&mut stream) {
-        Some(response) => json!({
+        Some(response) => {
+            let value = json!({
             "closed_without_response": false,
             "uses_v1_framing": response.starts_with(&[0, 1]),
             "uses_v2_framing": response.starts_with(&[0, 2]),
@@ -13935,10 +14536,19 @@ fn run_socket_bser_command(sock: &Path, request: &[u8], v1: bool) -> serde_json:
             } else {
                 decode_bser_response(&response).expect("BSER response should decode")
             },
-        }),
-        None => json!({
-            "closed_without_response": true,
-        }),
+            });
+            record_parity_trace(
+                "socket.bser_request",
+                trace_bytes(request),
+                json!({"wire_response": trace_bytes(&response), "decoded": value.clone()}),
+            );
+            value
+        }
+        None => {
+            let value = json!({"closed_without_response": true});
+            record_parity_trace("socket.bser_request", trace_bytes(request), value.clone());
+            value
+        }
     }
 }
 
@@ -14065,7 +14675,16 @@ fn socket_json_request(
     stream
         .write_all(b"\n")
         .expect("socket request newline write should succeed");
-    read_next_non_unilateral_json(stream, read_buffer)
+    let response = read_next_non_unilateral_json(stream, read_buffer);
+    record_parity_trace(
+        "socket.json_request",
+        json!({
+            "raw_request": String::from_utf8_lossy(request),
+            "wire_request": trace_bytes(request),
+        }),
+        response.clone(),
+    );
+    response
 }
 
 fn socket_json_request_collect_packets(
@@ -14097,6 +14716,14 @@ fn socket_json_request_collect_packets(
     {
         packets.push(value);
     }
+    record_parity_trace(
+        "socket.json_request_collect_packets",
+        json!({
+            "raw_request": String::from_utf8_lossy(request),
+            "wire_request": trace_bytes(request),
+        }),
+        json!({"response": response.clone(), "packets": packets.clone()}),
+    );
     (response, packets)
 }
 
@@ -14259,11 +14886,18 @@ async fn request_json(
     client: &watchman::Client,
     request: Vec<serde_json::Value>,
 ) -> serde_json::Value {
+    let request_for_trace = request.clone();
     let response: BserValue = client
         .generic_request(request)
         .await
         .expect("watchman request should succeed");
-    bser_value_to_json(response)
+    let response = bser_value_to_json(response);
+    record_parity_trace(
+        "client.generic_request",
+        json!(request_for_trace),
+        response.clone(),
+    );
+    response
 }
 
 fn bser_value_to_json(value: BserValue) -> serde_json::Value {
@@ -14277,9 +14911,10 @@ fn bser_value_to_json(value: BserValue) -> serde_json::Value {
                 .map(|(key, value)| (key, bser_value_to_json(value)))
                 .collect(),
         ),
-        BserValue::ByteString(bytes) => {
-            serde_json::Value::String(String::from_utf8_lossy(bytes.as_bytes()).into_owned())
-        }
+        BserValue::ByteString(bytes) => match String::from_utf8(bytes.as_bytes().to_vec()) {
+            Ok(text) => serde_json::Value::String(text),
+            Err(_) => json!({"$bytes": bytes.as_bytes()}),
+        },
         BserValue::Utf8String(text) => serde_json::Value::String(text),
         BserValue::Integer(number) => serde_json::Value::Number(number.into()),
         BserValue::Real(number) => serde_json::Number::from_f64(number)
@@ -15551,24 +16186,33 @@ fn parse_bser_int(buffer: &[u8], offset: usize) -> Option<(i64, usize)> {
 }
 
 fn normalize_snapshot(value: serde_json::Value, paths: &ScenarioPaths) -> serde_json::Value {
-    normalize_value(value, None, paths)
+    install_parity_trace_hook();
+    let mut state = NormalizationState::default();
+    normalize_value(value, None, paths, &mut state)
+}
+
+#[derive(Default)]
+struct NormalizationState {
+    // These maps are deliberately test-local: they encode comparator identity
+    // relations, not a production identity service or public representation.
+    clocks: HashMap<String, String>,
+    identities: HashMap<(String, String), String>,
+    identity_counts: HashMap<String, usize>,
 }
 
 fn normalize_value(
     value: serde_json::Value,
     parent_key: Option<&str>,
     paths: &ScenarioPaths,
+    state: &mut NormalizationState,
 ) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
             let mut normalized = serde_json::Map::with_capacity(map.len());
             for (key, value) in map {
-                let mut child = normalize_value(value, Some(&key), paths);
+                let mut child = normalize_value(value, Some(&key), paths, state);
                 if key == "capabilities" {
                     normalize_capabilities(&mut child);
-                }
-                if key == "cookie_files" {
-                    normalize_cookie_files(&mut child);
                 }
                 if key == "files" {
                     normalize_files_array(&mut child, parent_key, paths);
@@ -15579,39 +16223,45 @@ fn normalize_value(
                 if key == "triggers" {
                     sort_triggers_array(&mut child);
                 }
-                if key == "capabilities" && child == json!({}) {
-                    continue;
-                }
-                if key == "debug" && child == json!({}) {
-                    continue;
-                }
                 normalized.insert(key, child);
             }
             serde_json::Value::Object(normalized)
         }
-        serde_json::Value::Array(items) => serde_json::Value::Array(
-            items
-                .into_iter()
-                .map(|item| normalize_value(item, parent_key, paths))
-                .collect(),
-        ),
-        serde_json::Value::String(text) => normalize_string(text, parent_key, paths),
+        serde_json::Value::Array(mut items) => {
+            // File result order is not contractual. Establish its stable
+            // order before assigning identity markers so a backend's
+            // traversal order cannot change the mapping.
+            if parent_key == Some("files") {
+                items.sort_by(|left, right| {
+                    file_name(left)
+                        .unwrap_or_default()
+                        .cmp(file_name(right).unwrap_or_default())
+                });
+            }
+            serde_json::Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| normalize_value(item, parent_key, paths, state))
+                    .collect(),
+            )
+        }
+        serde_json::Value::String(text) => normalize_string(text, parent_key, paths, state),
         serde_json::Value::Number(number) => match parent_key {
-            Some("pid") => json!("<pid>"),
+            Some("pid") => normalize_numeric_identity(number.to_string(), "pid", state),
             Some(
                 "uid" | "gid" | "mode" | "mtime" | "mtime_ms" | "mtime_us" | "mtime_ns" | "ctime"
                 | "ctime_ms" | "ctime_us" | "ctime_ns" | "atime" | "atime_ms" | "atime_us"
                 | "atime_ns" | "ino" | "dev" | "nlink",
             ) => {
                 if number.is_i64() || number.is_u64() {
-                    json!("<int>")
+                    normalize_numeric_identity(number.to_string(), parent_key.unwrap(), state)
                 } else {
                     json!("<nonint>")
                 }
             }
             Some("mtime_f" | "ctime_f" | "atime_f") => {
                 if number.is_f64() {
-                    json!("<float>")
+                    normalize_numeric_identity(number.to_string(), parent_key.unwrap(), state)
                 } else {
                     json!("<nonfloat>")
                 }
@@ -15628,10 +16278,40 @@ fn normalize_value(
     }
 }
 
+fn normalize_numeric_identity(
+    value: String,
+    field: &str,
+    state: &mut NormalizationState,
+) -> serde_json::Value {
+    normalize_identity(value, field, state)
+}
+
+fn normalize_identity(
+    value: String,
+    field: &str,
+    state: &mut NormalizationState,
+) -> serde_json::Value {
+    let key = (field.to_string(), value);
+    if let Some(marker) = state.identities.get(&key) {
+        return json!(marker);
+    }
+
+    let count = state.identity_counts.entry(field.to_string()).or_default();
+    let marker = if *count == 0 {
+        format!("<{field}>")
+    } else {
+        format!("<{field}-{}>", *count)
+    };
+    *count += 1;
+    state.identities.insert(key, marker.clone());
+    json!(marker)
+}
+
 fn normalize_string(
     text: String,
     parent_key: Option<&str>,
     paths: &ScenarioPaths,
+    state: &mut NormalizationState,
 ) -> serde_json::Value {
     let text = normalize_poison_text(&text).unwrap_or(text);
     if let Some(rewritten) = normalize_trigger_output_probe(&text) {
@@ -15665,9 +16345,17 @@ fn normalize_string(
         return json!("<pid>");
     }
     if matches!(parent_key, Some("clock" | "cclock" | "oclock")) {
-        return json!("<clock>");
+        let next_clock = state.clocks.len();
+        let normalized = state
+            .clocks
+            .entry(text)
+            .or_insert_with(|| format!("<clock-{next_clock}>"));
+        return json!(normalized);
     }
     if text.contains("/.watchman-cookie-") {
+        if parent_key == Some("cookie_files") {
+            return normalize_identity(text, "cookie", state);
+        }
         return json!("<cookie>");
     }
 
@@ -15838,13 +16526,6 @@ fn normalize_capabilities(value: &mut serde_json::Value) {
     sort_string_array(value);
 }
 
-fn normalize_cookie_files(value: &mut serde_json::Value) {
-    if !value.is_array() {
-        return;
-    }
-    *value = json!(["<cookie>"]);
-}
-
 #[cfg(target_os = "macos")]
 fn expected_watcher_capability() -> &'static str {
     "watcher-fsevents"
@@ -15872,11 +16553,6 @@ fn normalize_files_array(
         for item in items.iter_mut() {
             normalize_since_null_clock_entry(item, paths);
         }
-    }
-    if matches!(parent_key, Some("initial_query" | "since_query")) {
-        items.retain(|item| {
-            file_name(item).is_some_and(|name| name == ".watchmanconfig" || name.contains('.'))
-        });
     }
     sort_files_array(value);
 }
@@ -15933,13 +16609,16 @@ fn scenario_paths(name: &str) -> ScenarioPaths {
     let base = std::env::temp_dir().join(format!("wmps-{}-{}-{}", std::process::id(), slug, id));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
+    let mut permissions = fs::metadata(&base).unwrap().permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&base, permissions).unwrap();
     fs::create_dir_all(base.join("root")).unwrap();
     // Canonicalize to avoid macOS /var vs /private/var aliasing reaching the C++ daemon.
     let base = base.canonicalize().expect("base dir should exist");
 
     ScenarioPaths {
         root: base.join("root"),
-        sock: base.join("s"),
+        sock: base.join("runtime").join("s"),
         log: base.join("log"),
         state: base.join("st"),
         pid: base.join("pid"),
@@ -15977,4 +16656,164 @@ fn normalize_value_sorts_unordered_surfaces() {
             "pid": "<pid>",
         })
     );
+}
+
+#[test]
+fn comparator_rejects_wrong_freshness() {
+    let paths = scenario_paths("wrong-freshness");
+    let rust = normalize_snapshot(json!({"is_fresh_instance": true}), &paths);
+    let cpp = normalize_snapshot(json!({"is_fresh_instance": false}), &paths);
+    assert_ne!(rust, cpp);
+}
+
+#[test]
+fn comparator_rejects_wrong_singleton_shape() {
+    let paths = scenario_paths("wrong-singleton-shape");
+    let rust = normalize_snapshot(json!({"files": [{"name": "one", "size": 1}]}), &paths);
+    let cpp = normalize_snapshot(json!({"files": [{"name": "one", "size": [1]}]}), &paths);
+    assert_ne!(rust, cpp);
+}
+
+#[test]
+fn comparator_rejects_omitted_file_and_preserves_duplicates() {
+    let paths = scenario_paths("omitted-file");
+    let rust = normalize_snapshot(
+        json!({"files": [{"name": "same"}, {"name": "same"}, {"name": "gone"}]}),
+        &paths,
+    );
+    let cpp = normalize_snapshot(
+        json!({"files": [{"name": "same"}, {"name": "same"}]}),
+        &paths,
+    );
+    assert_ne!(rust, cpp);
+    assert_eq!(rust["files"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn comparator_does_not_filter_omitted_files_from_nested_queries() {
+    let paths = scenario_paths("nested-omitted-file");
+    let rust = normalize_snapshot(
+        json!({"initial_query": {"files": [{"name": "without-extension"}]}}),
+        &paths,
+    );
+    let cpp = normalize_snapshot(json!({"initial_query": {"files": []}}), &paths);
+    assert_ne!(rust, cpp);
+}
+
+#[test]
+fn comparator_preserves_ordering_and_missing_value_distinctions() {
+    let paths = scenario_paths("comparator-distinction");
+    let ordered = normalize_snapshot(json!({"argv": ["second", "first"]}), &paths);
+    assert_eq!(ordered["argv"], json!(["second", "first"]));
+
+    let missing = normalize_snapshot(json!({}), &paths);
+    let null = normalize_snapshot(json!({"value": null}), &paths);
+    assert_ne!(missing, null);
+}
+
+#[test]
+fn comparator_preserves_stable_error_structure_and_value_types() {
+    let paths = scenario_paths("error-structure");
+    let structured = normalize_snapshot(
+        json!({"error": {"code": "invalid", "message": "bad request"}}),
+        &paths,
+    );
+    let changed_shape = normalize_snapshot(
+        json!({"error": {"code": "invalid", "message": "bad request", "details": {}}}),
+        &paths,
+    );
+    let text_error = normalize_snapshot(json!({"error": "bad request"}), &paths);
+    assert_ne!(structured, changed_shape);
+    assert_ne!(structured, text_error);
+
+    let false_value = normalize_snapshot(json!({"value": false}), &paths);
+    let empty_value = normalize_snapshot(json!({"value": []}), &paths);
+    assert_ne!(false_value, empty_value);
+}
+
+#[test]
+fn comparator_preserves_clock_relations() {
+    let paths = scenario_paths("clock-relations");
+    let repeated = normalize_snapshot(
+        json!({"first": {"clock": "c:one"}, "second": {"clock": "c:one"}}),
+        &paths,
+    );
+    let different = normalize_snapshot(
+        json!({"first": {"clock": "c:one"}, "second": {"clock": "c:two"}}),
+        &paths,
+    );
+    assert_ne!(repeated, different);
+
+    let other_instance = normalize_snapshot(
+        json!({"first": {"clock": "c:other"}, "second": {"clock": "c:other"}}),
+        &paths,
+    );
+    assert_eq!(repeated, other_instance);
+}
+
+#[test]
+fn comparator_preserves_stable_identity_aliasing() {
+    let paths = scenario_paths("identity-aliasing");
+    let aliases = normalize_snapshot(
+        json!({"files": [{"name": "a", "ino": 7}, {"name": "b", "ino": 7}]}),
+        &paths,
+    );
+    let split_identity = normalize_snapshot(
+        json!({"files": [{"name": "a", "ino": 7}, {"name": "b", "ino": 8}]}),
+        &paths,
+    );
+    let aliases_from_other_instance = normalize_snapshot(
+        json!({"files": [{"name": "a", "ino": 70}, {"name": "b", "ino": 70}]}),
+        &paths,
+    );
+
+    assert_ne!(aliases, split_identity);
+    assert_eq!(aliases, aliases_from_other_instance);
+}
+
+#[test]
+fn comparator_preserves_cookie_multiplicity_and_path_bytes() {
+    let paths = scenario_paths("cookie-and-path-bytes");
+    let cookies = normalize_snapshot(
+        json!({
+            "cookie_files": [
+                "/tmp/.watchman-cookie-a",
+                "/tmp/.watchman-cookie-a",
+                "/tmp/.watchman-cookie-b",
+            ]
+        }),
+        &paths,
+    );
+    assert_eq!(
+        cookies["cookie_files"],
+        json!(["<cookie>", "<cookie>", "<cookie-1>"])
+    );
+
+    let path_value = bser_value_to_json(BserValue::ByteString(vec![b'a', b'/', 0, 255].into()));
+    let path_bytes = normalize_snapshot(json!({"name": path_value}), &paths);
+    assert_eq!(path_bytes["name"], json!({"$bytes": [97, 47, 0, 255]}));
+}
+
+#[test]
+fn first_comparator_failure_retains_operation_and_wire_trace() {
+    let paths = scenario_paths("failure-trace");
+    begin_parity_trace(
+        &Implementation::Rust {
+            bin: paths.base.join("rust"),
+        },
+        &paths,
+    );
+    record_parity_trace(
+        "negative-test-operation",
+        json!({"command": "query"}),
+        json!({"error": "wrong freshness"}),
+    );
+
+    let failure = std::panic::catch_unwind(|| {
+        assert_parity_snapshots("negative-trace", &json!({"a": 1}), &json!({"a": 2}));
+    })
+    .expect_err("deliberately different snapshots should fail");
+    let message = panic_payload_message(failure.as_ref());
+    assert!(message.contains("negative-test-operation"));
+    assert!(message.contains("wire_response"));
 }

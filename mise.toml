@@ -2,4 +2,4 @@
 rust = "stable"
 
 [tasks.parity]
-run = 'WATCHMAN_CPP_BIN="${WATCHMAN_CPP_BIN:-$(command -v watchman)}" cargo test -p watchman --test cpp_smoketest -- --ignored --test-threads=1 | tee parity.log'
+run = 'bash scripts/run-compatibility-parity.sh'
