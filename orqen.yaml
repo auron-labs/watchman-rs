@@ -1,22 +1,40 @@
-agent:
-    - opencode
-    - crush
-    - codex
-    - command-code
 scope: project
+agent:
+  - codex
+  - opencode
+
 skills:
-    - source: https://github.com/jeffallan/claude-skills
-      skills:
-        - cli-developer
-        - javascript-pro
-        - rust-engineer
-        - typescript-pro
-        - code-documenter
-        - architecture-designer
-        - code-documenter
-        - code-reviewer
-        - security-reviewer
-        - test-master
-        - the-fool
-    - source: https://github.com/mattpocock/skills
-      skills: '*'
+  - source: https://github.com/Jeffallan/claude-skills
+    skills:
+      - api-designer
+      - architecture-designer
+      - code-documenter
+      - fullstack-guardian
+      - rust-engineer
+      - legacy-maintainer
+      - test-master
+      - the-fool
+      - cli-developer
+      - debugging-wizard
+      - fine-tuning-expert
+      - legacy-modernizer
+      - security-reviewer
+
+  - source: https://github.com/mattpocock/skills
+    skills:
+      - ask-matt
+      - code-review
+      - codebase-design
+      - grill-with-docs
+      - implement
+      - improve-codebase-architecture
+      - resolving-merge-conflicts
+      - setup-matt-pocock-skills
+      - tdd
+      - to-spec
+      - to-tickets
+      - to-questionnaire
+      - wait-what
+      - wayfinder
+      - wizard
+      - research
