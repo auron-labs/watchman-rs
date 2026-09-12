@@ -404,6 +404,8 @@ impl InMemoryView {
     pub fn mark_recrawl_with_warning(&self, reason: impl Into<String>, warning: Option<String>) {
         let mut state = self.state.lock().expect("state lock poisoned");
         state.clock.mark_recrawl(reason, warning);
+        state.cursors.clear();
+        state.last_age_out_tick = 0;
         let tick = state.clock.tick();
         let mut discovered = BTreeMap::new();
         crawl_directory(

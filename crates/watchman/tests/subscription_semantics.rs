@@ -10,6 +10,7 @@ use watchman::protocol::ProtocolState;
 use watchman::session::ClientSession;
 use watchman::subscription::SubscriptionAction;
 use watchman::subscription::SubscriptionEntry;
+use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
 #[test]
 fn drop_action_fast_forwards_since_and_suppresses_delivery() {
@@ -95,6 +96,68 @@ fn flush_subscriptions_bypasses_defer_and_reports_dropped() {
     assert_eq!(flushed[1]["synced"], json!(["sub_flush"]));
     assert_eq!(flushed[1]["no_sync_needed"], json!([]));
     assert_eq!(flushed[1]["dropped"], json!([]));
+}
+
+#[test]
+fn subscription_delivery_uses_query_freshness_for_initial_and_empty_recrawl_batches() {
+    let root = temp_root("fresh-recrawl");
+    std::fs::write(
+        root.join(".watchmanconfig"),
+        br#"{"suppress_recrawl_warnings":true}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("tracked.txt"), b"before").unwrap();
+
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    std::fs::write(root.join("tracked.txt"), b"after").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: root.join("tracked.txt"),
+            kind: FileChangeKind::Modify,
+        }]),
+    ));
+
+    let initial = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root.clone()),
+                json!("fresh_sub"),
+                json!({
+                    "fields": ["name"],
+                    "since": "c:0:0:0:999",
+                    "expression": ["name", "tracked.txt"],
+                }),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(initial[1]["is_fresh_instance"], json!(true));
+    assert_eq!(initial[1]["files"], json!(["tracked.txt"]));
+
+    state.reconcile_daemon_session_subscriptions(1, &mut session);
+    std::fs::remove_file(root.join("tracked.txt")).unwrap();
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("debug-recrawl"), json!(root.clone())],
+        "/tmp/sock",
+    );
+    assert!(state.apply_watcher_outcome_for_test(&root, WatcherOutcome::ApplyEvents(Vec::new()),));
+    assert!(!state.drain_daemon_session_unilateral(1, &mut session));
+
+    let deliveries = session.poll_unilateral();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["is_fresh_instance"], json!(true));
+    assert!(deliveries[0].get("files").is_none());
+    assert!(deliveries[0].get("warning").is_none());
 }
 
 #[test]

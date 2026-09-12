@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use watchman::fields::NameOnly;
-use watchman::pdu::QueryRequestCommon;
+use watchman::pdu::{Clock, ClockSpec, QueryRequestCommon};
 use watchman::protocol::{Encoding, ProtocolState};
 use watchman::watcher::WatcherOutcome;
 use watchman::{CanonicalPath, Connector};
@@ -101,6 +101,71 @@ async fn rust_daemon_phase7_recrawl_sets_fresh_instance_in_public_query_surface(
         .await
         .unwrap();
     assert!(after.is_fresh_instance);
+
+    drop(client);
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn rust_daemon_phase7_stale_clock_recrawl_query_rebuilds_from_disk() {
+    let root = temp_path("recrawl-rebuild-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("before.txt"), b"before").unwrap();
+
+    let sock = temp_path("recrawl-rebuild-sock");
+    let _ = fs::remove_file(&sock);
+    let state = Arc::new(Mutex::new(ProtocolState::default()));
+    let server = spawn_shared_server(&sock, Arc::clone(&state), 3);
+    wait_for_socket(&sock);
+
+    let client = Connector::new()
+        .unix_domain_socket(&sock)
+        .connect()
+        .await
+        .unwrap();
+    let resolved = client
+        .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
+        .await
+        .unwrap();
+    let initial = client
+        .query::<NameOnly>(
+            &resolved,
+            QueryRequestCommon {
+                fields: vec!["name"],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let old_clock = match initial.clock {
+        Clock::Spec(ClockSpec::StringClock(clock)) => clock,
+        other => panic!("unexpected initial clock: {other:?}"),
+    };
+
+    fs::remove_file(root.join("before.txt")).unwrap();
+    fs::write(root.join("after.txt"), b"after").unwrap();
+    assert!(state.lock().unwrap().apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::DesyncedRecrawl {
+            reason: "lost deletion".to_string(),
+        },
+    ));
+
+    let recovered = client
+        .query::<NameOnly>(
+            &resolved,
+            QueryRequestCommon {
+                fields: vec!["name"],
+                since: Some(Clock::Spec(ClockSpec::StringClock(old_clock))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(recovered.is_fresh_instance);
+    let files = recovered.files.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name.as_path(), std::path::Path::new("after.txt"));
 
     drop(client);
     server.join().unwrap();

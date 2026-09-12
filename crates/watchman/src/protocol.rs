@@ -526,7 +526,7 @@ impl ProtocolState {
                 unilateral_response(
                     sub,
                     root.root.canonical_path(),
-                    root.root.is_fresh_instance(),
+                    initial["is_fresh_instance"].as_bool().unwrap_or(false),
                     json!(root.root.current_clock_string()),
                     None,
                     None,
@@ -725,7 +725,7 @@ impl ProtocolState {
             return SessionResponse::immediate(vec![self.handle_debug_root_status(request)]);
         }
         if cmd == COMMAND_DEBUG_RECRAWL {
-            return SessionResponse::immediate(vec![self.handle_debug_recrawl(session, request)]);
+            return SessionResponse::immediate(vec![self.handle_debug_recrawl(request)]);
         }
         if cmd == COMMAND_DEBUG_SHOW_CURSORS {
             return SessionResponse::immediate(vec![self.handle_debug_show_cursors(request)]);
@@ -1169,6 +1169,7 @@ impl ProtocolState {
                 crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
             let clock = result["clock"].clone();
             let files = result["files"].clone();
+            let is_fresh_instance = result["is_fresh_instance"].as_bool().unwrap_or(false);
             let has_files = files.as_array().is_some_and(|files| !files.is_empty());
             session
                 .subscriptions_mut()
@@ -1177,12 +1178,12 @@ impl ProtocolState {
                 entry.deferred = false;
             }
 
-            if has_files {
+            if has_files || is_fresh_instance {
                 synced.push(name.clone());
                 envelopes.push(unilateral_response(
                     &name,
                     root.root.canonical_path(),
-                    false,
+                    is_fresh_instance,
                     clock,
                     Some(entry.since.clone()),
                     None,
@@ -1397,7 +1398,7 @@ impl ProtocolState {
             unilateral_response(
                 sub,
                 root.root.canonical_path(),
-                root.root.is_fresh_instance(),
+                initial["is_fresh_instance"].as_bool().unwrap_or(false),
                 scm.clock,
                 Some(initial_since),
                 scm.saved_state_info,
@@ -1562,11 +1563,7 @@ impl ProtocolState {
         })
     }
 
-    fn handle_debug_recrawl(
-        &mut self,
-        session: &mut ClientSession,
-        request: &[serde_json::Value],
-    ) -> serde_json::Value {
+    fn handle_debug_recrawl(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
         if request.len() != 2 {
             return command_error("wrong number of arguments for 'debug-recrawl'");
         }
@@ -1575,21 +1572,6 @@ impl ProtocolState {
         };
         root.root.mark_debug_recrawl();
         let root_name = root.root.canonical_path().display().to_string();
-        let current_clock = root.root.current_clock_string();
-        for entry in session.subscriptions_mut().subscriptions.values_mut() {
-            if entry.root == root_name {
-                entry.since_clock = current_clock.clone();
-                entry.since = json!(current_clock.clone());
-            }
-        }
-        for registry in self.daemon_session_subscriptions.values_mut() {
-            for entry in registry.subscriptions.values_mut() {
-                if entry.root == root_name {
-                    entry.since_clock = current_clock.clone();
-                    entry.since = json!(current_clock.clone());
-                }
-            }
-        }
         self.pending_subscription_roots.insert(root_name);
         json!({"version":crate::PACKAGE_VERSION, "recrawl": true})
     }
@@ -2055,14 +2037,18 @@ impl ProtocolState {
                 } else {
                     result["files"].clone()
                 };
+                let is_fresh_instance = result["is_fresh_instance"].as_bool().unwrap_or(false);
                 let warning = root.warning().map(Value::String);
                 registry.set_since_value(&name, clock.clone());
 
-                if files.as_array().is_some_and(|files| !files.is_empty()) || warning.is_some() {
+                if files.as_array().is_some_and(|files| !files.is_empty())
+                    || is_fresh_instance
+                    || warning.is_some()
+                {
                     let mut response = unilateral_response(
                         &name,
                         root.canonical_path(),
-                        false,
+                        is_fresh_instance,
                         clock,
                         Some(entry.since.clone()),
                         None,

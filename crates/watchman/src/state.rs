@@ -166,6 +166,10 @@ impl ClockState {
             at_tick: self.tick,
             warning,
         });
+        // A recrawl discards the history represented by the current tick
+        // stream. Keep the wire shape of the clock, but move to a new
+        // identity so the old reset tick cannot be mistaken for this stream.
+        self.identity.start_time = self.identity.start_time.saturating_add(1);
         self.tick = 0;
         self.fresh_instance = true;
     }

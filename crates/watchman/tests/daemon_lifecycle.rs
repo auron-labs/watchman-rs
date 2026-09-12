@@ -8,7 +8,11 @@
 #[cfg(unix)]
 use nix::unistd::Uid;
 #[cfg(unix)]
+use serde::Deserialize;
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
+use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -33,10 +37,25 @@ pub mod common;
 
 use watchman::args::Args;
 use watchman::daemon::{run_foreground, spawn_background};
+#[cfg(unix)]
+use watchman::pdu::SubscribeRequest;
 use watchman::process_lock::{ProcessLock, read_pidfile};
 use watchman::signals;
 #[cfg(unix)]
 use watchman::socket_perms::ensure_runtime_directory;
+#[cfg(unix)]
+use watchman::{CanonicalPath, Connector, SubscriptionData};
+
+#[cfg(unix)]
+use watchman::prelude::*;
+
+#[cfg(unix)]
+query_result_type! {
+    struct NameAndExists {
+        name: NameField,
+        exists: ExistsField,
+    }
+}
 
 fn unique_path(name: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -748,6 +767,64 @@ fn binary_can_daemonize_and_accept_requests() {
 
     let _ = std::fs::remove_file(&logfile);
     let _ = std::fs::remove_file(&statefile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_restart_makes_saved_clock_fresh() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("restart-fresh.sock");
+    let pidfile = unique_path("restart-fresh.pid");
+    let logfile = unique_path("restart-fresh.log");
+    let statefile = unique_path("restart-fresh.state");
+    let root = unique_path("restart-fresh-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("before.txt"), b"before").unwrap();
+
+    let start = || {
+        let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+            .arg(format!("--unix-listener-path={}", socket.display()))
+            .arg(format!("--pidfile={}", pidfile.display()))
+            .arg(format!("--logfile={}", logfile.display()))
+            .arg(format!("--statefile={}", statefile.display()))
+            .status()
+            .expect("watchman daemon should launch");
+        assert!(status.success(), "watchman daemon launch failed: {status}");
+        wait_for_socket(&socket);
+        wait_for_file(&pidfile);
+    };
+
+    start();
+    let watched = send_json_request(&socket, &json!(["watch", root.clone()]));
+    assert_eq!(watched["watch"], json!(root));
+    let initial = send_json_request(
+        &socket,
+        &json!(["query", root.clone(), {"fields": ["name"]}]),
+    );
+    let old_clock = initial["clock"].as_str().unwrap().to_string();
+    assert_eq!(initial["files"], json!(["before.txt"]));
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    start();
+    let recovered = send_json_request(
+        &socket,
+        &json!(["query", root.clone(), {"fields": ["name"], "since": old_clock}]),
+    );
+    assert_eq!(recovered["is_fresh_instance"], json!(true));
+    assert_eq!(recovered["files"], json!(["before.txt"]));
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    let _ = std::fs::remove_dir_all(&root);
     signals::reset_stop_state_for_test();
 }
 
@@ -2655,6 +2732,135 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
     wait_for_absence(&pidfile);
     let _ = std::fs::remove_dir_all(&root);
     signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_daemon_subscription_recovery_converges_client_tree() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("subscription recovery runtime should build")
+        .block_on(async {
+            let socket = unique_path("subscription-recovery.sock");
+            let pidfile = unique_path("subscription-recovery.pid");
+            let root = unique_path("subscription-recovery-root");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("before.txt"), b"before").unwrap();
+            std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+            let args = socket_args(socket.clone(), pidfile.clone());
+            let handle = std::thread::spawn(move || run_foreground(args));
+            wait_for_socket(&socket);
+
+            let client = Connector::new()
+                .unix_domain_socket(&socket)
+                .connect()
+                .await
+                .unwrap();
+            let resolved = client
+                .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
+                .await
+                .unwrap();
+            let (mut subscription, _) = client
+                .subscribe::<NameAndExists>(&resolved, SubscribeRequest::default())
+                .await
+                .unwrap();
+
+            let initial = tokio::time::timeout(Duration::from_secs(3), subscription.next())
+                .await
+                .expect("initial subscription batch should arrive")
+                .unwrap();
+            let mut client_tree = BTreeSet::new();
+            match initial {
+                SubscriptionData::FilesChanged(result) => {
+                    assert!(apply_subscription_batch(&mut client_tree, result));
+                }
+                other => panic!("expected initial files batch, got {other:?}"),
+            }
+            assert_eq!(
+                client_tree,
+                [
+                    std::path::PathBuf::from(".watchmanconfig"),
+                    std::path::PathBuf::from("before.txt"),
+                ]
+                .into_iter()
+                .collect()
+            );
+
+            std::fs::remove_file(root.join("before.txt")).unwrap();
+            std::fs::write(root.join("after.txt"), b"after").unwrap();
+            std::fs::write(root.join("wake.txt"), b"wake").unwrap();
+            client
+                .generic_request::<_, serde_json::Value>(("debug-recrawl", root.clone()))
+                .await
+                .unwrap();
+
+            let mut fresh = false;
+            for _ in 0..8 {
+                let event = tokio::time::timeout(Duration::from_secs(3), subscription.next())
+                    .await
+                    .expect("subscription recovery batch should arrive")
+                    .unwrap();
+                match event {
+                    SubscriptionData::FilesChanged(result) => {
+                        fresh = apply_subscription_batch(&mut client_tree, result);
+                        if fresh {
+                            break;
+                        }
+                    }
+                    other => panic!("expected files batch during recovery, got {other:?}"),
+                }
+            }
+            assert!(fresh, "recrawl should produce a fresh subscription batch");
+            assert_eq!(
+                client_tree,
+                [
+                    std::path::PathBuf::from(".watchmanconfig"),
+                    std::path::PathBuf::from("after.txt"),
+                    std::path::PathBuf::from("wake.txt"),
+                ]
+                .into_iter()
+                .collect()
+            );
+
+            subscription.cancel().await.unwrap();
+            drop(client);
+            send_shutdown_server(&socket);
+            handle
+                .join()
+                .expect("foreground thread join should succeed")
+                .expect("foreground run should shut down cleanly");
+            wait_for_absence(&socket);
+            wait_for_absence(&pidfile);
+            let _ = std::fs::remove_dir_all(&root);
+            signals::reset_stop_state_for_test();
+        });
+}
+
+#[cfg(unix)]
+fn apply_subscription_batch(
+    client_tree: &mut BTreeSet<std::path::PathBuf>,
+    result: watchman::pdu::QueryResult<NameAndExists>,
+) -> bool {
+    let is_fresh = result.is_fresh_instance;
+    if is_fresh {
+        client_tree.clear();
+    }
+    for file in result.files.unwrap_or_default() {
+        let exists = *file.exists;
+        let path = file.name.into_inner();
+        if exists {
+            client_tree.insert(path);
+        } else {
+            client_tree.remove(&path);
+        }
+    }
+    is_fresh
 }
 
 #[cfg(unix)]

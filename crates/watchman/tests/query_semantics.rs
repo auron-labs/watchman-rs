@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use watchman::fs_detect::detect_case_sensitivity;
 use watchman::prelude::*;
 use watchman::protocol::ProtocolState;
+use watchman::session::ClientSession;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
 #[cfg(unix)]
@@ -428,7 +429,6 @@ fn query_since_timestamp_is_inclusive_and_not_fresh() {
 }
 
 #[test]
-#[ignore] // requires protocol.rs query handler to propagate root.warning() into response
 fn query_since_after_debug_recrawl_surfaces_warning_unless_suppressed() {
     let root = temp_root("query-recrawl-warning");
     std::fs::write(root.join("111"), b"one\n").unwrap();
@@ -473,15 +473,15 @@ fn query_since_after_debug_recrawl_surfaces_warning_unless_suppressed() {
             ],
             "/tmp/sock",
         );
-        response[0]["is_fresh_instance"] == json!(false)
-            && response[0]["files"] == json!(["111", "222"])
+        response[0]["is_fresh_instance"] == json!(true)
+            && response[0]["files"] == json!(["222"])
             && response[0]["warning"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("Recrawled this watch")
     });
-    assert_eq!(response[0]["is_fresh_instance"], json!(false));
-    assert_eq!(response[0]["files"], json!(["111", "222"]));
+    assert_eq!(response[0]["is_fresh_instance"], json!(true));
+    assert_eq!(response[0]["files"], json!(["222"]));
     assert!(
         response[0]["warning"]
             .as_str()
@@ -539,13 +539,52 @@ fn query_since_after_debug_recrawl_surfaces_warning_unless_suppressed() {
             ],
             "/tmp/sock",
         );
-        response[0]["is_fresh_instance"] == json!(false)
-            && response[0]["files"] == json!(["111", "222"])
+        response[0]["is_fresh_instance"] == json!(true)
+            && response[0]["files"] == json!([".watchmanconfig", "222"])
             && response[0].get("warning").is_none()
     });
-    assert_eq!(response[0]["is_fresh_instance"], json!(false));
-    assert_eq!(response[0]["files"], json!(["111", "222"]));
+    assert_eq!(response[0]["is_fresh_instance"], json!(true));
+    assert_eq!(response[0]["files"], json!([".watchmanconfig", "222"]));
     assert!(response[0].get("warning").is_none());
+}
+
+#[test]
+fn stale_clocks_rebuild_an_empty_fresh_tree_after_recrawl() {
+    let root = temp_root("query-recrawl-empty");
+    std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let initial = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"]}),
+        ],
+        "/tmp/sock",
+    );
+    let clock = initial[0]["clock"].as_str().unwrap().to_string();
+    let prefix = clock.rsplit_once(':').unwrap().0;
+
+    std::fs::remove_file(root.join("tracked.txt")).unwrap();
+    let _ = state.handle_request(&[json!("debug-recrawl"), json!(root.clone())], "/tmp/sock");
+
+    for saved_tick in [0, 1, 99] {
+        let response = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({
+                    "fields": ["name"],
+                    "since": format!("{prefix}:{saved_tick}"),
+                    "empty_on_fresh_instance": true,
+                }),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(response[0]["is_fresh_instance"], json!(true));
+        assert_eq!(response[0]["files"], json!([]));
+    }
 }
 
 #[test]
@@ -616,6 +655,109 @@ fn query_since_named_cursor_persists_and_advances() {
     );
     assert_eq!(third[0]["is_fresh_instance"], false);
     assert_eq!(third[0]["files"], json!([]));
+}
+
+#[test]
+fn named_cursors_are_shared_across_client_sessions() {
+    let root = temp_root("query-shared-named-cursor");
+    std::fs::write(root.join("before.txt"), b"before").unwrap();
+    let mut state = ProtocolState::default();
+    let mut first_session = ClientSession::default();
+    let mut second_session = ClientSession::default();
+    for session in [&mut first_session, &mut second_session] {
+        let _ = state
+            .handle_request_for_session(
+                session,
+                &[json!("watch"), json!(root.clone())],
+                "/tmp/sock",
+            )
+            .envelopes();
+    }
+
+    let first = state
+        .handle_request_for_session(
+            &mut first_session,
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"fields": ["name"], "since": "n:shared"}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(first[0]["is_fresh_instance"], json!(true));
+
+    std::fs::write(root.join("after.txt"), b"after").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: root.join("after.txt"),
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+
+    let second = state
+        .handle_request_for_session(
+            &mut second_session,
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"fields": ["name"], "since": "n:shared"}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(second[0]["is_fresh_instance"], json!(false));
+    assert_eq!(second[0]["files"], json!(["after.txt"]));
+
+    let third = state
+        .handle_request_for_session(
+            &mut first_session,
+            &[
+                json!("query"),
+                json!(root),
+                json!({"fields": ["name"], "since": "n:shared"}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(third[0]["is_fresh_instance"], json!(false));
+    assert_eq!(third[0]["files"], json!([]));
+}
+
+#[test]
+fn watch_removal_and_readd_makes_previous_clock_fresh() {
+    let root = temp_root("query-watch-readd");
+    std::fs::write(root.join("before.txt"), b"before").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let initial = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name"]}),
+        ],
+        "/tmp/sock",
+    );
+    let old_clock = initial[0]["clock"].as_str().unwrap().to_string();
+
+    let deleted = state.handle_request(&[json!("watch-del"), json!(root.clone())], "/tmp/sock");
+    assert_eq!(deleted[0]["watch-del"], json!(true));
+    std::fs::remove_file(root.join("before.txt")).unwrap();
+    std::fs::write(root.join("after.txt"), b"after").unwrap();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let recovered = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "since": old_clock}),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(recovered[0]["is_fresh_instance"], json!(true));
+    assert_eq!(recovered[0]["files"], json!(["after.txt"]));
 }
 
 #[test]

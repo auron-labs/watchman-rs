@@ -60,6 +60,38 @@ fn state_model_recrawl_metadata_is_visible_through_view_contract() {
 }
 
 #[test]
+fn recrawl_invalidates_clock_identity_cursors_and_age_out_boundary() {
+    let root = temp_root("recrawl-boundaries");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+
+    let view = InMemoryView::new_pending(root, "test", 1);
+    view.mark_ready();
+    view.advance_tick();
+    let old_clock_prefix = view
+        .current_clock_string()
+        .rsplit_once(':')
+        .unwrap()
+        .0
+        .to_string();
+    view.set_named_cursor("n:stale", 1);
+    view.perform_age_out(0);
+
+    view.mark_recrawl("new-history");
+
+    let new_clock = view.current_clock_string();
+    let new_clock_prefix = new_clock.rsplit_once(':').unwrap().0;
+    assert_ne!(old_clock_prefix, new_clock_prefix);
+    assert!(view.named_cursor("n:stale").is_none());
+    for saved_tick in [0, 1, 99] {
+        assert!(view.query_is_fresh_instance(Some(&format!("{old_clock_prefix}:{saved_tick}"))));
+    }
+
+    view.advance_tick();
+    assert!(!view.query_is_fresh_instance(Some(&format!("{new_clock_prefix}:0"))));
+}
+
+#[test]
 fn state_model_tracks_pending_changes_and_file_records() {
     let root = temp_root("pending");
     std::fs::create_dir_all(&root).unwrap();
