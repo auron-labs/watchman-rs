@@ -114,16 +114,16 @@ where
             BSER_ARRAY => {
                 let guard = self.remaining_depth.acquire("array")?;
                 self.bunser.discard();
-                let nitems = self.bunser.check_next_int()?;
+                let nitems = self.check_count("array item count")?;
 
-                visitor.visit_seq(seq::SeqAccess::new(self, nitems as usize, &guard))
+                visitor.visit_seq(seq::SeqAccess::new(self, nitems, &guard))
             }
             BSER_OBJECT => {
                 let guard = self.remaining_depth.acquire("object")?;
                 self.bunser.discard();
-                let nitems = self.bunser.check_next_int()?;
+                let nitems = self.check_count("object item count")?;
 
-                visitor.visit_map(map::MapAccess::new(self, nitems as usize, &guard))
+                visitor.visit_map(map::MapAccess::new(self, nitems, &guard))
             }
             BSER_TRUE => self.visit_bool(visitor, true),
             BSER_FALSE => self.visit_bool(visitor, false),
@@ -137,8 +137,10 @@ where
                 // TODO: handle possible IO interruption better here -- will
                 // probably need some intermediate states.
                 let keys = self.template_keys()?;
-                let nitems = self.bunser.check_next_int()?;
-                let template = template::Template::new(self, keys, nitems as usize, &guard);
+                template::validate_keys(&keys)?;
+                let nitems = self.check_count("template item count")?;
+                self.bunser.check_template_expansion(keys.len(), nitems)?;
+                let template = template::Template::new(self, keys, nitems, &guard);
                 visitor.visit_seq(template)
             }
             BSER_REAL => self.visit_f64(visitor),
@@ -163,6 +165,11 @@ where
         // The list of keys is actually an array, so just use the deserializer
         // to process it.
         de::Deserialize::deserialize(self)
+    }
+
+    fn check_count(&mut self, kind: &str) -> Result<usize> {
+        let count = self.bunser.check_next_int()?;
+        self.bunser.check_count(kind, count)
     }
 
     fn visit_bytestring<V>(&mut self, visitor: V) -> Result<V::Value>
@@ -274,10 +281,10 @@ where
                 self.bunser.discard();
                 // For enum variants the object must have exactly one entry
                 // (named the variant, but serde will perform that check).
-                let nitems = self.bunser.check_next_int()?;
+                let nitems = self.check_count("enum object item count")?;
                 if nitems != 1 {
                     return Err(de::Error::invalid_value(
-                        de::Unexpected::Signed(nitems),
+                        de::Unexpected::Unsigned(nitems as u64),
                         &"integer `1`",
                     ));
                 }

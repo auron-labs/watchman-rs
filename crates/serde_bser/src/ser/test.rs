@@ -6,6 +6,7 @@
  */
 
 use std::f64::consts;
+use std::io;
 
 use serde::Serialize;
 
@@ -163,4 +164,35 @@ fn test_serializer_rejects_unsupported_wire_versions() {
         error,
         crate::Error::SerUnsupportedVersion { version: 3 }
     ));
+}
+
+#[derive(Debug)]
+struct ShortWriter {
+    writes_before_zero: usize,
+}
+
+impl io::Write for ShortWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.writes_before_zero == 0 {
+            return Ok(0);
+        }
+        self.writes_before_zero -= 1;
+        Ok(buf.len().min(1))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn serializer_terminates_on_zero_progress_writer() {
+    let error = serialize_v1(
+        ShortWriter {
+            writes_before_zero: 7,
+        },
+        "hello",
+    )
+    .unwrap_err();
+    assert!(matches!(error, crate::Error::Io(error) if error.kind() == io::ErrorKind::WriteZero));
 }

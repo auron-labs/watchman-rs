@@ -27,7 +27,10 @@ impl CountWrite {
 impl Write for CountWrite {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.count += buf.len();
+        self.count = self
+            .count
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::other("BSER byte count overflow"))?;
         Ok(buf.len())
     }
 

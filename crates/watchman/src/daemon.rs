@@ -42,11 +42,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+#[cfg(test)]
 const BSER_INT8: u8 = 0x03;
+#[cfg(test)]
 const BSER_INT16: u8 = 0x04;
+#[cfg(test)]
 const BSER_INT32: u8 = 0x05;
+#[cfg(test)]
 const BSER_INT64: u8 = 0x06;
-const MAX_REQUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(unix)]
 const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -90,6 +93,7 @@ struct SessionCleanup {
     session_id: u64,
 }
 
+#[derive(Debug)]
 enum ReadRequestResult {
     Request(Vec<u8>),
     Idle,
@@ -972,7 +976,7 @@ fn read_request(
         }
 
         let mut chunk = [0; 4096];
-        let read_len = MAX_REQUEST_FRAME_BYTES
+        let read_len = serde_bser::frame::MAX_FRAME_BYTES
             .checked_sub(pending.len())
             .ok_or_else(|| anyhow!("request frame exceeds maximum size"))?
             .min(chunk.len());
@@ -987,7 +991,7 @@ fn read_request(
                 if pending.is_empty() {
                     return Ok(ReadRequestResult::Idle);
                 }
-                continue;
+                return Err(anyhow!("timed out while reading request"));
             }
             Err(err) => return Err(err.into()),
         }
@@ -1307,89 +1311,34 @@ fn try_split_request(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
         return parse_bser_request_len(buffer);
     }
     let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') else {
-        if buffer.len() >= MAX_REQUEST_FRAME_BYTES {
+        if buffer.len() >= serde_bser::frame::MAX_FRAME_BYTES {
             return Err(anyhow!("request frame exceeds maximum size"));
         }
         return Ok(None);
     };
     let request_len = newline + 1;
-    if request_len > MAX_REQUEST_FRAME_BYTES {
+    if request_len > serde_bser::frame::MAX_FRAME_BYTES {
         return Err(anyhow!("request frame exceeds maximum size"));
     }
     Ok(Some(request_len))
 }
 
 fn parse_bser_request_len(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
-    if buffer.len() < 2 {
+    let Some(total_len) =
+        serde_bser::frame::parse_frame_length(buffer).map_err(|error| match error {
+            serde_bser::frame::FrameError::LengthOverflow
+            | serde_bser::frame::FrameError::FrameTooLarge { .. } => {
+                anyhow!("request frame exceeds maximum size")
+            }
+            error => anyhow!(error),
+        })?
+    else {
         return Ok(None);
-    }
-    let len_offset = match &buffer[..2] {
-        [0, 1] => 2,
-        [0, 2] => 6,
-        magic => return Err(anyhow!("invalid BSER header: {magic:?}")),
     };
-    let Some((payload_len, payload_offset)) = parse_bser_int(buffer, len_offset)? else {
-        return Ok(None);
-    };
-    if payload_len < 0 {
-        return Err(anyhow!(
-            "invalid negative BSER payload length: {payload_len}"
-        ));
-    }
-    let payload_len = usize::try_from(payload_len)
-        .map_err(|_| anyhow!("invalid BSER payload length overflow"))?;
-    let total_len = payload_offset
-        .checked_add(payload_len)
-        .ok_or_else(|| anyhow!("invalid BSER payload length overflow"))?;
-    if total_len > MAX_REQUEST_FRAME_BYTES {
-        return Err(anyhow!("request frame exceeds maximum size"));
-    }
     if buffer.len() < total_len {
         return Ok(None);
     }
     Ok(Some(total_len))
-}
-
-fn parse_bser_int(buffer: &[u8], offset: usize) -> anyhow::Result<Option<(i64, usize)>> {
-    let Some(opcode) = buffer.get(offset).copied() else {
-        return Ok(None);
-    };
-    match opcode {
-        BSER_INT8 => {
-            let Some(value) = buffer.get(offset + 1).copied() else {
-                return Ok(None);
-            };
-            Ok(Some((i8::from_le_bytes([value]) as i64, offset + 2)))
-        }
-        BSER_INT16 => {
-            let end = offset + 3;
-            let Some(bytes) = buffer.get(offset + 1..end) else {
-                return Ok(None);
-            };
-            Ok(Some((
-                i16::from_le_bytes(bytes.try_into().unwrap()) as i64,
-                end,
-            )))
-        }
-        BSER_INT32 => {
-            let end = offset + 5;
-            let Some(bytes) = buffer.get(offset + 1..end) else {
-                return Ok(None);
-            };
-            Ok(Some((
-                i32::from_le_bytes(bytes.try_into().unwrap()) as i64,
-                end,
-            )))
-        }
-        BSER_INT64 => {
-            let end = offset + 9;
-            let Some(bytes) = buffer.get(offset + 1..end) else {
-                return Ok(None);
-            };
-            Ok(Some((i64::from_le_bytes(bytes.try_into().unwrap()), end)))
-        }
-        _ => Err(anyhow!("invalid BSER int opcode: {opcode:#x}")),
-    }
 }
 
 #[cfg(unix)]
@@ -1459,8 +1408,6 @@ enum DecodeRequestError {
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
     use std::io::{Cursor, Error, ErrorKind, Read};
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1475,7 +1422,7 @@ mod tests {
 
     use super::{
         Encoding, NegotiatedEncoding, SessionCleanup, SocketPermissions, bser_value_to_json,
-        configure_socket_file, decode_and_validate_request, decode_request,
+        configure_socket_file, decode_and_validate_request, decode_request, handle_client,
         malformed_request_error, parse_bser_request_len, proxy_connection, read_request,
         try_split_request, write_envelope,
     };
@@ -1483,6 +1430,7 @@ mod tests {
     use crate::session::ClientSession;
     #[cfg(unix)]
     use crate::socket_perms::{DirectoryHandle, SockAccess};
+    use serde_bser::frame::MAX_FRAME_BYTES;
     use serde_json::json;
 
     #[test]
@@ -1686,6 +1634,51 @@ mod tests {
 
         let idle = read_request(&mut TimeoutReader, &mut pending).unwrap();
         assert!(matches!(idle, super::ReadRequestResult::Idle));
+    }
+
+    #[test]
+    fn read_request_stops_when_a_partial_peer_makes_no_progress() {
+        let mut pending = vec![0, 1];
+
+        struct TimeoutReader;
+
+        impl Read for TimeoutReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(Error::new(ErrorKind::TimedOut, "timed out"))
+            }
+        }
+
+        let error = read_request(&mut TimeoutReader, &mut pending).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("timed out while reading request")
+        );
+    }
+
+    #[test]
+    fn malformed_peer_does_not_poison_the_daemon_state() {
+        let state = Arc::new(Mutex::new(ProtocolState::default()));
+        let mut malformed = vec![0, 1, super::BSER_INT64];
+        malformed.extend_from_slice(&i64::MAX.to_le_bytes());
+        let error = handle_client(
+            Cursor::new(malformed),
+            Arc::clone(&state),
+            "/tmp/sock",
+            |_stream, _state, _request_bytes, _request| Ok(false),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exceeds maximum"));
+
+        let mut valid = Cursor::new(b"[\"get-pid\"]\n".to_vec());
+        handle_client(
+            &mut valid,
+            state,
+            "/tmp/sock",
+            |_stream, _state, _request_bytes, _request| Ok(false),
+        )
+        .expect("a later client should still be served");
+        assert!(!valid.into_inner().is_empty());
     }
 
     #[test]

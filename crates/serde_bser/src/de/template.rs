@@ -28,6 +28,20 @@ use crate::header::*;
 #[derive(Clone, Debug, Deserialize)]
 pub struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
 
+pub fn validate_keys(keys: &[Key<'_>]) -> Result<()> {
+    if keys.is_empty() {
+        return Err(Error::DeCustom {
+            msg: "BSER template must contain at least one key".into(),
+        });
+    }
+    if keys.iter().any(|key| key.0.is_empty()) {
+        return Err(Error::DeCustom {
+            msg: "BSER template keys must not be empty".into(),
+        });
+    }
+    Ok(())
+}
+
 /// A BSER template is logically an array of objects, all with the same or
 /// similar keys.
 ///
@@ -166,17 +180,20 @@ where
     where
         K: de::DeserializeSeed<'de>,
     {
-        if self.cur == self.keys.len() {
-            Ok(None)
-        } else {
+        while self.cur < self.keys.len() {
             let cur = self.cur;
             self.cur += 1;
+            if self.de.bunser.peek()? == BSER_SKIP {
+                self.de.bunser.discard();
+                continue;
+            }
             let obj_de = KeyDeserializer {
                 key: &self.keys[cur],
             };
             let value = seed.deserialize(obj_de)?;
-            Ok(Some(value))
+            return Ok(Some(value));
         }
+        Ok(None)
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value>

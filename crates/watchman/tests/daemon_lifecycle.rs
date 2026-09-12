@@ -2676,8 +2676,6 @@ fn independent_v1_decoder_parses_string_payloads_and_rejects_unicode_opcodes() {
 #[cfg(unix)]
 #[test]
 fn oversized_daemon_peer_is_rejected_without_affecting_valid_peer() {
-    const MAX_REQUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
     let _guard = lifecycle_test_lock();
     signals::reset_stop_state_for_test();
     let socket = unique_path("bounded-request.sock");
@@ -2704,7 +2702,7 @@ fn oversized_daemon_peer_is_rejected_without_affecting_valid_peer() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("stream timeout should be configurable");
     let mut frame = vec![0, 2, 0, 0, 0, 0, 0x05];
-    frame.extend_from_slice(&(MAX_REQUEST_FRAME_BYTES as i32).to_le_bytes());
+    frame.extend_from_slice(&(serde_bser::frame::MAX_FRAME_BYTES as i32).to_le_bytes());
     oversized
         .write_all(&frame)
         .expect("oversized declaration write should succeed");
@@ -2932,46 +2930,8 @@ fn read_bser_frame_with_timeout(stream: &mut UnixStream, timeout: Duration) -> V
 
 #[cfg(unix)]
 fn bser_frame_len(buffer: &[u8]) -> Option<usize> {
-    if buffer.len() < 2 {
-        return None;
-    }
-    let len_offset = match &buffer[..2] {
-        [0, 1] => 2,
-        [0, 2] => 6,
-        _ => panic!("unexpected BSER header: {buffer:?}"),
-    };
-    let (payload_len, payload_offset) = parse_bser_int(buffer, len_offset)?;
-    if payload_len < 0 {
-        return None;
-    }
-    payload_offset.checked_add(payload_len as usize)
-}
-
-#[cfg(unix)]
-fn parse_bser_int(buffer: &[u8], offset: usize) -> Option<(i64, usize)> {
-    let opcode = *buffer.get(offset)?;
-    match opcode {
-        0x03 => Some((
-            i8::from_le_bytes([*buffer.get(offset + 1)?]) as i64,
-            offset + 2,
-        )),
-        0x04 => {
-            let end = offset + 3;
-            let bytes: [u8; 2] = buffer.get(offset + 1..end)?.try_into().ok()?;
-            Some((i16::from_le_bytes(bytes) as i64, end))
-        }
-        0x05 => {
-            let end = offset + 5;
-            let bytes: [u8; 4] = buffer.get(offset + 1..end)?.try_into().ok()?;
-            Some((i32::from_le_bytes(bytes) as i64, end))
-        }
-        0x06 => {
-            let end = offset + 9;
-            let bytes: [u8; 8] = buffer.get(offset + 1..end)?.try_into().ok()?;
-            Some((i64::from_le_bytes(bytes), end))
-        }
-        _ => panic!("unexpected BSER int opcode: {opcode:#x}"),
-    }
+    serde_bser::frame::parse_frame_length(buffer)
+        .unwrap_or_else(|error| panic!("unexpected BSER frame: {error}"))
 }
 
 #[cfg(unix)]

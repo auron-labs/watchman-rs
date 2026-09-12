@@ -48,8 +48,6 @@ use bytes::Bytes;
 use bytes::BytesMut;
 use futures::future::FutureExt;
 use futures::stream::StreamExt;
-use serde_bser::de::Bunser;
-use serde_bser::de::SliceRead;
 pub use serde_bser::value::Value;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
@@ -517,47 +515,34 @@ impl Decoder for BserSplitter {
     type Error = TaskError;
 
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
-        if buf.len() > MAX_FRAME_BYTES {
-            return Err(TaskError::FrameTooLarge);
-        }
-        let mut bunser = Bunser::new(SliceRead::new(buf.as_ref()));
-
-        let pdu = match bunser.read_pdu() {
-            Ok(pdu) => pdu,
-            Err(source) => {
-                const BUF_SIZE: usize = 16;
-
-                let missing = BUF_SIZE.saturating_sub(buf.len());
-
-                if missing > 0 {
-                    buf.reserve(missing);
-                    return Ok(None);
-                }
-
-                return Err(TaskError::Deserialize {
-                    source: source.into(),
-                    data: buf.to_vec(),
-                });
-            }
+        let Some(total_size) = parse_frame_length(buf.as_ref())? else {
+            return Ok(None);
         };
 
-        let total_size = (pdu.start + pdu.len) as usize;
-
-        if total_size > MAX_FRAME_BYTES {
-            return Err(TaskError::FrameTooLarge);
-        }
-
-        let missing = total_size.saturating_sub(buf.len());
-        if missing > 0 {
-            buf.reserve(missing);
+        if buf.len() < total_size {
+            buf.reserve(total_size - buf.len());
             return Ok(None);
         }
 
         let ret = buf.split_to(total_size);
         Ok(Some(ret.freeze()))
     }
+}
+
+fn parse_frame_length(buf: &[u8]) -> Result<Option<usize>, TaskError> {
+    serde_bser::frame::parse_frame_length(buf).map_err(|error| match error {
+        serde_bser::frame::FrameError::LengthOverflow
+        | serde_bser::frame::FrameError::FrameTooLarge { .. } => TaskError::FrameTooLarge,
+        error => TaskError::Deserialize {
+            source: error.into(),
+            data: bounded_error_data(buf),
+        },
+    })
+}
+
+fn bounded_error_data(buf: &[u8]) -> Vec<u8> {
+    const MAX_ERROR_BYTES: usize = 4096;
+    buf[..buf.len().min(MAX_ERROR_BYTES)].to_vec()
 }
 
 #[derive(Clone)]
@@ -1204,6 +1189,62 @@ mod tests {
         assert_eq!(frames, read_bser(&buf, buf.len()).await.as_slice());
     }
 
+    #[test]
+    fn decoder_accepts_every_split_position() {
+        let frames = [
+            Bytes::from_static(
+                b"\x00\x02\x00\x00\x00\x00\x03\x0d\x01\x03\x01\x02\x03\x05value\x03*",
+            ),
+            Bytes::from_static(b"\x00\x01\x05\x0d\x00\x00\x00\x01\x03\x01\x02\x03\x05value\x03*"),
+        ];
+        for frame in frames {
+            for split in 0..=frame.len() {
+                let mut bytes = BytesMut::from(&frame[..split]);
+                let first = BserSplitter.decode(&mut bytes).unwrap();
+                if split < frame.len() {
+                    assert!(first.is_none(), "split {split} produced a partial frame");
+                    bytes.extend_from_slice(&frame[split..]);
+                    assert_eq!(
+                        BserSplitter.decode(&mut bytes).unwrap(),
+                        Some(frame.clone())
+                    );
+                } else {
+                    assert_eq!(first, Some(frame.clone()));
+                }
+                assert!(bytes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_splits_coalesced_frames_without_aggregate_limit() {
+        let payload_len = serde_bser::frame::MAX_FRAME_BYTES / 2 + 100;
+        let mut input = BytesMut::new();
+        for _ in 0..2 {
+            let string_len = payload_len - 12;
+            let mut frame = vec![0, 2, 0, 0, 0, 0, 0x05];
+            frame.extend_from_slice(&(payload_len as i32).to_le_bytes());
+            frame.extend_from_slice(&[0, 0x05]);
+            frame.extend_from_slice(&1_i32.to_le_bytes());
+            frame.extend_from_slice(&[0x02, 0x05]);
+            frame.extend_from_slice(&(string_len as i32).to_le_bytes());
+            frame.resize(frame.len() + string_len, 0);
+            input.extend_from_slice(&frame);
+        }
+
+        let first = BserSplitter
+            .decode(&mut input)
+            .unwrap()
+            .expect("first frame");
+        assert_eq!(first.len(), payload_len + 11);
+        let second = BserSplitter
+            .decode(&mut input)
+            .unwrap()
+            .expect("second frame");
+        assert_eq!(second.len(), payload_len + 11);
+        assert!(input.is_empty());
+    }
+
     #[tokio::test]
     async fn test_decoder_accepts_independent_v1_frame() {
         let frame = b"\x00\x01\x05\x0d\x00\x00\x00\x01\x03\x01\x02\x03\x05value\x03*";
@@ -1224,8 +1265,7 @@ mod tests {
 
         bytes.extend_from_slice(&[0; 10]);
         let r1 = BserSplitter.decode(&mut bytes);
-        assert!(r1.is_ok());
-        assert!(r1.unwrap().is_none());
+        assert!(matches!(r1, Err(TaskError::Deserialize { .. })));
 
         bytes.extend_from_slice(&[0; 10]);
         let r1 = BserSplitter.decode(&mut bytes);
@@ -1234,7 +1274,12 @@ mod tests {
 
     #[test]
     fn decoder_rejects_oversized_frames_before_reserving_memory() {
-        let mut bytes = BytesMut::from(vec![0_u8; 16 * 1024 * 1024 + 1].as_slice());
+        let mut bytes = BytesMut::from(
+            [
+                0, 2, 0, 0, 0, 0, 0x06, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+            ]
+            .as_slice(),
+        );
         assert!(matches!(
             BserSplitter.decode(&mut bytes),
             Err(TaskError::FrameTooLarge)

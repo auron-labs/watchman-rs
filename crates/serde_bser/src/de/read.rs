@@ -142,7 +142,9 @@ impl<'a> DeRead<'a> for SliceRead<'a> {
 
     #[inline]
     fn discard(&mut self) {
-        self.index += 1;
+        if self.index < self.slice.len() {
+            self.index += 1;
+        }
     }
 
     fn next_bytes<'s>(
@@ -152,11 +154,15 @@ impl<'a> DeRead<'a> for SliceRead<'a> {
     ) -> anyhow::Result<Reference<'a, 's, [u8]>> {
         // BSER has no escaping or anything similar, so just go ahead and return
         // a reference to the bytes.
-        if self.index + len > self.slice.len() {
+        let end = self
+            .index
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("byte range overflow while parsing bytes/string"))?;
+        if end > self.slice.len() {
             bail!("eof while parsing bytes/string");
         }
-        let borrowed = &self.slice[self.index..(self.index + len)];
-        self.index += len;
+        let borrowed = &self.slice[self.index..end];
+        self.index = end;
         Ok(Reference::Borrowed(borrowed))
     }
 }
@@ -210,6 +216,9 @@ where
         len: usize,
         scratch: &'s mut Vec<u8>,
     ) -> anyhow::Result<Reference<'de, 's, [u8]>> {
+        if len == 0 && self.peeked.is_some() {
+            bail!("cannot read zero bytes while a byte is peeked");
+        }
         scratch.resize(len, 0);
         let mut idx = 0;
         if self.peeked.is_some() {

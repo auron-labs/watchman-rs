@@ -178,6 +178,12 @@ where
     pub fn flush(&mut self) -> io::Result<()> {
         while self.offset < self.scratch.len() {
             match self.writer.write(&self.scratch[self.offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "BSER writer made no progress",
+                    ));
+                }
                 Ok(n) => self.offset += n,
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
@@ -261,6 +267,14 @@ where
         let result = value.serialize(&mut *self);
         self.serializing_map_key = was_map_key;
         result
+    }
+
+    fn put_len(&mut self, len: usize, kind: &'static str) -> Result<()> {
+        let len = i64::try_from(len).map_err(|_| Error::SerCustom {
+            msg: format!("BSER {kind} length is too large: {len}"),
+        })?;
+        self.put_i64(len);
+        Ok(())
     }
 }
 
@@ -384,7 +398,7 @@ where
         } else {
             BSER_UTF8STRING
         });
-        self.put_i64(v.len() as i64);
+        self.put_len(v.len(), "string")?;
         self.scratch.extend_from_slice(v.as_bytes());
         Ok(())
     }
@@ -393,7 +407,7 @@ where
     fn serialize_bytes(self, v: &[u8]) -> Result<()> {
         self.maybe_flush()?;
         self.scratch.push(BSER_BYTESTRING);
-        self.put_i64(v.len() as i64);
+        self.put_len(v.len(), "byte string")?;
         self.scratch.extend_from_slice(v);
         Ok(())
     }
@@ -472,7 +486,7 @@ where
         // (A, B, C) etc. Serialize this as an array.
         self.maybe_flush()?;
         self.scratch.push(BSER_ARRAY);
-        self.put_i64(len as i64);
+        self.put_len(len, "array")?;
         Ok(Compound { ser: self })
     }
 
@@ -515,7 +529,7 @@ where
         self.maybe_flush()?;
         // BSER objects are serialized as <BSER_OBJECT><len>(<key><value>...).
         self.scratch.push(BSER_OBJECT);
-        self.put_i64(len as i64);
+        self.put_len(len, "object")?;
         Ok(Compound { ser: self })
     }
 

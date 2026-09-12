@@ -26,6 +26,21 @@ pub enum Error {
     #[error("while deserializing BSER: recursion limit exceeded with {}", .kind)]
     DeRecursionLimitExceeded { kind: String },
 
+    #[error("while deserializing BSER: invalid {} length {}", .kind, .length)]
+    DeInvalidLength { kind: String, length: i64 },
+
+    #[error(
+        "while deserializing BSER: {} length {} exceeds maximum {}",
+        .kind,
+        .length,
+        .max
+    )]
+    DeLengthTooLarge {
+        kind: String,
+        length: usize,
+        max: usize,
+    },
+
     #[error("Expected {} bytes read, but only read {} bytes", .expected, .read)]
     DeEof { expected: usize, read: usize },
 

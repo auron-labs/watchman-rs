@@ -18,10 +18,15 @@ use crate::de::SliceRead;
 use crate::from_reader;
 use crate::from_slice;
 use crate::header::BSER_ARRAY;
+use crate::header::BSER_BYTESTRING;
 use crate::header::BSER_FALSE;
+use crate::header::BSER_INT32;
 use crate::header::BSER_OBJECT;
+use crate::header::BSER_SKIP;
+use crate::header::BSER_TEMPLATE;
 use crate::header::BSER_TRUE;
 use crate::header::BSER_UTF8STRING;
+use crate::value::Value;
 
 const BASIC_V1_SERIALIZED: &[u8] = b"\x00\x01\x053\x00\x00\x00\x01\x03\x03\r\x03\x04name\
                                   \r\x03\x08watchman\r\x03\x06values\x00\x03\x03\x03\x07\
@@ -619,5 +624,178 @@ fn test_arrays_untagged_enum() {
                 },
             ],
         })
+    );
+}
+
+fn append_int(bytes: &mut Vec<u8>, value: i64) {
+    if (-128..=127).contains(&value) {
+        bytes.extend_from_slice(&[crate::header::BSER_INT8, value as u8]);
+    } else if (i16::MIN as i64..=i16::MAX as i64).contains(&value) {
+        bytes.push(crate::header::BSER_INT16);
+        bytes.extend_from_slice(&(value as i16).to_le_bytes());
+    } else if (i32::MIN as i64..=i32::MAX as i64).contains(&value) {
+        bytes.push(crate::header::BSER_INT32);
+        bytes.extend_from_slice(&(value as i32).to_le_bytes());
+    } else {
+        bytes.push(crate::header::BSER_INT64);
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn v2_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0, 2, 0, 0, 0, 0];
+    append_int(&mut frame, payload.len() as i64);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+#[test]
+fn malformed_lengths_and_payload_boundaries_return_errors() {
+    for payload in [
+        vec![BSER_ARRAY, 0x03, 0xff],
+        vec![BSER_OBJECT, 0x03, 0xff],
+        vec![
+            BSER_ARRAY, 0x06, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        ],
+        vec![BSER_BYTESTRING, 0x03, 0xff],
+        vec![
+            BSER_BYTESTRING,
+            0x06,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0x7f,
+        ],
+        vec![BSER_BYTESTRING, 0x03, 0x03, b'x'],
+    ] {
+        assert!(
+            from_slice::<Value>(&v2_frame(&payload)).is_err(),
+            "malformed payload unexpectedly decoded: {payload:?}"
+        );
+    }
+
+    let mut oversized_pdu = vec![0, 2, 0, 0, 0, 0, crate::header::BSER_INT64];
+    oversized_pdu.extend_from_slice(&i64::MAX.to_le_bytes());
+    assert!(from_slice::<Value>(&oversized_pdu).is_err());
+
+    assert!(from_slice::<Value>(&[0, 2, 0, 0, 0, 0, 0x03, 0xff]).is_err());
+}
+
+#[test]
+fn direct_decoder_enforces_total_frame_limit() {
+    fn v1_header(payload_len: usize) -> Vec<u8> {
+        let mut header = vec![0, 1, BSER_INT32];
+        header.extend_from_slice(&(payload_len as i32).to_le_bytes());
+        header
+    }
+
+    let header_len = v1_header(0).len();
+    let exact_payload_len = crate::frame::MAX_FRAME_BYTES - header_len;
+    let exact = v1_header(exact_payload_len);
+    let pdu = Bunser::new(SliceRead::new(&exact)).read_pdu().unwrap();
+    assert_eq!(pdu.len, exact_payload_len as i64);
+
+    let oversized = v1_header(crate::frame::MAX_FRAME_BYTES);
+    let Err(error) = Bunser::new(SliceRead::new(&oversized)).read_pdu() else {
+        panic!("frame larger than the total limit was accepted");
+    };
+    assert!(matches!(
+        error,
+        crate::Error::DeLengthTooLarge { kind, length, max }
+            if kind == "BSER frame"
+                && length == crate::frame::MAX_FRAME_BYTES + header_len
+                && max == crate::frame::MAX_FRAME_BYTES
+    ));
+}
+
+#[test]
+fn templates_reject_invalid_keys_and_bound_expansion() {
+    let empty_keys = v2_frame(&[BSER_TEMPLATE, BSER_ARRAY, 0x03, 0x00, 0x03, 0x00]);
+    assert!(from_slice::<Value>(&empty_keys).is_err());
+
+    let empty_key = v2_frame(&[
+        BSER_TEMPLATE,
+        BSER_ARRAY,
+        0x03,
+        0x01,
+        BSER_BYTESTRING,
+        0x03,
+        0x00,
+        0x03,
+        0x00,
+    ]);
+    assert!(from_slice::<Value>(&empty_key).is_err());
+
+    let invalid_key = v2_frame(&[
+        BSER_TEMPLATE,
+        BSER_ARRAY,
+        0x03,
+        0x01,
+        0x03,
+        0x01,
+        0x03,
+        0x00,
+    ]);
+    assert!(from_slice::<Value>(&invalid_key).is_err());
+
+    let item_count = 500_001_i64;
+    let mut payload = vec![BSER_TEMPLATE, BSER_ARRAY, 0x03, 0x02];
+    for key in [b"a", b"b"] {
+        payload.extend_from_slice(&[BSER_BYTESTRING, 0x03, 0x01, key[0]]);
+    }
+    append_int(&mut payload, item_count);
+    payload.resize(payload.len() + item_count as usize, BSER_SKIP);
+    assert!(from_slice::<Value>(&v2_frame(&payload)).is_err());
+}
+
+#[test]
+fn template_skip_is_missing_in_dynamic_values() {
+    let bser_v2 = b"\x00\x02\x00\x00\x00\x00\x05(\x00\x00\x00\x0b\x00\x03\x03\x02\x03\x03abc\x02\x03\x03def\x02\x03\x03ghi\x03\x02\x03{\x02\x03\x03bar\n\x04\xc8\x01\x0c\x04\x15\x03";
+    let Value::Array(rows) = from_slice::<Value>(bser_v2).unwrap() else {
+        panic!("expected template array");
+    };
+    let Value::Object(second) = &rows[1] else {
+        panic!("expected template row object");
+    };
+    assert!(!second.contains_key("def"));
+    assert_eq!(second.get("ghi"), Some(&Value::Integer(789)));
+}
+
+#[test]
+fn zero_progress_reader_returns_an_error() {
+    struct ZeroReader;
+
+    impl std::io::Read for ZeroReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    assert!(from_reader::<_, Value>(ZeroReader).is_err());
+}
+
+#[test]
+fn short_reader_still_decodes_a_valid_frame() {
+    struct OneByteReader(Cursor<Vec<u8>>);
+
+    impl std::io::Read for OneByteReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut byte = [0; 1];
+            let read = self.0.read(&mut byte)?;
+            if read == 1 {
+                buf[0] = byte[0];
+            }
+            Ok(read)
+        }
+    }
+
+    let frame = v2_frame(&[crate::header::BSER_TRUE]);
+    assert_eq!(
+        from_reader::<_, Value>(OneByteReader(Cursor::new(frame))).unwrap(),
+        Value::Bool(true)
     );
 }

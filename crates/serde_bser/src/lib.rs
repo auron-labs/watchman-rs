@@ -10,6 +10,7 @@
 pub mod bytestring;
 pub mod de;
 mod errors;
+pub mod frame;
 mod header;
 pub mod ser;
 pub mod value;
