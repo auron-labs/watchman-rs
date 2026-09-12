@@ -28,8 +28,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(unix)]
 use std::time::Duration;
-#[cfg(unix)]
-use watchman::pdu::GetSockNameResponse;
 
 pub mod common;
 
@@ -985,10 +983,7 @@ fn binary_cli_request_mode_discovers_socket_and_proxies_get_sockname() {
         .expect("watchman cli request should run");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    let response: GetSockNameResponse =
-        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
-    assert_eq!(response.sockname, Some(socket.clone()));
-    assert_eq!(response.unix_domain, Some(socket.clone()));
+    assert_independent_sockname_response(&output.stdout, &socket, true);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1029,10 +1024,7 @@ fn binary_cli_request_mode_accepts_no_spawn_compat_flag() {
         .expect("watchman cli request should run");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    let response: GetSockNameResponse =
-        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
-    assert_eq!(response.sockname, Some(socket.clone()));
-    assert_eq!(response.unix_domain, Some(socket.clone()));
+    assert_independent_sockname_response(&output.stdout, &socket, true);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1325,9 +1317,7 @@ fn binary_cli_request_mode_server_encoding_json_is_independent_of_output_encodin
         output.stdout.get(..8).unwrap_or(&output.stdout)
     );
 
-    let response: serde_json::Value =
-        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
-    assert_eq!(response["sockname"], socket.display().to_string());
+    assert_independent_sockname_response(&output.stdout, &socket, false);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1387,9 +1377,7 @@ fn binary_cli_request_mode_accepts_bser_json_command_stdin_and_defaults_output_t
         output.stdout.get(..8).unwrap_or(&output.stdout)
     );
 
-    let response: serde_json::Value =
-        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
-    assert_eq!(response["sockname"], socket.display().to_string());
+    assert_independent_sockname_response(&output.stdout, &socket, false);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1544,9 +1532,7 @@ fn binary_cli_request_mode_auto_spawns_daemon_when_discovery_is_missing() {
         .expect("watchman cli request should auto-spawn");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    let response: GetSockNameResponse =
-        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
-    assert_eq!(response.sockname, Some(socket.clone()));
+    assert_independent_sockname_response(&output.stdout, &socket, true);
     wait_for_socket(&socket);
     wait_for_file(&discovery);
 
@@ -1604,9 +1590,7 @@ fn binary_cli_request_mode_explicit_sockname_auto_spawns_daemon() {
         .expect("watchman cli request should auto-spawn with explicit sockname");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    let response: GetSockNameResponse =
-        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
-    assert_eq!(response.sockname, Some(socket.clone()));
+    assert_independent_sockname_response(&output.stdout, &socket, true);
     wait_for_socket(&socket);
     wait_for_file(&pidfile);
 
@@ -1670,9 +1654,7 @@ fn binary_cli_request_mode_no_spawn_uses_default_socket_when_discovery_is_missin
         .expect("watchman cli request should run without spawning");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    let response: GetSockNameResponse =
-        serde_bser::from_slice(&output.stdout).expect("cli output should be bser");
-    assert_eq!(response.sockname, Some(socket.clone()));
+    assert_independent_sockname_response(&output.stdout, &socket, true);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1779,7 +1761,13 @@ fn binary_cli_request_mode_accepts_upstream_bser_output_encoding_alias() {
     );
 
     let response = decode_bser_v1_response(&output.stdout);
-    assert_eq!(response["sockname"], socket.display().to_string());
+    let expected_sockname = socket.display().to_string();
+    assert_eq!(
+        response
+            .object_field(b"sockname")
+            .and_then(IndependentBserValue::as_text),
+        Some(expected_sockname.as_str())
+    );
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -2447,6 +2435,9 @@ fn sigterm_allows_socket_rebind() {
 #[cfg(unix)]
 #[test]
 fn daemon_round_trips_bser_v1_requests_on_one_connection() {
+    const GET_PID_V1_REQUEST: &[u8] =
+        b"\x00\x01\x05\x0d\x00\x00\x00\x00\x03\x01\x02\x03\x07get-pid";
+
     let _guard = lifecycle_test_lock();
     signals::reset_stop_state_for_test();
     let socket = unique_path("bser-v1.sock");
@@ -2474,13 +2465,14 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
         .expect("stream timeout should be configurable");
 
     stream
-        .write_all(&encode_bser_v1(&[json!("get-pid")]))
+        .write_all(GET_PID_V1_REQUEST)
         .expect("get-pid write should succeed");
     let pid_response = read_bser_frame(&mut stream);
     assert_eq!(&pid_response[..3], &[0, 1, 0x05]);
     assert!(
-        decode_bser_v1_response(&pid_response)["pid"]
-            .as_u64()
+        decode_bser_v1_response(&pid_response)
+            .object_field(b"pid")
+            .and_then(IndependentBserValue::as_integer)
             .is_some()
     );
 
@@ -2493,8 +2485,11 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
     let version_response = read_bser_frame(&mut stream);
     assert_eq!(&version_response[..3], &[0, 1, 0x05]);
     assert_eq!(
-        decode_bser_v1_response(&version_response)["capabilities"]["bser-v2"],
-        json!(true)
+        decode_bser_v1_response(&version_response)
+            .object_field(b"capabilities")
+            .and_then(|value| value.object_field(b"bser-v2"))
+            .and_then(IndependentBserValue::as_bool),
+        Some(true)
     );
 
     stream
@@ -2502,8 +2497,10 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
         .expect("shutdown write should succeed");
     let shutdown_response = read_bser_frame(&mut stream);
     assert_eq!(
-        decode_bser_v1_response(&shutdown_response)["shutdown-server"],
-        json!(true)
+        decode_bser_v1_response(&shutdown_response)
+            .object_field(b"shutdown-server")
+            .and_then(IndependentBserValue::as_bool),
+        Some(true)
     );
 
     drop(stream);
@@ -2515,6 +2512,165 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
     wait_for_absence(&socket);
     wait_for_absence(&pidfile);
     signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("bser-v2-capabilities.sock");
+    let pidfile = unique_path("bser-v2-capabilities.pid");
+    let root = unique_path("bser-v2-capabilities-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let args = Args {
+        foreground: true,
+        inetd: false,
+        no_site_spawner: false,
+        unix_listener_path: socket.clone(),
+        named_pipe_path: None,
+        logfile: None,
+        log_level: None,
+        verbose: false,
+        statefile: None,
+        no_save_state: true,
+        pidfile: Some(pidfile.clone()),
+    };
+
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    for capabilities in 0..=3 {
+        let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("stream timeout should be configurable");
+
+        write_v2_request(&mut stream, capabilities, &json!(["watch-project", root]));
+        let watch = decode_v2_frame(&read_bser_frame_with_timeout(
+            &mut stream,
+            Duration::from_secs(2),
+        ));
+        assert_v2_header_and_string_contract(
+            &watch,
+            capabilities,
+            expected_normal_string_kind(capabilities),
+        );
+
+        write_v2_request(&mut stream, capabilities, &json!(["version"]));
+        let success = decode_v2_frame(&read_bser_frame_with_timeout(
+            &mut stream,
+            Duration::from_secs(2),
+        ));
+        assert_v2_header_and_string_contract(
+            &success,
+            capabilities,
+            expected_normal_string_kind(capabilities),
+        );
+        assert!(success.value.object_field(b"version").is_some());
+
+        write_v2_request(
+            &mut stream,
+            capabilities,
+            &json!(["command-that-does-not-exist"]),
+        );
+        let error = decode_v2_frame(&read_bser_frame_with_timeout(
+            &mut stream,
+            Duration::from_secs(2),
+        ));
+        assert_v2_header_and_string_contract(
+            &error,
+            capabilities,
+            expected_error_string_kind(capabilities),
+        );
+        assert!(error.value.object_field(b"error").is_some());
+
+        let subscription = format!("capability-{capabilities}");
+        write_v2_request(
+            &mut stream,
+            capabilities,
+            &json!(["subscribe", root, subscription, {"fields": ["name"]}]),
+        );
+        let subscribe_ack = decode_v2_frame(&read_bser_frame_with_timeout(
+            &mut stream,
+            Duration::from_secs(2),
+        ));
+        assert_v2_header_and_string_contract(
+            &subscribe_ack,
+            capabilities,
+            expected_normal_string_kind(capabilities),
+        );
+        let initial = decode_v2_frame(&read_bser_frame_with_timeout(
+            &mut stream,
+            Duration::from_secs(2),
+        ));
+        assert_v2_header_and_string_contract(
+            &initial,
+            capabilities,
+            expected_normal_string_kind(capabilities),
+        );
+
+        write_v2_request(&mut stream, capabilities, &json!(["debug-recrawl", root]));
+        let recrawl_ack = decode_v2_frame(&read_bser_frame_with_timeout(
+            &mut stream,
+            Duration::from_secs(2),
+        ));
+        assert_v2_header_and_string_contract(
+            &recrawl_ack,
+            capabilities,
+            expected_normal_string_kind(capabilities),
+        );
+        let delayed = decode_v2_frame(&read_bser_frame_with_timeout(
+            &mut stream,
+            Duration::from_secs(5),
+        ));
+        assert_v2_header_and_string_contract(
+            &delayed,
+            capabilities,
+            expected_normal_string_kind(capabilities),
+        );
+        assert_eq!(
+            delayed
+                .value
+                .object_field(b"subscription")
+                .and_then(IndependentBserValue::as_text),
+            Some(subscription.as_str())
+        );
+        assert_eq!(
+            delayed
+                .value
+                .object_field(b"unilateral")
+                .and_then(IndependentBserValue::as_bool),
+            Some(true)
+        );
+    }
+
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn independent_v1_decoder_parses_string_payloads_and_rejects_unicode_opcodes() {
+    let valid = b"\x00\x01\x05\x11\x00\x00\x00\x01\x03\x01\x02\x03\x07payload\x02\x03\x01\x0d";
+    let (_, _, value) = decode_independent_bser_frame(valid).unwrap();
+    let IndependentBserValue::String(payload) = value.object_field(b"payload").unwrap() else {
+        panic!("payload should be a string");
+    };
+    assert_eq!(payload.kind, IndependentBserStringKind::Byte);
+    assert_eq!(payload.bytes, [0x0d]);
+
+    let mut unicode = valid.to_vec();
+    unicode[20] = 0x0d;
+    assert!(decode_independent_bser_frame(&unicode).is_err());
 }
 
 #[cfg(unix)]
@@ -2707,33 +2863,62 @@ fn send_json_request(path: &std::path::Path, request: &serde_json::Value) -> ser
 
 #[cfg(unix)]
 fn encode_bser_v1(value: &impl serde::Serialize) -> Vec<u8> {
-    let v2 = serde_bser::ser::serialize(Vec::new(), value).unwrap();
-    let (payload_len, payload_offset) = parse_bser_int(&v2, 6).unwrap();
-    assert!(payload_len >= 0, "payload length should be non-negative");
-    let payload_end = payload_offset
-        .checked_add(payload_len as usize)
-        .expect("payload length should not overflow");
-    let payload = &v2[payload_offset..payload_end];
+    serde_bser::serialize_v1(Vec::new(), value).unwrap()
+}
 
-    let mut v1 = Vec::with_capacity(payload.len() + 7);
-    v1.extend_from_slice(&[0, 1, 0x05]);
-    v1.extend_from_slice(&(payload.len() as i32).to_le_bytes());
-    v1.extend_from_slice(payload);
-    v1
+#[cfg(unix)]
+fn write_v2_request(stream: &mut UnixStream, capabilities: u32, value: &impl serde::Serialize) {
+    let payload = serde_bser::serialize_with_options(
+        Vec::new(),
+        value,
+        serde_bser::SerializerOptions::v2(capabilities),
+    )
+    .unwrap();
+    stream
+        .write_all(&payload)
+        .expect("BSER v2 request write should succeed");
 }
 
 #[cfg(unix)]
 fn read_bser_frame(stream: &mut UnixStream) -> Vec<u8> {
+    read_bser_frame_with_timeout(stream, Duration::from_secs(2))
+}
+
+#[cfg(unix)]
+fn read_bser_frame_with_timeout(stream: &mut UnixStream, timeout: Duration) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + timeout;
     let mut frame = Vec::new();
     loop {
         let mut byte = [0; 1];
-        let read = stream.read(&mut byte).expect("frame read should succeed");
+        let read = match stream.read(&mut byte) {
+            Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && std::time::Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(error) => panic!("frame read should succeed: {error}"),
+        };
         assert!(read > 0, "daemon closed connection mid-frame");
         frame.push(byte[0]);
         if let Some(expected_len) = bser_frame_len(&frame) {
             while frame.len() < expected_len {
                 let mut chunk = vec![0; expected_len - frame.len()];
-                let read = stream.read(&mut chunk).expect("frame read should succeed");
+                let read = match stream.read(&mut chunk) {
+                    Ok(read) => read,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) && std::time::Instant::now() < deadline =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("frame read should succeed: {error}"),
+                };
                 assert!(
                     read > 0,
                     "daemon closed connection before full frame arrived"
@@ -2790,9 +2975,376 @@ fn parse_bser_int(buffer: &[u8], offset: usize) -> Option<(i64, usize)> {
 }
 
 #[cfg(unix)]
-fn decode_bser_v1_response(frame: &[u8]) -> serde_json::Value {
-    let mut normalized = Vec::with_capacity(frame.len() + 4);
-    normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
-    normalized.extend_from_slice(&frame[2..]);
-    serde_bser::from_slice(&normalized).unwrap()
+fn decode_bser_v1_response(frame: &[u8]) -> IndependentBserValue {
+    let (version, capabilities, value) = decode_independent_bser_frame(frame).unwrap();
+    assert_eq!(version, 1);
+    assert_eq!(capabilities, 0);
+    value
+}
+
+#[cfg(unix)]
+fn assert_independent_sockname_response(
+    frame: &[u8],
+    socket: &std::path::Path,
+    expect_unix_domain_alias: bool,
+) {
+    let (version, capabilities, response) = decode_independent_bser_frame(frame).unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(capabilities, 0);
+    let expected = socket.display().to_string();
+    assert_eq!(
+        response
+            .object_field(b"sockname")
+            .and_then(IndependentBserValue::as_text),
+        Some(expected.as_str())
+    );
+    if expect_unix_domain_alias {
+        assert_eq!(
+            response
+                .object_field(b"unix_domain")
+                .and_then(IndependentBserValue::as_text),
+            Some(expected.as_str())
+        );
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndependentBserStringKind {
+    Byte,
+    Utf8,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Eq, PartialEq)]
+struct IndependentBserString {
+    kind: IndependentBserStringKind,
+    bytes: Vec<u8>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum IndependentBserValue {
+    Array(Vec<IndependentBserValue>),
+    Object(Vec<(IndependentBserString, IndependentBserValue)>),
+    String(IndependentBserString),
+    Integer(i64),
+    Real(f64),
+    Bool(bool),
+    Null,
+}
+
+#[cfg(unix)]
+impl IndependentBserValue {
+    fn object_field(&self, name: &[u8]) -> Option<&Self> {
+        let Self::Object(entries) = self else {
+            return None;
+        };
+        entries
+            .iter()
+            .find(|(key, _)| key.bytes == name)
+            .map(|(_, value)| value)
+    }
+
+    fn as_integer(&self) -> Option<i64> {
+        match self {
+            Self::Integer(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => std::str::from_utf8(&value.bytes).ok(),
+            _ => None,
+        }
+    }
+
+    fn value_string_kinds(&self, kinds: &mut Vec<IndependentBserStringKind>) {
+        match self {
+            Self::Array(values) => {
+                for value in values {
+                    value.value_string_kinds(kinds);
+                }
+            }
+            Self::Object(entries) => {
+                for (_, value) in entries {
+                    value.value_string_kinds(kinds);
+                }
+            }
+            Self::String(value) => kinds.push(value.kind),
+            Self::Integer(_) | Self::Real(_) | Self::Bool(_) | Self::Null => {}
+        }
+    }
+
+    fn object_key_kinds(&self, kinds: &mut Vec<IndependentBserStringKind>) {
+        match self {
+            Self::Array(values) => {
+                for value in values {
+                    value.object_key_kinds(kinds);
+                }
+            }
+            Self::Object(entries) => {
+                for (key, value) in entries {
+                    kinds.push(key.kind);
+                    value.object_key_kinds(kinds);
+                }
+            }
+            Self::String(_) | Self::Integer(_) | Self::Real(_) | Self::Bool(_) | Self::Null => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+struct IndependentBserFrame {
+    version: u8,
+    capabilities: u32,
+    value: IndependentBserValue,
+}
+
+#[cfg(unix)]
+fn decode_v2_frame(frame: &[u8]) -> IndependentBserFrame {
+    let (version, capabilities, value) = decode_independent_bser_frame(frame).unwrap();
+    assert_eq!(version, 2);
+    IndependentBserFrame {
+        version,
+        capabilities,
+        value,
+    }
+}
+
+#[cfg(unix)]
+fn expected_normal_string_kind(capabilities: u32) -> IndependentBserStringKind {
+    if capabilities & 1 != 0 {
+        IndependentBserStringKind::Byte
+    } else {
+        IndependentBserStringKind::Utf8
+    }
+}
+
+#[cfg(unix)]
+fn expected_error_string_kind(capabilities: u32) -> IndependentBserStringKind {
+    if capabilities & 3 != 0 {
+        IndependentBserStringKind::Byte
+    } else {
+        IndependentBserStringKind::Utf8
+    }
+}
+
+#[cfg(unix)]
+fn assert_v2_header_and_string_contract(
+    frame: &IndependentBserFrame,
+    capabilities: u32,
+    expected_value_kind: IndependentBserStringKind,
+) {
+    assert_eq!(frame.version, 2);
+    assert_eq!(frame.capabilities, capabilities);
+
+    let mut value_kinds = Vec::new();
+    frame.value.value_string_kinds(&mut value_kinds);
+    assert!(
+        !value_kinds.is_empty(),
+        "response should contain a string value"
+    );
+    assert!(
+        value_kinds.iter().all(|kind| *kind == expected_value_kind),
+        "unexpected value string kinds: {value_kinds:?}"
+    );
+
+    let mut key_kinds = Vec::new();
+    frame.value.object_key_kinds(&mut key_kinds);
+    assert!(
+        key_kinds
+            .iter()
+            .all(|kind| *kind == IndependentBserStringKind::Byte),
+        "object keys must remain byte strings: {key_kinds:?}"
+    );
+}
+
+#[cfg(unix)]
+fn decode_independent_bser_frame(frame: &[u8]) -> Result<(u8, u32, IndependentBserValue), String> {
+    let version = match frame.get(..2) {
+        Some([0, 1]) => 1,
+        Some([0, 2]) => 2,
+        Some(header) => return Err(format!("unsupported BSER header: {header:?}")),
+        None => return Err("BSER frame is shorter than its magic header".to_string()),
+    };
+    let (capabilities, length_offset) = if version == 2 {
+        let bytes = frame
+            .get(2..6)
+            .ok_or_else(|| "BSER v2 frame is missing capabilities".to_string())?;
+        (u32::from_le_bytes(bytes.try_into().unwrap()), 6)
+    } else {
+        (0, 2)
+    };
+
+    let mut cursor = length_offset;
+    let payload_len = read_independent_wire_int(frame, &mut cursor)?;
+    let payload_len = usize::try_from(payload_len)
+        .map_err(|_| "BSER frame has a negative or overflowing payload length".to_string())?;
+    let payload_end = cursor
+        .checked_add(payload_len)
+        .ok_or_else(|| "BSER frame payload length overflows usize".to_string())?;
+    if payload_end != frame.len() {
+        return Err(format!(
+            "BSER frame length declares {payload_end} bytes but contains {}",
+            frame.len()
+        ));
+    }
+
+    let mut value_cursor = cursor;
+    let value = read_independent_value(frame, &mut value_cursor, version == 2)?;
+    if value_cursor != payload_end {
+        return Err(format!(
+            "BSER value ended at {value_cursor}, expected {payload_end}"
+        ));
+    }
+    Ok((version, capabilities, value))
+}
+
+#[cfg(unix)]
+fn read_independent_value(
+    data: &[u8],
+    cursor: &mut usize,
+    allow_utf8: bool,
+) -> Result<IndependentBserValue, String> {
+    let opcode = take_independent_bytes(data, cursor, 1)?[0];
+    match opcode {
+        0x00 => {
+            let count = read_independent_count(data, cursor, "array")?;
+            let mut values = Vec::new();
+            for _ in 0..count {
+                values.push(read_independent_value(data, cursor, allow_utf8)?);
+            }
+            Ok(IndependentBserValue::Array(values))
+        }
+        0x01 => {
+            let count = read_independent_count(data, cursor, "object")?;
+            let mut entries = Vec::new();
+            for _ in 0..count {
+                let key = read_independent_string(data, cursor, allow_utf8, "object key")?;
+                let value = read_independent_value(data, cursor, allow_utf8)?;
+                entries.push((key, value));
+            }
+            Ok(IndependentBserValue::Object(entries))
+        }
+        0x02 => Ok(IndependentBserValue::String(read_independent_string_body(
+            data,
+            cursor,
+            IndependentBserStringKind::Byte,
+            "byte string",
+        )?)),
+        0x03..=0x06 => Ok(IndependentBserValue::Integer(
+            read_independent_integer_body(data, cursor, opcode)?,
+        )),
+        0x07 => {
+            let bytes = take_independent_bytes(data, cursor, 8)?;
+            let value = f64::from_le_bytes(bytes.try_into().unwrap());
+            if !value.is_finite() {
+                return Err("BSER real value is not finite".to_string());
+            }
+            Ok(IndependentBserValue::Real(value))
+        }
+        0x08 => Ok(IndependentBserValue::Bool(true)),
+        0x09 => Ok(IndependentBserValue::Bool(false)),
+        0x0a => Ok(IndependentBserValue::Null),
+        0x0d if allow_utf8 => Ok(IndependentBserValue::String(read_independent_string_body(
+            data,
+            cursor,
+            IndependentBserStringKind::Utf8,
+            "UTF-8 string",
+        )?)),
+        0x0d => Err("BSER v1 does not allow Unicode-string opcodes".to_string()),
+        opcode => Err(format!("unsupported BSER opcode {opcode:#x}")),
+    }
+}
+
+#[cfg(unix)]
+fn read_independent_string(
+    data: &[u8],
+    cursor: &mut usize,
+    allow_utf8: bool,
+    label: &str,
+) -> Result<IndependentBserString, String> {
+    let opcode = take_independent_bytes(data, cursor, 1)?[0];
+    let kind = match opcode {
+        0x02 => IndependentBserStringKind::Byte,
+        0x0d if allow_utf8 => IndependentBserStringKind::Utf8,
+        0x0d => return Err("BSER v1 does not allow Unicode-string opcodes".to_string()),
+        opcode => return Err(format!("{label} has invalid BSER opcode {opcode:#x}")),
+    };
+    read_independent_string_body(data, cursor, kind, label)
+}
+
+#[cfg(unix)]
+fn read_independent_string_body(
+    data: &[u8],
+    cursor: &mut usize,
+    kind: IndependentBserStringKind,
+    label: &str,
+) -> Result<IndependentBserString, String> {
+    let length = read_independent_count(data, cursor, label)?;
+    let bytes = take_independent_bytes(data, cursor, length)?.to_vec();
+    if kind == IndependentBserStringKind::Utf8 && std::str::from_utf8(&bytes).is_err() {
+        return Err(format!("{label} is not valid UTF-8"));
+    }
+    Ok(IndependentBserString { kind, bytes })
+}
+
+#[cfg(unix)]
+fn read_independent_count(data: &[u8], cursor: &mut usize, label: &str) -> Result<usize, String> {
+    let value = read_independent_wire_int(data, cursor)?;
+    usize::try_from(value).map_err(|_| format!("{label} has a negative or overflowing length"))
+}
+
+#[cfg(unix)]
+fn read_independent_integer_body(
+    data: &[u8],
+    cursor: &mut usize,
+    opcode: u8,
+) -> Result<i64, String> {
+    let width = match opcode {
+        0x03 => 1,
+        0x04 => 2,
+        0x05 => 4,
+        0x06 => 8,
+        _ => return Err(format!("invalid integer opcode {opcode:#x}")),
+    };
+    let bytes = take_independent_bytes(data, cursor, width)?;
+    Ok(match opcode {
+        0x03 => i8::from_le_bytes([bytes[0]]) as i64,
+        0x04 => i16::from_le_bytes(bytes.try_into().unwrap()) as i64,
+        0x05 => i32::from_le_bytes(bytes.try_into().unwrap()) as i64,
+        0x06 => i64::from_le_bytes(bytes.try_into().unwrap()),
+        _ => unreachable!(),
+    })
+}
+
+#[cfg(unix)]
+fn read_independent_wire_int(data: &[u8], cursor: &mut usize) -> Result<i64, String> {
+    let opcode = take_independent_bytes(data, cursor, 1)?[0];
+    read_independent_integer_body(data, cursor, opcode)
+}
+
+#[cfg(unix)]
+fn take_independent_bytes<'a>(
+    data: &'a [u8],
+    cursor: &mut usize,
+    length: usize,
+) -> Result<&'a [u8], String> {
+    let end = cursor
+        .checked_add(length)
+        .ok_or_else(|| "BSER value offset overflows usize".to_string())?;
+    let bytes = data
+        .get(*cursor..end)
+        .ok_or_else(|| "BSER value is truncated".to_string())?;
+    *cursor = end;
+    Ok(bytes)
 }

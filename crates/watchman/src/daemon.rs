@@ -96,6 +96,43 @@ enum ReadRequestResult {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NegotiatedEncoding {
+    format: Encoding,
+    capabilities: u32,
+}
+
+impl NegotiatedEncoding {
+    fn bser(version: u8, capabilities: u32) -> anyhow::Result<Self> {
+        let format = match version {
+            1 => Encoding::BserV1,
+            2 => Encoding::BserV2,
+            _ => return Err(anyhow!("unsupported BSER version: {version}")),
+        };
+        Ok(Self {
+            format,
+            capabilities: if matches!(format, Encoding::BserV2) {
+                capabilities
+            } else {
+                0
+            },
+        })
+    }
+
+    fn is_bser(self) -> bool {
+        matches!(self.format, Encoding::BserV1 | Encoding::BserV2)
+    }
+}
+
+impl From<Encoding> for NegotiatedEncoding {
+    fn from(format: Encoding) -> Self {
+        Self {
+            format,
+            capabilities: 0,
+        }
+    }
+}
+
 impl Drop for SessionCleanup {
     fn drop(&mut self) {
         self.state
@@ -856,7 +893,7 @@ where
         session_id,
     };
     let mut session = ClientSession::default();
-    let mut session_encoding = Encoding::Json;
+    let mut session_encoding = NegotiatedEncoding::from(Encoding::Json);
     let mut pending = Vec::new();
     loop {
         if signals::should_stop() {
@@ -887,7 +924,7 @@ where
             Ok(decoded) => decoded,
             Err((encoding, envelope)) => {
                 // ponytail: C++ closes without response for malformed BSER; just close for BSER.
-                if !matches!(encoding, Encoding::BserV1 | Encoding::BserV2) {
+                if !encoding.is_bser() {
                     write_envelope(&mut stream, encoding, &envelope)?;
                 }
                 break;
@@ -1059,15 +1096,18 @@ fn write_proxy_chunk(
 }
 
 // hint: Structural and logic conflict. Both design and behavior differ.
-fn decode_request(data: &[u8]) -> Result<(Encoding, serde_json::Value), DecodeRequestError> {
+fn decode_request(
+    data: &[u8],
+) -> Result<(NegotiatedEncoding, serde_json::Value), DecodeRequestError> {
     if data.starts_with(&[0, 1]) {
-        let normalized = normalize_bser_request(data).map_err(DecodeRequestError::Decode)?;
-        let value = decode_bser_value(&normalized).map_err(DecodeRequestError::Decode)?;
-        return validate_request_value(Encoding::BserV1, value);
+        let (encoding, value) =
+            decode_bser_value_with_encoding(data).map_err(DecodeRequestError::Decode)?;
+        return validate_request_value(encoding, value);
     }
     if data.starts_with(&[0, 2]) {
-        let value = decode_bser_value(data).map_err(DecodeRequestError::Decode)?;
-        return validate_request_value(Encoding::BserV2, value);
+        let (encoding, value) =
+            decode_bser_value_with_encoding(data).map_err(DecodeRequestError::Decode)?;
+        return validate_request_value(encoding, value);
     }
     let text = std::str::from_utf8(data)
         .map_err(anyhow::Error::from)
@@ -1076,14 +1116,24 @@ fn decode_request(data: &[u8]) -> Result<(Encoding, serde_json::Value), DecodeRe
     let value = serde_json::from_str(text)
         .map_err(anyhow::Error::from)
         .map_err(DecodeRequestError::Decode)?;
-    validate_request_value(Encoding::Json, value)
+    validate_request_value(Encoding::Json.into(), value)
 }
 
-fn response_encoding_for_request_bytes(data: &[u8]) -> Encoding {
+fn response_encoding_for_request_bytes(data: &[u8]) -> NegotiatedEncoding {
     match data.get(..2) {
-        Some([0, 1]) => Encoding::BserV1,
-        Some([0, 2]) => Encoding::BserV2,
-        _ => Encoding::Json,
+        Some([0, 1]) => NegotiatedEncoding::from(Encoding::BserV1),
+        Some([0, 2]) => {
+            let capabilities = data
+                .get(2..6)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0);
+            NegotiatedEncoding {
+                format: Encoding::BserV2,
+                capabilities,
+            }
+        }
+        _ => Encoding::Json.into(),
     }
 }
 
@@ -1100,8 +1150,14 @@ fn malformed_request_error(data: &[u8], err: &DecodeRequestError) -> serde_json:
 
 fn malformed_request_decode_error(data: &[u8], err: &anyhow::Error) -> serde_json::Value {
     let message = match response_encoding_for_request_bytes(data) {
-        Encoding::Json => malformed_json_error_message(data, err),
-        Encoding::BserV1 | Encoding::BserV2 => malformed_bser_error_message(err),
+        NegotiatedEncoding {
+            format: Encoding::Json,
+            ..
+        } => malformed_json_error_message(data, err),
+        NegotiatedEncoding {
+            format: Encoding::BserV1 | Encoding::BserV2,
+            ..
+        } => malformed_bser_error_message(err),
     };
     json!({
         "version": crate::PACKAGE_VERSION,
@@ -1173,7 +1229,7 @@ fn json_error_position(input: &str, err: &serde_json::Error) -> usize {
 
 fn decode_and_validate_request(
     data: &[u8],
-) -> Result<(Encoding, Vec<serde_json::Value>), (Encoding, serde_json::Value)> {
+) -> Result<(NegotiatedEncoding, Vec<serde_json::Value>), (NegotiatedEncoding, serde_json::Value)> {
     let (encoding, request) = match decode_request(data) {
         Ok(decoded) => decoded,
         Err(err) => {
@@ -1188,15 +1244,20 @@ fn decode_and_validate_request(
     }
 }
 
-fn decode_bser_value(data: &[u8]) -> anyhow::Result<serde_json::Value> {
-    let request: serde_bser::value::Value = serde_bser::from_slice(data)?;
-    bser_value_to_json(request)
+fn decode_bser_value_with_encoding(
+    data: &[u8],
+) -> anyhow::Result<(NegotiatedEncoding, serde_json::Value)> {
+    let mut deserializer = serde_bser::de::Deserializer::new(serde_bser::de::SliceRead::new(data))?;
+    let request: serde_bser::value::Value = serde::Deserialize::deserialize(&mut deserializer)?;
+    let encoding = NegotiatedEncoding::bser(deserializer.version(), deserializer.capabilities())?;
+    deserializer.end()?;
+    Ok((encoding, bser_value_to_json(request)?))
 }
 
 fn validate_request_value(
-    encoding: Encoding,
+    encoding: NegotiatedEncoding,
     value: serde_json::Value,
-) -> Result<(Encoding, serde_json::Value), DecodeRequestError> {
+) -> Result<(NegotiatedEncoding, serde_json::Value), DecodeRequestError> {
     let serde_json::Value::Array(request) = &value else {
         return Ok((encoding, value));
     };
@@ -1331,20 +1392,6 @@ fn parse_bser_int(buffer: &[u8], offset: usize) -> anyhow::Result<Option<(i64, u
     }
 }
 
-fn normalize_bser_request(data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    match data.get(..2) {
-        Some([0, 1]) => {
-            let mut normalized = Vec::with_capacity(data.len() + 4);
-            normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
-            normalized.extend_from_slice(&data[2..]);
-            Ok(normalized)
-        }
-        Some([0, 2]) => Ok(data.to_vec()),
-        Some(magic) => Err(anyhow!("invalid BSER header: {magic:?}")),
-        None => Err(anyhow!("empty BSER request")),
-    }
-}
-
 #[cfg(unix)]
 fn detach_stdio_to_dev_null(keep_stderr: bool) -> anyhow::Result<()> {
     let dev_null = std::fs::OpenOptions::new()
@@ -1365,21 +1412,31 @@ fn detach_stdio_to_dev_null(keep_stderr: bool) -> anyhow::Result<()> {
 
 fn write_envelope(
     stream: &mut impl Write,
-    encoding: Encoding,
+    encoding: impl Into<NegotiatedEncoding>,
     envelope: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    match encoding {
+    let encoding = encoding.into();
+    match encoding.format {
         Encoding::Json => {
             let mut text = serde_json::to_vec(envelope)?;
             text.push(b'\n');
             stream.write_all(&text)?;
         }
         Encoding::BserV1 => {
-            let bytes = serde_bser::serialize_v1(Vec::new(), envelope)?;
+            let bytes = serde_bser::ser::serialize_with_options(
+                Vec::new(),
+                envelope,
+                serde_bser::ser::SerializerOptions::v1(),
+            )?;
             stream.write_all(&bytes)?;
         }
         Encoding::BserV2 => {
-            let bytes = serde_bser::ser::serialize(Vec::new(), envelope)?;
+            let options = if envelope.get("error").is_some() {
+                serde_bser::ser::SerializerOptions::v2_error(encoding.capabilities)
+            } else {
+                serde_bser::ser::SerializerOptions::v2(encoding.capabilities)
+            };
+            let bytes = serde_bser::ser::serialize_with_options(Vec::new(), envelope, options)?;
             stream.write_all(&bytes)?;
         }
     }
@@ -1417,9 +1474,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Encoding, SessionCleanup, SocketPermissions, bser_value_to_json, configure_socket_file,
-        decode_and_validate_request, decode_request, malformed_request_error,
-        normalize_bser_request, parse_bser_request_len, proxy_connection, read_request,
+        Encoding, NegotiatedEncoding, SessionCleanup, SocketPermissions, bser_value_to_json,
+        configure_socket_file, decode_and_validate_request, decode_request,
+        malformed_request_error, parse_bser_request_len, proxy_connection, read_request,
         try_split_request, write_envelope,
     };
     use crate::protocol::ProtocolState;
@@ -1446,14 +1503,14 @@ mod tests {
     }
 
     #[test]
-    fn decodes_bser_v1_requests_after_normalization() {
-        let request = [json!("version"), json!({"required": ["bser-v2"]})];
-        let frame = serde_bser::serialize_v1(Vec::new(), &request).unwrap();
+    fn decodes_independently_encoded_bser_v1_request() {
+        let frame = b"\x00\x01\x05\x0d\x00\x00\x00\x00\x03\x01\x02\x03\x07get-pid";
 
-        let (encoding, decoded) = decode_request(&frame).unwrap();
+        let (encoding, decoded) = decode_request(frame).unwrap();
 
-        assert!(matches!(encoding, super::Encoding::BserV1));
-        assert_eq!(decoded, json!(request));
+        assert!(matches!(encoding.format, super::Encoding::BserV1));
+        assert_eq!(decoded, json!(["get-pid"]));
+        assert_eq!(encoding.capabilities, 0);
     }
 
     #[test]
@@ -1461,7 +1518,7 @@ mod tests {
         let (encoding, response) =
             decode_and_validate_request(br#"{"command":"version"}"#).unwrap_err();
 
-        assert!(matches!(encoding, Encoding::Json));
+        assert!(matches!(encoding.format, Encoding::Json));
         assert_eq!(
             response["error"],
             "watchman::CommandValidationError: failed to validate command: invalid command (expected an array with some elements!)"
@@ -1507,20 +1564,11 @@ mod tests {
         let frame = serde_bser::serialize_v1(Vec::new(), json!({"command":"version"})).unwrap();
         let (encoding, response) = decode_and_validate_request(&frame).unwrap_err();
 
-        assert!(matches!(encoding, Encoding::BserV1));
+        assert!(matches!(encoding.format, Encoding::BserV1));
         assert_eq!(
             response["error"],
             "watchman::CommandValidationError: failed to validate command: invalid command (expected an array with some elements!)"
         );
-    }
-
-    #[test]
-    fn normalizing_v1_adds_v2_capability_header() {
-        let frame = serde_bser::serialize_v1(Vec::new(), &[json!("get-pid")]).unwrap();
-        let normalized = normalize_bser_request(&frame).unwrap();
-
-        assert_eq!(&normalized[..6], &[0, 2, 0, 0, 0, 0]);
-        assert_eq!(&normalized[6..], &frame[2..]);
     }
 
     #[test]
@@ -1647,9 +1695,157 @@ mod tests {
         write_envelope(&mut output, Encoding::BserV1, &expected).unwrap();
         assert_eq!(&output[..3], &[0, 1, super::BSER_INT32]);
 
-        let normalized = normalize_bser_request(&output).unwrap();
-        let decoded: serde_bser::value::Value = serde_bser::from_slice(&normalized).unwrap();
+        let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
         assert_eq!(bser_value_to_json(decoded).unwrap(), expected);
+    }
+
+    fn read_wire_int(data: &[u8], cursor: &mut usize) -> i64 {
+        let opcode = data[*cursor];
+        *cursor += 1;
+        match opcode {
+            super::BSER_INT8 => {
+                let value = data[*cursor] as i8 as i64;
+                *cursor += 1;
+                value
+            }
+            super::BSER_INT16 => {
+                let end = *cursor + 2;
+                let value = i16::from_le_bytes(data[*cursor..end].try_into().unwrap()) as i64;
+                *cursor = end;
+                value
+            }
+            super::BSER_INT32 => {
+                let end = *cursor + 4;
+                let value = i32::from_le_bytes(data[*cursor..end].try_into().unwrap()) as i64;
+                *cursor = end;
+                value
+            }
+            super::BSER_INT64 => {
+                let end = *cursor + 8;
+                let value = i64::from_le_bytes(data[*cursor..end].try_into().unwrap());
+                *cursor = end;
+                value
+            }
+            opcode => panic!("unexpected integer opcode {opcode:#x}"),
+        }
+    }
+
+    fn collect_string_opcodes(data: &[u8]) -> Vec<u8> {
+        fn visit(data: &[u8], cursor: &mut usize, strings: &mut Vec<u8>) {
+            let opcode = data[*cursor];
+            *cursor += 1;
+            match opcode {
+                0x00 => {
+                    let count = read_wire_int(data, cursor);
+                    for _ in 0..count {
+                        visit(data, cursor, strings);
+                    }
+                }
+                0x01 => {
+                    let count = read_wire_int(data, cursor);
+                    for _ in 0..count {
+                        visit_string(data, cursor, strings);
+                        visit(data, cursor, strings);
+                    }
+                }
+                0x02 | 0x0d => {
+                    *cursor -= 1;
+                    visit_string(data, cursor, strings);
+                }
+                0x03 => *cursor += 1,
+                0x04 => *cursor += 2,
+                0x05 => *cursor += 4,
+                0x06 | 0x07 => *cursor += 8,
+                0x08..=0x0a => {}
+                0x0b => panic!("templates are not used by this envelope fixture"),
+                opcode => panic!("unexpected BSER opcode {opcode:#x}"),
+            }
+        }
+
+        fn visit_string(data: &[u8], cursor: &mut usize, strings: &mut Vec<u8>) {
+            let opcode = data[*cursor];
+            assert!(matches!(opcode, 0x02 | 0x0d));
+            strings.push(opcode);
+            *cursor += 1;
+            let len = read_wire_int(data, cursor) as usize;
+            *cursor += len;
+        }
+
+        let mut cursor = if data[1] == 1 {
+            7
+        } else {
+            let mut cursor = 6;
+            let _ = read_wire_int(data, &mut cursor);
+            cursor
+        };
+        let mut strings = Vec::new();
+        visit(data, &mut cursor, &mut strings);
+        assert_eq!(cursor, data.len(), "invalid wire fixture: {data:?}");
+        strings
+    }
+
+    #[test]
+    fn retains_wire_negotiation_for_success_error_and_unilateral_envelopes() {
+        let envelopes = [
+            json!({"version": "0.1.0"}),
+            json!({"error": "bad request"}),
+            json!({"subscription": "sub", "unilateral": true}),
+        ];
+
+        for envelope in envelopes {
+            let mut output = Vec::new();
+            write_envelope(&mut output, Encoding::BserV1, &envelope).unwrap();
+            assert_eq!(&output[..2], &[0, 1]);
+            assert!(
+                collect_string_opcodes(&output)
+                    .into_iter()
+                    .all(|opcode| opcode == 0x02),
+                "v1 envelope used a non-byte string opcode: {output:?}"
+            );
+        }
+
+        let mut success = Vec::new();
+        write_envelope(
+            &mut success,
+            NegotiatedEncoding::bser(2, 2).unwrap(),
+            &json!({"version": "0.1.0"}),
+        )
+        .unwrap();
+        assert_eq!(&success[..6], &[0, 2, 2, 0, 0, 0]);
+        assert_eq!(collect_string_opcodes(&success), vec![0x02, 0x0d]);
+
+        let mut error = Vec::new();
+        write_envelope(
+            &mut error,
+            NegotiatedEncoding::bser(2, 2).unwrap(),
+            &json!({"error": "bad request"}),
+        )
+        .unwrap();
+        assert_eq!(&error[..6], &[0, 2, 2, 0, 0, 0]);
+        assert_eq!(collect_string_opcodes(&error), vec![0x02, 0x02]);
+
+        let mut unilateral = Vec::new();
+        write_envelope(
+            &mut unilateral,
+            NegotiatedEncoding::bser(2, 2).unwrap(),
+            &json!({"subscription": "sub", "unilateral": true}),
+        )
+        .unwrap();
+        assert_eq!(collect_string_opcodes(&unilateral), vec![0x02, 0x0d, 0x02]);
+    }
+
+    #[test]
+    fn response_encoding_reads_v2_capabilities_from_request_header() {
+        let request = [0, 2, 3, 0, 0, 0, super::BSER_INT8, 0];
+        let encoding = super::response_encoding_for_request_bytes(&request);
+        assert_eq!(encoding.format, Encoding::BserV2);
+        assert_eq!(encoding.capabilities, 3);
+    }
+
+    #[test]
+    fn negotiated_encoding_rejects_unsupported_versions_without_panicking() {
+        let error = NegotiatedEncoding::bser(3, 0).unwrap_err();
+        assert_eq!(error.to_string(), "unsupported BSER version: 3");
     }
 
     #[test]
@@ -1836,7 +2032,7 @@ mod tests {
     fn decode_request_preserves_non_array_json_for_shape_validation() {
         let (encoding, decoded) = decode_request(br#"{"not":"an array"}"#).unwrap();
 
-        assert!(matches!(encoding, super::Encoding::Json));
+        assert!(matches!(encoding.format, super::Encoding::Json));
         let err = crate::protocol::parse_untyped_request(decoded).unwrap_err();
         assert_eq!(
             err["error"],
@@ -1858,7 +2054,7 @@ mod tests {
     #[test]
     fn decode_and_validate_request_returns_error_envelope_for_malformed_json() {
         let (encoding, response) = decode_and_validate_request(br#"{"#).unwrap_err();
-        assert!(matches!(encoding, Encoding::Json));
+        assert!(matches!(encoding.format, Encoding::Json));
         assert_eq!(response["version"], crate::PACKAGE_VERSION);
         assert_eq!(
             response["error"],
@@ -1870,7 +2066,7 @@ mod tests {
     fn decode_and_validate_request_returns_error_envelope_for_malformed_bser() {
         let bad_bser = [0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff];
         let (encoding, response) = decode_and_validate_request(&bad_bser).unwrap_err();
-        assert!(matches!(encoding, Encoding::BserV2));
+        assert!(matches!(encoding.format, Encoding::BserV2));
         assert_eq!(response["version"], crate::PACKAGE_VERSION);
         assert_eq!(
             response["error"],
@@ -1915,7 +2111,7 @@ mod tests {
             }
             Err((encoding, error)) => {
                 // Malformed BSER: close without response (matches C++ behavior).
-                if matches!(encoding, Encoding::BserV1 | Encoding::BserV2) {
+                if matches!(encoding.format, Encoding::BserV1 | Encoding::BserV2) {
                     return output;
                 }
                 (encoding, error)

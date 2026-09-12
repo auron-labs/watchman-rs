@@ -13,6 +13,7 @@ use maplit::hashmap;
 use serde::Deserialize;
 
 use crate::de::Bunser;
+use crate::de::Deserializer;
 use crate::de::SliceRead;
 use crate::from_reader;
 use crate::from_slice;
@@ -154,6 +155,33 @@ fn test_bunser_decodes_v1_fixture_payload() {
         }
     );
     assert_eq!(bunser.read_count() as usize, BASIC_V1_SERIALIZED.len() - 7);
+}
+
+#[test]
+fn public_decoder_accepts_v1_and_exposes_wire_metadata() {
+    let v1 = b"\x00\x01\x05\x0d\x00\x00\x00\x00\x03\x01\x02\x03\x07get-pid";
+    let decoded: Vec<String> = from_slice(v1).unwrap();
+    assert_eq!(decoded, vec!["get-pid"]);
+
+    let mut deserializer = Deserializer::new(SliceRead::new(v1)).unwrap();
+    let _: Vec<String> = Deserialize::deserialize(&mut deserializer).unwrap();
+    assert_eq!(deserializer.version(), 1);
+    assert_eq!(deserializer.capabilities(), 0);
+    deserializer.end().unwrap();
+
+    let reader = Cursor::new(v1.to_vec());
+    let decoded: Vec<String> = from_reader(reader).unwrap();
+    assert_eq!(decoded, vec!["get-pid"]);
+}
+
+#[test]
+fn public_decoder_rejects_unsupported_wire_versions() {
+    let error = from_slice::<Vec<String>>(b"\x00\x03\x05\x01\x00\x00\x00\x0a").unwrap_err();
+
+    assert!(matches!(
+        error,
+        crate::Error::DeInvalidMagic { magic } if magic == vec![0, 3]
+    ));
 }
 
 #[test]

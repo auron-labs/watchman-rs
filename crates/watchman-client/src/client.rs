@@ -1150,17 +1150,10 @@ mod tests {
 
     use futures::stream;
     use futures::stream::TryStreamExt;
-    use serde::Deserialize;
-    use serde::Serialize;
     use tokio::io::duplex;
     use tokio_util::io::StreamReader;
 
     use super::*;
-
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
-    struct TestStruct {
-        value: i32,
-    }
 
     #[cfg(unix)]
     #[test]
@@ -1174,7 +1167,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_decoder() {
-        async fn read_bser(buf: &[u8], chunk_size: usize) -> Vec<TestStruct> {
+        async fn read_bser(buf: &[u8], chunk_size: usize) -> Vec<Bytes> {
             let chunks = buf
                 .chunks(chunk_size)
                 .map(|c| Result::<_, io::Error>::Ok(Bytes::copy_from_slice(c)));
@@ -1183,30 +1176,46 @@ mod tests {
 
             FramedRead::new(reader, BserSplitter)
                 .map_err(TaskError::from)
-                .and_then(|bytes| async move {
-                    Ok(serde_bser::from_slice::<TestStruct>(&bytes).unwrap())
-                })
                 .try_collect()
                 .await
                 .unwrap()
         }
 
-        let msgs = vec![
-            TestStruct { value: 1 },
-            TestStruct { value: 2 },
-            TestStruct { value: 3 },
+        let frames = [
+            Bytes::from_static(
+                b"\x00\x02\x00\x00\x00\x00\x03\x0d\x01\x03\x01\x02\x03\x05value\x03\x01",
+            ),
+            Bytes::from_static(
+                b"\x00\x02\x00\x00\x00\x00\x03\x0d\x01\x03\x01\x02\x03\x05value\x03\x02",
+            ),
+            Bytes::from_static(
+                b"\x00\x02\x00\x00\x00\x00\x03\x0d\x01\x03\x01\x02\x03\x05value\x03\x03",
+            ),
         ];
 
         let mut buf = vec![];
-
-        for msg in &msgs {
-            serde_bser::ser::serialize(&mut buf, msg).expect("Failed to write to a Vec");
+        for frame in &frames {
+            buf.extend_from_slice(frame);
         }
 
-        assert_eq!(msgs, read_bser(&buf, 1).await);
-        assert_eq!(msgs, read_bser(&buf, 2).await);
-        assert_eq!(msgs, read_bser(&buf, 10).await);
-        assert_eq!(msgs, read_bser(&buf, buf.len()).await);
+        assert_eq!(frames, read_bser(&buf, 1).await.as_slice());
+        assert_eq!(frames, read_bser(&buf, 2).await.as_slice());
+        assert_eq!(frames, read_bser(&buf, 10).await.as_slice());
+        assert_eq!(frames, read_bser(&buf, buf.len()).await.as_slice());
+    }
+
+    #[tokio::test]
+    async fn test_decoder_accepts_independent_v1_frame() {
+        let frame = b"\x00\x01\x05\x0d\x00\x00\x00\x01\x03\x01\x02\x03\x05value\x03*";
+        let chunks = stream::iter([Result::<_, io::Error>::Ok(bytes::Bytes::from_static(frame))]);
+        let reader = StreamReader::new(chunks);
+        let frames: Vec<_> = FramedRead::new(reader, BserSplitter)
+            .map_err(TaskError::from)
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert_eq!(frames, vec![bytes::Bytes::from_static(frame)]);
     }
 
     #[test]

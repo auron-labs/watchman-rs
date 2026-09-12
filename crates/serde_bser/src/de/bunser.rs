@@ -23,6 +23,7 @@ pub struct Bunser<R> {
 }
 
 pub struct PduInfo {
+    pub bser_version: u8,
     pub bser_capabilities: u32,
     pub len: i64,
     pub start: i64,
@@ -41,21 +42,28 @@ where
 
     /// Read the PDU off the stream. This should be called in the beginning.
     pub fn read_pdu(&mut self) -> Result<PduInfo> {
-        {
-            let magic = self.read_bytes(2)?;
-            if magic.get_ref() != &EMPTY_HEADER[..2] {
+        let magic = self.read_bytes(2)?;
+        let magic = magic.get_ref();
+        let bser_version = match magic {
+            [BSER_MAGIC, BSER_VERSION_1] => BSER_VERSION_1,
+            [BSER_MAGIC, BSER_VERSION_2] => BSER_VERSION_2,
+            _ => {
                 return Err(Error::DeInvalidMagic {
-                    magic: Vec::from(magic.get_ref()),
+                    magic: Vec::from(magic),
                 });
             }
-        }
-        let bser_capabilities = self
-            .read
-            .next_u32(&mut self.scratch)
-            .map_err(Error::de_reader_error)?;
+        };
+        let bser_capabilities = if bser_version == BSER_VERSION_2 {
+            self.read
+                .next_u32(&mut self.scratch)
+                .map_err(Error::de_reader_error)?
+        } else {
+            0
+        };
         let len = self.check_next_int()?;
         let start = self.read_count();
         Ok(PduInfo {
+            bser_version,
             bser_capabilities,
             len,
             start,

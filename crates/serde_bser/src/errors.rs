@@ -47,6 +47,9 @@ pub enum Error {
     #[error("while serializing BSER: integer too big: {}", .v)]
     SerU64TooBig { v: u64 },
 
+    #[error("while serializing BSER: unsupported version: {version}")]
+    SerUnsupportedVersion { version: u8 },
+
     #[error("IO Error")]
     Io(#[from] ::std::io::Error),
 }

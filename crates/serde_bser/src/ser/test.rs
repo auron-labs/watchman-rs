@@ -9,8 +9,10 @@ use std::f64::consts;
 
 use serde::Serialize;
 
+use super::SerializerOptions;
 use super::serialize;
 use super::serialize_v1;
+use super::serialize_with_options;
 
 #[derive(Debug, Serialize)]
 #[allow(clippy::enum_variant_names)]
@@ -36,19 +38,19 @@ struct SerializeV1Fixture {
     enabled: bool,
 }
 
-const BASIC_SERIALIZED: &[u8] = b"\x00\x02\x00\x00\x00\x00\x04\xcb\x00\x01\x03\x04\r\x03\t\
-                                  test_list\x00\x03\x05\x03\x03\x03\x04\x03*\x04\xdb\x03\x05\x00\
-                                  \x00\x08\x00\r\x03\ntest_tuple\x00\x03\x02\r\x03\x03foo\x07\
-                                  \x18-DT\xfb!\t@\r\x03\ttest_enum\r\x03\x08TestUnit\r\x03\x0e\
-                                  test_enum_list\x00\x03\x03\x01\x03\x01\r\x03\x0bTestNewtype\
-                                  \x02\x03\tBSER test\x01\x03\x01\r\x03\tTestTuple\x00\x03\x02\x03*\
-                                  \x06\xff\xff\xff\xff\xff\xff\xff\x7f\x01\x03\x01\r\x03\n\
-                                  TestStruct\x00\x03\x02\r\x03\x03abc\n\r\x03\x03\
-                                  def\r\x03\x04\xf0\x9f\x92\xa9";
+const BASIC_SERIALIZED: &[u8] = b"\x00\x02\x00\x00\x00\x00\x04\xcb\x00\x01\x03\x04\x02\x03\t\
+                                   test_list\x00\x03\x05\x03\x03\x03\x04\x03*\x04\xdb\x03\x05\x00\
+                                   \x00\x08\x00\x02\x03\ntest_tuple\x00\x03\x02\r\x03\x03foo\x07\
+                                   \x18-DT\xfb!\t@\x02\x03\ttest_enum\r\x03\x08TestUnit\x02\x03\x0e\
+                                   test_enum_list\x00\x03\x03\x01\x03\x01\x02\x03\x0bTestNewtype\
+                                   \x02\x03\tBSER test\x01\x03\x01\x02\x03\tTestTuple\x00\x03\x02\x03*\
+                                   \x06\xff\xff\xff\xff\xff\xff\xff\x7f\x01\x03\x01\x02\x03\n\
+                                   TestStruct\x00\x03\x02\x02\x03\x03abc\n\x02\x03\x03\
+                                   def\r\x03\x04\xf0\x9f\x92\xa9";
 
-const BASIC_V1_SERIALIZED: &[u8] = b"\x00\x01\x053\x00\x00\x00\x01\x03\x03\r\x03\x04name\
-                                     \r\x03\x08watchman\r\x03\x06values\x00\x03\x03\x03\x07\
-                                     \x03*\x04\x00\x04\r\x03\x07enabled\x08";
+const BASIC_V1_SERIALIZED: &[u8] = b"\x00\x01\x053\x00\x00\x00\x01\x03\x03\x02\x03\x04name\
+                                      \x02\x03\x08watchman\x02\x03\x06values\x00\x03\x03\x03\x07\
+                                      \x03*\x04\x00\x04\x02\x03\x07enabled\x08";
 
 #[test]
 fn test_basic_serialize() {
@@ -85,4 +87,80 @@ fn test_basic_serialize_v1() {
     assert_eq!(out[1], 1);
     assert_eq!(out[2], 5);
     assert_eq!(i32::from_le_bytes(out[3..7].try_into().unwrap()), 51);
+}
+
+#[derive(Serialize)]
+struct SingleString {
+    message: &'static str,
+}
+
+fn expected_single_string(capabilities: u32, string_opcode: u8) -> Vec<u8> {
+    let mut expected = vec![0, 2];
+    expected.extend_from_slice(&capabilities.to_le_bytes());
+    expected.extend_from_slice(&[
+        0x03,
+        0x15,
+        0x01,
+        0x03,
+        0x01,
+        0x02,
+        0x03,
+        0x07,
+        b'm',
+        b'e',
+        b's',
+        b's',
+        b'a',
+        b'g',
+        b'e',
+        string_opcode,
+        0x03,
+        0x05,
+        b'h',
+        b'e',
+        b'l',
+        b'l',
+        b'o',
+    ]);
+    expected
+}
+
+#[test]
+fn test_v2_capability_masks_match_wire_string_contract() {
+    for (capabilities, string_opcode) in [(0, 0x0d), (1, 0x02), (2, 0x0d), (3, 0x02)] {
+        let output = serialize_with_options(
+            Vec::new(),
+            SingleString { message: "hello" },
+            SerializerOptions::v2(capabilities),
+        )
+        .unwrap();
+        assert_eq!(output, expected_single_string(capabilities, string_opcode));
+    }
+
+    let output = serialize_with_options(
+        Vec::new(),
+        SingleString { message: "hello" },
+        SerializerOptions::v2_error(2),
+    )
+    .unwrap();
+    assert_eq!(output, expected_single_string(2, 0x02));
+}
+
+#[test]
+fn test_serializer_rejects_unsupported_wire_versions() {
+    let error = serialize_with_options(
+        Vec::new(),
+        "hello",
+        SerializerOptions {
+            version: 3,
+            capabilities: 0,
+            error: false,
+        },
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        crate::Error::SerUnsupportedVersion { version: 3 }
+    ));
 }

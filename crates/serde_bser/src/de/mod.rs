@@ -100,6 +100,12 @@ where
         self.pdu_info.bser_capabilities
     }
 
+    /// Return the BSER wire version used by the document.
+    #[inline]
+    pub fn version(&self) -> u8 {
+        self.pdu_info.bser_version
+    }
+
     fn parse_value<V>(&mut self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,

@@ -507,8 +507,13 @@ fn decode_stdin_request(
 fn decode_bser_request(
     data: &[u8],
 ) -> anyhow::Result<(Vec<serde_json::Value>, StdinRequestEncoding)> {
-    let (data, encoding) = normalize_bser_request(data)?;
-    let request: Vec<serde_bser::value::Value> = serde_bser::from_slice(&data)?;
+    let encoding = match data.get(..2) {
+        Some([0, 1]) => StdinRequestEncoding::BserV1,
+        Some([0, 2]) => StdinRequestEncoding::BserV2,
+        Some(magic) => anyhow::bail!("invalid BSER header: {magic:?}"),
+        None => anyhow::bail!("empty BSER request"),
+    };
+    let request: Vec<serde_bser::value::Value> = serde_bser::from_slice(data)?;
     Ok((
         request
             .into_iter()
@@ -541,20 +546,6 @@ fn bser_value_to_json(value: serde_bser::value::Value) -> anyhow::Result<serde_j
         serde_bser::value::Value::Null => serde_json::Value::Null,
         serde_bser::value::Value::Utf8String(text) => serde_json::Value::String(text),
     })
-}
-
-fn normalize_bser_request(data: &[u8]) -> anyhow::Result<(Vec<u8>, StdinRequestEncoding)> {
-    match data.get(..2) {
-        Some([0, 1]) => {
-            let mut normalized = Vec::with_capacity(data.len() + 4);
-            normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
-            normalized.extend_from_slice(&data[2..]);
-            Ok((normalized, StdinRequestEncoding::BserV1))
-        }
-        Some([0, 2]) => Ok((data.to_vec(), StdinRequestEncoding::BserV2)),
-        Some(magic) => anyhow::bail!("invalid BSER header: {magic:?}"),
-        None => anyhow::bail!("empty BSER request"),
-    }
 }
 
 #[cfg(unix)]
@@ -846,18 +837,7 @@ fn read_bser_responses(
 
 #[cfg(any(unix, windows))]
 fn decode_bser_response(frame: &[u8]) -> anyhow::Result<serde_json::Value> {
-    let normalized = match frame.get(..2) {
-        Some([0, 1]) => {
-            let mut normalized = Vec::with_capacity(frame.len() + 4);
-            normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
-            normalized.extend_from_slice(&frame[2..]);
-            normalized
-        }
-        Some([0, 2]) => frame.to_vec(),
-        Some(magic) => anyhow::bail!("invalid BSER header: {magic:?}"),
-        None => anyhow::bail!("empty BSER response"),
-    };
-    let value: serde_bser::value::Value = serde_bser::from_slice(&normalized)?;
+    let value: serde_bser::value::Value = serde_bser::from_slice(frame)?;
     bser_value_to_json(value)
 }
 

@@ -17,5 +17,7 @@ pub mod value;
 pub use crate::de::from_reader;
 pub use crate::de::from_slice;
 pub use crate::errors::Error;
+pub use crate::ser::SerializerOptions;
 pub use crate::ser::serialize;
 pub use crate::ser::serialize_v1;
+pub use crate::ser::serialize_with_options;

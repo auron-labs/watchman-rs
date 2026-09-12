@@ -142,11 +142,14 @@ fn replays_bser_transport_fixtures() {
         let fixture = fixture_for(scenario);
         let raw_bytes = decode_hex(fixture.response_hex.as_ref().expect("response_hex"));
         if scenario.id == "bser-v1-get-sockname" {
-            let split_result = split_bser_frames(&raw_bytes);
-            assert!(
-                split_result.is_err(),
-                "v1 payload should not silently decode as v2 frame"
-            );
+            let frames = split_bser_frames(&raw_bytes).expect("split v1 response frame");
+            assert_eq!(frames.len(), 1, "v1 response should contain one frame");
+            let decoded = decode_bser_value(frames[0].as_ref()).expect("decode v1 response frame");
+            let json_value = serde_json::to_value(decoded).expect("convert decoded value");
+            let object = json_value.as_object().expect("decoded v1 bser object");
+            assert!(object.contains_key("sockname"));
+            assert!(object.contains_key("unix_domain"));
+            assert!(object.contains_key("version"));
             assert!(fixture.normalized_response.contains_key("sockname"));
             assert!(fixture.normalized_response.contains_key("unix_domain"));
             continue;

@@ -28,7 +28,7 @@ where
     W: io::Write,
     T: ser::Serialize,
 {
-    serialize_with_header(&mut writer, &value, write_v2_header)?;
+    serialize_with_options(&mut writer, &value, SerializerOptions::v2(0))?;
     Ok(writer)
 }
 
@@ -37,54 +37,102 @@ where
     W: io::Write,
     T: ser::Serialize,
 {
-    serialize_with_header(&mut writer, &value, write_v1_header)?;
+    serialize_with_options(&mut writer, &value, SerializerOptions::v1())?;
     Ok(writer)
 }
 
-fn serialize_with_header<W, T, F>(writer: &mut W, value: &T, write_header: F) -> Result<()>
+/// Options controlling a BSER PDU's wire version and string representation.
+///
+/// BSER v1 has no capability field and always writes Rust strings as byte
+/// strings. For v2, bit 0 disables Unicode strings and bit 1 additionally
+/// disables them for error payloads. Object keys are always byte strings,
+/// matching Watchman's wire format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SerializerOptions {
+    pub version: u8,
+    pub capabilities: u32,
+    pub error: bool,
+}
+
+impl SerializerOptions {
+    pub const fn v1() -> Self {
+        Self {
+            version: BSER_VERSION_1,
+            capabilities: 0,
+            error: false,
+        }
+    }
+
+    pub const fn v2(capabilities: u32) -> Self {
+        Self {
+            version: BSER_VERSION_2,
+            capabilities,
+            error: false,
+        }
+    }
+
+    pub const fn v2_error(capabilities: u32) -> Self {
+        Self {
+            version: BSER_VERSION_2,
+            capabilities,
+            error: true,
+        }
+    }
+}
+
+/// Serialize a BSER PDU using an explicit version and capability mask.
+pub fn serialize_with_options<W, T>(
+    mut writer: W,
+    value: T,
+    options: SerializerOptions,
+) -> Result<W>
 where
     W: io::Write,
-    T: ser::Serialize + ?Sized,
-    F: FnOnce(&mut W, usize) -> Result<()>,
+    T: ser::Serialize,
 {
+    if !matches!(options.version, BSER_VERSION_1 | BSER_VERSION_2) {
+        return Err(Error::SerUnsupportedVersion {
+            version: options.version,
+        });
+    }
+
     // For the PDU info we need to first count how many bytes it is going to be.
-    let mut count_serializer = Serializer::new(CountWrite::new());
+    let mut count_serializer = Serializer::with_options(CountWrite::new(), options);
     value.serialize(&mut count_serializer)?;
     let count_write = count_serializer.finish()?;
     let count = count_write.count();
 
     // Now write out the first bits of PDU info.
     // TODO: make this tokio AsyncWrite compatible
-    // TODO: support capabilities
-    write_header(writer, count)?;
+    write_header(&mut writer, count, options)?;
 
     // Finally, serialize the value
-    let mut serializer = Serializer::new(writer);
+    let mut serializer = Serializer::with_options(writer, options);
     value.serialize(&mut serializer)?;
-    serializer.finish()?;
-    Ok(())
+    Ok(serializer.finish()?)
 }
 
-fn write_v1_header<W>(writer: &mut W, count: usize) -> Result<()>
+fn write_header<W>(writer: &mut W, count: usize, options: SerializerOptions) -> Result<()>
 where
     W: io::Write,
 {
-    let count = i32::try_from(count).map_err(|_| Error::SerCustom {
-        msg: format!("BSER v1 payload too large for i32 length: {count}"),
-    })?;
-    writer.write_all(BSER_V1_HEADER)?;
-    writer.write_all(&count.to_le_bytes())?;
-    Ok(())
-}
-
-fn write_v2_header<W>(writer: &mut W, count: usize) -> Result<()>
-where
-    W: io::Write,
-{
-    writer.write_all(BSER_V2_HEADER)?;
-    let mut serializer = Serializer::new(writer);
-    count.serialize(&mut serializer)?;
-    serializer.finish()?;
+    match options.version {
+        BSER_VERSION_1 => {
+            let count = i32::try_from(count).map_err(|_| Error::SerCustom {
+                msg: format!("BSER v1 payload too large for i32 length: {count}"),
+            })?;
+            writer.write_all(BSER_V1_HEADER)?;
+            writer.write_all(&count.to_le_bytes())?;
+        }
+        BSER_VERSION_2 => {
+            writer.write_all(&[BSER_MAGIC, BSER_VERSION_2])?;
+            writer.write_all(&options.capabilities.to_le_bytes())?;
+            let mut serializer = Serializer::with_options(writer, options);
+            count.serialize(&mut serializer)?;
+            serializer.finish()?;
+        }
+        version => return Err(Error::SerUnsupportedVersion { version }),
+    }
     Ok(())
 }
 
@@ -92,6 +140,8 @@ pub struct Serializer<W> {
     writer: W,
     scratch: Vec<u8>,
     offset: usize,
+    options: SerializerOptions,
+    serializing_map_key: bool,
 }
 
 /// If the value fits in the size specified by `$to`, call the `$put` function.
@@ -113,11 +163,13 @@ where
     W: io::Write,
 {
     // Create a new BSER serializer without leading PDU info.
-    fn new(writer: W) -> Self {
+    fn with_options(writer: W, options: SerializerOptions) -> Self {
         Serializer {
             writer,
             scratch: Vec::with_capacity(HIGHWATER * 2),
             offset: 0,
+            options,
+            serializing_map_key: false,
         }
     }
 
@@ -197,6 +249,18 @@ where
         self.scratch.put_i64_le(v);
         #[cfg(target_endian = "big")]
         self.scratch.put_i64(v);
+    }
+
+    #[inline]
+    fn serialize_map_key<T>(&mut self, value: &T) -> Result<()>
+    where
+        T: ?Sized + ser::Serialize,
+    {
+        let was_map_key = self.serializing_map_key;
+        self.serializing_map_key = true;
+        let result = value.serialize(&mut *self);
+        self.serializing_map_key = was_map_key;
+        result
     }
 }
 
@@ -310,7 +374,16 @@ where
     #[inline]
     fn serialize_str(self, v: &str) -> Result<()> {
         self.maybe_flush()?;
-        self.scratch.push(BSER_UTF8STRING);
+        let as_bytes = self.serializing_map_key
+            || self.options.version == BSER_VERSION_1
+            || self.options.capabilities & u32::from(BSER_CAP_DISABLE_UNICODE) != 0
+            || (self.options.error
+                && self.options.capabilities & u32::from(BSER_CAP_DISABLE_UNICODE_FOR_ERRORS) != 0);
+        self.scratch.push(if as_bytes {
+            BSER_BYTESTRING
+        } else {
+            BSER_UTF8STRING
+        });
         self.put_i64(v.len() as i64);
         self.scratch.extend_from_slice(v.as_bytes());
         Ok(())
@@ -425,7 +498,7 @@ where
         self.maybe_flush()?;
         self.scratch.push(BSER_OBJECT);
         self.put_i8(1);
-        self.serialize_str(variant)?;
+        self.serialize_map_key(variant)?;
         self.serialize_tuple(len)
     }
 
@@ -495,7 +568,34 @@ impl_compound!(ser::SerializeSeq, [serialize_element]);
 impl_compound!(ser::SerializeTuple, [serialize_element]);
 impl_compound!(ser::SerializeTupleStruct, [serialize_field]);
 impl_compound!(ser::SerializeTupleVariant, [serialize_field]);
-impl_compound!(ser::SerializeMap, [serialize_key, serialize_value]);
+impl<'a, W> ser::SerializeMap for Compound<'a, W>
+where
+    W: io::Write,
+{
+    type Ok = ();
+    type Error = Error;
+
+    #[inline]
+    fn serialize_key<T>(&mut self, value: &T) -> Result<()>
+    where
+        T: ?Sized + ser::Serialize,
+    {
+        self.ser.serialize_map_key(value)
+    }
+
+    #[inline]
+    fn serialize_value<T>(&mut self, value: &T) -> Result<()>
+    where
+        T: ?Sized + ser::Serialize,
+    {
+        value.serialize(&mut *self.ser)
+    }
+
+    #[inline]
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
 
 macro_rules! impl_compound_struct {
     ($trait:ty) => {
