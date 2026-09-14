@@ -36,6 +36,7 @@
     "statefile": "disabled unless --statefile is supplied; supplied state is disposable best-effort state",
     "query_lock_timeout_ms": 60000,
     "sync_timeout_ms": 60000,
+    "settle_ms": 20,
     "max_request_frame_bytes": 16777216,
     "pending_unilateral_events": 256
   },
@@ -172,6 +173,7 @@
     "Eden, kqueue, and unsupported debug backends",
     "exact rage output parity",
     "byte-identical state files and upstream state import",
-    "unlimited requests, sessions, queues, memory, or trigger arguments"
+    "unlimited requests, sessions, queues, memory, or trigger arguments",
+    "upstream query settle_period and settle_timeout fields (only the local .watchmanconfig settle quiet period is implemented)"
   ]
 }

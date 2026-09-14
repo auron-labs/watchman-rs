@@ -9,18 +9,20 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::json;
 
 use crate::config;
+use crate::cookie_sync::SyncResult;
 use crate::debug_cmds;
 use crate::delegate::CppDelegate;
 use crate::logging;
 use crate::persistence;
 use crate::poison;
-use crate::root::{RootRegistry, RootResolution};
+use crate::root::{RootRegistry, RootResolution, WatchedRoot};
 use crate::scm::ScmQueryResult;
 use crate::session::{ClientSession, SessionResponse};
 use crate::signals;
@@ -142,6 +144,7 @@ pub const COMMAND_DEBUG_WATCHER_INFO_CLEAR: &str = "debug-watcher-info-clear";
 pub const COMMAND_DEBUG_CONTENTHASH: &str = "debug-contenthash";
 pub const COMMAND_DEBUG_SYMLINK_TARGET_CACHE: &str = "debug-symlink-target-cache";
 const MAX_SYNC_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+const DEFAULT_SYNC_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_SINCE_FIELDS: &[&str] = &[
     "name", "exists", "new", "size", "mode", "uid", "gid", "ino", "dev", "nlink", "cclock",
     "oclock", "ctime", "mtime",
@@ -288,6 +291,21 @@ pub enum Encoding {
     BserV2,
 }
 
+/// The blocking cookie synchronization a request needs before it can be
+/// handled, resolved without waiting so the daemon can perform the wait
+/// without holding the daemon-wide state lock.
+pub struct RequestSync {
+    pub(crate) root: Arc<WatchedRoot>,
+    pub(crate) timeout: Duration,
+}
+
+#[derive(Debug)]
+struct PreparedSync {
+    root: Arc<WatchedRoot>,
+    timeout: Duration,
+    result: std::io::Result<SyncResult>,
+}
+
 #[derive(Debug, Default)]
 pub struct ProtocolState {
     roots: RootRegistry,
@@ -301,6 +319,7 @@ pub struct ProtocolState {
     triggers: TriggerRegistry,
     statefile: Option<PathBuf>,
     cpp_delegate: Option<CppDelegate>,
+    prepared_sync: Option<PreparedSync>,
 }
 
 struct StateTransition<'a> {
@@ -601,7 +620,6 @@ impl ProtocolState {
                     }
                 }
             }
-            let _ = root.root.poll_settle_ready(Duration::from_millis(25));
             if let Some(timeout_ms) = sync_timeout.filter(|timeout| *timeout > 0) {
                 if let Err(err) = root.root.sync_to_now(Duration::from_millis(timeout_ms)) {
                     return SessionResponse::immediate(vec![command_error(&err.to_string())]);
@@ -889,7 +907,8 @@ impl ProtocolState {
             return command_error(&err);
         }
         let clock = if let Some(timeout_ms) = sync_timeout.filter(|timeout| *timeout > 0) {
-            if let Err(err) = root.root.sync_to_now(Duration::from_millis(timeout_ms)) {
+            if let Err(err) = self.request_root_sync(&root.root, Duration::from_millis(timeout_ms))
+            {
                 return command_error(&err.to_string());
             }
             root.root.view().sync_clock_string()
@@ -926,9 +945,10 @@ impl ProtocolState {
         };
 
         let mut cookie_files = Vec::new();
-        let should_sync = sync_timeout.unwrap_or(60_000);
+        let should_sync = sync_timeout.unwrap_or(DEFAULT_SYNC_TIMEOUT_MS);
         if should_sync > 0 {
-            let sync = match root.root.sync_to_now(Duration::from_millis(should_sync)) {
+            let sync = match self.request_root_sync(&root.root, Duration::from_millis(should_sync))
+            {
                 Ok(sync) => sync,
                 Err(err) => return command_error(&err.to_string()),
             };
@@ -1012,9 +1032,10 @@ impl ProtocolState {
             Err(error) => return query_parse_error(&error),
         };
         let mut cookie_files = Vec::new();
-        let should_sync = sync_timeout.unwrap_or(60_000);
+        let should_sync = sync_timeout.unwrap_or(DEFAULT_SYNC_TIMEOUT_MS);
         if should_sync > 0 {
-            let sync = match root.root.sync_to_now(Duration::from_millis(should_sync)) {
+            let sync = match self.request_root_sync(&root.root, Duration::from_millis(should_sync))
+            {
                 Ok(sync) => sync,
                 Err(err) => return command_error(&err.to_string()),
             };
@@ -1056,7 +1077,9 @@ impl ProtocolState {
         query.insert("since".to_string(), json!(clockspec));
 
         let query = inject_relative_root(&Value::Object(query), root.relative_path.as_deref());
-        let sync = match root.root.sync_to_now(Duration::from_millis(60_000)) {
+        let sync = match self
+            .request_root_sync(&root.root, Duration::from_millis(DEFAULT_SYNC_TIMEOUT_MS))
+        {
             Ok(sync) => sync,
             Err(err) => return command_error(&err.to_string()),
         };
@@ -1076,6 +1099,10 @@ impl ProtocolState {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
+        // SCM queries answer from saved state/mergebase data and deliberately
+        // perform no cookie synchronization. `sync_root_for_request` only
+        // applies queued watcher events, so this path cannot block on a
+        // stalled watcher and needs no unlocked pre-sync.
         if let Err(err) = self.sync_root_for_request(&root.root) {
             return command_error(&err);
         }
@@ -1806,6 +1833,98 @@ impl ProtocolState {
         resolved
     }
 
+    /// Resolves the blocking cookie synchronization a read-only request needs,
+    /// without waiting for it. The daemon performs the wait with the state lock
+    /// released so a stalled watcher cannot freeze unrelated clients.
+    ///
+    /// Commands whose handlers mutate or validate state before synchronizing
+    /// (`flush-subscriptions`, `state-enter`, `state-leave`) are deliberately
+    /// excluded so their existing ordering is preserved.
+    pub fn plan_request_sync(&self, request: &[serde_json::Value]) -> Option<RequestSync> {
+        let cmd = request.first().and_then(Value::as_str)?;
+        let timeout_ms = match cmd {
+            COMMAND_CLOCK => {
+                if !(request.len() == 2 || request.len() == 3) {
+                    return None;
+                }
+                if let Some(opts) = request.get(2) {
+                    if !opts.is_object() {
+                        return None;
+                    }
+                }
+                parse_sync_timeout_option(request.get(2), COMMAND_CLOCK)
+                    .ok()
+                    .flatten()?
+            }
+            COMMAND_FIND => {
+                let query = build_legacy_find_query(request, 2, false).ok()?;
+                crate::query::parse_query_sync_timeout(&query)
+                    .ok()?
+                    .unwrap_or(DEFAULT_SYNC_TIMEOUT_MS)
+            }
+            COMMAND_QUERY => {
+                let query = request.get(2)?;
+                if query_requests_scm(query) {
+                    return None;
+                }
+                crate::query::parse_query_sync_timeout(query)
+                    .ok()?
+                    .unwrap_or(DEFAULT_SYNC_TIMEOUT_MS)
+            }
+            COMMAND_SINCE => {
+                if request.len() < 3 {
+                    return None;
+                }
+                request.get(2)?.as_str()?;
+                DEFAULT_SYNC_TIMEOUT_MS
+            }
+            _ => return None,
+        };
+        if timeout_ms == 0 {
+            return None;
+        }
+        let resolution = self.resolve_root(request)?;
+        Some(RequestSync {
+            root: resolution.root,
+            timeout: Duration::from_millis(timeout_ms),
+        })
+    }
+
+    pub fn set_prepared_sync(
+        &mut self,
+        root: Arc<WatchedRoot>,
+        timeout: Duration,
+        result: std::io::Result<SyncResult>,
+    ) {
+        self.prepared_sync = Some(PreparedSync {
+            root,
+            timeout,
+            result,
+        });
+    }
+
+    pub fn clear_prepared_sync(&mut self) {
+        self.prepared_sync = None;
+    }
+
+    /// Returns a cookie sync result prepared by the daemon outside the state
+    /// lock when both the root and timeout match, otherwise synchronizes
+    /// inline. Matching the timeout keeps a prepared observation from being
+    /// used for a request that asked for different synchronization.
+    fn request_root_sync(
+        &mut self,
+        root: &Arc<WatchedRoot>,
+        timeout: Duration,
+    ) -> std::io::Result<SyncResult> {
+        if let Some(prepared) = self.prepared_sync.take() {
+            if Arc::ptr_eq(&prepared.root, root) && prepared.timeout == timeout {
+                return prepared.result;
+            }
+            self.prepared_sync = Some(prepared);
+        }
+        root.sync_to_now(timeout)
+    }
+
     pub fn apply_subscription_action_for_test(
         &mut self,
         name: &str,
@@ -2337,30 +2456,29 @@ impl ProtocolState {
 
             root.view().consider_age_out(gc_age, gc_interval);
 
-            let settle_ready = root.poll_settle_ready(Duration::from_millis(25));
+            // The configured local `settle` period is a genuine quiet window:
+            // every watcher event updates the root activity timestamp, so a
+            // trigger batch is only dispatched once the watcher has been idle
+            // for the configured period. A watcher event must not bypass this.
+            let settle_ready = root.poll_settle_ready(root.settle_period());
             let has_pending_triggers = self.triggers.has_pending(root.canonical_path());
             let trigger_overlap_ready =
                 has_pending_triggers && self.triggers.has_running(root.canonical_path());
-            let test_seam_ready = !root.has_backend() && has_pending_triggers;
             let warning_update_ready = saw_watcher_outcome && root.warning().is_some();
-            // A regular watcher event must wake subscriptions on its own.
-            // Previously only settle/trigger/warning paths emitted updates,
-            // which could leave a successfully established subscription
-            // silent forever after an ordinary filesystem change.
-            if saw_watcher_outcome
-                || settle_ready
-                || trigger_overlap_ready
-                || test_seam_ready
-                || warning_update_ready
-            {
-                if let Err(err) = self
-                    .triggers
-                    .execute_pending(root.canonical_path(), root.view())
-                {
-                    errors.push(format!(
-                        "trigger execution failed for {}: {err}",
-                        root.canonical_path().display()
-                    ));
+            let execute_triggers = settle_ready || trigger_overlap_ready;
+            // A regular watcher event must wake subscriptions on its own, even
+            // while trigger dispatch is still waiting for the settle period.
+            if saw_watcher_outcome || warning_update_ready || execute_triggers {
+                if execute_triggers {
+                    if let Err(err) = self
+                        .triggers
+                        .execute_pending(root.canonical_path(), root.view())
+                    {
+                        errors.push(format!(
+                            "trigger execution failed for {}: {err}",
+                            root.canonical_path().display()
+                        ));
+                    }
                 }
                 self.queue_live_subscription_updates_for_root(&root);
             }
@@ -3276,6 +3394,8 @@ fn parse_flush_subscriptions_sync_timeout(options: Option<&Value>) -> Result<Opt
 mod tests {
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     use super::handle_client_mode_request;
     use super::{parse_flush_subscriptions_sync_timeout, parse_sync_timeout_option};
@@ -3812,5 +3932,285 @@ mod tests {
         let mut healthy = ClientSession::default();
         assert!(!state.drain_daemon_session_unilateral(2, &mut healthy));
         assert_eq!(healthy.poll_unilateral().len(), 2);
+    }
+
+    #[test]
+    fn trigger_dispatch_waits_for_configured_settle_and_resets_on_activity() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-settle-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::write(root.join(".watchmanconfig"), br#"{"settle":500}"#).expect("write config");
+        std::fs::write(root.join("changed.txt"), b"changed").expect("write changed file");
+
+        let mut state = super::ProtocolState::default();
+        let mut session = ClientSession::default();
+        let watched = state
+            .handle_request_for_session(
+                &mut session,
+                &[json!("watch-project"), json!(root)],
+                "/tmp/sock",
+            )
+            .envelopes();
+        assert!(watched[0]["watch"].is_string());
+        let watched = state
+            .roots_for_test()
+            .resolve_exact(&root)
+            .expect("resolve root")
+            .expect("root should be watched")
+            .root;
+        // Keep the watcher silent so only the explicit activity below can
+        // reset the settle period.
+        watched.install_silent_backend_for_test();
+
+        let registered = state.handle_request_for_session(
+            &mut session,
+            &[
+                json!("trigger"),
+                json!(root),
+                json!({
+                    "name": "settle-gate",
+                    "command": ["/bin/true"],
+                    "expression": ["suffix", "nomatch"],
+                }),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(registered.envelopes()[0]["triggerid"], json!("settle-gate"));
+        assert!(state.triggers.has_pending(&root));
+
+        // A 25ms readiness shortcut would dispatch long before the configured
+        // 500ms quiet period has elapsed.
+        std::thread::sleep(Duration::from_millis(150));
+        state.poll_runtime_activity();
+        assert!(
+            state.triggers.has_pending(&root),
+            "configured settle period must delay dispatch"
+        );
+
+        // A fresh watcher event restarts the quiet window.
+        state.apply_watcher_outcome_for_test(
+            &root,
+            WatcherOutcome::ApplyEvents(vec![FileChange {
+                path: root.join("changed.txt"),
+                kind: FileChangeKind::Modify,
+            }]),
+        );
+        // Without the reset, 150ms + 400ms would exceed the settled window.
+        std::thread::sleep(Duration::from_millis(400));
+        state.poll_runtime_activity();
+        assert!(
+            state.triggers.has_pending(&root),
+            "watcher activity must restart the quiet period"
+        );
+
+        std::thread::sleep(Duration::from_millis(300));
+        state.poll_runtime_activity();
+        assert!(
+            !state.triggers.has_pending(&root),
+            "triggers dispatch once the watcher has been quiet for the configured period"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn state_with_silent_watched_root(
+        name: &str,
+    ) -> (super::ProtocolState, ClientSession, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::write(root.join(".watchmanconfig"), b"{}\n").expect("write root marker");
+
+        let mut state = super::ProtocolState::default();
+        let mut session = ClientSession::default();
+        let _ = state.handle_request_for_session(
+            &mut session,
+            &[json!("watch-project"), json!(root)],
+            "/tmp/sock",
+        );
+        let watched = state
+            .roots_for_test()
+            .resolve_exact(&root)
+            .expect("resolve root")
+            .expect("root should be watched")
+            .root;
+        watched.install_silent_backend_for_test();
+        (state, session, root)
+    }
+
+    #[test]
+    fn daemon_pre_sync_covers_only_read_only_sync_paths() {
+        let (state, _session, root) = state_with_silent_watched_root("plan-sync");
+
+        let read_only = [
+            json!(["clock", root, {"sync_timeout": 5}]),
+            json!(["find", root, "-p", ".*\\.txt$"]),
+            json!(["query", root, {"fields": ["name"], "sync_timeout": 5}]),
+            json!(["since", root, "c:0:1"]),
+        ];
+        for request in &read_only {
+            assert!(
+                state
+                    .plan_request_sync(request.as_array().expect("request array"))
+                    .is_some(),
+                "read-only synchronization should be planned without the lock: {request}"
+            );
+        }
+
+        let order_sensitive = [
+            json!(["flush-subscriptions", root, {"sync_timeout": 5}]),
+            json!(["state-enter", root, {"name": "busy", "sync_timeout": 5}]),
+            json!(["state-leave", root, {"name": "busy", "sync_timeout": 5}]),
+        ];
+        for request in &order_sensitive {
+            assert!(
+                state
+                    .plan_request_sync(request.as_array().expect("request array"))
+                    .is_none(),
+                "state mutation/validation ordering must be preserved: {request}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn flush_subscriptions_validates_selection_before_syncing() {
+        let (mut state, mut session, root) =
+            state_with_silent_watched_root("flush-selection-order");
+
+        let start = std::time::Instant::now();
+        let response = state.handle_request_for_session(
+            &mut session,
+            &[
+                json!("flush-subscriptions"),
+                json!(root),
+                json!({"sync_timeout": 1200, "subscriptions": ["missing"]}),
+            ],
+            "/tmp/sock",
+        );
+        let elapsed = start.elapsed();
+        let envelopes = response.envelopes();
+        let error = envelopes[0]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("does not have a subscription named 'missing'"),
+            "unexpected response: {envelopes:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "selection validation must precede synchronization, waited {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn state_enter_already_asserted_error_precedes_synchronization() {
+        let (mut state, mut session, root) = state_with_silent_watched_root("state-enter-order");
+
+        let entered = state.handle_request_for_session(
+            &mut session,
+            &[json!("state-enter"), json!(root), json!({"name": "busy"})],
+            "/tmp/sock",
+        );
+        assert_eq!(entered.envelopes()[0]["state-enter"], json!("busy"));
+
+        let start = std::time::Instant::now();
+        let repeated = state.handle_request_for_session(
+            &mut session,
+            &[
+                json!("state-enter"),
+                json!(root),
+                json!({"name": "busy", "sync_timeout": 1200}),
+            ],
+            "/tmp/sock",
+        );
+        let elapsed = start.elapsed();
+        let envelopes = repeated.envelopes();
+        let error = envelopes[0]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("already asserted"),
+            "unexpected response: {envelopes:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "already-asserted validation must precede synchronization, waited {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepared_synchronization_is_single_use_and_timeout_matched() {
+        let (mut state, mut session, root) =
+            state_with_silent_watched_root("prepared-sync-single-use");
+        let watched = state
+            .roots_for_test()
+            .resolve_exact(&root)
+            .expect("resolve root")
+            .expect("root should be watched")
+            .root;
+        let prepared = crate::cookie_sync::SyncResult {
+            cookie_file_names: vec![root.join(".watchman-cookie-prepared")],
+        };
+        let query = json!(["query", root, {"fields": ["name"], "sync_timeout": 5}]);
+        let query = query.as_array().expect("query request array");
+
+        // A prepared observation matching the root and timeout is consumed
+        // instead of synchronizing against the silent watcher.
+        state.set_prepared_sync(
+            Arc::clone(&watched),
+            Duration::from_millis(5),
+            Ok(prepared.clone()),
+        );
+        let matched = state.handle_request_for_session(&mut session, query, "/tmp/sock");
+        let matched_envelopes = matched.envelopes();
+        assert!(
+            matched_envelopes[0].get("error").is_none(),
+            "prepared observation should have been used: {matched_envelopes:?}"
+        );
+
+        // It was single-use: a second identical request must observe for real
+        // and therefore time out against the silent watcher.
+        let consumed = state.handle_request_for_session(&mut session, query, "/tmp/sock");
+        let consumed_envelopes = consumed.envelopes();
+        let error = consumed_envelopes[0]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("timed out waiting for cookie"),
+            "consumed observation must not be reused: {consumed_envelopes:?}"
+        );
+
+        // A prepared observation for a different timeout must not satisfy a
+        // request that asked for different synchronization.
+        state.set_prepared_sync(
+            Arc::clone(&watched),
+            Duration::from_millis(50),
+            Ok(prepared),
+        );
+        let mismatched = state.handle_request_for_session(&mut session, query, "/tmp/sock");
+        let mismatched_envelopes = mismatched.envelopes();
+        let error = mismatched_envelopes[0]["error"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            error.contains("timed out waiting for cookie"),
+            "timeout mismatch must not reuse the observation: {mismatched_envelopes:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

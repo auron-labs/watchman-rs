@@ -117,6 +117,7 @@ struct RelevantDefaults {
     statefile: String,
     query_lock_timeout_ms: u64,
     sync_timeout_ms: u64,
+    settle_ms: u64,
     max_request_frame_bytes: u64,
     pending_unilateral_events: u64,
 }
@@ -364,6 +365,10 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     );
     assert!(profile.relevant_defaults.query_lock_timeout_ms > 0);
     assert!(profile.relevant_defaults.sync_timeout_ms > 0);
+    assert_eq!(
+        profile.relevant_defaults.settle_ms, 20,
+        "the pinned profile declares the upstream local settle default"
+    );
     assert!(profile.relevant_defaults.max_request_frame_bytes > 0);
     assert!(profile.relevant_defaults.pending_unilateral_events > 0);
 
@@ -413,6 +418,14 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     for exclusion in &profile.explicit_exclusions {
         assert_nonempty("explicit_exclusions", exclusion);
     }
+    assert!(
+        profile
+            .explicit_exclusions
+            .iter()
+            .any(|exclusion| exclusion.contains("settle_period")
+                && exclusion.contains("settle_timeout")),
+        "explicit_exclusions must declare the unsupported upstream query settle fields"
+    );
 }
 
 fn assert_nonempty(field: &str, value: &str) {

@@ -51,6 +51,7 @@ C08, as required by the compatibility specification.
 | Root markers | `.watchmanconfig`, `.hg`, `.git`, `.svn` |
 | Default socket | `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`, or `$TMP/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is unset |
 | State | Disabled unless `--statefile` is supplied; supplied state is disposable best-effort convenience state and byte-identical upstream state import is not claimed |
+| Trigger settling | The local `.watchmanconfig` `settle` quiet period (upstream default 20 ms); upstream query `settle_period`/`settle_timeout` fields are not claimed |
 | Rust build | Stable Rust, with the revision and toolchain recorded in the machine-readable profile and parity evidence |
 
 The relevant defaults are root markers `.watchmanconfig`, `.hg`, `.git`, and
@@ -58,7 +59,8 @@ The relevant defaults are root markers `.watchmanconfig`, `.hg`, `.git`, and
 or `$TMP/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is
 unset; and explicit state files are disposable best-effort state. The profile
 records a 16 MiB request-frame limit,
-60-second query-lock and synchronization defaults, and a 256-entry pending
+60-second query-lock and synchronization defaults, a 20-millisecond local
+`settle` trigger quiet period, and a 256-entry pending
 unilateral-event limit. Scenario runs use a five-second readiness bound, a
 15-second response bound, and a three-second shutdown bound. Readiness polling
 may retry connection attempts, but each semantic scenario executes exactly
@@ -101,8 +103,9 @@ respectively.
 
 The compatibility profile is evidence for the declared surface only. It does
 not claim Windows release support, multi-user or remote operation, unsupported
-watcher/debug backends, exact `rage` output, byte-identical state files, or
-unbounded resource usage.
+watcher/debug backends, exact `rage` output, byte-identical state files,
+upstream query `settle_period`/`settle_timeout` fields, or unbounded resource
+usage.
 
 ## Separate v0.1 launch
 

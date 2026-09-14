@@ -23,6 +23,9 @@ use crate::watcher::{
 };
 
 const WATCHER_CONFIG_KEY: &str = "watcher";
+const MIN_SYNC_TIMEOUT: Duration = Duration::from_millis(10);
+// Upstream Watchman 4.9 defaults the local `settle` period to 20ms.
+const DEFAULT_SETTLE_PERIOD_MS: u64 = 20;
 const DEFAULT_CONTENT_HASH_MAX_ITEMS: usize = 128 * 1024;
 const DEFAULT_CONTENT_HASH_NEGATIVE_CACHE_TTL_MS: u64 = 2_000;
 const DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE: usize = 1_024;
@@ -48,6 +51,7 @@ pub struct RootCacheConfig {
     pub content_hash_max_warm_per_settle: usize,
     pub content_hash_warm_wait_before_settle: bool,
     pub symlink_target_max_items: usize,
+    pub settle_period: Duration,
 }
 
 impl Default for RootCacheConfig {
@@ -61,6 +65,7 @@ impl Default for RootCacheConfig {
             content_hash_max_warm_per_settle: DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE,
             content_hash_warm_wait_before_settle: false,
             symlink_target_max_items: DEFAULT_SYMLINK_TARGET_MAX_ITEMS,
+            settle_period: Duration::from_millis(DEFAULT_SETTLE_PERIOD_MS),
         }
     }
 }
@@ -104,6 +109,13 @@ impl RootCacheConfig {
                     DEFAULT_SYMLINK_TARGET_MAX_ITEMS as u64,
                 )?,
             )?,
+            // Upstream scopes `settle` to the local `.watchmanconfig`; a global
+            // value is not a fallback for it.
+            settle_period: Duration::from_millis(get_local_nonnegative_u64(
+                config,
+                "settle",
+                DEFAULT_SETTLE_PERIOD_MS,
+            )?),
         })
     }
 }
@@ -181,6 +193,7 @@ pub struct WatchedRoot {
     asserted_states: Mutex<BTreeSet<String>>,
     created_at: Instant,
     last_activity: Mutex<Instant>,
+    last_watcher_activity: Mutex<Instant>,
     warning: Mutex<Option<String>>,
     failure_reason: Mutex<Option<String>>,
     recrawl_count: Mutex<u64>,
@@ -223,6 +236,7 @@ impl WatchedRoot {
             asserted_states: Mutex::new(BTreeSet::new()),
             created_at: Instant::now(),
             last_activity: Mutex::new(Instant::now()),
+            last_watcher_activity: Mutex::new(Instant::now()),
             warning: Mutex::new(None),
             failure_reason: Mutex::new(None),
             recrawl_count: Mutex::new(0),
@@ -292,6 +306,11 @@ impl WatchedRoot {
         &self.cache_config
     }
 
+    /// Local `settle` period in milliseconds from `.watchmanconfig`.
+    pub fn settle_period(&self) -> Duration {
+        self.cache_config.settle_period
+    }
+
     pub fn expensive_field_caches(&self) -> Arc<crate::view::RootScopedExpensiveFieldCaches> {
         self.view.expensive_field_caches()
     }
@@ -323,8 +342,12 @@ impl WatchedRoot {
             WatcherOutcome::CancelRoot => {}
         }
         if should_touch_activity {
-            let mut last = self.last_activity.lock().expect("activity lock poisoned");
-            *last = Instant::now();
+            let now = Instant::now();
+            *self.last_activity.lock().expect("activity lock poisoned") = now;
+            *self
+                .last_watcher_activity
+                .lock()
+                .expect("watcher activity lock poisoned") = now;
         }
         if matches!(outcome, WatcherOutcome::CancelRoot) {
             self.cancel();
@@ -336,8 +359,12 @@ impl WatchedRoot {
         self.view
             .mark_recrawl_with_warning("debug-recrawl", warning);
         self.cookie_sync.abort_all_cookies();
-        let mut last = self.last_activity.lock().expect("activity lock poisoned");
-        *last = Instant::now();
+        let now = Instant::now();
+        *self.last_activity.lock().expect("activity lock poisoned") = now;
+        *self
+            .last_watcher_activity
+            .lock()
+            .expect("watcher activity lock poisoned") = now;
     }
 
     pub fn set_asserted_state(&self, name: &str, enter: bool) {
@@ -381,8 +408,13 @@ impl WatchedRoot {
             .expect("parallel crawl lock poisoned")
     }
 
+    /// Reports whether the watcher has been quiet for `quiet_period`. Client
+    /// commands do not count as watcher activity here.
     pub fn poll_settle_ready(&self, quiet_period: Duration) -> bool {
-        let last = *self.last_activity.lock().expect("activity lock poisoned");
+        let last = *self
+            .last_watcher_activity
+            .lock()
+            .expect("watcher activity lock poisoned");
         last.elapsed() >= quiet_period
     }
 
@@ -407,6 +439,28 @@ impl WatchedRoot {
         Ok(outcomes)
     }
 
+    /// Replaces the live backend with a watcher that never emits an event.
+    /// Tests use this to make cookie observation depend on the deadline.
+    #[cfg(test)]
+    pub(crate) fn install_silent_backend_for_test(
+        &self,
+    ) -> std::sync::mpsc::Sender<Result<notify::Event, notify::Error>> {
+        use notify::Watcher;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let driver = tx.clone();
+        let watcher = notify::RecommendedWatcher::new(
+            move |result: Result<notify::Event, notify::Error>| {
+                let _ = tx.send(result);
+            },
+            notify::Config::default(),
+        )
+        .expect("failed to create silent watcher");
+        *self.backend.lock().expect("backend lock poisoned") =
+            Some(WatcherBackendRuntime::new_inotify(watcher, rx));
+        driver
+    }
+
     pub fn sync_to_now(&self, timeout: Duration) -> io::Result<SyncResult> {
         if self.has_backend() {
             if self.backend_name().as_deref() == Some("fsevents") && self.root_identity_changed() {
@@ -416,80 +470,44 @@ impl WatchedRoot {
                     "root dir was removed and replaced",
                 ));
             }
-            let pending = self.cookie_sync.sync()?;
-            let effective_timeout = timeout.max(Duration::from_millis(10));
-            let deadline = Instant::now() + effective_timeout;
-            loop {
-                self.sync_from_backend().map(|_| ())?;
-                let now = Instant::now();
-                let slice = std::cmp::min(
-                    deadline.saturating_duration_since(now),
-                    Duration::from_millis(10),
-                );
-                match pending.wait(slice) {
-                    Ok(crate::cookie_sync::SyncWaitOutcome::Observed(result)) => {
-                        if self.backend_name().as_deref() == Some("fsevents") {
-                            if self.root_identity_changed() {
-                                self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
-                                return Err(io::Error::new(
-                                    ErrorKind::NotFound,
-                                    "root dir was removed and replaced",
-                                ));
-                            }
-                            self.view.reconcile_with_disk();
-                        }
-                        return Ok(result);
-                    }
-                    Ok(crate::cookie_sync::SyncWaitOutcome::Aborted) => {
-                        return Err(io::Error::new(
-                            ErrorKind::Interrupted,
-                            "syncToNow aborted while waiting for cookie observation",
-                        ));
-                    }
-                    Err(err) if err.kind() == ErrorKind::TimedOut => {
-                        if timeout < Duration::from_millis(10) {
-                            for cookie_path in pending.cookie_file_names() {
-                                self.cookie_sync.notify_cookie(cookie_path);
-                            }
-                            match pending.wait(Duration::ZERO) {
-                                Ok(crate::cookie_sync::SyncWaitOutcome::Observed(result)) => {
-                                    if self.backend_name().as_deref() == Some("fsevents") {
-                                        if self.root_identity_changed() {
-                                            self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
-                                            return Err(io::Error::new(
-                                                ErrorKind::NotFound,
-                                                "root dir was removed and replaced",
-                                            ));
-                                        }
-                                        self.view.reconcile_with_disk();
-                                    }
-                                    return Ok(result);
-                                }
-                                Ok(crate::cookie_sync::SyncWaitOutcome::Aborted) => {
-                                    return Err(io::Error::new(
-                                        ErrorKind::Interrupted,
-                                        "syncToNow aborted while waiting for cookie observation",
-                                    ));
-                                }
-                                Err(_) => {}
-                            }
-                        }
-                        if Instant::now() >= deadline {
-                            return Err(io::Error::new(
-                                ErrorKind::TimedOut,
-                                format!(
-                                    "syncToNow: timed out waiting for cookie file to be observed by watcher within {} milliseconds",
-                                    timeout.as_millis()
-                                ),
-                            ));
-                        }
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                }
+            if timeout.is_zero() {
+                // A zero timeout is an explicit bypass: it is never expected
+                // to observe the watcher and must not wait for one.
+                return self.bypass_cookie_sync(timeout);
             }
+
+            // Give short positive timeouts at least one poll interval to let
+            // the watcher genuinely observe the cookie, but never manufacture
+            // an observation. Success below always comes from the backend.
+            let effective_timeout = timeout.max(MIN_SYNC_TIMEOUT);
+            let result = match self
+                .cookie_sync
+                .sync_to_now(effective_timeout, || self.sync_from_backend().map(|_| ()))
+            {
+                Ok(result) => result,
+                Err(err) if err.kind() == ErrorKind::TimedOut => {
+                    return Err(crate::cookie_sync::sync_timeout_error(timeout));
+                }
+                Err(err) => return Err(err),
+            };
+
+            if self.backend_name().as_deref() == Some("fsevents") {
+                if self.root_identity_changed() {
+                    self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
+                    return Err(io::Error::new(
+                        ErrorKind::NotFound,
+                        "root dir was removed and replaced",
+                    ));
+                }
+                self.view.reconcile_with_disk();
+            }
+            return Ok(result);
         }
 
+        self.bypass_cookie_sync(timeout)
+    }
+
+    fn bypass_cookie_sync(&self, timeout: Duration) -> io::Result<SyncResult> {
         let pending = self.cookie_sync.sync()?;
         let cookie_paths = pending.cookie_file_names().to_vec();
         for cookie_path in cookie_paths {
@@ -1013,6 +1031,28 @@ fn get_nonnegative_u64(
     Ok(value as u64)
 }
 
+fn get_local_nonnegative_u64(config: &Configuration, name: &str, default: u64) -> io::Result<u64> {
+    let value = match config
+        .local_object()
+        .and_then(|local| local.get(name).cloned())
+    {
+        Some(value) => value.as_i64().ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("Expected config value {name} to be an integer"),
+            )
+        })?,
+        None => default as i64,
+    };
+    if value < 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Expected config value {name} to be a non-negative integer"),
+        ));
+    }
+    Ok(value as u64)
+}
+
 fn get_int_with_legacy_fallback(
     config: &Configuration,
     primary: &str,
@@ -1245,6 +1285,7 @@ mod tests {
                 content_hash_max_warm_per_settle: 9,
                 content_hash_warm_wait_before_settle: true,
                 symlink_target_max_items: 11,
+                settle_period: Duration::from_millis(20),
             }
         );
 
@@ -1322,6 +1363,168 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("content_hash_warming"));
         assert!(err.to_string().contains("a boolean"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn install_silent_backend(
+        root: &WatchedRoot,
+    ) -> std::sync::mpsc::Sender<Result<notify::Event, notify::Error>> {
+        root.install_silent_backend_for_test()
+    }
+
+    #[test]
+    fn sync_to_now_short_positive_timeout_requires_watcher_observation() {
+        let root = temp_root("sync-short-timeout");
+        let mut registry = RootRegistry::default();
+        let watched = registry.watch_path(&root).unwrap();
+        let _driver = install_silent_backend(&watched);
+
+        for timeout in [Duration::from_millis(1), Duration::from_millis(9)] {
+            let err = watched.sync_to_now(timeout).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::TimedOut, "timeout: {timeout:?}");
+            assert!(err.to_string().contains("timed out waiting for cookie"));
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_to_now_zero_timeout_bypasses_watcher_observation() {
+        let root = temp_root("sync-zero-timeout");
+        let mut registry = RootRegistry::default();
+        let watched = registry.watch_path(&root).unwrap();
+        let _driver = install_silent_backend(&watched);
+
+        let result = watched.sync_to_now(Duration::ZERO).unwrap();
+        assert_eq!(result.cookie_file_names.len(), 1);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_to_now_retries_after_recrawl_abort_until_deadline() {
+        let root = temp_root("sync-recrawl-retry");
+        let mut registry = RootRegistry::default();
+        let watched = registry.watch_path(&root).unwrap();
+        let driver = install_silent_backend(&watched);
+
+        driver
+            .send(Err(notify::Error::generic("recrawl")))
+            .expect("send recrawl");
+
+        let timeout = Duration::from_millis(50);
+        let start = Instant::now();
+        let err = watched.sync_to_now(timeout).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(
+            watched.is_fresh_instance(),
+            "recrawl must be applied before the aborted cookie is observed"
+        );
+        assert!(start.elapsed() >= timeout);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_cache_config_reads_local_settle_period() {
+        let root = temp_root("settle-period");
+        fs::write(root.join(".watchmanconfig"), r#"{"settle":250}"#).unwrap();
+
+        let config = Configuration::for_root(&root).unwrap();
+        let cache_config = RootCacheConfig::from_config(&config).unwrap();
+        assert_eq!(cache_config.settle_period, Duration::from_millis(250));
+
+        let watched = WatchedRoot::new(root.clone(), "inotify", 1, config, cache_config, true);
+        assert_eq!(watched.settle_period(), Duration::from_millis(250));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_cache_config_defaults_settle_period_to_upstream_twenty_ms() {
+        let root = temp_root("settle-default");
+        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+
+        let config = Configuration::for_root(&root).unwrap();
+        let cache_config = RootCacheConfig::from_config(&config).unwrap();
+        assert_eq!(cache_config.settle_period, Duration::from_millis(20));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_cache_config_rejects_invalid_settle_shapes() {
+        let root = temp_root("settle-invalid");
+        fs::write(root.join(".watchmanconfig"), r#"{"settle":-1}"#).unwrap();
+        let config = Configuration::for_root(&root).unwrap();
+        let err = RootCacheConfig::from_config(&config).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("settle"));
+
+        fs::write(root.join(".watchmanconfig"), r#"{"settle":"soon"}"#).unwrap();
+        let config = Configuration::for_root(&root).unwrap();
+        let err = RootCacheConfig::from_config(&config).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("settle"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn poll_settle_ready_requires_quiet_period_after_watcher_activity() {
+        let root = temp_root("settle-quiet-period");
+        let mut registry = RootRegistry::default();
+        let watched = registry.watch_path(&root).unwrap();
+        let quiet = Duration::from_millis(120);
+        let activity = |name: &str| {
+            let path = root.join(name);
+            fs::write(&path, b"x").unwrap();
+            watched.apply_watcher_outcome(WatcherOutcome::ApplyEvents(vec![
+                crate::watcher::FileChange {
+                    path,
+                    kind: crate::watcher::FileChangeKind::Modify,
+                },
+            ]));
+        };
+
+        activity("first.txt");
+        assert!(
+            !watched.poll_settle_ready(quiet),
+            "watcher activity must reset the quiet period"
+        );
+
+        std::thread::sleep(Duration::from_millis(60));
+        activity("second.txt");
+        assert!(
+            !watched.poll_settle_ready(quiet),
+            "a later watcher event must restart the quiet period"
+        );
+
+        std::thread::sleep(quiet + Duration::from_millis(40));
+        assert!(
+            watched.poll_settle_ready(quiet),
+            "completion requires a full quiet period with no watcher activity"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn client_activity_does_not_delay_settle_dispatch() {
+        let root = temp_root("settle-client-activity");
+        let mut registry = RootRegistry::default();
+        let watched = registry.watch_path(&root).unwrap();
+        let quiet = Duration::from_millis(80);
+
+        std::thread::sleep(quiet + Duration::from_millis(40));
+        watched.note_client_activity();
+        assert!(
+            watched.poll_settle_ready(quiet),
+            "client commands are not watcher activity and must not delay settling"
+        );
 
         let _ = fs::remove_dir_all(root);
     }

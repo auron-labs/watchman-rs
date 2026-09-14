@@ -12,7 +12,7 @@ use crate::logging;
 #[cfg(windows)]
 use crate::named_pipe::NamedPipeServer;
 use crate::process_lock::ProcessLock;
-use crate::protocol::{Encoding, ProtocolState};
+use crate::protocol::{Encoding, ProtocolState, RequestSync};
 use crate::session::ClientSession;
 use crate::signals;
 #[cfg(unix)]
@@ -938,10 +938,30 @@ where
         if proxy_request(&mut stream, &state, &buf, &request)? {
             break;
         }
+        // A cookie synchronization can wait for a stalled watcher up to the
+        // request timeout. Resolve it here and perform the wait after
+        // releasing the daemon-wide state lock so an unrelated healthy client
+        // can still make progress.
+        let prepared_sync = {
+            let state = state.lock().unwrap_or_else(|err| err.into_inner());
+            state.plan_request_sync(&request)
+        };
+        let prepared_sync = prepared_sync.map(|sync| {
+            let RequestSync { root, timeout } = sync;
+            let result = root.sync_to_now(timeout);
+            (root, timeout, result)
+        });
         let response = {
             let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+            // Install and consume the prepared observation inside one critical
+            // section so another session cannot steal it and force this one to
+            // synchronize inline while holding the daemon-wide lock.
+            if let Some((root, timeout, result)) = prepared_sync {
+                state.set_prepared_sync(root, timeout, result);
+            }
             let response = state.handle_request_for_session(&mut session, &request, sockname);
             state.reconcile_daemon_session_subscriptions(session_id, &mut session);
+            state.clear_prepared_sync();
             response
         };
         let envelopes = response.envelopes();
@@ -1679,6 +1699,104 @@ mod tests {
         )
         .expect("a later client should still be served");
         assert!(!valid.into_inner().is_empty());
+    }
+
+    #[test]
+    fn stalled_synchronization_does_not_block_an_independent_client() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-stalled-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::write(root.join(".watchmanconfig"), b"{}\n").expect("write root marker");
+
+        let state = Arc::new(Mutex::new(ProtocolState::default()));
+        state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
+        let watched = state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .roots_for_test()
+            .resolve_exact(&root)
+            .expect("resolve watched root")
+            .expect("root should be watched")
+            .root;
+        // The watcher never observes the request cookie, so the sync below
+        // runs until its deadline.
+        watched.install_silent_backend_for_test();
+
+        let stalled_state = Arc::clone(&state);
+        let stalled_root = root.clone();
+        let stalled = std::thread::spawn(move || {
+            let mut payload = serde_json::to_vec(&json!([
+                "query",
+                stalled_root,
+                {"fields": ["name"], "sync_timeout": 1200}
+            ]))
+            .expect("encode stalled request");
+            payload.push(b'\n');
+            let mut stream = Cursor::new(payload);
+            handle_client(
+                &mut stream,
+                stalled_state,
+                "/tmp/sock",
+                |_stream, _state, _bytes, _request| Ok(false),
+            )
+            .expect("stalled client request should finish");
+            String::from_utf8(stream.into_inner()).expect("stalled response utf8")
+        });
+
+        // Wait until the stalled client has actually created its cookie file
+        // so the healthy request below races the synchronization wait rather
+        // than the stalled client's startup.
+        let saw_cookie = (0..400).any(|_| {
+            let found = std::fs::read_dir(&root)
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".watchman-cookie-")
+                    })
+                })
+                .unwrap_or(false);
+            if !found {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            found
+        });
+        assert!(saw_cookie, "stalled client never created a cookie file");
+
+        let start = std::time::Instant::now();
+        let mut healthy = Cursor::new(b"[\"get-pid\"]\n".to_vec());
+        handle_client(
+            &mut healthy,
+            Arc::clone(&state),
+            "/tmp/sock",
+            |_stream, _state, _bytes, _request| Ok(false),
+        )
+        .expect("healthy client should be served");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "healthy client was blocked for {elapsed:?} by a stalled synchronization"
+        );
+        let response = String::from_utf8(healthy.into_inner()).expect("utf8 response");
+        assert!(response.contains("\"pid\""), "healthy response: {response}");
+
+        let stalled_response = stalled.join().expect("stalled client thread should finish");
+        assert!(
+            stalled_response.contains("timed out waiting for cookie"),
+            "stalled synchronization must report its timeout: {stalled_response}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

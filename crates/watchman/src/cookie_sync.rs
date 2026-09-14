@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Configuration;
 const DEFAULT_IGNORE_VCS: &[&str] = &[".git", ".svn", ".hg", ".jj"];
+const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SyncResult {
@@ -73,22 +74,34 @@ impl CookieSync {
         let deadline = Instant::now() + timeout;
         loop {
             let sync_result = self.sync()?;
-            drain()?;
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "syncToNow: timed out waiting for cookie file to be observed by watcher within {} milliseconds",
-                        timeout.as_millis()
-                    ),
-                ));
+            loop {
+                // Apply the watcher batch before checking for observation so
+                // that events observed by the watcher are never lost behind a
+                // cookie notification, and so a recrawl abort is fully applied
+                // before the abandoned cookie releases its waiter.
+                drain()?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match sync_result.wait(std::cmp::min(remaining, SYNC_POLL_INTERVAL)) {
+                    Ok(SyncWaitOutcome::Observed(result)) => return Ok(result),
+                    Ok(SyncWaitOutcome::Aborted) => break,
+                    Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                        if remaining.is_zero() {
+                            sync_result.discard();
+                            return Err(sync_timeout_error(timeout));
+                        }
+                    }
+                    Err(err) => {
+                        sync_result.discard();
+                        return Err(err);
+                    }
+                }
             }
-            let remaining = deadline.saturating_duration_since(now);
-            match sync_result.wait(remaining) {
-                Ok(SyncWaitOutcome::Observed(result)) => return Ok(result),
-                Ok(SyncWaitOutcome::Aborted) => continue,
-                Err(err) => return Err(err),
+
+            // A recrawl aborts the pending cookie. Retry with a fresh cookie
+            // while the original deadline still has time left.
+            sync_result.discard();
+            if Instant::now() >= deadline {
+                return Err(sync_timeout_error(timeout));
             }
         }
     }
@@ -194,6 +207,15 @@ impl PendingSync {
     pub fn cookie_file_names(&self) -> &[PathBuf] {
         &self.cookie_file_names
     }
+
+    /// Removes the cookie files for a synchronization that never observed them.
+    /// This releases the on-disk artifacts without manufacturing an
+    /// observation, so a later crawl cannot surface them as real files.
+    pub fn discard(&self) {
+        for cookie_path in &self.cookie_file_names {
+            let _ = fs::remove_file(cookie_path);
+        }
+    }
 }
 
 impl PendingCookie {
@@ -236,6 +258,16 @@ impl PendingCookie {
         state.aborted = true;
         self.cv.notify_all();
     }
+}
+
+pub(crate) fn sync_timeout_error(timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "syncToNow: timed out waiting for cookie file to be observed by watcher within {} milliseconds",
+            timeout.as_millis()
+        ),
+    )
 }
 
 fn validate_root_dir(root_path: &Path) -> io::Result<()> {
@@ -366,6 +398,122 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.cookie_file_names.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cookie_sync_sync_to_now_waits_for_delayed_watcher_observation() {
+        let root = unique_temp_root("delayed");
+        let sync = CookieSync::new(&root);
+        let mut drains = 0;
+
+        let result = sync
+            .sync_to_now(Duration::from_millis(500), || {
+                drains += 1;
+                if drains >= 2 {
+                    let pending = sync
+                        .pending
+                        .lock()
+                        .expect("cookie pending lock poisoned")
+                        .keys()
+                        .next()
+                        .cloned();
+                    if let Some(path) = pending {
+                        sync.notify_cookie(&path);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(
+            drains >= 2,
+            "observation should be polled, not drained once"
+        );
+        assert_eq!(result.cookie_file_names.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cookie_sync_sync_to_now_times_out_without_observation() {
+        let root = unique_temp_root("unobserved");
+        let sync = CookieSync::new(&root);
+        let start = Instant::now();
+
+        let err = sync
+            .sync_to_now(Duration::from_millis(30), || Ok(()))
+            .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= Duration::from_millis(30));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cookie_sync_timed_out_cookies_are_removed_from_disk() {
+        let root = unique_temp_root("timeout-cleanup");
+        let sync = Arc::new(CookieSync::new(&root));
+        let sync_for_drain = Arc::clone(&sync);
+        let cookie_path = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+
+        let cookie_path_for_drain = Arc::clone(&cookie_path);
+        let err = sync
+            .sync_to_now(Duration::from_millis(30), move || {
+                let pending = sync_for_drain
+                    .pending
+                    .lock()
+                    .expect("cookie pending lock poisoned")
+                    .keys()
+                    .next()
+                    .cloned();
+                if let Some(path) = pending {
+                    *cookie_path_for_drain.lock().expect("probe lock poisoned") = Some(path);
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let cookie_path = cookie_path
+            .lock()
+            .expect("probe lock poisoned")
+            .clone()
+            .expect("sync_to_now should have created a cookie");
+        assert!(
+            !cookie_path.exists(),
+            "a timed-out synchronization must not leave its cookie behind to be recrawled"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cookie_sync_sync_to_now_abort_retries_share_one_deadline() {
+        let root = unique_temp_root("abort-deadline");
+        let sync = CookieSync::new(&root);
+        let start = Instant::now();
+        let timeout = Duration::from_millis(30);
+        let mut aborts = 0;
+
+        let err = sync
+            .sync_to_now(timeout, || {
+                if aborts < 10 {
+                    aborts += 1;
+                    sync.abort_all_cookies();
+                }
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(aborts, 10);
+        assert!(start.elapsed() >= timeout);
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "abort retries must share one original deadline, elapsed {:?}",
+            start.elapsed()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -2733,6 +2733,117 @@ fn daemon_rejects_invalid_json_subscriptions_without_cross_client_delivery() {
 
 #[cfg(unix)]
 #[test]
+fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("trigger-settle.sock");
+    let pidfile = unique_path("trigger-settle.pid");
+    let root = unique_path("trigger-settle-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), br#"{"settle":800}"#).unwrap();
+    std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+
+    let marker = unique_path("trigger-settle-marker.txt");
+    let script = unique_path("trigger-settle.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf 'run\\n' >> '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let args = socket_args(socket.clone(), pidfile.clone());
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    let mut client = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("stream timeout should be configurable");
+
+    write_json_stream_request(&mut client, &json!(["watch", root.clone()]));
+    let watch = read_json_stream_response(&mut client);
+    assert!(watch["watch"].is_string(), "watch response: {watch}");
+
+    write_json_stream_request(
+        &mut client,
+        &json!([
+            "trigger",
+            root.clone(),
+            {
+                "name": "settle-trigger",
+                "command": [script],
+                "expression": ["suffix", "txt"],
+            }
+        ]),
+    );
+    let trigger = read_json_stream_response(&mut client);
+    assert_eq!(trigger["triggerid"], json!("settle-trigger"));
+
+    // Registering a trigger evaluates the current tree once.
+    wait_for_file(&marker);
+    std::fs::remove_file(&marker).unwrap();
+
+    // Writing `a.txt` starts the configured quiet window. While the trigger
+    // work is pending, an independent client must still be served promptly and
+    // the trigger must not have fired yet.
+    std::fs::write(root.join("a.txt"), b"a").unwrap();
+    let probe_start = std::time::Instant::now();
+    let mut healthy = UnixStream::connect(&socket).expect("independent client should connect");
+    healthy
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("healthy stream timeout should be configurable");
+    write_json_stream_request(&mut healthy, &json!(["get-pid"]));
+    let healthy_response = read_json_stream_response(&mut healthy);
+    let probe_elapsed = probe_start.elapsed();
+    assert!(
+        healthy_response["pid"].is_number(),
+        "independent client response: {healthy_response}"
+    );
+    assert!(
+        probe_elapsed < Duration::from_millis(600),
+        "an independent client must be served while trigger work is pending, waited {probe_elapsed:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "the healthy probe must complete before the configured quiet window elapses"
+    );
+    drop(healthy);
+
+    // Place the second event about 500ms after the first regardless of how long
+    // the healthy probe took, so a later event genuinely restarts the quiet
+    // period rather than letting the first event's window elapse.
+    std::thread::sleep(Duration::from_millis(500).saturating_sub(probe_elapsed));
+    std::fs::write(root.join("b.txt"), b"b").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !marker.exists(),
+        "a later watcher event must restart the configured settle period"
+    );
+
+    let fired = (0..200).any(|_| {
+        if marker.exists() {
+            true
+        } else {
+            std::thread::sleep(Duration::from_millis(25));
+            false
+        }
+    });
+    assert!(fired, "trigger did not run after the settle period elapsed");
+
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_dir_all(&root);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
     let _guard = lifecycle_test_lock();
     signals::reset_stop_state_for_test();
