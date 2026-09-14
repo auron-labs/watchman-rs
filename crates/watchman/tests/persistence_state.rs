@@ -289,6 +289,133 @@ fn restore_skips_unsupported_state_version_without_restoring() {
     assert_eq!(roots.list_roots(), Vec::<std::path::PathBuf>::new());
 }
 
+#[test]
+fn corrupt_statefile_is_not_overwritten_after_protocol_mutation_or_shutdown() {
+    let root = temp_root("preserve-corrupt-root");
+    let statefile = temp_root("preserve-corrupt-state").join("state.json");
+    let original = b"{not-json\n";
+    fs::write(&statefile, original).unwrap();
+
+    let (mut state, warnings) =
+        ProtocolState::restore_from_statefile(Some(statefile.clone())).unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("failed to parse statefile"))
+    );
+
+    let response = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+    assert!(response[0].get("error").is_none());
+    state.persist_and_sync().unwrap();
+
+    assert_eq!(fs::read(statefile).unwrap(), original);
+}
+
+#[test]
+fn unsupported_statefile_is_not_overwritten_after_protocol_mutation_or_shutdown() {
+    let root = temp_root("preserve-unsupported-root");
+    let statefile = temp_root("preserve-unsupported-state").join("state.json");
+    let original = serde_json::to_vec_pretty(&json!({
+        "version": "0.2",
+        "watched": []
+    }))
+    .unwrap();
+    fs::write(&statefile, &original).unwrap();
+
+    let (mut state, warnings) =
+        ProtocolState::restore_from_statefile(Some(statefile.clone())).unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("unsupported statefile version '0.2'"))
+    );
+
+    let response = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+    assert!(response[0].get("error").is_none());
+    state.persist_and_sync().unwrap();
+
+    assert_eq!(fs::read(statefile).unwrap(), original);
+}
+
+#[test]
+fn partial_restore_statefile_is_not_overwritten_after_protocol_mutation() {
+    let restored_root = temp_root("preserve-partial-restored-root");
+    let new_root = temp_root("preserve-partial-new-root");
+    let missing_root = temp_root("preserve-partial-missing-root");
+    std::fs::remove_dir_all(&missing_root).unwrap();
+    let statefile = temp_root("preserve-partial-state").join("state.json");
+    let original = serde_json::to_vec_pretty(&json!({
+        "version": "0.1",
+        "watched": [
+            {"path": restored_root, "triggers": []},
+            {"path": missing_root, "triggers": []}
+        ]
+    }))
+    .unwrap();
+    fs::write(&statefile, &original).unwrap();
+
+    let (mut state, warnings) =
+        ProtocolState::restore_from_statefile(Some(statefile.clone())).unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("failed to restore watched root"))
+    );
+
+    let response = state.handle_request(&[json!("watch"), json!(new_root)], "/tmp/sock");
+    assert!(response[0].get("error").is_none());
+
+    assert_eq!(fs::read(statefile).unwrap(), original);
+}
+
+#[test]
+fn missing_statefile_is_created_after_protocol_mutation() {
+    let root = temp_root("create-missing-root");
+    let statefile = temp_root("create-missing-state").join("state.json");
+
+    let (mut state, warnings) =
+        ProtocolState::restore_from_statefile(Some(statefile.clone())).unwrap();
+    assert!(warnings.is_empty());
+    assert!(!statefile.exists());
+
+    let response = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    assert!(response[0].get("error").is_none());
+
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(statefile).unwrap()).unwrap();
+    assert_eq!(
+        saved["watched"][0]["path"],
+        json!(std::fs::canonicalize(root).unwrap())
+    );
+}
+
+#[test]
+fn usable_same_version_statefile_is_updated_after_protocol_mutation() {
+    let first_root = temp_root("update-usable-first-root");
+    let second_root = temp_root("update-usable-second-root");
+    let statefile = temp_root("update-usable-state").join("state.json");
+
+    let mut initial = ProtocolState::with_statefile(Some(statefile.clone()));
+    let response = initial.handle_request(&[json!("watch"), json!(first_root)], "/tmp/sock");
+    assert!(response[0].get("error").is_none());
+
+    let (mut restored, warnings) =
+        ProtocolState::restore_from_statefile(Some(statefile.clone())).unwrap();
+    assert!(warnings.is_empty());
+    let response =
+        restored.handle_request(&[json!("watch"), json!(second_root.clone())], "/tmp/sock");
+    assert!(response[0].get("error").is_none());
+
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(statefile).unwrap()).unwrap();
+    let canonical_second_root = std::fs::canonicalize(second_root).unwrap();
+    assert!(
+        saved["watched"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|root| root["path"] == json!(canonical_second_root))
+    );
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "watchman-server-persistence-state-{}-{}",

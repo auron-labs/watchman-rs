@@ -17,9 +17,26 @@ use crate::trigger::TriggerRegistry;
 
 const CURRENT_STATE_VERSION: &str = "0.1";
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RestoreReport {
     pub warnings: Vec<String>,
+    pub can_persist: bool,
+}
+
+impl Default for RestoreReport {
+    fn default() -> Self {
+        Self {
+            warnings: Vec::new(),
+            can_persist: true,
+        }
+    }
+}
+
+impl RestoreReport {
+    fn prevent_persisting(&mut self, warning: String) {
+        self.warnings.push(warning);
+        self.can_persist = false;
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -77,7 +94,7 @@ pub fn restore_statefile(
         Ok(data) => data,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(report),
         Err(err) => {
-            report.warnings.push(format!(
+            report.prevent_persisting(format!(
                 "failed to read statefile {}: {}",
                 statefile.display(),
                 err
@@ -88,7 +105,7 @@ pub fn restore_statefile(
     let doc: PersistedState = match serde_json::from_slice(&data) {
         Ok(doc) => doc,
         Err(err) => {
-            report.warnings.push(format!(
+            report.prevent_persisting(format!(
                 "failed to parse statefile {}: {}",
                 statefile.display(),
                 err
@@ -98,7 +115,7 @@ pub fn restore_statefile(
     };
 
     if doc.version != CURRENT_STATE_VERSION {
-        report.warnings.push(format!(
+        report.prevent_persisting(format!(
             "unsupported statefile version '{}' in {} (expected '{}')",
             doc.version,
             statefile.display(),
@@ -111,7 +128,7 @@ pub fn restore_statefile(
         let restored = match roots.watch_path(&root.path) {
             Ok(root_ref) => root_ref,
             Err(err) => {
-                report.warnings.push(format!(
+                report.prevent_persisting(format!(
                     "failed to restore watched root {}: {}",
                     root.path.display(),
                     err
@@ -120,7 +137,7 @@ pub fn restore_statefile(
             }
         };
         if let Err(err) = restored.prepare_for_use() {
-            report.warnings.push(format!(
+            report.prevent_persisting(format!(
                 "failed to prepare restored watch root {}: {}",
                 restored.canonical_path().display(),
                 err
@@ -134,7 +151,7 @@ pub fn restore_statefile(
                 trigger,
                 restored.current_clock_string(),
             ) {
-                report.warnings.push(format!(
+                report.prevent_persisting(format!(
                     "failed to restore trigger for {}: {}",
                     restored.canonical_path().display(),
                     err

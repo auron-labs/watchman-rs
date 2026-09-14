@@ -50,21 +50,78 @@ C08, as required by the compatibility specification.
 | Commands | `clock`, `find`, `get-config`, `get-pid`, `get-sockname`, `list-capabilities`, `query`, `shutdown-server`, `trigger`, `trigger-del`, `trigger-list`, `version`, `watch-del`, `watch-del-all`, `watch-list`, `watch-project` |
 | Root markers | `.watchmanconfig`, `.hg`, `.git`, `.svn` |
 | Default socket | `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`, or `$TMP/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is unset |
-| State | Disabled unless `--statefile` is supplied; supplied state is disposable best-effort convenience state and byte-identical upstream state import is not claimed |
+| State | Unix default is adjacent to the selected listener: the normal `.sock` uses `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state` (or `$TMP/watchman-<euid>/watchman-<euid>.state` fallback); custom `/path/name` uses `/path/name.state`, including `name.sock.state` |
 | Trigger settling | The local `.watchmanconfig` `settle` quiet period (upstream default 20 ms); upstream query `settle_period`/`settle_timeout` fields are not claimed |
 | Rust build | Stable Rust, with the revision and toolchain recorded in the machine-readable profile and parity evidence |
 
 The relevant defaults are root markers `.watchmanconfig`, `.hg`, `.git`, and
 `.svn`; the owner socket is `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`
 or `$TMP/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is
-unset; and explicit state files are disposable best-effort state. The profile
-records a 16 MiB request-frame limit,
+unset. Unless `--no-save-state` is supplied, the normal default socket uses the
+adjacent `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state` statefile, or
+`$TMP/watchman-<euid>/watchman-<euid>.state` with the temporary-directory
+fallback. A custom listener `/path/name` uses `/path/name.state`, so a custom
+`/path/name.sock` listener uses `/path/name.sock.state`. The profile records a 16 MiB request-frame limit,
 60-second query-lock and synchronization defaults, a 20-millisecond local
 `settle` trigger quiet period, and a 256-entry pending
 unilateral-event limit. Scenario runs use a five-second readiness bound, a
 15-second response bound, and a three-second shutdown bound. Readiness polling
 may retry connection attempts, but each semantic scenario executes exactly
 once.
+
+## Restart persistence and clean switching
+
+On a clean same-version restart, the daemon restores watched roots and trigger
+registrations from its statefile. This persistence is best-effort rather than
+crash-durable. An unusable, corrupt, unreadable, unsupported, or partially
+restored statefile causes conservative recovery and is not overwritten for that
+daemon run. The profile does not claim upstream state import or
+byte-identical statefile compatibility.
+
+To move from upstream without using its statefile, use this manual clean-switch
+procedure. It is not an automated or seamless migration:
+
+```sh
+# Use two distinct executable paths; do not substitute one path for the other.
+UPSTREAM_WATCHMAN=/opt/watchman-upstream/bin/watchman
+RUST_WATCHMAN=/opt/watchman-rs/bin/watchman
+SWITCH_DIR=/absolute/path/to/watchman-clean-switch
+mkdir -p "$SWITCH_DIR"
+
+# Capture the upstream registrations before stopping its daemon.
+"$UPSTREAM_WATCHMAN" --output-encoding=json watch-list \
+  >"$SWITCH_DIR/upstream-watch-list.json"
+"$UPSTREAM_WATCHMAN" --output-encoding=json trigger-list /path/to/root \
+  >"$SWITCH_DIR/upstream-triggers-root.json"
+
+# Repeat trigger-list manually for every root in upstream-watch-list.json.
+# Cleanly stop upstream. Do not pass, move, delete, or overwrite its statefile.
+"$UPSTREAM_WATCHMAN" shutdown-server
+
+# Give Rust a separate default runtime directory and therefore its own default
+# socket and statefile. Do not pass --statefile.
+RUST_RUNTIME_DIR=/absolute/path/to/watchman-clean-switch/rust-runtime
+rust_watchman() { XDG_RUNTIME_DIR="$RUST_RUNTIME_DIR" "$RUST_WATCHMAN" "$@"; }
+rust_watchman --foreground
+```
+
+In a second terminal, set the same values and define the same helper, then
+re-run a watch command for each root and re-register each captured trigger
+definition as JSON:
+
+```sh
+RUST_WATCHMAN=/opt/watchman-rs/bin/watchman
+RUST_RUNTIME_DIR=/absolute/path/to/watchman-clean-switch/rust-runtime
+rust_watchman() { XDG_RUNTIME_DIR="$RUST_RUNTIME_DIR" "$RUST_WATCHMAN" "$@"; }
+rust_watchman watch /path/to/root
+printf '%s\n' '["trigger", "/path/to/root", {"name":"example","command":["/path/to/command"],"append_files":true}]' \
+  | rust_watchman --json-command
+```
+
+Replace the example trigger object with each definition captured in the
+corresponding `upstream-triggers-*.json` file; preserve its JSON fields rather
+than reusing an upstream statefile. Repeat both commands for every captured
+root and trigger.
 
 ## Configuration boundary
 

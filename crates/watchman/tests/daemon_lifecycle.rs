@@ -848,6 +848,68 @@ fn binary_restart_makes_saved_clock_fresh() {
 
 #[cfg(unix)]
 #[test]
+fn binary_restart_restores_default_statefile_watches_and_triggers() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("restart-default-state-runtime");
+    let socket = runtime_dir.join("watchman.sock");
+    let pidfile = runtime_dir.join("watchman.pid");
+    let logfile = runtime_dir.join("watchman.log");
+    let statefile = runtime_dir.join("watchman.sock.state");
+    let watch_root = runtime_dir.join("watched-root");
+    std::fs::create_dir_all(&watch_root).expect("watch root should be created");
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
+
+    let start = || {
+        let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+            .arg(format!("--unix-listener-path={}", socket.display()))
+            .arg(format!("--pidfile={}", pidfile.display()))
+            .arg(format!("--logfile={}", logfile.display()))
+            .status()
+            .expect("watchman daemon should launch");
+        assert!(status.success(), "watchman daemon launch failed: {status}");
+        wait_for_socket(&socket);
+        wait_for_file(&pidfile);
+    };
+
+    start();
+    let watched = send_json_request(&socket, &json!(["watch", watch_root]));
+    assert_eq!(watched["watch"], json!(watch_root));
+    let trigger = send_json_request(
+        &socket,
+        &json!([
+            "trigger",
+            watch_root,
+            {"name": "restart-persisted", "command": ["echo", "ok"]}
+        ]),
+    );
+    assert_eq!(trigger["triggerid"], json!("restart-persisted"));
+    assert!(
+        statefile.exists(),
+        "custom listener should use its listener-derived default statefile"
+    );
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    start();
+    let watches = send_json_request(&socket, &json!(["watch-list"]));
+    assert_eq!(watches["roots"], json!([watch_root]));
+    let triggers = send_json_request(&socket, &json!(["trigger-list", watch_root]));
+    assert_eq!(triggers["triggers"][0]["name"], json!("restart-persisted"));
+    assert_eq!(triggers["triggers"][0]["command"], json!(["echo", "ok"]));
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn binary_startup_log_level_controls_initial_logging_threshold() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();

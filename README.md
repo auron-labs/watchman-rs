@@ -97,16 +97,22 @@ single-user daemon mode. Group-sharing settings (`sock_access.group`,
 `sock_access.others`, `sock_group`, and `secondary_sock_group`) are unsupported
 and cause startup to fail.
 
-Useful optional paths:
+Useful optional path overrides:
 
 - `--logfile=/path/to/watchman.log`
 - `--statefile=/path/to/state.json`
 - `--pidfile=/path/to/watchman.pid`
 
-`--statefile` is optional disposable, best-effort convenience state. Unreadable,
-corrupt, or unsupported files are skipped with a warning and do not block
-daemon startup; the operator may safely remove the file. Crash durability,
-backups, and transactional mutation rollback are not provided.
+Unless `--no-save-state` is used, the daemon saves best-effort state beside its
+selected Unix listener. The default `.sock` listener uses
+`$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state` (or
+`$TMP/watchman-<euid>/watchman-<euid>.state` when the runtime directory is
+unset); a custom `/path/name.sock` listener uses `/path/name.sock.state`.
+Clean same-version restarts restore watched roots and trigger registrations.
+Unusable, corrupt, unreadable, unsupported, or partial state starts
+conservatively and is not overwritten for that daemon run. State is not
+crash-durable, and upstream state import or byte-identical state compatibility
+is not supported.
 
 ### 3. Talk to that daemon
 

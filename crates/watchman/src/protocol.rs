@@ -277,6 +277,7 @@ pub struct ProtocolState {
     pending_subscription_roots: BTreeSet<PathBuf>,
     triggers: TriggerRegistry,
     statefile: Option<PathBuf>,
+    statefile_writable: bool,
     cpp_delegate: Option<CppDelegate>,
     prepared_sync: Option<PreparedSync>,
 }
@@ -294,6 +295,7 @@ impl ProtocolState {
     pub fn with_statefile(statefile: Option<PathBuf>) -> Self {
         Self {
             statefile,
+            statefile_writable: true,
             ..Self::default()
         }
     }
@@ -306,6 +308,7 @@ impl ProtocolState {
         if let Some(path) = statefile.as_ref() {
             let report =
                 persistence::restore_statefile(path, &mut state.roots, &mut state.triggers)?;
+            state.statefile_writable = report.can_persist;
             warnings = report.warnings;
         }
         Ok((state, warnings))
@@ -2483,6 +2486,9 @@ impl ProtocolState {
     }
 
     fn persist_state(&self) -> std::io::Result<()> {
+        if !self.statefile_writable {
+            return Ok(());
+        }
         let Some(path) = self.statefile.as_ref() else {
             return Ok(());
         };

@@ -273,6 +273,31 @@ pub fn default_socket_path() -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
+fn default_statefile_path(unix_listener_path: &std::path::Path) -> std::path::PathBuf {
+    if unix_listener_path == default_socket_path() {
+        return unix_listener_path.with_extension("state");
+    }
+
+    let mut file_name = unix_listener_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("watchman"))
+        .to_os_string();
+    file_name.push(".state");
+    unix_listener_path.with_file_name(file_name)
+}
+
+#[cfg(unix)]
+fn select_statefile(args: &Args) -> Option<std::path::PathBuf> {
+    if args.no_save_state {
+        return None;
+    }
+
+    args.statefile
+        .clone()
+        .or_else(|| Some(default_statefile_path(&args.unix_listener_path)))
+}
+
+#[cfg(unix)]
 fn runtime_dir() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from) {
         return path.join("watchman");
@@ -415,11 +440,7 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
         )?
     };
     listener.set_nonblocking(true)?;
-    let statefile = if args.no_save_state {
-        None
-    } else {
-        args.statefile.clone()
-    };
+    let statefile = select_statefile(&args);
     let (state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
     let state = Arc::new(Mutex::new(state));
     for warning in warnings {
@@ -1420,6 +1441,8 @@ mod tests {
     use std::io::{Cursor, Error, ErrorKind, Read};
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[cfg(unix)]
+    use std::path::PathBuf;
 
     #[cfg(unix)]
     use std::os::unix::net::UnixStream;
@@ -1430,10 +1453,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Encoding, NegotiatedEncoding, SessionCleanup, SocketPermissions, bser_value_to_json,
+        Args, Encoding, NegotiatedEncoding, SessionCleanup, SocketPermissions, bser_value_to_json,
         configure_socket_file, decode_and_validate_request, decode_request, handle_client,
         malformed_request_error, parse_bser_request_len, proxy_connection, read_request,
-        try_split_request, write_envelope,
+        select_statefile, try_split_request, write_envelope,
     };
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
@@ -1445,6 +1468,53 @@ mod tests {
     #[test]
     fn splits_json_requests_on_newline() {
         assert_eq!(try_split_request(b"[\"get-pid\"]\nrest").unwrap(), Some(12));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn statefile_selection_uses_listener_specific_defaults_and_flag_precedence() {
+        let default_listener = super::default_socket_path();
+        let custom_listener = PathBuf::from("/tmp/watchman-tests/custom.sock");
+        let explicit_statefile = PathBuf::from("/tmp/watchman-tests/explicit.state");
+
+        let args = |unix_listener_path, statefile, no_save_state| Args {
+            foreground: true,
+            inetd: false,
+            no_site_spawner: false,
+            unix_listener_path,
+            named_pipe_path: None,
+            logfile: None,
+            log_level: None,
+            verbose: false,
+            statefile,
+            no_save_state,
+            pidfile: None,
+        };
+
+        assert_eq!(
+            select_statefile(&args(default_listener.clone(), None, false)),
+            Some(default_listener.with_extension("state"))
+        );
+        assert_eq!(
+            select_statefile(&args(custom_listener, None, false)),
+            Some(PathBuf::from("/tmp/watchman-tests/custom.sock.state"))
+        );
+        assert_eq!(
+            select_statefile(&args(
+                PathBuf::from("/tmp/watchman-tests/custom.sock"),
+                Some(explicit_statefile.clone()),
+                false,
+            )),
+            Some(explicit_statefile)
+        );
+        assert_eq!(
+            select_statefile(&args(
+                PathBuf::from("/tmp/watchman-tests/custom.sock"),
+                Some(PathBuf::from("/tmp/watchman-tests/ignored.state")),
+                true,
+            )),
+            None
+        );
     }
 
     #[test]

@@ -409,9 +409,9 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
         "relevant_defaults.default_socket",
         &profile.relevant_defaults.default_socket,
     );
-    assert_nonempty(
-        "relevant_defaults.statefile",
-        &profile.relevant_defaults.statefile,
+    assert_eq!(
+        profile.relevant_defaults.statefile,
+        "Unix default: adjacent to the selected listener; $XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock uses $XDG_RUNTIME_DIR/watchman/watchman-<euid>.state (or $TMP/watchman-<euid>/watchman-<euid>.state fallback); custom /path/name uses /path/name.state, including /path/name.sock.state. Clean same-version restarts restore watched roots and trigger registrations. Persistence is best-effort and not crash-durable. Unusable, corrupt, unreadable, unsupported, or partial state starts conservatively and is not overwritten for that daemon run. Upstream state import and byte-identical state compatibility are not claimed."
     );
     assert!(profile.relevant_defaults.query_lock_timeout_ms > 0);
     assert!(profile.relevant_defaults.sync_timeout_ms > 0);
