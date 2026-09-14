@@ -66,6 +66,28 @@ unilateral-event limit. Scenario runs use a five-second readiness bound, a
 may retry connection attempts, but each semantic scenario executes exactly
 once.
 
+## Capability negotiation
+
+`list-capabilities` and `version` advertise only executable protocol paths:
+the common capabilities in `protocol.advertised_capabilities` and the native
+watcher for the running platform. Linux reports `watcher-inotify`; macOS
+reports `watcher-fsevents`. The latter is a declared target capability, not
+additional macOS parity evidence beyond the limitations recorded above.
+
+An unknown or omitted capability requested through `version`'s `optional` list
+is reported as `false`. A capability in its `required` list that is not
+supported also reports `false` and makes negotiation fail with the protocol
+error response. This profile deliberately omits the optional `watcher-eden`,
+`watcher-kqueue`, `watcher-kqueue+fsevents`, and `watcher-win32` backends, plus
+the unavailable `cmd-debug-fsevents-inject-drop` and
+`cmd-debug-kqueue-and-fsevents-recrawl` platform-debug commands. These
+omissions, and the other non-negotiation exclusions below, are intentional;
+the profile does not attempt to reproduce an upstream capability snapshot.
+The complete omitted optional capability list in
+`compatibility-profile.json` also includes non-profile debug, logging,
+subscription, synchronization, state, direct-watch, SCM, and saved-state
+capabilities.
+
 ## Current C00 evidence
 
 The required parity job currently runs on Ubuntu 24.04 amd64 against the

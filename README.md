@@ -174,7 +174,9 @@ WATCHMAN_CPP_BIN=/absolute/path/to/pinned/watchman \
 ```
 
 The pinned oracle, supported boundary, and evidence rules are documented in
-[`docs/compatibility.md`](docs/compatibility.md).
+[`docs/compatibility.md`](docs/compatibility.md). Capability negotiation is
+limited to executable paths in that profile; unsupported optional capabilities
+are documented there.
 
 ## Documentation
 

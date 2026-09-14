@@ -127,6 +127,16 @@ struct RelevantDefaults {
 struct ProtocolProfile {
     encodings: Vec<String>,
     supported_commands: Vec<String>,
+    advertised_capabilities: Vec<String>,
+    platform_native_watcher_capabilities: Vec<NativeWatcherCapability>,
+    omitted_optional_capabilities: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeWatcherCapability {
+    os: String,
+    capability: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -379,6 +389,75 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     }
     for command in &profile.protocol.supported_commands {
         assert_nonempty("protocol.supported_commands", command);
+        assert!(
+            profile
+                .protocol
+                .advertised_capabilities
+                .iter()
+                .any(|capability| capability == &format!("cmd-{command}")),
+            "protocol.supported_commands entry {command} is not advertised as a capability"
+        );
+    }
+    assert!(!profile.protocol.advertised_capabilities.is_empty());
+    for capability in &profile.protocol.advertised_capabilities {
+        assert_nonempty("protocol.advertised_capabilities", capability);
+        if let Some(command) = capability.strip_prefix("cmd-") {
+            assert!(
+                profile
+                    .protocol
+                    .supported_commands
+                    .iter()
+                    .any(|entry| entry == command),
+                "advertised command capability {capability} is not in protocol.supported_commands"
+            );
+        }
+    }
+    assert_eq!(
+        profile.protocol.platform_native_watcher_capabilities.len(),
+        2,
+        "the profile declares one native watcher capability for each supported OS"
+    );
+    assert!(
+        profile
+            .protocol
+            .platform_native_watcher_capabilities
+            .iter()
+            .any(|watcher| watcher.os == "linux" && watcher.capability == "watcher-inotify")
+    );
+    assert!(
+        profile
+            .protocol
+            .platform_native_watcher_capabilities
+            .iter()
+            .any(|watcher| watcher.os == "macos" && watcher.capability == "watcher-fsevents")
+    );
+    assert!(!profile.protocol.omitted_optional_capabilities.is_empty());
+    for capability in &profile.protocol.omitted_optional_capabilities {
+        assert_nonempty("protocol.omitted_optional_capabilities", capability);
+        assert!(
+            !profile
+                .protocol
+                .advertised_capabilities
+                .contains(capability),
+            "omitted optional capability is advertised: {capability}"
+        );
+    }
+    for omitted in [
+        "watcher-eden",
+        "watcher-kqueue",
+        "watcher-kqueue+fsevents",
+        "watcher-win32",
+        "cmd-debug-fsevents-inject-drop",
+        "cmd-debug-kqueue-and-fsevents-recrawl",
+    ] {
+        assert!(
+            profile
+                .protocol
+                .omitted_optional_capabilities
+                .iter()
+                .any(|capability| capability == omitted),
+            "protocol.omitted_optional_capabilities must declare {omitted}"
+        );
     }
 
     let configuration = &profile.test_configuration;

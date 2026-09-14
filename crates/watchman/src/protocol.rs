@@ -162,43 +162,17 @@ const SUPPORTED_CAPABILITIES: &[&str] = &[
     "bser-v2",
     "clock-sync-timeout",
     "cmd-clock",
-    "cmd-debug-poison",
-    "cmd-debug-ageout",
-    "cmd-debug-contenthash",
-    "cmd-debug-drop-privs",
-    "cmd-debug-get-asserted-states",
-    "cmd-debug-get-subscriptions",
-    "cmd-debug-recrawl",
-    "cmd-debug-root-status",
-    "cmd-debug-set-parallel-crawl",
-    "cmd-debug-set-subscriptions-paused",
-    "cmd-debug-show-cursors",
-    "cmd-debug-status",
-    "cmd-debug-symlink-target-cache",
-    "cmd-debug-watcher-info",
-    "cmd-debug-watcher-info-clear",
     "cmd-find",
-    "cmd-flush-subscriptions",
     "cmd-get-config",
-    "cmd-get-log",
     "cmd-get-pid",
     "cmd-get-sockname",
-    "cmd-global-log-level",
     "cmd-list-capabilities",
-    "cmd-log",
-    "cmd-log-level",
     "cmd-query",
     "cmd-shutdown-server",
-    "cmd-since",
-    "cmd-state-enter",
-    "cmd-state-leave",
-    "cmd-subscribe",
     "cmd-trigger",
     "cmd-trigger-del",
     "cmd-trigger-list",
-    "cmd-unsubscribe",
     "cmd-version",
-    "cmd-watch",
     "cmd-watch-del",
     "cmd-watch-del-all",
     "cmd-watch-list",
@@ -236,10 +210,6 @@ const SUPPORTED_CAPABILITIES: &[&str] = &[
     "field-uid",
     "glob_generator",
     "relative_root",
-    "saved-state-local",
-    "scm-git",
-    "scm-hg",
-    "scm-since",
     "suffix-set",
     "term-allof",
     "term-anyof",
@@ -264,32 +234,14 @@ const SUPPORTED_CAPABILITIES: &[&str] = &[
     "wildmatch-multislash",
 ];
 
-#[cfg(target_os = "macos")]
-const EXTRA_CAPABILITIES: &[&str] = &[
-    "cmd-debug-fsevents-inject-drop",
-    "cmd-debug-kqueue-and-fsevents-recrawl",
-    "watcher-eden",
-    "watcher-kqueue",
-    "watcher-kqueue+fsevents",
-];
-
-#[cfg(not(target_os = "macos"))]
-const EXTRA_CAPABILITIES: &[&str] = &[];
-
 #[cfg(target_os = "linux")]
-const WATCHER_CAPABILITY: &str = "watcher-inotify";
-#[cfg(target_os = "linux")]
-const EXTRA_WATCHER_CAPABILITIES: &[&str] = &["watcher-eden"];
+const WATCHER_CAPABILITY: Option<&str> = Some("watcher-inotify");
 
 #[cfg(target_os = "macos")]
-const WATCHER_CAPABILITY: &str = "watcher-fsevents";
-#[cfg(target_os = "macos")]
-const EXTRA_WATCHER_CAPABILITIES: &[&str] = &[];
+const WATCHER_CAPABILITY: Option<&str> = Some("watcher-fsevents");
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const WATCHER_CAPABILITY: &str = "watcher-unknown";
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const EXTRA_WATCHER_CAPABILITIES: &[&str] = &[];
+const WATCHER_CAPABILITY: Option<&str> = None;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
@@ -3256,17 +3208,14 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
 }
 
 fn capability_supported(name: &str) -> bool {
-    name == WATCHER_CAPABILITY
-        || EXTRA_WATCHER_CAPABILITIES.contains(&name)
-        || EXTRA_CAPABILITIES.contains(&name)
-        || SUPPORTED_CAPABILITIES.contains(&name)
+    WATCHER_CAPABILITY == Some(name) || SUPPORTED_CAPABILITIES.contains(&name)
 }
 
 fn capability_list() -> Vec<&'static str> {
     let mut capabilities = SUPPORTED_CAPABILITIES.to_vec();
-    capabilities.push(WATCHER_CAPABILITY);
-    capabilities.extend_from_slice(EXTRA_WATCHER_CAPABILITIES);
-    capabilities.extend_from_slice(EXTRA_CAPABILITIES);
+    if let Some(watcher_capability) = WATCHER_CAPABILITY {
+        capabilities.push(watcher_capability);
+    }
     capabilities
 }
 
