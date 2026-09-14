@@ -5749,6 +5749,106 @@ async fn run_subscription_validation_scenario(implementation: Implementation) ->
         )
         .unwrap(),
     );
+    let first_initial = read_next_json_matching(&mut stream, &mut read_buffer, |value| {
+        value
+            .get("unilateral")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    });
+
+    let invalid_expression = normalize_error_presence(socket_json_request(
+        &mut stream,
+        &mut read_buffer,
+        &serde_json::to_vec(&json!([
+            "subscribe",
+            watch_root.clone(),
+            "retry",
+            {"fields": ["name"], "expression": ["unknown"]}
+        ]))
+        .unwrap(),
+    ));
+    let no_unilateral_after_invalid_expression = try_wait_for_json_matching(
+        &mut stream,
+        &mut read_buffer,
+        |_| true,
+        Duration::from_millis(250),
+    )
+    .is_none();
+    let subscriptions_after_invalid_expression =
+        normalize_debug_get_subscriptions_subset(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["debug-get-subscriptions", watch_root.clone()])).unwrap(),
+        ));
+    let retry_subscribe = socket_json_request(
+        &mut stream,
+        &mut read_buffer,
+        &serde_json::to_vec(&json!([
+            "subscribe",
+            watch_root.clone(),
+            "retry",
+            {"fields": ["name"]}
+        ]))
+        .unwrap(),
+    );
+    let retry_initial = read_next_json_matching(&mut stream, &mut read_buffer, |value| {
+        value
+            .get("unilateral")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    });
+
+    let mut independent_stream = connect_json_socket(&paths.sock);
+    let mut independent_read_buffer = Vec::new();
+    let independent_invalid = normalize_error_presence(socket_json_request(
+        &mut independent_stream,
+        &mut independent_read_buffer,
+        &serde_json::to_vec(&json!([
+            "subscribe",
+            watch_root.clone(),
+            "independent-retry",
+            {"fields": ["name", 42]}
+        ]))
+        .unwrap(),
+    ));
+    let independent_no_unilateral_after_rejection = try_wait_for_json_matching(
+        &mut independent_stream,
+        &mut independent_read_buffer,
+        |_| true,
+        Duration::from_millis(250),
+    )
+    .is_none();
+    let independent_retry = socket_json_request(
+        &mut independent_stream,
+        &mut independent_read_buffer,
+        &serde_json::to_vec(&json!([
+            "subscribe",
+            watch_root.clone(),
+            "independent-retry",
+            {"fields": ["name"]}
+        ]))
+        .unwrap(),
+    );
+    let independent_initial = read_next_json_matching(
+        &mut independent_stream,
+        &mut independent_read_buffer,
+        |value| {
+            value
+                .get("unilateral")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        },
+    );
+    let primary_after_independent = socket_json_request(
+        &mut stream,
+        &mut read_buffer,
+        &serde_json::to_vec(&json!(["debug-get-subscriptions", watch_root.clone()])).unwrap(),
+    );
+    let independent_subscriptions = socket_json_request(
+        &mut independent_stream,
+        &mut independent_read_buffer,
+        &serde_json::to_vec(&json!(["debug-get-subscriptions", watch_root.clone()])).unwrap(),
+    );
     let duplicate_subscribe = socket_json_request(
         &mut stream,
         &mut read_buffer,
@@ -5825,6 +5925,7 @@ async fn run_subscription_validation_scenario(implementation: Implementation) ->
         ]))
         .unwrap(),
     );
+    drop(independent_stream);
     let shutdown = socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#);
     drop(stream);
 
@@ -5833,6 +5934,18 @@ async fn run_subscription_validation_scenario(implementation: Implementation) ->
     normalize_snapshot(
         json!({
             "first_subscribe": first_subscribe,
+            "first_initial": normalize_subscription_name(first_initial, "sub_dup"),
+            "invalid_expression": invalid_expression,
+            "no_unilateral_after_invalid_expression": no_unilateral_after_invalid_expression,
+            "subscriptions_after_invalid_expression": subscriptions_after_invalid_expression,
+            "retry_subscribe": retry_subscribe,
+            "retry_initial": normalize_subscription_name(retry_initial, "retry"),
+            "independent_invalid": independent_invalid,
+            "independent_no_unilateral_after_rejection": independent_no_unilateral_after_rejection,
+            "independent_retry": independent_retry,
+            "independent_initial": normalize_subscription_name(independent_initial, "independent-retry"),
+            "primary_after_independent": normalize_debug_get_subscriptions_subset(primary_after_independent),
+            "independent_subscriptions": normalize_debug_get_subscriptions_subset(independent_subscriptions),
             "duplicate_subscribe": duplicate_subscribe,
             "unsubscribe": unsubscribe,
             "resubscribe": resubscribe,

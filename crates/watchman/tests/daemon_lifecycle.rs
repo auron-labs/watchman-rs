@@ -57,6 +57,17 @@ query_result_type! {
     }
 }
 
+#[cfg(unix)]
+#[derive(Deserialize, Debug, Clone)]
+struct InvalidSubscriptionFields;
+
+#[cfg(unix)]
+impl QueryFieldList for InvalidSubscriptionFields {
+    fn field_list() -> Vec<&'static str> {
+        vec!["unsupported"]
+    }
+}
+
 fn unique_path(name: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     static RUNTIME_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -1896,17 +1907,29 @@ fn binary_cli_request_mode_prints_multiple_json_envelopes() {
         "watch-project cli request failed: {watch_output:?}"
     );
 
-    let subscribe_output = Command::new(env!("CARGO_BIN_EXE_watchman"))
-        .args([
-            "--sockname",
-            socket.to_str().unwrap(),
-            "subscribe",
-            root.to_str().unwrap(),
-            "cli-sub",
-            "{\"fields\":[\"name\"]}",
-        ])
-        .output()
-        .expect("subscribe cli request should run");
+    let mut subscribe_process = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--json-command", "--sockname", socket.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("subscribe cli request should start");
+    subscribe_process
+        .stdin
+        .as_mut()
+        .expect("subscribe stdin should be piped")
+        .write_all(
+            &serde_json::to_vec(&json!([
+                "subscribe",
+                root.clone(),
+                "cli-sub",
+                {"fields": ["name"]}
+            ]))
+            .unwrap(),
+        )
+        .expect("subscribe request write should succeed");
+    let subscribe_output = subscribe_process
+        .wait_with_output()
+        .expect("subscribe cli request should finish");
     assert!(
         subscribe_output.status.success(),
         "subscribe cli request failed: {subscribe_output:?}"
@@ -2593,6 +2616,123 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
 
 #[cfg(unix)]
 #[test]
+fn daemon_rejects_invalid_json_subscriptions_without_cross_client_delivery() {
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("subscription-validation-json.sock");
+    let pidfile = unique_path("subscription-validation-json.pid");
+    let root = unique_path("subscription-validation-json-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+
+    let args = socket_args(socket.clone(), pidfile.clone());
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    let mut primary = UnixStream::connect(&socket).expect("primary JSON client should connect");
+    let mut independent =
+        UnixStream::connect(&socket).expect("independent JSON client should connect");
+    primary
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    independent
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    write_json_stream_request(&mut primary, &json!(["watch", root.clone()]));
+    let _watch = read_json_stream_response(&mut primary);
+
+    write_json_stream_request(
+        &mut primary,
+        &json!(["subscribe", root.clone(), "first", {"fields": ["name"]}]),
+    );
+    let first_ack = read_json_stream_response(&mut primary);
+    assert_eq!(first_ack["subscribe"], json!("first"));
+    let first_initial = read_json_stream_response(&mut primary);
+    assert_eq!(first_initial["subscription"], json!("first"));
+
+    write_json_stream_request(
+        &mut primary,
+        &json!([
+            "subscribe",
+            root.clone(),
+            "retry",
+            {"fields": ["name"], "expression": ["unknown"]}
+        ]),
+    );
+    let invalid = read_json_stream_response(&mut primary);
+    assert!(invalid["error"].is_string());
+    assert!(invalid.get("subscribe").is_none());
+    assert!(invalid.get("unilateral").is_none());
+    assert_no_json_stream_response(&mut primary);
+
+    write_json_stream_request(
+        &mut primary,
+        &json!(["subscribe", root.clone(), "retry", {"fields": ["name"]}]),
+    );
+    let retry_ack = read_json_stream_response(&mut primary);
+    assert_eq!(retry_ack["subscribe"], json!("retry"));
+    let retry_initial = read_json_stream_response(&mut primary);
+    assert_eq!(retry_initial["subscription"], json!("retry"));
+
+    write_json_stream_request(
+        &mut independent,
+        &json!([
+            "subscribe",
+            root.clone(),
+            "independent",
+            {"fields": ["name", 42]}
+        ]),
+    );
+    let independent_invalid = read_json_stream_response(&mut independent);
+    assert!(independent_invalid["error"].is_string());
+    assert_no_json_stream_response(&mut independent);
+
+    write_json_stream_request(
+        &mut independent,
+        &json!(["debug-get-subscriptions", root.clone()]),
+    );
+    let independent_before_retry = read_json_stream_response(&mut independent);
+    assert_eq!(independent_before_retry["subscriptions"], json!([]));
+
+    write_json_stream_request(
+        &mut independent,
+        &json!(["subscribe", root.clone(), "independent", {"fields": ["name"]}]),
+    );
+    let independent_ack = read_json_stream_response(&mut independent);
+    assert_eq!(independent_ack["subscribe"], json!("independent"));
+    let independent_initial = read_json_stream_response(&mut independent);
+    assert_eq!(independent_initial["subscription"], json!("independent"));
+
+    write_json_stream_request(
+        &mut primary,
+        &json!(["debug-get-subscriptions", root.clone()]),
+    );
+    let primary_subscriptions = read_json_stream_response(&mut primary);
+    let primary_names = primary_subscriptions["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|subscription| subscription["name"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(primary_names, vec![json!("first"), json!("retry")]);
+
+    drop(primary);
+    drop(independent);
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
     let _guard = lifecycle_test_lock();
     signals::reset_stop_state_for_test();
@@ -2664,6 +2804,32 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         assert!(error.value.object_field(b"error").is_some());
 
         let subscription = format!("capability-{capabilities}");
+        write_v2_request(
+            &mut stream,
+            capabilities,
+            &json!(["subscribe", root, subscription, {
+                "fields": ["name"],
+                "expression": ["unknown"]
+            }]),
+        );
+        let invalid_subscribe = decode_v2_frame(&read_bser_frame_with_timeout(
+            &mut stream,
+            Duration::from_secs(2),
+        ));
+        assert_v2_header_and_string_contract(
+            &invalid_subscribe,
+            capabilities,
+            expected_error_string_kind(capabilities),
+        );
+        assert!(invalid_subscribe.value.object_field(b"error").is_some());
+        assert!(invalid_subscribe.value.object_field(b"subscribe").is_none());
+        assert!(
+            invalid_subscribe
+                .value
+                .object_field(b"unilateral")
+                .is_none()
+        );
+
         write_v2_request(
             &mut stream,
             capabilities,
@@ -2766,6 +2932,13 @@ fn foreground_daemon_subscription_recovery_converges_client_tree() {
                 .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
                 .await
                 .unwrap();
+            let invalid = client
+                .subscribe::<InvalidSubscriptionFields>(&resolved, SubscribeRequest::default())
+                .await;
+            assert!(
+                invalid.is_err(),
+                "an invalid public subscription should fail before acknowledgement"
+            );
             let (mut subscription, _) = client
                 .subscribe::<NameAndExists>(&resolved, SubscribeRequest::default())
                 .await
@@ -3063,6 +3236,53 @@ fn send_json_request(path: &std::path::Path, request: &serde_json::Value) -> ser
         .read(&mut response)
         .expect("request read should succeed");
     serde_json::from_slice(&response[..n]).expect("response should be valid json")
+}
+
+#[cfg(unix)]
+fn write_json_stream_request(stream: &mut UnixStream, request: &serde_json::Value) {
+    let mut payload = serde_json::to_vec(request).expect("request should serialize");
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .expect("JSON request write should succeed");
+}
+
+#[cfg(unix)]
+fn read_json_stream_response(stream: &mut UnixStream) -> serde_json::Value {
+    let mut response = Vec::new();
+    loop {
+        let mut byte = [0_u8; 1];
+        stream
+            .read_exact(&mut byte)
+            .expect("JSON response read should succeed");
+        response.push(byte[0]);
+        if byte[0] == b'\n' {
+            return serde_json::from_slice(&response).expect("response should be valid JSON");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_no_json_stream_response(stream: &mut UnixStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let mut byte = [0_u8; 1];
+    let result = stream.read(&mut byte);
+    assert!(
+        matches!(
+            result,
+            Err(ref error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+        ),
+        "invalid subscription produced an unexpected response: {result:?}"
+    );
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
 }
 
 #[cfg(unix)]

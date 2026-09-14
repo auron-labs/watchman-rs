@@ -474,22 +474,41 @@ impl ProtocolState {
             ]);
         }
         if cmd == COMMAND_SUBSCRIBE {
+            if request.len() != 4 {
+                return SessionResponse::immediate(vec![command_error(
+                    "wrong number of arguments for subscribe",
+                )]);
+            }
             let Some(root) = self.resolve_root(request) else {
                 return SessionResponse::immediate(vec![command_error(
                     &watched_root_resolution_error(request),
                 )]);
             };
+            let Some(sub) = request.get(2).and_then(|value| value.as_str()) else {
+                return SessionResponse::immediate(vec![command_error(
+                    "expected 2nd parameter to be subscription name",
+                )]);
+            };
             if request.get(3).is_some_and(query_requests_scm) {
-                return self.handle_scm_subscribe_for_session(session, request, root);
+                return self.handle_scm_subscribe_for_session(session, request, sub, root);
             }
-            let sub = request
-                .get(2)
-                .and_then(|v| v.as_str())
-                .unwrap_or("subscription");
             // Upstream subscribe.cpp checks duplicate names in the client-local
             // subscription map before root association, so uniqueness is scoped
             // to a single client session (across all watched roots), not per
             // root and not daemon-wide.
+            let query = request.get(3).expect("subscribe argument count checked");
+            let query = inject_relative_root(query, root.relative_path.as_deref());
+            let (defer, drop, defer_vcs) = match subscribe_policies(&query) {
+                Ok(policies) => policies,
+                Err(err) => {
+                    return SessionResponse::immediate(vec![query_error(&err)]);
+                }
+            };
+            let initial =
+                crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
+            if initial.get("error").is_some() {
+                return SessionResponse::immediate(vec![initial]);
+            }
             if session.has_seen_subscription(sub) {
                 return SessionResponse::immediate(vec![duplicate_subscription_response(
                     &root.root,
@@ -499,11 +518,7 @@ impl ProtocolState {
                     true,
                 )]);
             }
-            let query = request.get(3).cloned().unwrap_or_else(|| json!({}));
-            let query = inject_relative_root(&query, root.relative_path.as_deref());
-            session.remember_subscription(sub);
-            let (defer, drop, defer_vcs) = subscribe_policies(request.get(3));
-            let _ = session.subscriptions_mut().register(
+            if let Err(err) = session.subscriptions_mut().register(
                 sub,
                 root.root.canonical_path().display().to_string(),
                 query.clone(),
@@ -513,9 +528,10 @@ impl ProtocolState {
                     drop,
                     defer_vcs,
                 },
-            );
-            let initial =
-                crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
+            ) {
+                return SessionResponse::immediate(vec![command_error(&err)]);
+            }
+            session.remember_subscription(sub);
             let immediate = vec![
                 subscribe_response(
                     sub,
@@ -1333,6 +1349,7 @@ impl ProtocolState {
         &mut self,
         session: &mut ClientSession,
         request: &[serde_json::Value],
+        sub: &str,
         root: RootResolution,
     ) -> SessionResponse {
         let Some(query) = request.get(3) else {
@@ -1341,6 +1358,10 @@ impl ProtocolState {
             )]);
         };
         let query = inject_relative_root(query, root.relative_path.as_deref());
+        let (defer, drop, defer_vcs) = match subscribe_policies(&query) {
+            Ok(policies) => policies,
+            Err(err) => return SessionResponse::immediate(vec![query_error(&err)]),
+        };
         let scm = match resolve_scm_query(
             root.root.canonical_path(),
             &query,
@@ -1350,10 +1371,6 @@ impl ProtocolState {
             Err(err) => return SessionResponse::immediate(vec![query_error(&err)]),
         };
 
-        let sub = request
-            .get(2)
-            .and_then(|v| v.as_str())
-            .unwrap_or("subscription");
         if session.has_seen_subscription(sub) {
             return SessionResponse::immediate(vec![duplicate_subscription_response(
                 &root.root,
@@ -1364,9 +1381,18 @@ impl ProtocolState {
             )]);
         }
 
-        session.remember_subscription(sub);
-        let (defer, drop, defer_vcs) = subscribe_policies(request.get(3));
-        let _ = session.subscriptions_mut().register(
+        let initial = crate::query::execute_query(
+            root.root.view(),
+            &query,
+            scm.saved_state_info.clone(),
+            &[],
+            scm.changed_files.as_ref(),
+            scm.always_include_directories_supported,
+        );
+        if initial.get("error").is_some() {
+            return SessionResponse::immediate(vec![initial]);
+        }
+        if let Err(err) = session.subscriptions_mut().register(
             sub,
             root.root.canonical_path().display().to_string(),
             query.clone(),
@@ -1376,15 +1402,10 @@ impl ProtocolState {
                 drop,
                 defer_vcs,
             },
-        );
-        let initial = crate::query::execute_query(
-            root.root.view(),
-            &query,
-            scm.saved_state_info.clone(),
-            &[],
-            scm.changed_files.as_ref(),
-            scm.always_include_directories_supported,
-        );
+        ) {
+            return SessionResponse::immediate(vec![command_error(&err)]);
+        }
+        session.remember_subscription(sub);
         let initial_files = initial.get("files").cloned().unwrap_or_else(|| json!([]));
         let initial_since = scm_initial_since(&scm.clock);
 
@@ -2854,42 +2875,45 @@ fn resolve_scm_query(
 }
 
 fn subscribe_policies(
-    query: Option<&serde_json::Value>,
-) -> (
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeSet<String>,
-    bool,
-) {
-    let Some(query) = query.and_then(|value| value.as_object()) else {
-        return (Default::default(), Default::default(), false);
+    query: &serde_json::Value,
+) -> Result<
+    (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+        bool,
+    ),
+    String,
+> {
+    let Some(query) = query.as_object() else {
+        return Err("query must be an object".to_string());
     };
-    let defer = query
-        .get("defer")
-        .and_then(serde_json::Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let drop = query
-        .get("drop")
-        .and_then(serde_json::Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let defer_vcs = query
-        .get("defer_vcs")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    (defer, drop, defer_vcs)
+
+    let parse_state_names = |name: &str| {
+        let Some(value) = query.get(name) else {
+            return Ok(Default::default());
+        };
+        let Some(entries) = value.as_array() else {
+            return Err(format!("{name} field must be an array of strings"));
+        };
+        entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .map(ToString::to_string)
+                    .ok_or_else(|| format!("{name} field must be an array of strings"))
+            })
+            .collect()
+    };
+
+    let defer = parse_state_names("defer")?;
+    let drop = parse_state_names("drop")?;
+    let defer_vcs = match query.get("defer_vcs") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("defer_vcs must be a boolean".to_string()),
+    };
+    Ok((defer, drop, defer_vcs))
 }
 
 fn parse_subscription_selection(

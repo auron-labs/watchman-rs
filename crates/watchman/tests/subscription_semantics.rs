@@ -417,6 +417,106 @@ fn duplicate_subscribe_warns_by_default_and_preserves_original_subscription() {
 }
 
 #[test]
+fn invalid_subscribe_is_rejected_before_registration_and_same_name_can_retry() {
+    let root = temp_root("invalid-retry");
+    std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
+    let mut state = ProtocolState::default();
+    let mut session = ClientSession::default();
+    let _ = state.handle_request_for_session(
+        &mut session,
+        &[json!("watch"), json!(root.clone())],
+        "/tmp/sock",
+    );
+
+    let invalid = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root.clone()),
+                json!("retry"),
+                json!({"fields": ["name"], "expression": ["unknown"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(invalid.len(), 1);
+    assert!(
+        invalid[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("watchman::QueryParseError:"))
+    );
+    assert!(invalid[0].get("subscribe").is_none());
+    assert!(invalid[0].get("unilateral").is_none());
+    assert!(!session.has_seen_subscription("retry"));
+    assert!(session.subscriptions().subscriptions.is_empty());
+    assert!(session.poll_unilateral().is_empty());
+
+    let valid = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root.clone()),
+                json!("retry"),
+                json!({"fields": ["name"], "expression": ["name", "tracked.txt"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(valid.len(), 2);
+    assert_eq!(valid[0]["subscribe"], json!("retry"));
+    assert_eq!(valid[1]["subscription"], json!("retry"));
+    assert_eq!(valid[1]["is_fresh_instance"], json!(true));
+    assert!(session.subscriptions().subscriptions.contains_key("retry"));
+
+    let invalid_option = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!("invalid-option"),
+                json!({"fields": ["name"], "defer": "not-an-array"}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(invalid_option.len(), 1);
+    assert_eq!(
+        invalid_option[0]["error"],
+        json!(
+            "watchman::QueryParseError: failed to parse query: defer field must be an array of strings"
+        )
+    );
+    assert!(
+        !session
+            .subscriptions()
+            .subscriptions
+            .contains_key("invalid-option")
+    );
+    assert!(!session.has_seen_subscription("invalid-option"));
+
+    let invalid_name = state
+        .handle_request_for_session(
+            &mut session,
+            &[
+                json!("subscribe"),
+                json!(root),
+                json!(42),
+                json!({"fields": ["name"]}),
+            ],
+            "/tmp/sock",
+        )
+        .envelopes();
+    assert_eq!(invalid_name.len(), 1);
+    assert_eq!(
+        invalid_name[0]["error"],
+        json!("expected 2nd parameter to be subscription name")
+    );
+}
+
+#[test]
 fn duplicate_subscribe_with_enforcement_returns_error_and_preserves_original_subscription() {
     let root = configured_temp_root(
         "duplicate-warning-enforced",
