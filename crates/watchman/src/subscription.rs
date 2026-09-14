@@ -6,6 +6,7 @@
  */
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use serde_json::json;
@@ -20,7 +21,7 @@ pub enum SubscriptionAction {
 
 #[derive(Clone, Debug)]
 pub struct SubscriptionEntry {
-    pub root: String,
+    pub root: PathBuf,
     pub query: Value,
     pub since_clock: String,
     pub since: Value,
@@ -48,7 +49,7 @@ impl SubscriptionRegistry {
     pub fn register(
         &mut self,
         name: &str,
-        root: String,
+        root: PathBuf,
         query: Value,
         since: Value,
         policies: SubscriptionPolicies,
@@ -119,14 +120,14 @@ impl SubscriptionRegistry {
 
     pub fn recompute_policies_for_root(
         &mut self,
-        root: &str,
+        root: &Path,
         asserted_states: &BTreeSet<String>,
         current_clock: &str,
     ) {
         for sub in self
             .subscriptions
             .values_mut()
-            .filter(|entry| entry.root == root)
+            .filter(|entry| entry.root.as_path() == root)
         {
             let should_drop = sub.drop.iter().any(|state| asserted_states.contains(state));
             let should_defer = !should_drop
@@ -157,7 +158,7 @@ impl SubscriptionRegistry {
 
     pub fn flush_summary(
         &mut self,
-        root: &str,
+        root: &Path,
         selected: Option<&BTreeSet<String>>,
     ) -> serde_json::Value {
         let mut synced = Vec::new();
@@ -166,7 +167,7 @@ impl SubscriptionRegistry {
             .subscriptions
             .iter_mut()
             .filter_map(|(name, sub)| {
-                if sub.root != root {
+                if sub.root.as_path() != root {
                     return None;
                 }
                 if let Some(names) = selected {
@@ -219,15 +220,15 @@ impl SubscriptionRegistry {
         Ok(serde_json::Value::Object(states))
     }
 
-    pub fn debug_subscriptions_for_root(&self, root: &str) -> serde_json::Value {
+    pub fn debug_subscriptions_for_root(&self, root: &Path) -> serde_json::Value {
         serde_json::Value::Array(
             self.subscriptions
                 .iter()
-                .filter(|(_, entry)| entry.root == root)
+                .filter(|(_, entry)| entry.root.as_path() == root)
                 .map(|(name, entry)| {
                     json!({
                         "name": name,
-                        "root": entry.root,
+                        "root": crate::protocol_value::path_value(&entry.root),
                         "since_clock": entry.since_clock,
                         "deferred": entry.deferred,
                         "dropped": entry.dropped,

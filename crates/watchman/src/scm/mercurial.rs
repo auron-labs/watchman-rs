@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{
     command_output, command_output_bytes_with_env, command_output_with_env, output_lines,
@@ -35,7 +35,7 @@ pub fn changed_files(
     repo_root: &Path,
     mergebase: &str,
     request_id: Option<&str>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<PathBuf>, String> {
     Ok(output_nul_paths(command_output_bytes_with_env(
         repo_root,
         "hg",
@@ -51,9 +51,7 @@ pub fn changed_files(
             "--deleted",
         ],
         request_id.map(|request_id| ("HGREQUESTID", request_id)),
-    )?)
-    .into_iter()
-    .collect())
+    )?))
 }
 
 fn quote_revset_string(value: &str) -> String {

@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{command_output, command_output_bytes, output_lines, output_nul_paths};
 
@@ -13,8 +13,8 @@ pub fn merge_base(repo_root: &Path, mergebase_with: &str) -> Result<String, Stri
     command_output(repo_root, "git", &["merge-base", "HEAD", mergebase_with])
 }
 
-pub fn changed_files(repo_root: &Path, mergebase: &str) -> Result<Vec<String>, String> {
-    output_nul_paths(command_output_bytes(
+pub fn changed_files(repo_root: &Path, mergebase: &str) -> Result<Vec<PathBuf>, String> {
+    Ok(output_nul_paths(command_output_bytes(
         repo_root,
         "git",
         &[
@@ -24,10 +24,7 @@ pub fn changed_files(repo_root: &Path, mergebase: &str) -> Result<Vec<String>, S
             "--diff-filter=ACMRTD",
             mergebase,
         ],
-    )?)
-    .into_iter()
-    .map(Ok)
-    .collect()
+    )?))
 }
 
 pub fn commits_prior_to_and_including(

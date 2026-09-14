@@ -121,11 +121,11 @@ fn detect_repo(watched_root: &Path) -> Option<ScmRepo> {
     None
 }
 
-fn normalize_repo_output(repo_root: &Path, watched_root: &Path, raw: &str) -> Option<PathBuf> {
-    if raw.is_empty() || Path::new(raw).is_absolute() {
+fn normalize_repo_output(repo_root: &Path, watched_root: &Path, raw: &Path) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty() || raw.is_absolute() {
         return None;
     }
-    let repo_relative = PathBuf::from(raw.replace('\\', "/"));
+    let repo_relative = normalize_repo_relative(raw);
     if repo_relative
         .components()
         .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
@@ -138,6 +138,18 @@ fn normalize_repo_output(repo_root: &Path, watched_root: &Path, raw: &str) -> Op
         .ok()
         .filter(|path| !path.as_os_str().is_empty())
         .map(|path| path.components().collect())
+}
+
+/// Backslashes are path separators only on Windows; on Unix they are ordinary
+/// filename bytes that must stay part of the path.
+#[cfg(windows)]
+fn normalize_repo_relative(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().replace('\\', "/"))
+}
+
+#[cfg(not(windows))]
+fn normalize_repo_relative(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 pub(super) fn command_output(
@@ -247,12 +259,26 @@ pub(super) fn output_lines(output: String) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn output_nul_paths(output: Vec<u8>) -> Vec<String> {
+pub(super) fn output_nul_paths(output: Vec<u8>) -> Vec<PathBuf> {
     output
         .split(|byte| *byte == b'\0')
         .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .map(output_path_bytes)
         .collect()
+}
+
+/// Recovers a path from raw command output. On Unix the bytes are the path
+/// bytes; other platforms keep their existing lossy string decoding.
+#[cfg(unix)]
+fn output_path_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+
+    PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn output_path_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn join_output_reader(

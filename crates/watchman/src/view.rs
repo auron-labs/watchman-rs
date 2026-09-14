@@ -827,6 +827,16 @@ fn find_case_insensitive_existing(
         .map(|(candidate, _)| candidate.clone())
 }
 
+#[cfg(unix)]
+fn path_eq_ignore_ascii_case(left: &Path, right: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    left.as_os_str()
+        .as_bytes()
+        .eq_ignore_ascii_case(right.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
 fn path_eq_ignore_ascii_case(left: &Path, right: &Path) -> bool {
     left.to_string_lossy()
         .eq_ignore_ascii_case(&right.to_string_lossy())

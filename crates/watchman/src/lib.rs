@@ -33,6 +33,7 @@ pub mod persistence;
 pub mod poison;
 pub mod process_lock;
 pub mod protocol;
+pub mod protocol_value;
 pub mod query;
 pub mod rage;
 pub mod root;

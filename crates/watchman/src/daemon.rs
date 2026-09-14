@@ -13,6 +13,7 @@ use crate::logging;
 use crate::named_pipe::NamedPipeServer;
 use crate::process_lock::ProcessLock;
 use crate::protocol::{Encoding, ProtocolState, RequestSync};
+use crate::protocol_value;
 use crate::session::ClientSession;
 use crate::signals;
 #[cfg(unix)]
@@ -1137,9 +1138,10 @@ fn decode_request(
         .map_err(anyhow::Error::from)
         .map_err(DecodeRequestError::Decode)?
         .trim();
-    let value = serde_json::from_str(text)
+    let mut value: serde_json::Value = serde_json::from_str(text)
         .map_err(anyhow::Error::from)
         .map_err(DecodeRequestError::Decode)?;
+    protocol_value::escape_reserved_keys(&mut value);
     validate_request_value(Encoding::Json.into(), value)
 }
 
@@ -1275,7 +1277,9 @@ fn decode_bser_value_with_encoding(
     let request: serde_bser::value::Value = serde::Deserialize::deserialize(&mut deserializer)?;
     let encoding = NegotiatedEncoding::bser(deserializer.version(), deserializer.capabilities())?;
     deserializer.end()?;
-    Ok((encoding, bser_value_to_json(request)?))
+    let mut request = bser_value_to_json(request)?;
+    protocol_value::normalize_request_text(&mut request);
+    Ok((encoding, request))
 }
 
 fn validate_request_value(
@@ -1299,28 +1303,7 @@ fn validate_request_value(
 }
 
 fn bser_value_to_json(value: serde_bser::value::Value) -> anyhow::Result<serde_json::Value> {
-    Ok(match value {
-        serde_bser::value::Value::Array(values) => serde_json::Value::Array(
-            values
-                .into_iter()
-                .map(bser_value_to_json)
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        ),
-        serde_bser::value::Value::Object(entries) => serde_json::Value::Object(
-            entries
-                .into_iter()
-                .map(|(key, value)| Ok((key, bser_value_to_json(value)?)))
-                .collect::<anyhow::Result<serde_json::Map<String, serde_json::Value>>>()?,
-        ),
-        serde_bser::value::Value::ByteString(bytes) => serde_json::Value::String(bytes.try_into()?),
-        serde_bser::value::Value::Integer(number) => serde_json::Value::Number(number.into()),
-        serde_bser::value::Value::Real(number) => serde_json::Number::from_f64(number)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        serde_bser::value::Value::Bool(value) => serde_json::Value::Bool(value),
-        serde_bser::value::Value::Null => serde_json::Value::Null,
-        serde_bser::value::Value::Utf8String(text) => serde_json::Value::String(text),
-    })
+    Ok(protocol_value::from_bser_value(value))
 }
 
 fn try_split_request(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
@@ -1387,14 +1370,16 @@ fn write_envelope(
     let encoding = encoding.into();
     match encoding.format {
         Encoding::Json => {
-            let mut text = serde_json::to_vec(envelope)?;
+            let mut restored = envelope.clone();
+            protocol_value::restore_reserved_keys(&mut restored);
+            let mut text = serde_json::to_vec(&restored)?;
             text.push(b'\n');
             stream.write_all(&text)?;
         }
         Encoding::BserV1 => {
             let bytes = serde_bser::ser::serialize_with_options(
                 Vec::new(),
-                envelope,
+                protocol_value::ByteAware(envelope),
                 serde_bser::ser::SerializerOptions::v1(),
             )?;
             stream.write_all(&bytes)?;
@@ -1405,7 +1390,11 @@ fn write_envelope(
             } else {
                 serde_bser::ser::SerializerOptions::v2(encoding.capabilities)
             };
-            let bytes = serde_bser::ser::serialize_with_options(Vec::new(), envelope, options)?;
+            let bytes = serde_bser::ser::serialize_with_options(
+                Vec::new(),
+                protocol_value::ByteAware(envelope),
+                options,
+            )?;
             stream.write_all(&bytes)?;
         }
     }
@@ -1807,7 +1796,13 @@ mod tests {
         assert_eq!(&output[..3], &[0, 1, super::BSER_INT32]);
 
         let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
-        assert_eq!(bser_value_to_json(decoded).unwrap(), expected);
+        let decoded = bser_value_to_json(decoded).unwrap();
+        assert_eq!(decoded["pid"], json!(1));
+        assert_eq!(
+            crate::protocol_value::as_byte_string(&decoded["version"]),
+            Some(crate::PACKAGE_VERSION.as_bytes().to_vec()),
+            "BSER v1 must write strings as byte strings: {decoded:?}"
+        );
     }
 
     fn read_wire_int(data: &[u8], cursor: &mut usize) -> i64 {

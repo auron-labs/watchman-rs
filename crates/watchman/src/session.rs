@@ -61,17 +61,17 @@ impl ClientSession {
         self.subscriptions = subscriptions;
     }
 
-    pub fn remove_subscriptions_for_root(&mut self, root: &str) {
+    pub fn remove_subscriptions_for_root(&mut self, root: &std::path::Path) {
         let removed = self
             .subscriptions
             .subscriptions
             .iter()
-            .filter(|(_, entry)| entry.root == root)
+            .filter(|(_, entry)| entry.root.as_path() == root)
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
         self.subscriptions
             .subscriptions
-            .retain(|_, entry| entry.root != root);
+            .retain(|_, entry| entry.root.as_path() != root);
         for name in removed {
             self.forget_subscription(&name);
         }

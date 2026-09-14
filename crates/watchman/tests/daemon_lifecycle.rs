@@ -35,6 +35,13 @@ use std::time::Duration;
 
 pub mod common;
 
+#[cfg(unix)]
+use common::{
+    IndependentBserString, IndependentBserStringKind, IndependentBserValue,
+    assert_v2_header_and_string_contract, decode_independent_bser_frame, decode_v2_frame,
+    expected_error_string_kind, expected_normal_string_kind,
+};
+
 use watchman::args::Args;
 use watchman::daemon::{run_foreground, spawn_background};
 #[cfg(unix)]
@@ -1261,6 +1268,86 @@ fn binary_cli_request_mode_accepts_json_command_stdin() {
     let _ = std::fs::remove_file(&logfile);
     let _ = std::fs::remove_file(&statefile);
     signals::reset_stop_state_for_test();
+}
+
+// A v2 response whose metadata contains both a Utf8String and a ByteString that
+// spell the same bytes must stay distinguishable through the CLI: JSON keeps the
+// explicit `$bytes` tag and BSER re-emits the original opcodes. Adversarial
+// marker-prefixed and tag-shaped keys must survive unchanged.
+#[cfg(unix)]
+#[test]
+fn cli_preserves_v2_response_byte_string_provenance() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+
+    let run = |name: &str, output_encoding: &str| {
+        let socket = unique_path(&format!("cli-value-distinctions-{name}.sock"));
+        let root = unique_path(&format!("cli-value-distinctions-{name}-root"));
+        std::fs::create_dir_all(&root).unwrap();
+        let server = common::spawn_server(&socket, &root, common::WatcherKind::Inotify, 1);
+        common::wait_for_socket(&socket);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+            .args([
+                "--sockname",
+                socket.to_str().unwrap(),
+                "--server-encoding",
+                "bser-v2",
+                "--output-encoding",
+                output_encoding,
+                "value-distinctions",
+            ])
+            .output()
+            .expect("cli run should start");
+        assert!(output.status.success(), "cli {name} run failed: {output:?}");
+        server.join().expect("fake server should finish");
+        let _ = std::fs::remove_dir_all(&root);
+        output.stdout
+    };
+
+    let json_stdout = run("json", "json");
+    let response: serde_json::Value = serde_json::from_slice(&json_stdout).expect("json output");
+    let metadata = response.get("metadata").expect("metadata");
+    assert_eq!(metadata["text"], json!("hello"));
+    assert_eq!(
+        metadata["bytes"],
+        json!({"$bytes": [104, 101, 108, 108, 111]})
+    );
+    assert_eq!(
+        metadata["tag_shaped"],
+        json!({"$bytes": [104, 101, 108, 108, 111]})
+    );
+    assert_eq!(
+        metadata["\u{0}$bytes"],
+        json!({"$bytes": [114, 97, 119]}),
+        "adversarial marker-prefixed key must survive JSON rendering"
+    );
+
+    let bser_stdout = run("bser", "bser-v2");
+    let (_, _, response) =
+        common::decode_independent_bser_frame(&bser_stdout).expect("bser output should decode");
+    let metadata = response.object_field(b"metadata").expect("metadata");
+    assert_eq!(
+        independent_string(metadata.object_field(b"text").expect("text")),
+        (IndependentBserStringKind::Utf8, b"hello".to_vec())
+    );
+    assert_eq!(
+        independent_string(metadata.object_field(b"bytes").expect("bytes")),
+        (IndependentBserStringKind::Byte, b"hello".to_vec()),
+        "a valid-UTF-8 byte string must keep the byte-string opcode"
+    );
+    assert!(
+        matches!(
+            metadata.object_field(b"tag_shaped"),
+            Some(IndependentBserValue::Object(_))
+        ),
+        "a tag-shaped ordinary object must re-emit as an object"
+    );
+    assert_eq!(
+        independent_string(metadata.object_field(b"\x00$bytes").expect("marker key")),
+        (IndependentBserStringKind::Byte, b"raw".to_vec()),
+        "adversarial marker-prefixed key must survive BSER rendering"
+    );
 }
 
 #[cfg(unix)]
@@ -3012,6 +3099,894 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
 }
 
 #[cfg(unix)]
+fn bser_byte_string(bytes: &[u8]) -> serde_bser::value::Value {
+    serde_bser::value::Value::ByteString(serde_bser::bytestring::ByteString::from(bytes.to_vec()))
+}
+
+#[cfg(unix)]
+fn write_v1_request(stream: &mut UnixStream, value: &impl serde::Serialize) {
+    stream
+        .write_all(&encode_bser_v1(value))
+        .expect("BSER v1 request write should succeed");
+}
+
+#[cfg(unix)]
+fn independent_string(value: &IndependentBserValue) -> (IndependentBserStringKind, Vec<u8>) {
+    match value {
+        IndependentBserValue::String(string) => (string.kind, string.bytes.clone()),
+        other => panic!("expected a string value, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+fn file_field_values(response: &IndependentBserValue, field: &[u8]) -> Vec<IndependentBserString> {
+    response
+        .object_field(b"files")
+        .and_then(IndependentBserValue::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|file| match file {
+            // A singleton field selection renders the bare scalar value.
+            IndependentBserValue::String(string) => Some(string.clone()),
+            _ => file
+                .object_field(field)
+                .and_then(IndependentBserValue::string)
+                .cloned(),
+        })
+        .collect()
+}
+
+// Reads frames until the subscription unilateral for the given state key
+// arrives. Acknowlegements, unrelated files batches, and coalesced state events
+// for other states are skipped, so the assertion is about this state event's
+// metadata, not frame interleaving.
+#[cfg(unix)]
+fn read_state_unilateral(
+    stream: &mut UnixStream,
+    command: &[u8],
+    state: &[u8],
+) -> IndependentBserValue {
+    for _ in 0..16 {
+        let (_, _, frame) = decode_independent_bser_frame(&read_bser_frame(stream))
+            .expect("state response frame should decode");
+        assert!(
+            frame.object_field(b"error").is_none(),
+            "state request failed: {frame:?}"
+        );
+        if matches!(
+            frame.object_field(b"unilateral"),
+            Some(IndependentBserValue::Bool(true))
+        ) && frame
+            .object_field(command)
+            .and_then(IndependentBserValue::as_text)
+            == std::str::from_utf8(state).ok()
+        {
+            return frame;
+        }
+    }
+    panic!("timed out waiting for a {state:?} state unilateral");
+}
+
+// Unix path bytes are opaque: two distinct non-UTF-8 names and a literal
+// `\xff` filename must stay three distinct BSER byte strings, and a symlink
+// target must come back with its exact bytes.
+#[cfg(unix)]
+#[test]
+fn daemon_carries_byte_path_names_and_symlink_targets_on_the_wire() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("byte-paths.sock");
+    let pidfile = unique_path("byte-paths.pid");
+    let root = unique_path("byte-paths-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"a").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"b").unwrap();
+    std::fs::write(root.join("bad\\xff"), b"c").unwrap();
+    std::os::unix::fs::symlink(OsStr::from_bytes(b"target\xff"), root.join("link_ff")).unwrap();
+    std::os::unix::fs::symlink(OsStr::from_bytes(b"target\xfe"), root.join("link_fe")).unwrap();
+
+    let args = socket_args(socket.clone(), pidfile.clone());
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("stream timeout should be configurable");
+
+    write_v1_request(&mut stream, &json!(["watch", root]));
+    let watch = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert!(
+        watch.object_field(b"error").is_none(),
+        "watch failed: {watch:?}"
+    );
+
+    write_v1_request(
+        &mut stream,
+        &json!([
+            "query",
+            root,
+            {"fields": ["name"], "expression": ["match", "bad*"], "sync_timeout": 60000}
+        ]),
+    );
+    let names_response = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert!(
+        names_response.object_field(b"error").is_none(),
+        "byte-path query failed: {names_response:?}"
+    );
+    let names = file_field_values(&names_response, b"name");
+    assert_eq!(
+        names.len(),
+        3,
+        "match should select the three bad* names: {names_response:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .all(|name| name.kind == IndependentBserStringKind::Byte),
+        "BSER v1 strings must be byte strings, got {names:?}"
+    );
+    let mut bytes: Vec<Vec<u8>> = names.iter().map(|name| name.bytes.clone()).collect();
+    bytes.sort();
+    assert_eq!(
+        bytes,
+        vec![
+            b"bad\\xff".to_vec(),
+            b"bad\xfe".to_vec(),
+            b"bad\xff".to_vec(),
+        ],
+        "the two invalid names and the literal backslash name must stay distinct"
+    );
+
+    write_v1_request(
+        &mut stream,
+        &json!([
+            "query",
+            root,
+            {"fields": ["name", "symlink_target"], "expression": ["match", "link*"], "sync_timeout": 60000}
+        ]),
+    );
+    let links_response = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    let link_files = links_response
+        .object_field(b"files")
+        .and_then(IndependentBserValue::as_array)
+        .expect("links query should contain files");
+    assert_eq!(link_files.len(), 2);
+    let mut targets: Vec<(Vec<u8>, Vec<u8>)> = link_files
+        .iter()
+        .map(|file| {
+            let (name_kind, name) =
+                independent_string(file.object_field(b"name").expect("link name"));
+            let (target_kind, target) = independent_string(
+                file.object_field(b"symlink_target")
+                    .expect("symlink target"),
+            );
+            assert_eq!(name_kind, IndependentBserStringKind::Byte);
+            assert_eq!(target_kind, IndependentBserStringKind::Byte);
+            (name, target)
+        })
+        .collect();
+    targets.sort();
+    assert_eq!(
+        targets,
+        vec![
+            (b"link_fe".to_vec(), b"target\xfe".to_vec()),
+            (b"link_ff".to_vec(), b"target\xff".to_vec()),
+        ]
+    );
+
+    // Capability 0 keeps ordinary UTF-8 strings as UTF-8 opcodes, while bytes
+    // that cannot be UTF-8 must still be emitted as byte strings.
+    write_v2_request(
+        &mut stream,
+        0,
+        &json!([
+            "query",
+            root,
+            {"fields": ["name"], "expression": ["match", "bad*"], "sync_timeout": 60000}
+        ]),
+    );
+    let v2 = decode_v2_frame(&read_bser_frame(&mut stream));
+    let v2_names = file_field_values(&v2.value, b"name");
+    assert_eq!(v2_names.len(), 3);
+    let literal = v2_names
+        .iter()
+        .find(|name| name.bytes == b"bad\\xff")
+        .expect("literal backslash name should be returned");
+    assert_eq!(
+        literal.kind,
+        IndependentBserStringKind::Utf8,
+        "valid UTF-8 must keep the negotiated UTF-8 opcode"
+    );
+    for invalid in v2_names.iter().filter(|name| name.bytes != b"bad\\xff") {
+        assert_eq!(
+            invalid.kind,
+            IndependentBserStringKind::Byte,
+            "invalid bytes must be byte strings regardless of capability: {invalid:?}"
+        );
+    }
+
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
+    signals::reset_stop_state_for_test();
+}
+
+// A root argument delivered as a BSER byte string carries Unix path bytes that
+// are not valid UTF-8; the daemon must resolve it without any lossy conversion.
+#[cfg(unix)]
+#[test]
+fn daemon_accepts_a_byte_string_root_argument_losslessly() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("byte-root.sock");
+    let pidfile = unique_path("byte-root.pid");
+    let base = unique_path("byte-root-base");
+    std::fs::create_dir_all(&base).unwrap();
+    let root = base.join(OsStr::from_bytes(b"root\xff"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join("tracked.txt"), b"x").unwrap();
+
+    let args = socket_args(socket.clone(), pidfile.clone());
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("stream timeout should be configurable");
+
+    let root_bytes = root.as_os_str().as_bytes().to_vec();
+    let watch_project = serde_bser::value::Value::Array(vec![
+        bser_byte_string(b"watch-project"),
+        bser_byte_string(&root_bytes),
+    ]);
+    write_v1_request(&mut stream, &watch_project);
+    let watch = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert!(
+        watch.object_field(b"error").is_none(),
+        "watch-project failed: {watch:?}"
+    );
+    let watched = watch
+        .object_field(b"watch")
+        .and_then(IndependentBserValue::string)
+        .expect("watch-project should return the watched root");
+    assert_eq!(watched.kind, IndependentBserStringKind::Byte);
+    let canonical = std::fs::canonicalize(&root).unwrap();
+    assert_eq!(watched.bytes, canonical.as_os_str().as_bytes());
+
+    let mut query_fields = std::collections::HashMap::new();
+    query_fields.insert(
+        "fields".to_string(),
+        serde_bser::value::Value::Array(vec![bser_byte_string(b"name")]),
+    );
+    query_fields.insert(
+        "sync_timeout".to_string(),
+        serde_bser::value::Value::Integer(60000),
+    );
+    let query = serde_bser::value::Value::Array(vec![
+        bser_byte_string(b"query"),
+        bser_byte_string(&root_bytes),
+        serde_bser::value::Value::Object(query_fields),
+    ]);
+    write_v1_request(&mut stream, &query);
+    let query_response = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert!(
+        query_response.object_field(b"error").is_none(),
+        "query with the byte-string root failed: {query_response:?}"
+    );
+    let names = file_field_values(&query_response, b"name");
+    assert!(
+        names.iter().any(
+            |name| name.kind == IndependentBserStringKind::Byte && name.bytes == b"tracked.txt"
+        ),
+        "the watched byte-string root should contain tracked.txt: {query_response:?}"
+    );
+
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    let _ = std::fs::remove_dir_all(&base);
+    signals::reset_stop_state_for_test();
+}
+
+// A subscription on a non-UTF-8 root must deliver the root and every matching
+// file as exact BSER byte strings; a lossy conversion would alias distinct
+// names through U+FFFD or fail the response entirely.
+#[cfg(unix)]
+#[test]
+fn daemon_subscription_delivers_exact_byte_paths_and_byte_string_root() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("byte-subscription.sock");
+    let pidfile = unique_path("byte-subscription.pid");
+    let base = unique_path("byte-subscription-base");
+    std::fs::create_dir_all(&base).unwrap();
+    let root = base.join(OsStr::from_bytes(b"root\xff"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"a").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"b").unwrap();
+    std::fs::write(root.join("back\\slash"), b"c").unwrap();
+
+    let args = socket_args(socket.clone(), pidfile.clone());
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("stream timeout should be configurable");
+
+    let root_bytes = root.as_os_str().as_bytes().to_vec();
+    write_v1_request(
+        &mut stream,
+        &serde_bser::value::Value::Array(vec![
+            bser_byte_string(b"watch"),
+            bser_byte_string(&root_bytes),
+        ]),
+    );
+    let watch = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert!(
+        watch.object_field(b"error").is_none(),
+        "watch failed: {watch:?}"
+    );
+
+    let mut query_fields = std::collections::HashMap::new();
+    query_fields.insert(
+        "fields".to_string(),
+        serde_bser::value::Value::Array(vec![bser_byte_string(b"name")]),
+    );
+    write_v1_request(
+        &mut stream,
+        &serde_bser::value::Value::Array(vec![
+            bser_byte_string(b"subscribe"),
+            bser_byte_string(&root_bytes),
+            bser_byte_string(b"byte-sub"),
+            serde_bser::value::Value::Object(query_fields),
+        ]),
+    );
+    let ack = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert_eq!(
+        ack.object_field(b"subscribe")
+            .and_then(IndependentBserValue::as_text),
+        Some("byte-sub")
+    );
+    let unilateral = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert!(
+        unilateral.object_field(b"error").is_none(),
+        "subscribe failed: {unilateral:?}"
+    );
+
+    let canonical = std::fs::canonicalize(&root).unwrap();
+    let (root_kind, delivered_root) =
+        independent_string(unilateral.object_field(b"root").expect("subscription root"));
+    assert_eq!(root_kind, IndependentBserStringKind::Byte);
+    assert_eq!(delivered_root, canonical.as_os_str().as_bytes());
+
+    let mut names: Vec<Vec<u8>> = file_field_values(&unilateral, b"name")
+        .iter()
+        .map(|name| name.bytes.clone())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            b".watchmanconfig".to_vec(),
+            b"back\\slash".to_vec(),
+            b"bad\xfe".to_vec(),
+            b"bad\xff".to_vec(),
+        ],
+        "subscription delivery must keep both invalid names distinct and the literal backslash intact"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.windows(3).any(|window| window == b"\xef\xbf\xbd")),
+        "no delivered name may contain U+FFFD: {names:?}"
+    );
+
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    let _ = std::fs::remove_dir_all(&base);
+    signals::reset_stop_state_for_test();
+}
+
+// A client object shaped like the internal `$bytes` tag must stay an object
+// when it is echoed through state metadata, while a genuine BSER byte string
+// keeps the byte-string opcode even when its bytes are valid UTF-8.
+#[cfg(unix)]
+#[test]
+fn daemon_preserves_state_metadata_value_distinctions() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("metadata-distinctions.sock");
+    let pidfile = unique_path("metadata-distinctions.pid");
+    let root = unique_path("metadata-distinctions-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join("tracked.txt"), b"x").unwrap();
+
+    let args = socket_args(socket.clone(), pidfile.clone());
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("stream timeout should be configurable");
+
+    let root_bytes = root.as_os_str().as_bytes().to_vec();
+    let mut subscribe_options = std::collections::HashMap::new();
+    subscribe_options.insert(
+        "fields".to_string(),
+        serde_bser::value::Value::Array(vec![bser_byte_string(b"name")]),
+    );
+    subscribe_options.insert(
+        "defer".to_string(),
+        serde_bser::value::Value::Array(
+            [
+                "object",
+                "byte",
+                "missing",
+                "null",
+                "false",
+                "empty-array",
+                "empty-object",
+                "v2-byte",
+                "v2-text",
+            ]
+            .iter()
+            .map(|name| bser_byte_string(name.as_bytes()))
+            .collect(),
+        ),
+    );
+    write_v1_request(
+        &mut stream,
+        &serde_bser::value::Value::Array(vec![
+            bser_byte_string(b"watch"),
+            bser_byte_string(&root_bytes),
+        ]),
+    );
+    let watch = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert!(
+        watch.object_field(b"error").is_none(),
+        "watch failed: {watch:?}"
+    );
+    write_v1_request(
+        &mut stream,
+        &serde_bser::value::Value::Array(vec![
+            bser_byte_string(b"subscribe"),
+            bser_byte_string(&root_bytes),
+            bser_byte_string(b"metadata-sub"),
+            serde_bser::value::Value::Object(subscribe_options),
+        ]),
+    );
+    let ack = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert_eq!(
+        ack.object_field(b"subscribe")
+            .and_then(IndependentBserValue::as_text),
+        Some("metadata-sub")
+    );
+    let initial = decode_bser_v1_response(&read_bser_frame(&mut stream));
+    assert!(
+        initial.object_field(b"error").is_none(),
+        "subscribe failed: {initial:?}"
+    );
+
+    let state_request = |stream: &mut UnixStream,
+                         v2: bool,
+                         command: &[u8],
+                         state: &[u8],
+                         metadata: Option<serde_bser::value::Value>|
+     -> IndependentBserValue {
+        let mut options = std::collections::HashMap::new();
+        options.insert("name".to_string(), bser_byte_string(state));
+        if let Some(metadata) = metadata {
+            options.insert("metadata".to_string(), metadata);
+        }
+        let request = serde_bser::value::Value::Array(vec![
+            bser_byte_string(command),
+            bser_byte_string(&root_bytes),
+            serde_bser::value::Value::Object(options),
+        ]);
+        if v2 {
+            write_v2_request(stream, 0, &request);
+        } else {
+            write_v1_request(stream, &request);
+        }
+        read_state_unilateral(stream, command, state)
+    };
+
+    let mut object_metadata = std::collections::HashMap::new();
+    object_metadata.insert(
+        "$bytes".to_string(),
+        serde_bser::value::Value::Array(vec![serde_bser::value::Value::Integer(255)]),
+    );
+    let cases: Vec<(
+        &[u8],
+        Option<serde_bser::value::Value>,
+        Option<IndependentBserValue>,
+    )> = vec![
+        (
+            b"object",
+            Some(serde_bser::value::Value::Object(object_metadata)),
+            None,
+        ),
+        (
+            b"byte",
+            Some(bser_byte_string(&[0xff])),
+            Some(IndependentBserValue::String(IndependentBserString {
+                kind: IndependentBserStringKind::Byte,
+                bytes: vec![0xff],
+            })),
+        ),
+        (b"missing", None, None),
+        (
+            b"null",
+            Some(serde_bser::value::Value::Null),
+            Some(IndependentBserValue::Null),
+        ),
+        (
+            b"false",
+            Some(serde_bser::value::Value::Bool(false)),
+            Some(IndependentBserValue::Bool(false)),
+        ),
+        (
+            b"empty-array",
+            Some(serde_bser::value::Value::Array(Vec::new())),
+            Some(IndependentBserValue::Array(Vec::new())),
+        ),
+        (
+            b"empty-object",
+            Some(serde_bser::value::Value::Object(Default::default())),
+            Some(IndependentBserValue::Object(Vec::new())),
+        ),
+    ];
+    for (state, metadata, expected) in cases {
+        let entered = state_request(&mut stream, false, b"state-enter", state, metadata);
+        if state == b"object" {
+            match entered.object_field(b"metadata") {
+                Some(IndependentBserValue::Object(entries)) => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].0.bytes, b"$bytes");
+                }
+                other => panic!("tag-shaped metadata must stay an object, got {other:?}"),
+            }
+        } else {
+            assert_eq!(
+                entered.object_field(b"metadata").cloned(),
+                expected,
+                "state {state:?}"
+            );
+        }
+        let _ = state_request(&mut stream, false, b"state-leave", state, None);
+    }
+
+    // A BSER v2 ByteString stays a byte string even when its bytes are valid
+    // UTF-8, and a Utf8String stays UTF-8: re-emission keeps the opcode.
+    let entered = state_request(
+        &mut stream,
+        true,
+        b"state-enter",
+        b"v2-byte",
+        Some(serde_bser::value::Value::ByteString(
+            b"hello".to_vec().into(),
+        )),
+    );
+    assert_eq!(
+        entered.object_field(b"metadata").cloned(),
+        Some(IndependentBserValue::String(IndependentBserString {
+            kind: IndependentBserStringKind::Byte,
+            bytes: b"hello".to_vec(),
+        }))
+    );
+    let _ = state_request(&mut stream, true, b"state-leave", b"v2-byte", None);
+
+    let entered = state_request(
+        &mut stream,
+        true,
+        b"state-enter",
+        b"v2-text",
+        Some(serde_bser::value::Value::Utf8String("hello".to_string())),
+    );
+    assert_eq!(
+        entered.object_field(b"metadata").cloned(),
+        Some(IndependentBserValue::String(IndependentBserString {
+            kind: IndependentBserStringKind::Utf8,
+            bytes: b"hello".to_vec(),
+        }))
+    );
+    let _ = state_request(&mut stream, true, b"state-leave", b"v2-text", None);
+
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
+    signals::reset_stop_state_for_test();
+}
+
+// JSON has no native byte-string primitive, but its wire responses must still
+// keep an explicit byte-string tag distinct from text, and keep missing, null,
+// false, empty, and error envelopes distinct.
+#[cfg(unix)]
+#[test]
+fn daemon_preserves_json_value_distinctions() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = lifecycle_test_lock();
+    signals::reset_stop_state_for_test();
+    let socket = unique_path("json-distinctions.sock");
+    let pidfile = unique_path("json-distinctions.pid");
+    let root = unique_path("json-distinctions-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join("text.txt"), b"x").unwrap();
+    std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xff")), b"y").unwrap();
+
+    let args = socket_args(socket.clone(), pidfile.clone());
+    let handle = std::thread::spawn(move || run_foreground(args));
+    wait_for_socket(&socket);
+
+    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("stream timeout should be configurable");
+
+    write_json_stream_request(&mut stream, &json!(["watch", root]));
+    let _ = read_json_until(&mut stream, |response| response.get("watch").is_some());
+
+    write_json_stream_request(
+        &mut stream,
+        &json!([
+            "query",
+            root,
+            {"fields": ["name"], "expression": ["match", "*"], "sync_timeout": 60000}
+        ]),
+    );
+    let query = read_json_until(&mut stream, |response| response.get("files").is_some());
+    let names = query["files"].as_array().cloned().unwrap_or_default();
+    assert!(
+        names.contains(&json!("text.txt")),
+        "text name missing: {names:?}"
+    );
+    assert!(
+        names.contains(&json!({"$bytes": [98, 97, 100, 255]})),
+        "byte name missing: {names:?}"
+    );
+
+    write_json_stream_request(
+        &mut stream,
+        &json!([
+            "query",
+            root,
+            {"fields": ["name"], "expression": ["match", "no-such-name*"], "sync_timeout": 60000}
+        ]),
+    );
+    let empty = read_json_until(&mut stream, |response| response.get("files").is_some());
+    assert_eq!(empty["files"], json!([]));
+    assert!(empty.get("error").is_none());
+
+    write_json_stream_request(&mut stream, &json!(["bogus-command"]));
+    let error = read_json_until(&mut stream, |response| response.get("error").is_some());
+    assert!(
+        error.get("files").is_none(),
+        "an error envelope must not carry files: {error:?}"
+    );
+
+    write_json_stream_request(
+        &mut stream,
+        &json!([
+            "subscribe",
+            root,
+            "json-sub",
+            {"fields": ["name"], "defer": ["object", "missing", "null", "false", "empty"]}
+        ]),
+    );
+    let _ = read_json_until(&mut stream, |response| response.get("subscribe").is_some());
+    let _ = read_json_until(&mut stream, |response| response.get("files").is_some());
+
+    let state_event = |stream: &mut UnixStream,
+                       command: &str,
+                       state: &str,
+                       metadata: Option<serde_json::Value>| {
+        let mut options = serde_json::Map::new();
+        options.insert("name".to_string(), json!(state));
+        if let Some(metadata) = metadata {
+            options.insert("metadata".to_string(), metadata);
+        }
+        write_json_stream_request(stream, &json!([command, root, options]));
+        read_json_until(stream, |response| {
+            response["unilateral"] == json!(true)
+                && response.get(command).and_then(serde_json::Value::as_str) == Some(state)
+        })
+    };
+
+    let cases = [
+        (
+            "object",
+            Some(json!({"$bytes": [255]})),
+            Some(json!({"$bytes": [255]})),
+        ),
+        ("missing", None, None),
+        ("null", Some(json!(null)), Some(json!(null))),
+        ("false", Some(json!(false)), Some(json!(false))),
+        ("empty", Some(json!([])), Some(json!([]))),
+    ];
+    for (state, metadata, expected) in cases {
+        let event = state_event(&mut stream, "state-enter", state, metadata);
+        assert_eq!(event.get("metadata").cloned(), expected, "state {state}");
+        let _ = state_event(&mut stream, "state-leave", state, None);
+    }
+
+    send_shutdown_server(&socket);
+    handle
+        .join()
+        .expect("foreground thread join should succeed")
+        .expect("foreground run should shut down cleanly");
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
+    signals::reset_stop_state_for_test();
+}
+
+// The independent Rust client decodes the daemon's response without going
+// through the daemon-internal JSON flow, so it must observe text and byte
+// strings as different value variants and keep metadata missing/null/byte
+// distinct.
+#[cfg(unix)]
+#[test]
+fn independent_client_preserves_value_distinctions() {
+    async fn read_state_metadata(
+        subscription: &mut watchman::Subscription<NameOnly>,
+        state_name: &str,
+        entering: bool,
+    ) -> Option<watchman::Value> {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), subscription.next())
+                .await
+                .expect("state event should arrive")
+                .expect("subscription event should decode");
+            match event {
+                SubscriptionData::FilesChanged(_) => continue,
+                SubscriptionData::StateEnter {
+                    state_name: name,
+                    metadata,
+                } if entering && name == state_name => return metadata,
+                SubscriptionData::StateLeave {
+                    state_name: name,
+                    metadata,
+                } if !entering && name == state_name => return metadata,
+                _ => continue,
+            }
+        }
+    }
+
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime should build")
+        .block_on(async {
+            let socket = unique_path("independent-distinctions.sock");
+            let pidfile = unique_path("independent-distinctions.pid");
+            let sub_root = unique_path("independent-distinctions-sub");
+            std::fs::create_dir_all(&sub_root).unwrap();
+            std::fs::write(sub_root.join(".watchmanconfig"), b"{}\n").unwrap();
+            std::fs::write(sub_root.join("tracked.txt"), b"z").unwrap();
+
+            let args = socket_args(socket.clone(), pidfile.clone());
+            let handle = std::thread::spawn(move || run_foreground(args));
+            wait_for_socket(&socket);
+
+            let client = Connector::new()
+                .unix_domain_socket(&socket)
+                .connect()
+                .await
+                .unwrap();
+            let resolved_sub = client
+                .resolve_root(CanonicalPath::canonicalize(&sub_root).unwrap())
+                .await
+                .unwrap();
+
+            let (mut subscription, _) = client
+                .subscribe::<NameOnly>(
+                    &resolved_sub,
+                    SubscribeRequest {
+                        fields: vec!["name"],
+                        defer: vec!["byte", "text", "missing", "object"],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            let cases: Vec<(&str, Option<watchman::Value>)> = vec![
+                (
+                    "byte",
+                    Some(watchman::Value::ByteString(b"raw\xff".to_vec().into())),
+                ),
+                (
+                    "text",
+                    Some(watchman::Value::Utf8String("hello".to_string())),
+                ),
+                ("missing", None),
+                (
+                    "object",
+                    Some(watchman::Value::Object(std::collections::HashMap::from([
+                        (
+                            "$bytes".to_string(),
+                            watchman::Value::Array(vec![watchman::Value::Integer(255)]),
+                        ),
+                    ]))),
+                ),
+            ];
+            for (state, metadata) in cases {
+                client
+                    .state_enter(&resolved_sub, state, SyncTimeout::Default, metadata.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    read_state_metadata(&mut subscription, state, true).await,
+                    metadata,
+                    "state {state}"
+                );
+                client
+                    .state_leave(&resolved_sub, state, SyncTimeout::Default, None)
+                    .await
+                    .unwrap();
+                let _ = read_state_metadata(&mut subscription, state, false).await;
+            }
+
+            subscription.cancel().await.unwrap();
+            drop(client);
+            send_shutdown_server(&socket);
+            handle
+                .join()
+                .expect("foreground thread join should succeed")
+                .expect("foreground run should shut down cleanly");
+            wait_for_absence(&socket);
+            wait_for_absence(&pidfile);
+            let _ = std::fs::remove_dir_all(&sub_root);
+            signals::reset_stop_state_for_test();
+        });
+}
+
+#[cfg(unix)]
 #[test]
 fn foreground_daemon_subscription_recovery_converges_client_tree() {
     let _guard = lifecycle_test_lock();
@@ -3374,6 +4349,20 @@ fn read_json_stream_response(stream: &mut UnixStream) -> serde_json::Value {
 }
 
 #[cfg(unix)]
+fn read_json_until(
+    stream: &mut UnixStream,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    for _ in 0..16 {
+        let response = read_json_stream_response(stream);
+        if predicate(&response) {
+            return response;
+        }
+    }
+    panic!("timed out waiting for a JSON response matching the predicate");
+}
+
+#[cfg(unix)]
 fn assert_no_json_stream_response(stream: &mut UnixStream) {
     stream
         .set_read_timeout(Some(Duration::from_millis(150)))
@@ -3503,345 +4492,4 @@ fn assert_independent_sockname_response(
             Some(expected.as_str())
         );
     }
-}
-
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IndependentBserStringKind {
-    Byte,
-    Utf8,
-}
-
-#[cfg(unix)]
-#[derive(Debug, Eq, PartialEq)]
-struct IndependentBserString {
-    kind: IndependentBserStringKind,
-    bytes: Vec<u8>,
-}
-
-#[cfg(unix)]
-#[derive(Debug, PartialEq)]
-enum IndependentBserValue {
-    Array(Vec<IndependentBserValue>),
-    Object(Vec<(IndependentBserString, IndependentBserValue)>),
-    String(IndependentBserString),
-    Integer(i64),
-    Real(f64),
-    Bool(bool),
-    Null,
-}
-
-#[cfg(unix)]
-impl IndependentBserValue {
-    fn object_field(&self, name: &[u8]) -> Option<&Self> {
-        let Self::Object(entries) = self else {
-            return None;
-        };
-        entries
-            .iter()
-            .find(|(key, _)| key.bytes == name)
-            .map(|(_, value)| value)
-    }
-
-    fn as_integer(&self) -> Option<i64> {
-        match self {
-            Self::Integer(value) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(value) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn as_text(&self) -> Option<&str> {
-        match self {
-            Self::String(value) => std::str::from_utf8(&value.bytes).ok(),
-            _ => None,
-        }
-    }
-
-    fn value_string_kinds(&self, kinds: &mut Vec<IndependentBserStringKind>) {
-        match self {
-            Self::Array(values) => {
-                for value in values {
-                    value.value_string_kinds(kinds);
-                }
-            }
-            Self::Object(entries) => {
-                for (_, value) in entries {
-                    value.value_string_kinds(kinds);
-                }
-            }
-            Self::String(value) => kinds.push(value.kind),
-            Self::Integer(_) | Self::Real(_) | Self::Bool(_) | Self::Null => {}
-        }
-    }
-
-    fn object_key_kinds(&self, kinds: &mut Vec<IndependentBserStringKind>) {
-        match self {
-            Self::Array(values) => {
-                for value in values {
-                    value.object_key_kinds(kinds);
-                }
-            }
-            Self::Object(entries) => {
-                for (key, value) in entries {
-                    kinds.push(key.kind);
-                    value.object_key_kinds(kinds);
-                }
-            }
-            Self::String(_) | Self::Integer(_) | Self::Real(_) | Self::Bool(_) | Self::Null => {}
-        }
-    }
-}
-
-#[cfg(unix)]
-struct IndependentBserFrame {
-    version: u8,
-    capabilities: u32,
-    value: IndependentBserValue,
-}
-
-#[cfg(unix)]
-fn decode_v2_frame(frame: &[u8]) -> IndependentBserFrame {
-    let (version, capabilities, value) = decode_independent_bser_frame(frame).unwrap();
-    assert_eq!(version, 2);
-    IndependentBserFrame {
-        version,
-        capabilities,
-        value,
-    }
-}
-
-#[cfg(unix)]
-fn expected_normal_string_kind(capabilities: u32) -> IndependentBserStringKind {
-    if capabilities & 1 != 0 {
-        IndependentBserStringKind::Byte
-    } else {
-        IndependentBserStringKind::Utf8
-    }
-}
-
-#[cfg(unix)]
-fn expected_error_string_kind(capabilities: u32) -> IndependentBserStringKind {
-    if capabilities & 3 != 0 {
-        IndependentBserStringKind::Byte
-    } else {
-        IndependentBserStringKind::Utf8
-    }
-}
-
-#[cfg(unix)]
-fn assert_v2_header_and_string_contract(
-    frame: &IndependentBserFrame,
-    capabilities: u32,
-    expected_value_kind: IndependentBserStringKind,
-) {
-    assert_eq!(frame.version, 2);
-    assert_eq!(frame.capabilities, capabilities);
-
-    let mut value_kinds = Vec::new();
-    frame.value.value_string_kinds(&mut value_kinds);
-    assert!(
-        !value_kinds.is_empty(),
-        "response should contain a string value"
-    );
-    assert!(
-        value_kinds.iter().all(|kind| *kind == expected_value_kind),
-        "unexpected value string kinds: {value_kinds:?}"
-    );
-
-    let mut key_kinds = Vec::new();
-    frame.value.object_key_kinds(&mut key_kinds);
-    assert!(
-        key_kinds
-            .iter()
-            .all(|kind| *kind == IndependentBserStringKind::Byte),
-        "object keys must remain byte strings: {key_kinds:?}"
-    );
-}
-
-#[cfg(unix)]
-fn decode_independent_bser_frame(frame: &[u8]) -> Result<(u8, u32, IndependentBserValue), String> {
-    let version = match frame.get(..2) {
-        Some([0, 1]) => 1,
-        Some([0, 2]) => 2,
-        Some(header) => return Err(format!("unsupported BSER header: {header:?}")),
-        None => return Err("BSER frame is shorter than its magic header".to_string()),
-    };
-    let (capabilities, length_offset) = if version == 2 {
-        let bytes = frame
-            .get(2..6)
-            .ok_or_else(|| "BSER v2 frame is missing capabilities".to_string())?;
-        (u32::from_le_bytes(bytes.try_into().unwrap()), 6)
-    } else {
-        (0, 2)
-    };
-
-    let mut cursor = length_offset;
-    let payload_len = read_independent_wire_int(frame, &mut cursor)?;
-    let payload_len = usize::try_from(payload_len)
-        .map_err(|_| "BSER frame has a negative or overflowing payload length".to_string())?;
-    let payload_end = cursor
-        .checked_add(payload_len)
-        .ok_or_else(|| "BSER frame payload length overflows usize".to_string())?;
-    if payload_end != frame.len() {
-        return Err(format!(
-            "BSER frame length declares {payload_end} bytes but contains {}",
-            frame.len()
-        ));
-    }
-
-    let mut value_cursor = cursor;
-    let value = read_independent_value(frame, &mut value_cursor, version == 2)?;
-    if value_cursor != payload_end {
-        return Err(format!(
-            "BSER value ended at {value_cursor}, expected {payload_end}"
-        ));
-    }
-    Ok((version, capabilities, value))
-}
-
-#[cfg(unix)]
-fn read_independent_value(
-    data: &[u8],
-    cursor: &mut usize,
-    allow_utf8: bool,
-) -> Result<IndependentBserValue, String> {
-    let opcode = take_independent_bytes(data, cursor, 1)?[0];
-    match opcode {
-        0x00 => {
-            let count = read_independent_count(data, cursor, "array")?;
-            let mut values = Vec::new();
-            for _ in 0..count {
-                values.push(read_independent_value(data, cursor, allow_utf8)?);
-            }
-            Ok(IndependentBserValue::Array(values))
-        }
-        0x01 => {
-            let count = read_independent_count(data, cursor, "object")?;
-            let mut entries = Vec::new();
-            for _ in 0..count {
-                let key = read_independent_string(data, cursor, allow_utf8, "object key")?;
-                let value = read_independent_value(data, cursor, allow_utf8)?;
-                entries.push((key, value));
-            }
-            Ok(IndependentBserValue::Object(entries))
-        }
-        0x02 => Ok(IndependentBserValue::String(read_independent_string_body(
-            data,
-            cursor,
-            IndependentBserStringKind::Byte,
-            "byte string",
-        )?)),
-        0x03..=0x06 => Ok(IndependentBserValue::Integer(
-            read_independent_integer_body(data, cursor, opcode)?,
-        )),
-        0x07 => {
-            let bytes = take_independent_bytes(data, cursor, 8)?;
-            let value = f64::from_le_bytes(bytes.try_into().unwrap());
-            if !value.is_finite() {
-                return Err("BSER real value is not finite".to_string());
-            }
-            Ok(IndependentBserValue::Real(value))
-        }
-        0x08 => Ok(IndependentBserValue::Bool(true)),
-        0x09 => Ok(IndependentBserValue::Bool(false)),
-        0x0a => Ok(IndependentBserValue::Null),
-        0x0d if allow_utf8 => Ok(IndependentBserValue::String(read_independent_string_body(
-            data,
-            cursor,
-            IndependentBserStringKind::Utf8,
-            "UTF-8 string",
-        )?)),
-        0x0d => Err("BSER v1 does not allow Unicode-string opcodes".to_string()),
-        opcode => Err(format!("unsupported BSER opcode {opcode:#x}")),
-    }
-}
-
-#[cfg(unix)]
-fn read_independent_string(
-    data: &[u8],
-    cursor: &mut usize,
-    allow_utf8: bool,
-    label: &str,
-) -> Result<IndependentBserString, String> {
-    let opcode = take_independent_bytes(data, cursor, 1)?[0];
-    let kind = match opcode {
-        0x02 => IndependentBserStringKind::Byte,
-        0x0d if allow_utf8 => IndependentBserStringKind::Utf8,
-        0x0d => return Err("BSER v1 does not allow Unicode-string opcodes".to_string()),
-        opcode => return Err(format!("{label} has invalid BSER opcode {opcode:#x}")),
-    };
-    read_independent_string_body(data, cursor, kind, label)
-}
-
-#[cfg(unix)]
-fn read_independent_string_body(
-    data: &[u8],
-    cursor: &mut usize,
-    kind: IndependentBserStringKind,
-    label: &str,
-) -> Result<IndependentBserString, String> {
-    let length = read_independent_count(data, cursor, label)?;
-    let bytes = take_independent_bytes(data, cursor, length)?.to_vec();
-    if kind == IndependentBserStringKind::Utf8 && std::str::from_utf8(&bytes).is_err() {
-        return Err(format!("{label} is not valid UTF-8"));
-    }
-    Ok(IndependentBserString { kind, bytes })
-}
-
-#[cfg(unix)]
-fn read_independent_count(data: &[u8], cursor: &mut usize, label: &str) -> Result<usize, String> {
-    let value = read_independent_wire_int(data, cursor)?;
-    usize::try_from(value).map_err(|_| format!("{label} has a negative or overflowing length"))
-}
-
-#[cfg(unix)]
-fn read_independent_integer_body(
-    data: &[u8],
-    cursor: &mut usize,
-    opcode: u8,
-) -> Result<i64, String> {
-    let width = match opcode {
-        0x03 => 1,
-        0x04 => 2,
-        0x05 => 4,
-        0x06 => 8,
-        _ => return Err(format!("invalid integer opcode {opcode:#x}")),
-    };
-    let bytes = take_independent_bytes(data, cursor, width)?;
-    Ok(match opcode {
-        0x03 => i8::from_le_bytes([bytes[0]]) as i64,
-        0x04 => i16::from_le_bytes(bytes.try_into().unwrap()) as i64,
-        0x05 => i32::from_le_bytes(bytes.try_into().unwrap()) as i64,
-        0x06 => i64::from_le_bytes(bytes.try_into().unwrap()),
-        _ => unreachable!(),
-    })
-}
-
-#[cfg(unix)]
-fn read_independent_wire_int(data: &[u8], cursor: &mut usize) -> Result<i64, String> {
-    let opcode = take_independent_bytes(data, cursor, 1)?[0];
-    read_independent_integer_body(data, cursor, opcode)
-}
-
-#[cfg(unix)]
-fn take_independent_bytes<'a>(
-    data: &'a [u8],
-    cursor: &mut usize,
-    length: usize,
-) -> Result<&'a [u8], String> {
-    let end = cursor
-        .checked_add(length)
-        .ok_or_else(|| "BSER value offset overflows usize".to_string())?;
-    let bytes = data
-        .get(*cursor..end)
-        .ok_or_else(|| "BSER value is truncated".to_string())?;
-    *cursor = end;
-    Ok(bytes)
 }

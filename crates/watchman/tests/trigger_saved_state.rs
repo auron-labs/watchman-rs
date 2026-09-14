@@ -414,6 +414,128 @@ fn trigger_max_files_stdin_applies_to_structured_payload_and_sets_overflow() {
     );
 }
 
+// Trigger input is delivered to the child process as raw bytes: `NAME_PER_LINE`
+// stdin and `append_files` arguments must keep distinct non-UTF-8 names exact
+// instead of collapsing them through U+FFFD.
+#[cfg(unix)]
+#[test]
+fn trigger_delivers_exact_invalid_utf8_path_bytes_to_the_child() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = temp_root("trigger-byte-paths");
+    let script_dir = temp_root("trigger-byte-paths-script");
+    let (script, stdin_out, args_out) = write_capture_script(&script_dir);
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe").unwrap();
+    std::fs::write(root.join("back\\slash"), b"bs").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let registered = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name": "byte-paths",
+                "command": [script.to_string_lossy().to_string()],
+                "append_files": true,
+                "stdin": "NAME_PER_LINE",
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(registered[0]["disposition"], "created");
+    assert!(poll_until_settled(&mut state).is_empty());
+
+    let expected = vec![
+        b"back\\slash".to_vec(),
+        b"bad\xfe".to_vec(),
+        b"bad\xff".to_vec(),
+    ];
+    let mut stdin_names = wait_for_path_lines(&stdin_out, expected.len());
+    stdin_names.sort();
+    assert_eq!(
+        stdin_names, expected,
+        "NAME_PER_LINE stdin must carry the exact path bytes"
+    );
+    let stdin_bytes = std::fs::read(&stdin_out).unwrap();
+    assert!(
+        !stdin_bytes
+            .windows(3)
+            .any(|window| window == b"\xef\xbf\xbd"),
+        "trigger stdin must not contain a U+FFFD alias"
+    );
+
+    let mut arg_names = wait_for_path_lines(&args_out, expected.len());
+    arg_names.sort();
+    assert_eq!(
+        arg_names, expected,
+        "append_files arguments must carry the exact path bytes"
+    );
+}
+
+// Structured trigger stdin is JSON text; non-UTF-8 names must be carried by the
+// explicit `$bytes` tag rather than a lossy replacement character.
+#[cfg(unix)]
+#[test]
+fn trigger_structured_stdin_preserves_invalid_utf8_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = temp_root("trigger-structured-byte-paths");
+    let script_dir = temp_root("trigger-structured-byte-paths-script");
+    let (script, payload_out, _args_out) = write_capture_script(&script_dir);
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe").unwrap();
+    std::fs::write(root.join("back\\slash"), b"bs").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let registered = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name": "structured-byte-paths",
+                "command": [script.to_string_lossy().to_string()],
+                "stdin": ["name"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(registered[0]["disposition"], "created");
+    assert!(poll_until_settled(&mut state).is_empty());
+
+    let payload = wait_for_nonempty(&payload_out);
+    assert!(
+        !payload.windows(3).any(|window| window == b"\xef\xbf\xbd"),
+        "structured stdin must not contain a U+FFFD alias: {}",
+        String::from_utf8_lossy(&payload)
+    );
+    let value: Value = serde_json::from_slice(&payload).unwrap();
+    let mut names: Vec<Vec<u8>> = value
+        .as_array()
+        .expect("structured stdin should be an array")
+        .iter()
+        .map(|name| {
+            name.as_str()
+                .map(|text| text.as_bytes().to_vec())
+                .or_else(|| watchman::protocol_value::as_byte_string(name))
+                .expect("structured stdin name")
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            b"back\\slash".to_vec(),
+            b"bad\xfe".to_vec(),
+            b"bad\xff".to_vec(),
+        ]
+    );
+}
+
 #[test]
 fn trigger_command_failure_is_non_fatal_for_watched_root() {
     let root = temp_root("trigger-failure-non-fatal");
@@ -915,6 +1037,69 @@ fn write_trigger_script(root: &std::path::Path, output: &std::path::Path) -> std
         std::fs::set_permissions(&script, perms).unwrap();
     }
     script
+}
+
+// Writes a helper script that records its raw stdin and each argument as
+// newline-terminated bytes so tests can compare exact path bytes.
+#[cfg(unix)]
+fn write_capture_script(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let script = dir.join("capture.sh");
+    let stdin_out = dir.join("stdin.bin");
+    let args_out = dir.join("args.bin");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat > '{}'\n: > '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n",
+            stdin_out.display(),
+            args_out.display(),
+            args_out.display(),
+        ),
+    )
+    .unwrap();
+    make_executable(&script);
+    (script, stdin_out, args_out)
+}
+
+#[cfg(unix)]
+fn make_executable(script: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut perms = std::fs::metadata(script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(script, perms).unwrap();
+}
+
+#[cfg(unix)]
+fn wait_for_path_lines(path: &std::path::Path, expected: usize) -> Vec<Vec<u8>> {
+    for _ in 0..300 {
+        if let Ok(bytes) = std::fs::read(path) {
+            let lines: Vec<Vec<u8>> = bytes
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            if lines.len() == expected {
+                return lines;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("expected {expected} byte lines in {}", path.display());
+}
+
+#[cfg(unix)]
+fn wait_for_nonempty(path: &std::path::Path) -> Vec<u8> {
+    for _ in 0..300 {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return bytes;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("no bytes written to {}", path.display());
 }
 
 fn extract_last_json_line(path: &std::path::Path) -> Value {

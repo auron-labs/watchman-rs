@@ -32,7 +32,7 @@ pub struct TriggerRegistry {
 
 #[derive(Clone, Debug, Default)]
 struct PendingTriggerWork {
-    changed_paths: BTreeSet<String>,
+    changed_paths: BTreeSet<PathBuf>,
     dirty: bool,
 }
 
@@ -302,7 +302,7 @@ fn validate_redirect_prefix(value: Option<&Value>, label: &str) -> Result<(), St
     ))
 }
 
-fn trigger_might_match_paths(definition: &Value, changed_paths: &BTreeSet<String>) -> bool {
+fn trigger_might_match_paths(definition: &Value, changed_paths: &BTreeSet<PathBuf>) -> bool {
     let scoped_paths = scope_paths_by_relative_root(definition, changed_paths);
     if scoped_paths.is_empty() {
         return false;
@@ -315,37 +315,41 @@ fn trigger_might_match_paths(definition: &Value, changed_paths: &BTreeSet<String
 
 fn scope_paths_by_relative_root(
     definition: &Value,
-    changed_paths: &BTreeSet<String>,
-) -> Vec<String> {
-    let Some(relative_root) = definition.get("relative_root").and_then(Value::as_str) else {
+    changed_paths: &BTreeSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let Some(relative_root) = definition
+        .get("relative_root")
+        .and_then(crate::protocol_value::path_from_value)
+    else {
         return changed_paths.iter().cloned().collect();
     };
-    let Some(relative_root) = normalize_relative_path(Path::new(relative_root)) else {
+    let Some(relative_root) = normalize_relative_path(&relative_root) else {
         return Vec::new();
     };
-    let prefix = format!("{relative_root}/");
     changed_paths
         .iter()
         .filter_map(|path| {
             if path == &relative_root {
-                Some(String::new())
+                Some(PathBuf::new())
             } else {
-                path.strip_prefix(&prefix).map(ToOwned::to_owned)
+                path.strip_prefix(&relative_root)
+                    .ok()
+                    .map(Path::to_path_buf)
             }
         })
         .collect()
 }
 
-fn expression_might_match(expression: &Value, scoped_paths: &[String]) -> Option<bool> {
+fn expression_might_match(expression: &Value, scoped_paths: &[PathBuf]) -> Option<bool> {
     let terms = expression.as_array()?;
     let op = terms.first()?.as_str()?;
     match op {
         "suffix" => {
-            let suffix = terms.get(1)?.as_str()?;
+            let suffix = std::ffi::OsStr::new(terms.get(1)?.as_str()?);
             Some(
                 scoped_paths
                     .iter()
-                    .any(|path| path.rsplit_once('.').is_some_and(|(_, ext)| ext == suffix)),
+                    .any(|path| path.extension().is_some_and(|ext| ext == suffix)),
             )
         }
         "match" => {
@@ -380,19 +384,19 @@ fn expression_might_match(expression: &Value, scoped_paths: &[String]) -> Option
     }
 }
 
-fn normalize_relative_path(path: &Path) -> Option<String> {
-    let mut out = Vec::new();
+fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(part) => out.push(part.to_string_lossy().to_string()),
+            Component::Normal(part) => out.push(part),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    if out.is_empty() {
+    if out.as_os_str().is_empty() {
         None
     } else {
-        Some(out.join("/"))
+        Some(out)
     }
 }
 
@@ -508,15 +512,14 @@ fn build_trigger_query(definition: &Value, since: &Option<String>, fields: &[Val
     Value::Object(query)
 }
 
-fn extract_file_names(result: &Value) -> Result<Vec<String>, String> {
+fn extract_file_names(result: &Value) -> Result<Vec<PathBuf>, String> {
     let Some(files) = result.get("files").and_then(Value::as_array) else {
         return Err("trigger query did not return a files array".to_string());
     };
     files
         .iter()
         .map(|file| {
-            file.as_str()
-                .map(str::to_string)
+            crate::protocol_value::path_from_value(file)
                 .ok_or_else(|| "trigger query returned a non-string file entry".to_string())
         })
         .collect()
@@ -527,7 +530,7 @@ fn spawn_trigger_command(
     definition: &Value,
     since: &Option<String>,
     current_clock: &str,
-    files: &[String],
+    files: &[PathBuf],
     view: &Arc<InMemoryView>,
 ) -> Result<Child, String> {
     let command = definition
@@ -550,7 +553,7 @@ fn spawn_trigger_command(
         return Err("max_files_stdin must be >= 0".to_string());
     }
     let overflow = max_files_stdin > 0 && files.len() > max_files_stdin as usize;
-    let stdin_files: Vec<String> = if max_files_stdin > 0 {
+    let stdin_files: Vec<PathBuf> = if max_files_stdin > 0 {
         files
             .iter()
             .take(max_files_stdin as usize)
@@ -594,7 +597,10 @@ fn spawn_trigger_command(
     } else {
         child.env_remove("WATCHMAN_SINCE");
     }
-    if let Some(relative_root) = definition.get("relative_root").and_then(Value::as_str) {
+    if let Some(relative_root) = definition
+        .get("relative_root")
+        .and_then(crate::protocol_value::path_from_value)
+    {
         child.env("WATCHMAN_RELATIVE_ROOT", root.join(relative_root));
     }
     child.current_dir(resolve_working_dir(root, definition)?);
@@ -627,12 +633,14 @@ fn spawn_trigger_command(
 }
 
 fn resolve_working_dir(root: &Path, definition: &Value) -> Result<PathBuf, String> {
-    let base_dir =
-        if let Some(relative_root) = definition.get("relative_root").and_then(Value::as_str) {
-            root.join(relative_root)
-        } else {
-            root.to_path_buf()
-        };
+    let base_dir = if let Some(relative_root) = definition
+        .get("relative_root")
+        .and_then(crate::protocol_value::path_from_value)
+    {
+        root.join(relative_root)
+    } else {
+        root.to_path_buf()
+    };
     let Some(chdir) = definition.get("chdir") else {
         return Ok(base_dir);
     };
@@ -649,7 +657,7 @@ fn resolve_working_dir(root: &Path, definition: &Value) -> Result<PathBuf, Strin
 
 fn build_stdin_payload(
     definition: &Value,
-    files: &[String],
+    files: &[PathBuf],
     since: &Option<String>,
     view: &Arc<InMemoryView>,
 ) -> Result<Option<Vec<u8>>, String> {
@@ -665,8 +673,8 @@ fn build_stdin_payload(
     if stdin.as_str() == Some("NAME_PER_LINE") {
         let mut payload = Vec::new();
         for file in files {
-            writeln!(&mut payload, "{file}")
-                .map_err(|err| format!("failed to write trigger stdin: {err}"))?;
+            extend_with_path_bytes(&mut payload, file);
+            payload.push(b'\n');
         }
         return Ok(Some(payload));
     }
@@ -676,6 +684,20 @@ fn build_stdin_payload(
     }
 
     Err("unsupported trigger stdin configuration".to_string())
+}
+
+/// Appends a path's raw bytes. On Unix this keeps non-UTF-8 names exact;
+/// other platforms keep the existing display rendering.
+#[cfg(unix)]
+fn extend_with_path_bytes(payload: &mut Vec<u8>, path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    payload.extend_from_slice(path.as_os_str().as_bytes());
+}
+
+#[cfg(not(unix))]
+fn extend_with_path_bytes(payload: &mut Vec<u8>, path: &Path) {
+    payload.extend_from_slice(path.to_string_lossy().as_bytes());
 }
 
 fn render_structured_stdin(

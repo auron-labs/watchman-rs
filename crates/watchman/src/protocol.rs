@@ -32,19 +32,25 @@ use crate::view::QueryableView;
 use crate::watcher::WatcherOutcome;
 
 fn watched_root_resolution_error(request: &[serde_json::Value]) -> String {
-    let path = request_path(request).unwrap_or("<unknown>");
-    let missing = !Path::new(path).exists();
+    let path = request_path(request);
+    let rendered = path
+        .as_deref()
+        .map(Path::display)
+        .map(|display| display.to_string())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let missing = path.as_deref().is_none_or(|path| !path.exists());
     let missing_detail = if missing {
         ": No such file or directory"
     } else {
         ""
     };
     format!(
-        "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}{missing_detail}: failed to resolve root: directory {path} is not watched"
+        "watchman::RootResolveError: failed to resolve root: unable to resolve root {rendered}{missing_detail}: failed to resolve root: directory {rendered} is not watched"
     )
 }
 
-fn watch_path_resolution_error(path: &str, err: &std::io::Error) -> String {
+fn watch_path_resolution_error(path: &Path, err: &std::io::Error) -> String {
+    let path = path.display().to_string();
     let message = err.to_string();
     if err.kind() == std::io::ErrorKind::NotFound {
         return format!(
@@ -74,7 +80,8 @@ fn watch_path_resolution_error(path: &str, err: &std::io::Error) -> String {
     )
 }
 
-fn watch_project_resolution_error(path: &str, err: &std::io::Error) -> String {
+fn watch_project_resolution_error(path: &Path, err: &std::io::Error) -> String {
+    let path = path.display().to_string();
     if err.kind() == std::io::ErrorKind::NotFound {
         return format!(
             "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: realpath({path}) -> No such file or directory"
@@ -310,12 +317,12 @@ struct PreparedSync {
 pub struct ProtocolState {
     roots: RootRegistry,
     default_session: ClientSession,
-    daemon_session_roots: BTreeMap<u64, BTreeSet<String>>,
+    daemon_session_roots: BTreeMap<u64, BTreeSet<PathBuf>>,
     daemon_session_subscriptions: BTreeMap<u64, crate::subscription::SubscriptionRegistry>,
     daemon_session_asserted_states: BTreeMap<u64, BTreeMap<String, BTreeSet<String>>>,
     daemon_session_unilateral: BTreeMap<u64, Vec<Value>>,
     daemon_session_overflowed: BTreeSet<u64>,
-    pending_subscription_roots: BTreeSet<String>,
+    pending_subscription_roots: BTreeSet<PathBuf>,
     triggers: TriggerRegistry,
     statefile: Option<PathBuf>,
     cpp_delegate: Option<CppDelegate>,
@@ -323,7 +330,6 @@ pub struct ProtocolState {
 }
 
 struct StateTransition<'a> {
-    root_name: &'a str,
     root: &'a Path,
     clock: &'a str,
     name: &'a str,
@@ -442,8 +448,14 @@ impl ProtocolState {
             return SessionResponse::immediate(vec![self.handle_watch_project(session, request)]);
         }
         if cmd == COMMAND_WATCH_LIST {
+            let roots: Vec<serde_json::Value> = self
+                .roots
+                .list_roots()
+                .iter()
+                .map(|root| crate::protocol_value::path_value(root))
+                .collect();
             return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION, "roots": self.roots.list_roots()}),
+                json!({"version":crate::PACKAGE_VERSION, "roots": roots}),
             ]);
         }
         if cmd == COMMAND_CLOCK {
@@ -488,6 +500,10 @@ impl ProtocolState {
                     "failed to sync delegated C++ daemon: {err}"
                 ))]);
             }
+            let roots: Vec<serde_json::Value> = roots
+                .iter()
+                .map(|root| crate::protocol_value::path_value(root))
+                .collect();
             return SessionResponse::immediate(vec![
                 json!({"version":crate::PACKAGE_VERSION, "roots": roots}),
             ]);
@@ -539,7 +555,7 @@ impl ProtocolState {
             }
             if let Err(err) = session.subscriptions_mut().register(
                 sub,
-                root.root.canonical_path().display().to_string(),
+                root.root.canonical_path().to_path_buf(),
                 query.clone(),
                 json!(root.root.current_clock_string()),
                 SubscriptionPolicies {
@@ -610,11 +626,11 @@ impl ProtocolState {
                             name
                         ))]);
                     };
-                    if entry.root != root.root.canonical_path().display().to_string() {
+                    if entry.root.as_path() != root.root.canonical_path() {
                         return SessionResponse::immediate(vec![command_error(&format!(
                             "subscription '{}' is on root '{}' different from command root '{}'",
                             name,
-                            entry.root,
+                            entry.root.display(),
                             root.root.canonical_path().display(),
                         ))]);
                     }
@@ -659,7 +675,7 @@ impl ProtocolState {
                 root.root.set_asserted_state(&state_arg.name, true);
                 session.remember_asserted_state(&root_name, &state_arg.name);
                 session.subscriptions_mut().recompute_policies_for_root(
-                    &root_name,
+                    root.root.canonical_path(),
                     &root.root.asserted_states(),
                     &root.root.current_clock_string(),
                 );
@@ -670,7 +686,6 @@ impl ProtocolState {
                 }
                 if state_arg.notify_transition {
                     self.queue_state_transition_for_daemon_sessions(StateTransition {
-                        root_name: &root_name,
                         root: root.root.canonical_path(),
                         clock: &root.root.current_clock_string(),
                         name: &state_arg.name,
@@ -706,7 +721,7 @@ impl ProtocolState {
             root.root.set_asserted_state(&state_arg.name, false);
             session.forget_asserted_state(&root_name, &state_arg.name);
             session.subscriptions_mut().recompute_policies_for_root(
-                &root_name,
+                root.root.canonical_path(),
                 &root.root.asserted_states(),
                 &root.root.current_clock_string(),
             );
@@ -716,7 +731,6 @@ impl ProtocolState {
                 }
             }
             self.queue_state_transition_for_daemon_sessions(StateTransition {
-                root_name: &root_name,
                 root: root.root.canonical_path(),
                 clock: &root.root.current_clock_string(),
                 name: &state_arg.name,
@@ -816,11 +830,11 @@ impl ProtocolState {
             Err(err) => return command_error(err),
         };
 
-        if !session.is_owner() && self.roots.resolve_existing(path).ok().flatten().is_none() {
+        if !session.is_owner() && self.roots.resolve_existing(&path).ok().flatten().is_none() {
             return command_error("you must be the process owner to execute 'watch'");
         }
 
-        match self.roots.watch_path(path) {
+        match self.roots.watch_path(&path) {
             Ok(root) => {
                 if let Err(err) = root.prepare_for_use() {
                     return command_error(&format!("failed to attach watcher backend: {err}"));
@@ -833,13 +847,13 @@ impl ProtocolState {
                 }
                 let mut response = json!({
                     "version": crate::PACKAGE_VERSION,
-                    "watch": root.canonical_path(),
+                    "watch": crate::protocol_value::path_value(root.canonical_path()),
                     "watcher": root.watcher(),
                 });
                 attach_root_warning(&mut response, root.warning());
                 response
             }
-            Err(err) => command_error(&watch_path_resolution_error(path, &err)),
+            Err(err) => command_error(&watch_path_resolution_error(&path, &err)),
         }
     }
 
@@ -853,11 +867,11 @@ impl ProtocolState {
             Err(err) => return command_error(err),
         };
 
-        if !session.is_owner() && self.roots.resolve_existing(path).ok().flatten().is_none() {
+        if !session.is_owner() && self.roots.resolve_existing(&path).ok().flatten().is_none() {
             return command_error("you must be the process owner to execute 'watch-project'");
         }
 
-        match self.roots.watch_project_path(path) {
+        match self.roots.watch_project_path(&path) {
             Ok(resolution) => {
                 if let Err(err) = resolution.root.prepare_for_use() {
                     return command_error(&format!("failed to attach watcher backend: {err}"));
@@ -870,16 +884,22 @@ impl ProtocolState {
                 }
                 let mut response = serde_json::Map::new();
                 response.insert("version".to_string(), json!(crate::PACKAGE_VERSION));
-                response.insert("watch".to_string(), json!(resolution.root.canonical_path()));
+                response.insert(
+                    "watch".to_string(),
+                    crate::protocol_value::path_value(resolution.root.canonical_path()),
+                );
                 response.insert("watcher".to_string(), json!(resolution.root.watcher()));
                 if let Some(relative_path) = resolution.relative_path {
-                    response.insert("relative_path".to_string(), json!(relative_path));
+                    response.insert(
+                        "relative_path".to_string(),
+                        crate::protocol_value::path_value(&relative_path),
+                    );
                 }
                 let mut response = serde_json::Value::Object(response);
                 attach_root_warning(&mut response, resolution.root.warning());
                 response
             }
-            Err(err) => command_error(&watch_project_resolution_error(path, &err)),
+            Err(err) => command_error(&watch_project_resolution_error(&path, &err)),
         }
     }
 
@@ -954,7 +974,7 @@ impl ProtocolState {
             };
             cookie_files = sync.cookie_file_names;
             self.pending_subscription_roots
-                .insert(root.root.canonical_path().display().to_string());
+                .insert(root.root.canonical_path().to_path_buf());
             self.queue_live_subscription_updates_for_root(&root.root);
         }
 
@@ -987,9 +1007,9 @@ impl ProtocolState {
             return command_error("you must be the process owner to execute 'watch-del'");
         }
 
-        match self.roots.resolve_existing(path) {
+        match self.roots.resolve_existing(&path) {
             Ok(None) => command_error(&watched_root_resolution_error(request)),
-            Ok(Some(_)) => match self.roots.remove(path) {
+            Ok(Some(_)) => match self.roots.remove(&path) {
                 Ok(Some(root)) => {
                     self.triggers.remove_root(root.canonical_path());
                     self.purge_root_subscriptions(root.canonical_path());
@@ -1004,7 +1024,7 @@ impl ProtocolState {
                     json!({
                         "version": crate::PACKAGE_VERSION,
                         "watch-del": true,
-                        "root": root.canonical_path(),
+                        "root": crate::protocol_value::path_value(root.canonical_path()),
                     })
                 }
                 Ok(None) => command_error(&watched_root_resolution_error(request)),
@@ -1041,7 +1061,7 @@ impl ProtocolState {
             };
             cookie_files = sync.cookie_file_names;
             self.pending_subscription_roots
-                .insert(root.root.canonical_path().display().to_string());
+                .insert(root.root.canonical_path().to_path_buf());
             self.queue_live_subscription_updates_for_root(&root.root);
         }
 
@@ -1161,9 +1181,9 @@ impl ProtocolState {
             Ok(path) => path,
             Err(err) => return command_error(err),
         };
-        let config = match self.roots.resolve_existing(path) {
+        let config = match self.roots.resolve_existing(&path) {
             Ok(Some(root)) => root.root.local_config_object().unwrap_or_else(|| json!({})),
-            Ok(None) => match config::Configuration::for_root(std::path::Path::new(path)) {
+            Ok(None) => match config::Configuration::for_root(&path) {
                 Ok(config) => config.local_object().unwrap_or_else(|| json!({})),
                 Err(err) => return command_error(&format!("failed to load config: {err}")),
             },
@@ -1181,13 +1201,14 @@ impl ProtocolState {
         root: &RootResolution,
         selected: Option<&BTreeSet<String>>,
     ) -> Vec<serde_json::Value> {
-        let root_name = root.root.canonical_path().display().to_string();
+        let root_path = root.root.canonical_path();
         let selected_names = session
             .subscriptions()
             .subscriptions
             .iter()
             .filter(|(name, entry)| {
-                entry.root == root_name && selected.is_none_or(|selected| selected.contains(*name))
+                entry.root.as_path() == root_path
+                    && selected.is_none_or(|selected| selected.contains(*name))
             })
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
@@ -1262,9 +1283,8 @@ impl ProtocolState {
             vec![json!({"version":crate::PACKAGE_VERSION,"state-leave":name})]
         };
 
-        let root_name = root.display().to_string();
         for (sub_name, entry) in &session.subscriptions().subscriptions {
-            if entry.root != root_name
+            if entry.root.as_path() != root
                 || (!entry.defer.contains(name) && !entry.drop.contains(name))
             {
                 continue;
@@ -1272,7 +1292,7 @@ impl ProtocolState {
             let mut pdu = json!({
                 "version": crate::PACKAGE_VERSION,
                 "subscription": sub_name,
-                "root": root,
+                "root": crate::protocol_value::path_value(root),
                 "clock": clock,
                 "unilateral": true,
             });
@@ -1294,7 +1314,7 @@ impl ProtocolState {
         let mut queued = Vec::new();
         for (session_id, registry) in self.daemon_session_subscriptions.iter_mut() {
             registry.recompute_policies_for_root(
-                transition.root_name,
+                transition.root,
                 transition.asserted_states,
                 transition.clock,
             );
@@ -1302,7 +1322,7 @@ impl ProtocolState {
                 .subscriptions
                 .iter()
                 .filter(|(_, entry)| {
-                    entry.root == transition.root_name
+                    entry.root.as_path() == transition.root
                         && (entry.defer.contains(transition.name)
                             || entry.drop.contains(transition.name))
                 })
@@ -1310,7 +1330,7 @@ impl ProtocolState {
                     let mut pdu = json!({
                         "version": crate::PACKAGE_VERSION,
                         "subscription": sub_name,
-                        "root": transition.root,
+                        "root": crate::protocol_value::path_value(transition.root),
                         "clock": transition.clock,
                         "unilateral": true,
                     });
@@ -1421,7 +1441,7 @@ impl ProtocolState {
         }
         if let Err(err) = session.subscriptions_mut().register(
             sub,
-            root.root.canonical_path().display().to_string(),
+            root.root.canonical_path().to_path_buf(),
             query.clone(),
             scm.clock.clone(),
             SubscriptionPolicies {
@@ -1525,6 +1545,7 @@ impl ProtocolState {
                 let Some(path) = request_path(request) else {
                     return command_error(&watched_root_resolution_error(request));
                 };
+                let path = path.display();
                 return command_error(&format!(
                     "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: directory {path} is not watched"
                 ));
@@ -1602,7 +1623,7 @@ impl ProtocolState {
 
         json!({
             "version": crate::PACKAGE_VERSION,
-            "root": root.root.canonical_path(),
+            "root": crate::protocol_value::path_value(root.root.canonical_path()),
             "root_status": debug_cmds::root_status(&root.root),
             "warning": root.root.warning(),
             "failure_reason": root.root.failure_reason(),
@@ -1619,8 +1640,8 @@ impl ProtocolState {
             return command_error(&watched_root_resolution_error(request));
         };
         root.root.mark_debug_recrawl();
-        let root_name = root.root.canonical_path().display().to_string();
-        self.pending_subscription_roots.insert(root_name);
+        self.pending_subscription_roots
+            .insert(root.root.canonical_path().to_path_buf());
         json!({"version":crate::PACKAGE_VERSION, "recrawl": true})
     }
 
@@ -1706,11 +1727,10 @@ impl ProtocolState {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
-        let root_name = root.root.canonical_path().display().to_string();
         json!({
             "version":crate::PACKAGE_VERSION,
-            "root": root.root.canonical_path(),
-            "subscriptions": session.subscriptions().debug_subscriptions_for_root(&root_name),
+            "root": crate::protocol_value::path_value(root.root.canonical_path()),
+            "subscriptions": session.subscriptions().debug_subscriptions_for_root(root.root.canonical_path()),
             "unilateral_info": {"queued": 0},
         })
     }
@@ -1731,7 +1751,7 @@ impl ProtocolState {
         }
         json!({
             "version":crate::PACKAGE_VERSION,
-            "root": root.root.canonical_path(),
+            "root": crate::protocol_value::path_value(root.root.canonical_path()),
             "states": states,
         })
     }
@@ -1991,7 +2011,6 @@ impl ProtocolState {
                     for state in states {
                         root.root.set_asserted_state(&state, false);
                         self.queue_state_transition_for_daemon_sessions(StateTransition {
-                            root_name: &root_name,
                             root: root.root.canonical_path(),
                             clock: &root.root.current_clock_string(),
                             name: &state,
@@ -2040,10 +2059,9 @@ impl ProtocolState {
 
     #[cfg(test)]
     pub fn has_daemon_subscription_root_for_test(&self, root: &std::path::Path) -> bool {
-        let root = root.display().to_string();
         self.daemon_session_roots
             .values()
-            .any(|roots| roots.contains(&root))
+            .any(|roots| roots.contains(root))
     }
 
     pub fn apply_watcher_outcome_for_test(
@@ -2065,7 +2083,7 @@ impl ProtocolState {
         };
         if !matches!(outcome, WatcherOutcome::CancelRoot) {
             self.pending_subscription_roots
-                .insert(root.root.canonical_path().display().to_string());
+                .insert(root.root.canonical_path().to_path_buf());
         }
         root.root.apply_watcher_outcome(outcome.clone());
         self.triggers
@@ -2096,15 +2114,15 @@ impl ProtocolState {
     }
 
     fn queue_live_subscription_updates_for_root(&mut self, root: &crate::root::WatchedRoot) {
-        let root_name = root.canonical_path().display().to_string();
-        let Some(_) = self.pending_subscription_roots.take(&root_name) else {
+        let root_path = root.canonical_path();
+        let Some(_) = self.pending_subscription_roots.take(root_path) else {
             return;
         };
 
         let session_ids = self
             .daemon_session_roots
             .iter()
-            .filter(|(_, roots)| roots.contains(&root_name))
+            .filter(|(_, roots)| roots.contains(root_path))
             .map(|(session_id, _)| *session_id)
             .collect::<Vec<_>>();
 
@@ -2117,7 +2135,7 @@ impl ProtocolState {
             let selected_names = registry
                 .subscriptions
                 .iter()
-                .filter(|(_, entry)| entry.root == root_name)
+                .filter(|(_, entry)| entry.root.as_path() == root_path)
                 .map(|(name, _)| name.clone())
                 .collect::<Vec<_>>();
 
@@ -2218,12 +2236,12 @@ impl ProtocolState {
             .sync_from_backend()
             .map_err(|err| format!("failed to process watcher events: {err}"))?;
         let root_path = root.canonical_path();
-        let root_name = root_path.display().to_string();
         let mut canceled = false;
 
         for outcome in outcomes {
             if !matches!(outcome, WatcherOutcome::CancelRoot) {
-                self.pending_subscription_roots.insert(root_name.clone());
+                self.pending_subscription_roots
+                    .insert(root_path.to_path_buf());
             }
             self.triggers.record_watcher_outcome(root_path, &outcome);
             if matches!(outcome, WatcherOutcome::CancelRoot) {
@@ -2258,8 +2276,7 @@ impl ProtocolState {
     }
 
     fn cancel_root_daemon_subscriptions(&mut self, root: &std::path::Path) {
-        let root_name = root.display().to_string();
-        self.pending_subscription_roots.remove(&root_name);
+        self.pending_subscription_roots.remove(root);
         let session_ids = self
             .daemon_session_subscriptions
             .iter()
@@ -2267,7 +2284,7 @@ impl ProtocolState {
                 registry
                     .subscriptions
                     .values()
-                    .any(|entry| entry.root == root_name)
+                    .any(|entry| entry.root.as_path() == root)
             })
             .map(|(session_id, _)| *session_id)
             .collect::<Vec<_>>();
@@ -2280,12 +2297,12 @@ impl ProtocolState {
                 let removed = registry
                     .subscriptions
                     .iter()
-                    .filter(|(_, entry)| entry.root == root_name)
+                    .filter(|(_, entry)| entry.root.as_path() == root)
                     .map(|(name, _)| name.clone())
                     .collect::<Vec<_>>();
                 registry
                     .subscriptions
-                    .retain(|_, entry| entry.root != root_name);
+                    .retain(|_, entry| entry.root.as_path() != root);
                 (removed, registry.subscriptions.is_empty())
             };
 
@@ -2333,7 +2350,7 @@ impl ProtocolState {
                         saw_watcher_outcome = true;
                         if !matches!(outcome, WatcherOutcome::CancelRoot) {
                             self.pending_subscription_roots
-                                .insert(root.canonical_path().display().to_string());
+                                .insert(root.canonical_path().to_path_buf());
                         }
                         self.triggers
                             .record_watcher_outcome(root.canonical_path(), &outcome);
@@ -2533,24 +2550,22 @@ impl ProtocolState {
     }
 
     fn has_subscribers_for_root(&self, root: &std::path::Path) -> bool {
-        let root = root.display().to_string();
         self.default_session
             .subscriptions()
             .subscriptions
             .values()
-            .any(|entry| entry.root == root)
+            .any(|entry| entry.root.as_path() == root)
             || self
                 .daemon_session_roots
                 .values()
-                .any(|roots| roots.contains(&root))
+                .any(|roots| roots.contains(root))
     }
 
     fn purge_root_subscriptions(&mut self, root: &std::path::Path) {
         self.cancel_root_daemon_subscriptions(root);
-        let root = root.display().to_string();
-        self.default_session.remove_subscriptions_for_root(&root);
+        self.default_session.remove_subscriptions_for_root(root);
         self.daemon_session_roots.retain(|_, roots| {
-            roots.remove(&root);
+            roots.remove(root);
             !roots.is_empty()
         });
     }
@@ -2706,16 +2721,16 @@ fn inject_relative_root(
     };
 
     let mut query_obj = query_obj.clone();
-    let relative_root = match query_obj
-        .get("relative_root")
-        .and_then(|value| value.as_str())
-    {
-        Some(existing) => relative_path.join(existing),
+    let relative_root = match query_obj.get("relative_root") {
+        Some(existing) => match crate::protocol_value::path_from_value(existing) {
+            Some(existing) => relative_path.join(existing),
+            None => relative_path.to_path_buf(),
+        },
         None => relative_path.to_path_buf(),
     };
     query_obj.insert(
         "relative_root".to_string(),
-        json!(relative_root.to_string_lossy().into_owned()),
+        crate::protocol_value::path_value(&relative_root),
     );
     serde_json::Value::Object(query_obj)
 }
@@ -2747,15 +2762,22 @@ fn query_error(message: &str) -> serde_json::Value {
     query_parse_error(message)
 }
 
-fn request_path(request: &[serde_json::Value]) -> Option<&str> {
-    request.get(1).and_then(|value| value.as_str())
+fn request_path(request: &[serde_json::Value]) -> Option<PathBuf> {
+    request.get(1).and_then(path_argument)
 }
 
-fn request_root_path(request: &[serde_json::Value]) -> Result<&str, &'static str> {
+/// Extracts a path argument from a protocol value. Valid UTF-8 strings are
+/// ordinary text; a tagged byte string (see [`crate::protocol_value`]) carries
+/// the raw Unix path bytes losslessly.
+fn path_argument(value: &serde_json::Value) -> Option<PathBuf> {
+    crate::protocol_value::path_from_value(value)
+}
+
+fn request_root_path(request: &[serde_json::Value]) -> Result<PathBuf, &'static str> {
     let Some(path) = request_path(request) else {
         return Err("second argument must be a string expressing an absolute root path");
     };
-    if !Path::new(path).is_absolute() {
+    if !path.is_absolute() {
         return Err("root path must be absolute");
     }
     Ok(path)
@@ -3083,9 +3105,14 @@ fn wrap_name_string_files(files: Value) -> Value {
     Value::Array(
         files
             .into_iter()
-            .map(|file| match file {
-                Value::String(name) => json!({"name": name}),
-                other => other,
+            .map(|file| {
+                // A non-UTF-8 name is carried as a tagged byte string, not a
+                // JSON string, but it is still a bare name and must be wrapped.
+                if file.is_string() || crate::protocol_value::as_byte_string(&file).is_some() {
+                    json!({"name": file})
+                } else {
+                    file
+                }
             })
             .collect(),
     )
@@ -3147,7 +3174,7 @@ fn unilateral_response(
     let mut response = json!({
         "version":crate::PACKAGE_VERSION,
         "subscription":name,
-        "root":root,
+        "root":crate::protocol_value::path_value(root),
         "unilateral":true,
         "is_fresh_instance":is_fresh_instance,
         "clock":clock,

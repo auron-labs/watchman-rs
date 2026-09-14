@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use serde_json::{Value, json};
 
@@ -37,10 +37,9 @@ pub fn lookup_local_saved_state(
         .ok_or_else(|| "saved state config must be an object".to_string())?;
     let local_storage_path = config_object
         .get("local-storage-path")
-        .ok_or_else(|| "'local-storage-path' must be present in saved state config".to_string())?
-        .as_str()
+        .ok_or_else(|| "'local-storage-path' must be present in saved state config".to_string())?;
+    let local_storage_path = crate::protocol_value::path_from_value(local_storage_path)
         .ok_or_else(|| "'local-storage-path' must be a string".to_string())?;
-    let local_storage_path = PathBuf::from(local_storage_path);
     if !local_storage_path.is_absolute() {
         return Err("'local-storage-path' must be an absolute path".to_string());
     }

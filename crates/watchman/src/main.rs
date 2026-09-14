@@ -84,7 +84,7 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    let mut request_value = build_request(&mut request)?;
+    let (mut request_value, json_text_request) = build_request(&mut request)?;
     if let Err(response) = validate_cli_request(&mut request_value) {
         write_cli_responses(&request, vec![response])?;
         std::process::exit(1);
@@ -161,15 +161,8 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let payload = match request.server_encoding {
-        RequestServerEncoding::Json => {
-            let mut payload = serde_json::to_vec(&request_value)?;
-            payload.push(b'\n');
-            payload
-        }
-        RequestServerEncoding::Bser => serde_bser::serialize_v1(Vec::new(), &request_value)?,
-        RequestServerEncoding::BserV2 => serde_bser::ser::serialize(Vec::new(), &request_value)?,
-    };
+    let payload =
+        encode_request_payload(&request_value, request.server_encoding, json_text_request)?;
     stream.write_all(&payload)?;
     let (responses, closed) = match request.server_encoding {
         RequestServerEncoding::Json => read_json_responses(&mut stream)?,
@@ -252,7 +245,7 @@ fn spawn_requested_daemon(request: &RequestCommand) -> anyhow::Result<()> {
 async fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
 
-    let mut request_value = build_request(&mut request)?;
+    let (mut request_value, json_text_request) = build_request(&mut request)?;
     if let Err(response) = validate_cli_request(&mut request_value) {
         write_cli_responses(&request, vec![response])?;
         std::process::exit(1);
@@ -289,15 +282,8 @@ async fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let payload = match request.server_encoding {
-        RequestServerEncoding::Json => {
-            let mut payload = serde_json::to_vec(&request_value)?;
-            payload.push(b'\n');
-            payload
-        }
-        RequestServerEncoding::Bser => serde_bser::serialize_v1(Vec::new(), &request_value)?,
-        RequestServerEncoding::BserV2 => serde_bser::ser::serialize(Vec::new(), &request_value)?,
-    };
+    let payload =
+        encode_request_payload(&request_value, request.server_encoding, json_text_request)?;
     stream.write_all(&payload).await?;
     let (responses, closed) = match request.server_encoding {
         RequestServerEncoding::Json => read_json_responses(&mut stream, request.persistent).await?,
@@ -372,7 +358,7 @@ fn run_request(_request: RequestCommand) -> anyhow::Result<()> {
     anyhow::bail!("watchman CLI request mode currently supports Unix domain sockets only")
 }
 
-fn build_request(request: &mut RequestCommand) -> anyhow::Result<Vec<serde_json::Value>> {
+fn build_request(request: &mut RequestCommand) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     if request.json_stdin {
         let mut stdin = std::io::stdin().lock();
         let mut payload = Vec::new();
@@ -395,11 +381,12 @@ fn build_request(request: &mut RequestCommand) -> anyhow::Result<Vec<serde_json:
                 StdinRequestEncoding::BserV2 => RequestOutputEncoding::BserV2,
             };
         }
-        return Ok(request_value);
+        let json_text = matches!(input_encoding, StdinRequestEncoding::Json);
+        return Ok((request_value, json_text));
     }
 
     if request.command.is_empty() && request.args.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let mut values = Vec::with_capacity(request.args.len() + 1);
@@ -410,7 +397,7 @@ fn build_request(request: &mut RequestCommand) -> anyhow::Result<Vec<serde_json:
             .iter()
             .map(|arg| serde_json::Value::String(arg.clone())),
     );
-    Ok(values)
+    Ok((values, false))
 }
 
 #[cfg(any(unix, windows))]
@@ -514,38 +501,18 @@ fn decode_bser_request(
         None => anyhow::bail!("empty BSER request"),
     };
     let request: Vec<serde_bser::value::Value> = serde_bser::from_slice(data)?;
-    Ok((
-        request
-            .into_iter()
-            .map(bser_value_to_json)
-            .collect::<anyhow::Result<Vec<_>>>()?,
-        encoding,
-    ))
+    let mut request = request
+        .into_iter()
+        .map(bser_value_to_json)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for value in &mut request {
+        watchman::protocol_value::normalize_request_text(value);
+    }
+    Ok((request, encoding))
 }
 
 fn bser_value_to_json(value: serde_bser::value::Value) -> anyhow::Result<serde_json::Value> {
-    Ok(match value {
-        serde_bser::value::Value::Array(values) => serde_json::Value::Array(
-            values
-                .into_iter()
-                .map(bser_value_to_json)
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        ),
-        serde_bser::value::Value::Object(entries) => serde_json::Value::Object(
-            entries
-                .into_iter()
-                .map(|(key, value)| Ok((key, bser_value_to_json(value)?)))
-                .collect::<anyhow::Result<serde_json::Map<String, serde_json::Value>>>()?,
-        ),
-        serde_bser::value::Value::ByteString(bytes) => serde_json::Value::String(bytes.try_into()?),
-        serde_bser::value::Value::Integer(number) => serde_json::Value::Number(number.into()),
-        serde_bser::value::Value::Real(number) => serde_json::Number::from_f64(number)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        serde_bser::value::Value::Bool(value) => serde_json::Value::Bool(value),
-        serde_bser::value::Value::Null => serde_json::Value::Null,
-        serde_bser::value::Value::Utf8String(text) => serde_json::Value::String(text),
-    })
+    Ok(watchman::protocol_value::from_bser_value(value))
 }
 
 #[cfg(unix)]
@@ -595,6 +562,38 @@ fn write_local_client_mode_response(
 }
 
 #[cfg(any(unix, windows))]
+fn encode_request_payload(
+    request_value: &[serde_json::Value],
+    server_encoding: RequestServerEncoding,
+    json_text_request: bool,
+) -> anyhow::Result<Vec<u8>> {
+    match server_encoding {
+        RequestServerEncoding::Json => {
+            let mut payload = serde_json::to_vec(request_value)?;
+            payload.push(b'\n');
+            Ok(payload)
+        }
+        // A request parsed from JSON text has no byte strings: serializing it
+        // without the byte-aware conversion keeps a client object that happens
+        // to look like the internal tag an object.
+        RequestServerEncoding::Bser if json_text_request => {
+            Ok(serde_bser::serialize_v1(Vec::new(), request_value)?)
+        }
+        RequestServerEncoding::Bser => Ok(serde_bser::serialize_v1(
+            Vec::new(),
+            watchman::protocol_value::ByteAwareArray(request_value),
+        )?),
+        RequestServerEncoding::BserV2 if json_text_request => {
+            Ok(serde_bser::ser::serialize(Vec::new(), request_value)?)
+        }
+        RequestServerEncoding::BserV2 => Ok(serde_bser::ser::serialize(
+            Vec::new(),
+            watchman::protocol_value::ByteAwareArray(request_value),
+        )?),
+    }
+}
+
+#[cfg(any(unix, windows))]
 fn write_cli_responses(
     request: &RequestCommand,
     responses: Vec<serde_json::Value>,
@@ -603,7 +602,8 @@ fn write_cli_responses(
 
     match request.output_encoding {
         RequestOutputEncoding::Json => {
-            for response in responses {
+            for mut response in responses {
+                watchman::protocol_value::restore_reserved_keys(&mut response);
                 let text = if request.pretty {
                     serde_json::to_string_pretty(&response)?
                 } else {
@@ -616,10 +616,14 @@ fn write_cli_responses(
             let mut stdout = std::io::stdout();
             for response in responses {
                 let payload = match request.output_encoding {
-                    RequestOutputEncoding::Bser => serde_bser::serialize_v1(Vec::new(), &response)?,
-                    RequestOutputEncoding::BserV2 => {
-                        serde_bser::ser::serialize(Vec::new(), &response)?
-                    }
+                    RequestOutputEncoding::Bser => serde_bser::serialize_v1(
+                        Vec::new(),
+                        watchman::protocol_value::ByteAware(&response),
+                    )?,
+                    RequestOutputEncoding::BserV2 => serde_bser::ser::serialize(
+                        Vec::new(),
+                        watchman::protocol_value::ByteAware(&response),
+                    )?,
                     RequestOutputEncoding::Json => unreachable!("JSON handled above"),
                 };
                 stdout.write_all(&payload)?;
@@ -838,8 +842,31 @@ fn read_bser_responses(
 #[cfg(any(unix, windows))]
 fn decode_bser_response(frame: &[u8]) -> anyhow::Result<serde_json::Value> {
     let value: serde_bser::value::Value = serde_bser::from_slice(frame)?;
-    bser_value_to_json(value)
+    Ok(watchman::protocol_value::from_bser_response(
+        value,
+        response_uses_byte_strings_for_text(frame),
+    ))
 }
+
+/// True when the response frame's negotiated encoding has no Unicode-string
+/// opcode (BSER v1, or v2 with Unicode disabled), so a byte string is the only
+/// string type and valid UTF-8 can be projected to text for display. For a v2
+/// frame with Unicode enabled a byte string is real data and keeps its tag.
+fn response_uses_byte_strings_for_text(frame: &[u8]) -> bool {
+    match frame.get(..2) {
+        Some([0, 1]) => true,
+        Some([0, 2]) => frame
+            .get(2..6)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_le_bytes)
+            .is_some_and(|capabilities| capabilities & BSER_CAP_DISABLE_UNICODE != 0),
+        _ => true,
+    }
+}
+
+/// BSER v2 capability bit that disables the Unicode-string opcode, so text is
+/// written as a byte string.
+const BSER_CAP_DISABLE_UNICODE: u32 = 0x01;
 
 #[cfg(any(unix, windows))]
 fn bser_frame_len(buffer: &[u8]) -> Option<usize> {

@@ -20,6 +20,8 @@ use watchman::session::ClientSession;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
 #[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -2327,6 +2329,127 @@ fn query_defaults_fields_and_renders_scalar_stat_fields() {
     assert!((ctime_f - expected_ctime_f).abs() < 1e-6);
 }
 
+#[test]
+fn query_singleton_fields_render_scalar_values_and_other_selections_objects() {
+    let root = temp_root("query-singleton-field-shapes");
+    std::fs::write(root.join("tracked.txt"), b"tracked-data").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    // `content.sha1hex` reads the file, which can advance atime on relatime
+    // filesystems; keep it out of the reference query and check it separately.
+    let reference_fields: Vec<&str> = vec![
+        "name",
+        "exists",
+        "new",
+        "size",
+        "mode",
+        "uid",
+        "gid",
+        "mtime",
+        "mtime_ms",
+        "mtime_us",
+        "mtime_ns",
+        "mtime_f",
+        "ctime",
+        "ctime_ms",
+        "ctime_us",
+        "ctime_ns",
+        "ctime_f",
+        "atime",
+        "atime_ms",
+        "atime_us",
+        "atime_ns",
+        "atime_f",
+        "ino",
+        "dev",
+        "nlink",
+        "type",
+        "cclock",
+        "oclock",
+        "symlink_target",
+    ];
+
+    let reference = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": reference_fields.clone()}),
+        ],
+        "/tmp/sock",
+    );
+    let reference_file = reference[0]["files"][0]
+        .as_object()
+        .expect("multi-field query should render objects")
+        .clone();
+    assert_eq!(reference_file.len(), reference_fields.len());
+
+    let mut singleton_fields = reference_fields.clone();
+    singleton_fields.push("content.sha1hex");
+    for field in singleton_fields {
+        let response = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"fields": [field]}),
+            ],
+            "/tmp/sock",
+        );
+        let files = response[0]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "field {field} should match one file");
+        assert!(
+            !files[0].is_object() && !files[0].is_array(),
+            "singleton field {field} should render a scalar, got {}",
+            files[0]
+        );
+
+        if field == "content.sha1hex" {
+            let hash = files[0].as_str().unwrap();
+            assert_eq!(hash.len(), 40, "content.sha1hex should be 40 hex digits");
+            assert!(hash.chars().all(|ch| ch.is_ascii_hexdigit()));
+        } else {
+            assert_eq!(
+                files[0], reference_file[field],
+                "singleton field {field} should match the multi-field value"
+            );
+        }
+    }
+
+    let default_response = state.handle_request(
+        &[json!("query"), json!(root.clone()), json!({})],
+        "/tmp/sock",
+    );
+    let default_file = default_response[0]["files"][0].as_object().unwrap();
+    for field in ["name", "exists", "new", "size", "mode"] {
+        assert!(
+            default_file.contains_key(field),
+            "missing default field {field}"
+        );
+    }
+
+    let empty_response = state.handle_request(
+        &[json!("query"), json!(root.clone()), json!({"fields": []})],
+        "/tmp/sock",
+    );
+    assert_eq!(empty_response[0]["files"], json!([{}]));
+
+    let multi_response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": ["name", "size"]}),
+        ],
+        "/tmp/sock",
+    );
+    let multi_file = multi_response[0]["files"][0]
+        .as_object()
+        .expect("multiple fields should render objects");
+    assert_eq!(multi_file.len(), 2);
+    assert!(multi_file.contains_key("name"));
+    assert!(multi_file.contains_key("size"));
+}
+
 #[cfg(unix)]
 #[test]
 fn query_size_field_reports_directory_stat_size() {
@@ -2773,4 +2896,185 @@ fn sha1_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha1::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+#[cfg(unix)]
+fn query_names(state: &mut ProtocolState, root: &std::path::PathBuf) -> Vec<serde_json::Value> {
+    let response = state.handle_request(
+        &[json!("query"), json!(root), json!({"fields": ["name"]})],
+        "/tmp/sock",
+    );
+    response[0]["files"].as_array().unwrap().clone()
+}
+
+/// Recovers the path bytes a query rendered: valid UTF-8 is an ordinary string,
+/// anything else is the protocol's explicit byte-string value.
+#[cfg(unix)]
+fn rendered_path(value: &serde_json::Value) -> Option<Vec<u8>> {
+    if let Some(text) = value.as_str() {
+        return Some(text.as_bytes().to_vec());
+    }
+    watchman::protocol_value::as_byte_string(value)
+}
+
+// Two filenames that differ only in a byte that is not valid UTF-8 must remain
+// distinct through query rendering; collapsing either one to U+FFFD would alias
+// them into the same result.
+#[cfg(unix)]
+#[test]
+fn query_renders_distinct_invalid_utf8_names_without_replacement_aliasing() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = temp_root("query-invalid-utf8-names");
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let names: Vec<Vec<u8>> = query_names(&mut state, &root)
+        .iter()
+        .map(|value| rendered_path(value).expect("rendered name"))
+        .collect();
+    assert_eq!(
+        names.len(),
+        2,
+        "both invalid-UTF-8 names should be returned"
+    );
+    assert_ne!(
+        names[0], names[1],
+        "distinct invalid-UTF-8 names must not alias after rendering"
+    );
+    assert!(
+        names.contains(&b"bad\xff".to_vec()),
+        "byte 0xff should stay distinct, got {names:?}"
+    );
+    assert!(
+        names.contains(&b"bad\xfe".to_vec()),
+        "byte 0xfe should stay distinct, got {names:?}"
+    );
+}
+
+// A name expression whose pattern contains U+FFFD must not match every
+// non-UTF-8 name that a lossy conversion would have collapsed to U+FFFD.
+#[cfg(unix)]
+#[test]
+fn query_name_matching_does_not_alias_invalid_utf8_through_replacement_char() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = temp_root("query-invalid-utf8-matching");
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe").unwrap();
+    std::fs::write(root.join("bad.txt"), b"plain").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let replacement = "bad\u{FFFD}";
+    for expression in [
+        json!(["name", replacement]),
+        json!(["iname", replacement]),
+        json!(["pcre", replacement]),
+    ] {
+        let response = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"expression": expression}),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(
+            response[0]["files"].as_array().unwrap().len(),
+            0,
+            "U+FFFD pattern must not match invalid-UTF-8 names via lossy conversion"
+        );
+    }
+}
+
+// On Unix a backslash is an ordinary filename byte, not a directory separator:
+// matching and rendering must treat `dir\file` and `dir/file` as distinct.
+#[cfg(unix)]
+#[test]
+fn unix_backslash_is_a_filename_character_for_matching_and_output() {
+    let root = temp_root("query-backslash-name");
+    std::fs::write(root.join("dir\\file"), b"backslash").unwrap();
+    std::fs::write(root.join("dir-file"), b"dash").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    for (pattern, scope, expected) in [
+        ("dir\\file", "wholename", 1),
+        ("dir/file", "wholename", 0),
+        ("dir\\file", "basename", 1),
+        ("dir/file", "basename", 0),
+    ] {
+        let response = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"expression": ["name", pattern, scope]}),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(
+            response[0]["files"].as_array().unwrap().len(),
+            expected,
+            "name {pattern:?} ({scope}) should match {expected} file(s)"
+        );
+    }
+
+    let names: Vec<Vec<u8>> = query_names(&mut state, &root)
+        .iter()
+        .map(|value| rendered_path(value).expect("rendered name"))
+        .collect();
+    assert!(
+        names.contains(&b"dir\\file".to_vec()),
+        "rendered name must keep the literal backslash, got {names:?}"
+    );
+    assert!(
+        !names.contains(&b"dir/file".to_vec()),
+        "no filename should be rewritten to a forward slash"
+    );
+}
+
+// A symlink target is an opaque byte string on Unix and must survive rendering
+// without replacement-character aliasing.
+#[cfg(unix)]
+#[test]
+fn query_symlink_target_preserves_invalid_utf8_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = temp_root("query-invalid-utf8-symlink-target");
+    symlink(OsStr::from_bytes(b"target\xff"), root.join("link_ff")).unwrap();
+    symlink(OsStr::from_bytes(b"target\xfe"), root.join("link_fe")).unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name", "symlink_target"]}),
+        ],
+        "/tmp/sock",
+    );
+    let files = response[0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    let mut targets = Vec::new();
+    for file in files {
+        let name = rendered_path(&file["name"]).expect("rendered name");
+        let target = rendered_path(&file["symlink_target"]).expect("rendered symlink target");
+        targets.push((name, target));
+    }
+    targets.sort();
+    assert_eq!(
+        targets,
+        vec![
+            (b"link_fe".to_vec(), b"target\xfe".to_vec()),
+            (b"link_ff".to_vec(), b"target\xff".to_vec()),
+        ]
+    );
 }

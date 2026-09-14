@@ -15027,28 +15027,10 @@ async fn request_json(
 }
 
 fn bser_value_to_json(value: BserValue) -> serde_json::Value {
-    match value {
-        BserValue::Array(values) => {
-            serde_json::Value::Array(values.into_iter().map(bser_value_to_json).collect())
-        }
-        BserValue::Object(entries) => serde_json::Value::Object(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key, bser_value_to_json(value)))
-                .collect(),
-        ),
-        BserValue::ByteString(bytes) => match String::from_utf8(bytes.as_bytes().to_vec()) {
-            Ok(text) => serde_json::Value::String(text),
-            Err(_) => json!({"$bytes": bytes.as_bytes()}),
-        },
-        BserValue::Utf8String(text) => serde_json::Value::String(text),
-        BserValue::Integer(number) => serde_json::Value::Number(number.into()),
-        BserValue::Real(number) => serde_json::Number::from_f64(number)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        BserValue::Bool(value) => serde_json::Value::Bool(value),
-        BserValue::Null => serde_json::Value::Null,
-    }
+    // Reuse the daemon's conversion so the comparator sees the same distinct
+    // representations: a BSER byte string becomes the `$bytes` tag while an
+    // ordinary object whose key resembles that tag stays an object.
+    watchman::protocol_value::from_bser_value(value)
 }
 
 async fn wait_for_name_in_query(client: &watchman::Client, root: &Path, wanted: &str) {
@@ -16881,6 +16863,58 @@ fn comparator_preserves_cookie_multiplicity_and_path_bytes() {
     let path_value = bser_value_to_json(BserValue::ByteString(vec![b'a', b'/', 0, 255].into()));
     let path_bytes = normalize_snapshot(json!({"name": path_value}), &paths);
     assert_eq!(path_bytes["name"], json!({"$bytes": [97, 47, 0, 255]}));
+}
+
+#[test]
+fn comparator_preserves_text_byte_object_and_null_distinctions() {
+    let paths = scenario_paths("text-byte-object");
+    let text = normalize_snapshot(json!({"name": "bad\\xff"}), &paths);
+    let bytes = normalize_snapshot(
+        json!({"name": bser_value_to_json(BserValue::ByteString(
+            vec![b'b', b'a', b'd', 0xff].into()
+        ))}),
+        &paths,
+    );
+    let tag_shaped_object = normalize_snapshot(
+        json!({"name": bser_value_to_json(BserValue::Object(HashMap::from([(
+            "$bytes".to_string(),
+            BserValue::Array(vec![
+                BserValue::Integer(98),
+                BserValue::Integer(97),
+                BserValue::Integer(100),
+                BserValue::Integer(255),
+            ]),
+        )])))}),
+        &paths,
+    );
+    let null = normalize_snapshot(json!({"name": null}), &paths);
+    let empty = normalize_snapshot(json!({"name": []}), &paths);
+    let utf8 = normalize_snapshot(
+        json!({"name": bser_value_to_json(BserValue::Utf8String("hello".to_string()))}),
+        &paths,
+    );
+    let valid_byte_string = normalize_snapshot(
+        json!({"name": bser_value_to_json(BserValue::ByteString(b"hello".to_vec().into()))}),
+        &paths,
+    );
+
+    assert_eq!(bytes["name"], json!({"$bytes": [98, 97, 100, 255]}));
+    assert_ne!(text, bytes, "text and raw bytes must stay distinct");
+    assert_eq!(utf8["name"], json!("hello"));
+    assert_eq!(
+        valid_byte_string["name"],
+        json!({"$bytes": [104, 101, 108, 108, 111]})
+    );
+    assert_ne!(
+        utf8, valid_byte_string,
+        "a valid-UTF-8 byte string must not collapse to text"
+    );
+    assert_ne!(
+        bytes, tag_shaped_object,
+        "a tagged byte string and an ordinary object must stay distinct"
+    );
+    assert_ne!(null, empty, "null and an empty array must stay distinct");
+    assert_ne!(text, null, "text and null must stay distinct");
 }
 
 #[test]

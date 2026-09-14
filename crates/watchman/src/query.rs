@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -187,6 +188,10 @@ pub fn execute_query(
         )
     };
 
+    let cookie_files: Vec<Value> = cookie_files
+        .iter()
+        .map(|path| crate::protocol_value::path_value(path))
+        .collect();
     json!({
         "version": crate::PACKAGE_VERSION,
         "is_fresh_instance": snapshot.is_fresh_instance,
@@ -317,11 +322,16 @@ fn parse_since(since: Option<&Value>, allow_scm_since: bool) -> Result<Option<Qu
 }
 
 fn parse_relative_root(relative_root: Option<&Value>) -> Result<Option<PathBuf>, String> {
-    match relative_root {
-        None => Ok(None),
-        Some(Value::String(path)) => Ok(normalize_relative_root(path)),
-        Some(_) => Err("'relative_root' must be a string".to_string()),
+    let Some(relative_root) = relative_root else {
+        return Ok(None);
+    };
+    if let Some(path) = relative_root.as_str() {
+        return Ok(normalize_relative_root(path));
     }
+    let Some(path) = crate::protocol_value::path_from_value(relative_root) else {
+        return Err("'relative_root' must be a string".to_string());
+    };
+    Ok(normalize_relative_root_path(&path))
 }
 
 fn parse_request_id(request_id: Option<&Value>) -> Result<Option<String>, String> {
@@ -333,8 +343,12 @@ fn parse_request_id(request_id: Option<&Value>) -> Result<Option<String>, String
 }
 
 fn normalize_relative_root(path: &str) -> Option<PathBuf> {
+    normalize_relative_root_path(&PathBuf::from(path.replace('\\', "/")))
+}
+
+fn normalize_relative_root_path(path: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
-    for component in Path::new(&path.replace('\\', "/")).components() {
+    for component in path.components() {
         match component {
             std::path::Component::Normal(part) => normalized.push(part),
             std::path::Component::CurDir => {}
@@ -407,11 +421,8 @@ fn parse_path_generator(path: Option<&Value>) -> Result<Option<Vec<ParsedPath>>,
 
     let mut parsed = Vec::with_capacity(entries.len());
     for entry in entries {
-        if let Some(path) = entry.as_str() {
-            parsed.push(ParsedPath {
-                path: PathBuf::from(path.replace('\\', "/")),
-                depth: -1,
-            });
+        if let Some(path) = path_generator_value(entry) {
+            parsed.push(ParsedPath { path, depth: -1 });
             continue;
         }
 
@@ -420,7 +431,7 @@ fn parse_path_generator(path: Option<&Value>) -> Result<Option<Vec<ParsedPath>>,
         };
         let path = entry_obj
             .get("path")
-            .and_then(Value::as_str)
+            .and_then(path_generator_value)
             .ok_or_else(|| "expected object with 'path' and 'depth' properties".to_string())?;
         let depth = match entry_obj.get("depth") {
             None => -1,
@@ -429,12 +440,18 @@ fn parse_path_generator(path: Option<&Value>) -> Result<Option<Vec<ParsedPath>>,
                 .ok_or_else(|| "path.depth must be an integer".to_string())?,
             Some(_) => return Err("path.depth must be an integer".to_string()),
         };
-        parsed.push(ParsedPath {
-            path: PathBuf::from(path.replace('\\', "/")),
-            depth,
-        });
+        parsed.push(ParsedPath { path, depth });
     }
     Ok(Some(parsed))
+}
+
+/// Parses a `path` generator entry, keeping the existing backslash
+/// normalization for text while preserving tagged non-UTF-8 path bytes.
+fn path_generator_value(value: &Value) -> Option<PathBuf> {
+    if let Some(text) = value.as_str() {
+        return Some(PathBuf::from(text.replace('\\', "/")));
+    }
+    crate::protocol_value::path_from_value(value)
 }
 
 fn parse_suffix_generator(
@@ -979,9 +996,8 @@ fn candidate_indexes(
         generated = true;
         for (index, file) in snapshot.files.iter().enumerate() {
             let candidate_name = render_name_path(file, relative_root);
-            let candidate = candidate_name.to_string_lossy();
             if globs.iter().any(|glob| {
-                glob_matches_with_options(glob, candidate.as_ref(), query.glob_options, false)
+                glob_matches_with_options(glob, &candidate_name, query.glob_options, false)
             }) {
                 candidates.push(index);
             }
@@ -1116,8 +1132,9 @@ fn evaluate_expression(
                     .map(PathBuf::from)
                     .unwrap_or_else(|| file.path.clone())
             };
-            let candidate = normalize_name_pattern(&candidate.to_string_lossy(), *case_insensitive);
-            paths.iter().any(|path| path == &candidate)
+            paths
+                .iter()
+                .any(|path| name_matches(&candidate, path, *case_insensitive))
         }
         QueryExpression::Match {
             pattern,
@@ -1132,7 +1149,6 @@ fn evaluate_expression(
                     .map(PathBuf::from)
                     .unwrap_or_else(|| file.path.clone())
             };
-            let candidate = candidate.to_string_lossy().to_string();
             glob_matches_with_options(pattern, &candidate, *options, true)
         }
         QueryExpression::Pcre { regex, wholename } => {
@@ -1145,7 +1161,7 @@ fn evaluate_expression(
                     .unwrap_or_else(|| file.path.clone())
             };
             regex
-                .is_match(candidate.to_string_lossy().as_bytes())
+                .is_match(path_bytes(&candidate).as_ref())
                 .unwrap_or(false)
         }
         QueryExpression::DirName {
@@ -1235,144 +1251,159 @@ fn render_file(
     runtime: &mut QueryRuntime<'_>,
 ) -> Value {
     let name = render_name_path(file, relative_root);
-    if requested_fields.len() == 1 && requested_fields[0] == "name" {
-        return json!(name);
-    }
+    let single_field = requested_fields.len() == 1;
 
     for _ in 0..2 {
         let mut rendered = serde_json::Map::new();
+        let mut single = None;
         let mut need_retry = false;
         for field in requested_fields {
-            let field_value = match field.as_str() {
-                "name" => Some(json!(name)),
-                "exists" => Some(json!(file.exists)),
-                "new" => Some(json!(render_new_field(
-                    file,
-                    snapshot,
-                    query_since,
-                    runtime
-                ))),
-                "size" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.len())),
-                ),
-                "mode" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.mode())),
-                ),
-                "uid" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.uid())),
-                ),
-                "gid" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.gid())),
-                ),
-                "mtime" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.mtime())),
-                ),
-                "mtime_ms" => Some(render_time_scaled(runtime.metadata_for(file), "m", 1_000)),
-                "mtime_us" => Some(render_time_scaled(
-                    runtime.metadata_for(file),
-                    "m",
-                    1_000_000,
-                )),
-                "mtime_ns" => Some(render_time_scaled(
-                    runtime.metadata_for(file),
-                    "m",
-                    1_000_000_000,
-                )),
-                "mtime_f" => Some(render_time_float(runtime.metadata_for(file), "m")),
-                "ctime" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.ctime())),
-                ),
-                "ctime_ms" => Some(render_time_scaled(runtime.metadata_for(file), "c", 1_000)),
-                "ctime_us" => Some(render_time_scaled(
-                    runtime.metadata_for(file),
-                    "c",
-                    1_000_000,
-                )),
-                "ctime_ns" => Some(render_time_scaled(
-                    runtime.metadata_for(file),
-                    "c",
-                    1_000_000_000,
-                )),
-                "ctime_f" => Some(render_time_float(runtime.metadata_for(file), "c")),
-                "atime" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.atime())),
-                ),
-                "atime_ms" => Some(render_time_scaled(runtime.metadata_for(file), "a", 1_000)),
-                "atime_us" => Some(render_time_scaled(
-                    runtime.metadata_for(file),
-                    "a",
-                    1_000_000,
-                )),
-                "atime_ns" => Some(render_time_scaled(
-                    runtime.metadata_for(file),
-                    "a",
-                    1_000_000_000,
-                )),
-                "atime_f" => Some(render_time_float(runtime.metadata_for(file), "a")),
-                "ino" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.ino())),
-                ),
-                "dev" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.dev())),
-                ),
-                "nlink" => Some(
-                    runtime
-                        .metadata_for(file)
-                        .map_or(Value::Null, |metadata| json!(metadata.nlink())),
-                ),
-                "type" => Some(runtime.metadata_for(file).map_or(Value::Null, |metadata| {
-                    json!(render_file_type_field(metadata.file_type()))
-                })),
-                "cclock" => Some(json!(format!("{}:{}", clock_prefix, file.created_tick))),
-                "oclock" => Some(json!(format!("{}:{}", clock_prefix, file.observed_tick))),
-                "symlink_target" => match runtime.symlink_target_for(file) {
-                    LazyField::Ready(value) => Some(value),
-                    LazyField::NeedData => {
-                        need_retry = true;
-                        None
+            match render_field(
+                file,
+                field,
+                &name,
+                clock_prefix,
+                query_since,
+                snapshot,
+                runtime,
+            ) {
+                // The pinned oracle returns a bare scalar when exactly one
+                // field is selected, and an object otherwise.
+                LazyField::Ready(value) => {
+                    if single_field {
+                        single = Some(value);
+                    } else {
+                        rendered.insert(field.clone(), value);
                     }
-                },
-                "content.sha1hex" => match runtime.sha1hex_for(file) {
-                    LazyField::Ready(value) => Some(value),
-                    LazyField::NeedData => {
-                        need_retry = true;
-                        None
-                    }
-                },
-                _ => None,
-            };
-
-            if let Some(value) = field_value {
-                rendered.insert(field.clone(), value);
+                }
+                LazyField::NeedData => need_retry = true,
             }
         }
 
         if !need_retry {
-            return Value::Object(rendered);
+            return single.unwrap_or(Value::Object(rendered));
         }
 
         runtime.load_pending_expensive_fields();
     }
 
     Value::Object(serde_json::Map::new())
+}
+
+fn render_field(
+    file: &FileRecord,
+    field: &str,
+    name: &Path,
+    clock_prefix: &str,
+    query_since: Option<&QuerySince>,
+    snapshot: &QuerySnapshot,
+    runtime: &mut QueryRuntime<'_>,
+) -> LazyField {
+    match field {
+        "name" => LazyField::Ready(crate::protocol_value::path_value(name)),
+        "exists" => LazyField::Ready(json!(file.exists)),
+        "new" => LazyField::Ready(json!(render_new_field(
+            file,
+            snapshot,
+            query_since,
+            runtime
+        ))),
+        "size" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.len())),
+        ),
+        "mode" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.mode())),
+        ),
+        "uid" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.uid())),
+        ),
+        "gid" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.gid())),
+        ),
+        "mtime" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.mtime())),
+        ),
+        "mtime_ms" => LazyField::Ready(render_time_scaled(runtime.metadata_for(file), "m", 1_000)),
+        "mtime_us" => LazyField::Ready(render_time_scaled(
+            runtime.metadata_for(file),
+            "m",
+            1_000_000,
+        )),
+        "mtime_ns" => LazyField::Ready(render_time_scaled(
+            runtime.metadata_for(file),
+            "m",
+            1_000_000_000,
+        )),
+        "mtime_f" => LazyField::Ready(render_time_float(runtime.metadata_for(file), "m")),
+        "ctime" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.ctime())),
+        ),
+        "ctime_ms" => LazyField::Ready(render_time_scaled(runtime.metadata_for(file), "c", 1_000)),
+        "ctime_us" => LazyField::Ready(render_time_scaled(
+            runtime.metadata_for(file),
+            "c",
+            1_000_000,
+        )),
+        "ctime_ns" => LazyField::Ready(render_time_scaled(
+            runtime.metadata_for(file),
+            "c",
+            1_000_000_000,
+        )),
+        "ctime_f" => LazyField::Ready(render_time_float(runtime.metadata_for(file), "c")),
+        "atime" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.atime())),
+        ),
+        "atime_ms" => LazyField::Ready(render_time_scaled(runtime.metadata_for(file), "a", 1_000)),
+        "atime_us" => LazyField::Ready(render_time_scaled(
+            runtime.metadata_for(file),
+            "a",
+            1_000_000,
+        )),
+        "atime_ns" => LazyField::Ready(render_time_scaled(
+            runtime.metadata_for(file),
+            "a",
+            1_000_000_000,
+        )),
+        "atime_f" => LazyField::Ready(render_time_float(runtime.metadata_for(file), "a")),
+        "ino" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.ino())),
+        ),
+        "dev" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.dev())),
+        ),
+        "nlink" => LazyField::Ready(
+            runtime
+                .metadata_for(file)
+                .map_or(Value::Null, |metadata| json!(metadata.nlink())),
+        ),
+        "type" => LazyField::Ready(runtime.metadata_for(file).map_or(Value::Null, |metadata| {
+            json!(render_file_type_field(metadata.file_type()))
+        })),
+        "cclock" => LazyField::Ready(json!(format!("{}:{}", clock_prefix, file.created_tick))),
+        "oclock" => LazyField::Ready(json!(format!("{}:{}", clock_prefix, file.observed_tick))),
+        "symlink_target" => runtime.symlink_target_for(file),
+        "content.sha1hex" => runtime.sha1hex_for(file),
+        // `parse_fields` rejects unsupported field names before rendering.
+        _ => LazyField::Ready(Value::Null),
+    }
 }
 
 fn render_name_path(file: &FileRecord, relative_root: Option<&Path>) -> PathBuf {
@@ -1384,6 +1415,18 @@ fn render_name_path(file: &FileRecord, relative_root: Option<&Path>) -> PathBuf 
     } else {
         file.path.clone()
     }
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Cow<'_, [u8]> {
+    use std::os::unix::ffi::OsStrExt;
+
+    Cow::Borrowed(path.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Cow<'_, [u8]> {
+    Cow::Owned(path.to_string_lossy().into_owned().into_bytes())
 }
 
 fn path_matches(file: &FileRecord, candidate: &Path, path: &ParsedPath) -> bool {
@@ -1400,6 +1443,15 @@ fn path_matches(file: &FileRecord, candidate: &Path, path: &ParsedPath) -> bool 
     depth <= path.depth as usize
 }
 
+#[cfg(unix)]
+fn suffix_matches(path: &Path, suffix: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    path.extension()
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
+#[cfg(not(unix))]
 fn suffix_matches(path: &Path, suffix: &str) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
@@ -1407,7 +1459,13 @@ fn suffix_matches(path: &Path, suffix: &str) -> bool {
 }
 
 fn normalize_name_pattern(value: &str, case_insensitive: bool) -> String {
+    // Backslashes are path separators only on Windows; on Unix they are
+    // ordinary filename bytes and must not be rewritten.
+    #[cfg(windows)]
     let normalized = value.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = value.to_string();
+
     if case_insensitive {
         normalized.to_ascii_lowercase()
     } else {
@@ -1415,21 +1473,37 @@ fn normalize_name_pattern(value: &str, case_insensitive: bool) -> String {
     }
 }
 
+#[cfg(unix)]
+fn name_matches(candidate: &Path, pattern: &str, case_insensitive: bool) -> bool {
+    let candidate = path_bytes(candidate);
+    if case_insensitive {
+        candidate.eq_ignore_ascii_case(pattern.as_bytes())
+    } else {
+        candidate.as_ref() == pattern.as_bytes()
+    }
+}
+
+#[cfg(not(unix))]
+fn name_matches(candidate: &Path, pattern: &str, case_insensitive: bool) -> bool {
+    normalize_name_pattern(&candidate.to_string_lossy(), case_insensitive) == pattern
+}
+
 fn glob_matches_with_options(
     pattern: &str,
-    candidate: &str,
+    candidate: &Path,
     options: GlobOptions,
     collapse_repeated_slashes: bool,
 ) -> bool {
-    let normalized_pattern = if collapse_repeated_slashes {
-        collapse_repeated_slashes_in_path(pattern)
+    let normalized_pattern: Cow<'_, [u8]> = if collapse_repeated_slashes {
+        Cow::Owned(collapse_repeated_slashes_in_path(pattern.as_bytes()))
     } else {
-        pattern.to_string()
+        Cow::Borrowed(pattern.as_bytes())
     };
-    let normalized_candidate = if collapse_repeated_slashes {
-        collapse_repeated_slashes_in_path(candidate)
+    let candidate_bytes = path_bytes(candidate);
+    let normalized_candidate: Cow<'_, [u8]> = if collapse_repeated_slashes {
+        Cow::Owned(collapse_repeated_slashes_in_path(&candidate_bytes))
     } else {
-        candidate.to_string()
+        candidate_bytes
     };
     if !options.include_dotfiles
         && candidate_has_hidden_component(&normalized_candidate)
@@ -1439,7 +1513,7 @@ fn glob_matches_with_options(
     }
 
     let mut regex = String::from("^");
-    let bytes = normalized_pattern.as_bytes();
+    let bytes = normalized_pattern.as_ref();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -1483,33 +1557,33 @@ fn glob_matches_with_options(
     builder
         .build(&regex)
         .ok()
-        .and_then(|compiled| compiled.is_match(normalized_candidate.as_bytes()).ok())
+        .and_then(|compiled| compiled.is_match(normalized_candidate.as_ref()).ok())
         .unwrap_or(false)
 }
 
-fn candidate_has_hidden_component(candidate: &str) -> bool {
+fn candidate_has_hidden_component(candidate: &[u8]) -> bool {
     candidate
-        .split('/')
-        .any(|component| component.starts_with('.') && component != "." && component != "..")
+        .split(|byte| *byte == b'/')
+        .any(|component| component.starts_with(b".") && component != b"." && component != b"..")
 }
 
-fn pattern_allows_hidden_component(pattern: &str) -> bool {
+fn pattern_allows_hidden_component(pattern: &[u8]) -> bool {
     pattern
-        .split('/')
-        .any(|component| component.starts_with('.') && component != "." && component != "..")
+        .split(|byte| *byte == b'/')
+        .any(|component| component.starts_with(b".") && component != b"." && component != b"..")
 }
 
-fn collapse_repeated_slashes_in_path(value: &str) -> String {
-    let mut normalized = String::with_capacity(value.len());
+fn collapse_repeated_slashes_in_path(value: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(value.len());
     let mut last_was_slash = false;
-    for ch in value.chars() {
-        if ch == '/' {
+    for byte in value {
+        if *byte == b'/' {
             if !last_was_slash {
-                normalized.push(ch);
+                normalized.push(*byte);
             }
             last_was_slash = true;
         } else {
-            normalized.push(ch);
+            normalized.push(*byte);
             last_was_slash = false;
         }
     }
@@ -1645,9 +1719,10 @@ impl<'a> QueryRuntime<'a> {
                 .ok()
                 .map(|metadata| ExpensiveFieldCacheKey::from_metadata(path.clone(), &metadata));
             let value = match std::fs::symlink_metadata(&full) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    std::fs::read_link(&full).map_or(Value::Null, |target| json!(target))
-                }
+                Ok(metadata) if metadata.file_type().is_symlink() => std::fs::read_link(&full)
+                    .map_or(Value::Null, |target| {
+                        crate::protocol_value::path_value(&target)
+                    }),
                 Ok(_) => Value::Null,
                 Err(_) => Value::Null,
             };
@@ -1811,14 +1886,8 @@ fn dirname_depth_for_candidate(
     case_insensitive: bool,
 ) -> Option<u64> {
     let parent = candidate.parent()?;
-    let candidate_parts: Vec<String> = parent
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().to_string())
-        .collect();
-    let wanted_parts: Vec<String> = wanted
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().to_string())
-        .collect();
+    let candidate_parts: Vec<Vec<u8>> = parent.components().map(path_component_bytes).collect();
+    let wanted_parts: Vec<Vec<u8>> = wanted.components().map(path_component_bytes).collect();
     if wanted_parts.len() > candidate_parts.len() {
         return None;
     }
@@ -1835,6 +1904,22 @@ fn dirname_depth_for_candidate(
         return None;
     }
     Some((candidate_parts.len() - wanted_parts.len()) as u64)
+}
+
+#[cfg(unix)]
+fn path_component_bytes(component: std::path::Component<'_>) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    component.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_component_bytes(component: std::path::Component<'_>) -> Vec<u8> {
+    component
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned()
+        .into_bytes()
 }
 
 fn file_type_matches(file_type: std::fs::FileType, expected: FileTypeTerm) -> bool {

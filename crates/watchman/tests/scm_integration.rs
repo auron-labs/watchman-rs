@@ -317,6 +317,66 @@ fn git_scm_query_preserves_paths_with_surrounding_spaces() {
     assert_eq!(response[0]["files"], json!([" spaced.txt "]));
 }
 
+// SCM command output is NUL-separated raw path bytes. Distinct non-UTF-8 names
+// must survive decoding and rendering, and a literal Unix backslash must stay a
+// filename character rather than a directory separator.
+#[cfg(unix)]
+#[test]
+fn git_scm_query_preserves_distinct_invalid_utf8_names_and_backslashes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !tool_available("git") {
+        return;
+    }
+    let root = temp_root("git-byte-paths");
+    init_git_repo(&root);
+    run(&root, "git", &["checkout", "-b", "feature"]);
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff\n").unwrap();
+    std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe\n").unwrap();
+    std::fs::write(root.join("back\\slash"), b"bs\n").unwrap();
+    run(&root, "git", &["add", "."]);
+    run(&root, "git", &["commit", "-m", "byte paths"]);
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name"], "since": {"scm": {"mergebase-with": "main"}}}),
+        ],
+        "/tmp/sock",
+    );
+    assert!(
+        response[0].get("error").is_none(),
+        "scm query failed: {}",
+        response[0]
+    );
+    let mut names: Vec<Vec<u8>> = response[0]["files"]
+        .as_array()
+        .expect("scm query should return files")
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(|text| text.as_bytes().to_vec())
+                .or_else(|| watchman::protocol_value::as_byte_string(value))
+                .expect("rendered scm path")
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            b"back\\slash".to_vec(),
+            b"bad\xfe".to_vec(),
+            b"bad\xff".to_vec(),
+        ],
+        "scm changed-file decoding must not alias invalid names or rewrite backslashes"
+    );
+}
+
 #[test]
 fn git_scm_query_applies_generators_to_deleted_files() {
     if !tool_available("git") {
