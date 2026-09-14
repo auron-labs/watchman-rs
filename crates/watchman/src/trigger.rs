@@ -5,17 +5,27 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::view::InMemoryView;
 use crate::watcher::WatcherOutcome;
+
+type TriggerStdinWriter = JoinHandle<io::Result<()>>;
+type SpawnedTrigger = (Child, Option<TriggerStdinWriter>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TriggerRunOutcome {
+    Completed,
+    Deferred,
+}
 
 #[derive(Debug)]
 struct TriggerEntry {
@@ -32,13 +42,15 @@ pub struct TriggerRegistry {
 
 #[derive(Clone, Debug, Default)]
 struct PendingTriggerWork {
-    changed_paths: BTreeSet<PathBuf>,
     dirty: bool,
+    deferred_until_watcher_outcome: bool,
 }
 
 #[derive(Debug)]
 struct RunningTrigger {
     child: Child,
+    stdin_writer: Option<TriggerStdinWriter>,
+    previous_since: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,7 +102,9 @@ impl TriggerRegistry {
                     running: None,
                 },
             );
-            self.pending.entry(root.to_path_buf()).or_default().dirty = true;
+            let pending = self.pending.entry(root.to_path_buf()).or_default();
+            pending.dirty = true;
+            pending.deferred_until_watcher_outcome = false;
         }
         Ok((name, disposition))
     }
@@ -101,10 +115,20 @@ impl TriggerRegistry {
         };
 
         for entry in triggers.values_mut() {
-            reap_finished_trigger(entry)?;
-            let previous_since = entry.since.clone();
-            let current_clock = run_trigger(root, &view, entry, &previous_since)?;
-            entry.since = Some(current_clock);
+            if reap_finished_trigger(entry)? {
+                let pending = self.pending.entry(root.to_path_buf()).or_default();
+                pending.dirty = true;
+                pending.deferred_until_watcher_outcome = true;
+                continue;
+            }
+            if entry.running.is_some() {
+                continue;
+            }
+            if run_trigger(root, &view, entry)? == TriggerRunOutcome::Deferred {
+                let pending = self.pending.entry(root.to_path_buf()).or_default();
+                pending.dirty = true;
+                pending.deferred_until_watcher_outcome = true;
+            }
         }
 
         Ok(())
@@ -118,27 +142,13 @@ impl TriggerRegistry {
             WatcherOutcome::DesyncedRecrawl { .. } => {
                 let pending = self.pending.entry(root.to_path_buf()).or_default();
                 pending.dirty = true;
+                pending.deferred_until_watcher_outcome = false;
             }
             WatcherOutcome::ApplyEvents(changes) => {
-                let pending = self.pending.entry(root.to_path_buf()).or_default();
-                for change in changes {
-                    let relative = change
-                        .path
-                        .strip_prefix(root)
-                        .ok()
-                        .map(Path::to_path_buf)
-                        .or_else(|| {
-                            std::fs::canonicalize(&change.path)
-                                .ok()
-                                .and_then(|canonical| {
-                                    canonical.strip_prefix(root).ok().map(Path::to_path_buf)
-                                })
-                        });
-                    if let Some(relative) = relative {
-                        if let Some(normalized) = normalize_relative_path(&relative) {
-                            pending.changed_paths.insert(normalized);
-                        }
-                    }
+                if !changes.is_empty() {
+                    let pending = self.pending.entry(root.to_path_buf()).or_default();
+                    pending.dirty = true;
+                    pending.deferred_until_watcher_outcome = false;
                 }
             }
         }
@@ -151,22 +161,39 @@ impl TriggerRegistry {
         };
 
         let pending = self.pending.remove(root).unwrap_or_default();
-        if pending.changed_paths.is_empty() && !pending.dirty {
+        if !pending.dirty {
+            return Ok(());
+        }
+        if pending.deferred_until_watcher_outcome {
+            self.pending.insert(root.to_path_buf(), pending);
             return Ok(());
         }
 
+        let mut keep_pending = false;
+        let mut defer_pending = false;
         for entry in triggers.values_mut() {
-            reap_finished_trigger(entry)?;
-            let previous_since = entry.since.clone();
-            if !pending.dirty
-                && !pending.changed_paths.is_empty()
-                && !trigger_might_match_paths(&entry.definition, &pending.changed_paths)
-            {
-                entry.since = query_clock_without_spawning(&view, &previous_since);
+            if reap_finished_trigger(entry)? {
+                keep_pending = true;
+                defer_pending = true;
                 continue;
             }
-            let current_clock = run_trigger(root, &view, entry, &previous_since)?;
-            entry.since = Some(current_clock);
+            if entry.running.is_some() {
+                keep_pending = true;
+                continue;
+            }
+            if run_trigger(root, &view, entry)? == TriggerRunOutcome::Deferred {
+                keep_pending = true;
+                defer_pending = true;
+            }
+        }
+        if keep_pending {
+            self.pending.insert(
+                root.to_path_buf(),
+                PendingTriggerWork {
+                    deferred_until_watcher_outcome: defer_pending,
+                    ..pending
+                },
+            );
         }
         Ok(())
     }
@@ -225,9 +252,7 @@ impl TriggerRegistry {
     }
 
     pub fn has_pending(&self, root: &Path) -> bool {
-        self.pending
-            .get(root)
-            .is_some_and(|pending| pending.dirty || !pending.changed_paths.is_empty())
+        self.pending.get(root).is_some_and(|pending| pending.dirty)
     }
 
     pub fn has_running(&self, root: &Path) -> bool {
@@ -240,8 +265,14 @@ impl TriggerRegistry {
         let Some(triggers) = self.roots.get_mut(root) else {
             return Ok(());
         };
+        let mut retry_pending = false;
         for entry in triggers.values_mut() {
-            reap_finished_trigger(entry)?;
+            retry_pending |= reap_finished_trigger(entry)?;
+        }
+        if retry_pending {
+            let pending = self.pending.entry(root.to_path_buf()).or_default();
+            pending.dirty = true;
+            pending.deferred_until_watcher_outcome = true;
         }
         Ok(())
     }
@@ -302,112 +333,18 @@ fn validate_redirect_prefix(value: Option<&Value>, label: &str) -> Result<(), St
     ))
 }
 
-fn trigger_might_match_paths(definition: &Value, changed_paths: &BTreeSet<PathBuf>) -> bool {
-    let scoped_paths = scope_paths_by_relative_root(definition, changed_paths);
-    if scoped_paths.is_empty() {
-        return false;
-    }
-    let Some(expression) = definition.get("expression") else {
-        return true;
-    };
-    expression_might_match(expression, &scoped_paths).unwrap_or(true)
-}
-
-fn scope_paths_by_relative_root(
-    definition: &Value,
-    changed_paths: &BTreeSet<PathBuf>,
-) -> Vec<PathBuf> {
-    let Some(relative_root) = definition
-        .get("relative_root")
-        .and_then(crate::protocol_value::path_from_value)
-    else {
-        return changed_paths.iter().cloned().collect();
-    };
-    let Some(relative_root) = normalize_relative_path(&relative_root) else {
-        return Vec::new();
-    };
-    changed_paths
-        .iter()
-        .filter_map(|path| {
-            if path == &relative_root {
-                Some(PathBuf::new())
-            } else {
-                path.strip_prefix(&relative_root)
-                    .ok()
-                    .map(Path::to_path_buf)
-            }
-        })
-        .collect()
-}
-
-fn expression_might_match(expression: &Value, scoped_paths: &[PathBuf]) -> Option<bool> {
-    let terms = expression.as_array()?;
-    let op = terms.first()?.as_str()?;
-    match op {
-        "suffix" => {
-            let suffix = std::ffi::OsStr::new(terms.get(1)?.as_str()?);
-            Some(
-                scoped_paths
-                    .iter()
-                    .any(|path| path.extension().is_some_and(|ext| ext == suffix)),
-            )
-        }
-        "match" => {
-            let _needle = terms.get(1)?.as_str()?;
-            // Conservative prefiltering: until we implement full Watchman match
-            // semantics here, we must not suppress trigger execution.
-            None
-        }
-        "anyof" => {
-            let mut saw_unknown = false;
-            for term in terms.iter().skip(1) {
-                match expression_might_match(term, scoped_paths) {
-                    Some(true) => return Some(true),
-                    Some(false) => {}
-                    None => saw_unknown = true,
-                }
-            }
-            if saw_unknown { None } else { Some(false) }
-        }
-        "allof" => {
-            let mut saw_unknown = false;
-            for term in terms.iter().skip(1) {
-                match expression_might_match(term, scoped_paths) {
-                    Some(false) => return Some(false),
-                    Some(true) => {}
-                    None => saw_unknown = true,
-                }
-            }
-            if saw_unknown { None } else { Some(true) }
-        }
-        _ => None,
-    }
-}
-
-fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => out.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    if out.as_os_str().is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
 fn run_trigger(
     root: &Path,
     view: &Arc<InMemoryView>,
     entry: &mut TriggerEntry,
-    since: &Option<String>,
-) -> Result<String, String> {
+) -> Result<TriggerRunOutcome, String> {
     let definition = &entry.definition;
-    let name_query = build_trigger_query(definition, since, &[Value::String("name".to_string())]);
+    let previous_since = entry.since.clone();
+    let name_query = build_trigger_query(
+        definition,
+        &previous_since,
+        &[Value::String("name".to_string())],
+    );
     let name_result =
         crate::query::execute_query(Arc::clone(view), &name_query, None, &[], None, false);
     let current_clock = name_result
@@ -417,46 +354,64 @@ fn run_trigger(
         .to_string();
     let files = extract_file_names(&name_result)?;
     if files.is_empty() {
-        return Ok(current_clock);
+        entry.since = Some(current_clock);
+        return Ok(TriggerRunOutcome::Completed);
     }
 
-    if let Some(running) = entry.running.as_mut() {
-        if running
-            .child
-            .try_wait()
-            .map_err(|err| format!("failed to poll running trigger: {err}"))?
-            .is_none()
-        {
-            let _ = running.child.kill();
-            let _ = running.child.wait();
+    match spawn_trigger_command(
+        root,
+        definition,
+        &previous_since,
+        &current_clock,
+        &files,
+        view,
+    ) {
+        Ok((child, stdin_writer)) => {
+            entry.running = Some(RunningTrigger {
+                child,
+                stdin_writer,
+                previous_since,
+            });
+            entry.since = Some(current_clock);
+            Ok(TriggerRunOutcome::Completed)
         }
-        entry.running = None;
-    }
-
-    match spawn_trigger_command(root, definition, since, &current_clock, &files, view) {
-        Ok(child) => entry.running = Some(RunningTrigger { child }),
         Err(err) => {
             let trigger_name = definition
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("<unknown>");
             eprintln!("trigger {root:?}:{trigger_name} failed: {err}");
+            Ok(TriggerRunOutcome::Deferred)
         }
     }
-    Ok(current_clock)
 }
 
-fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<(), String> {
+fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<bool, String> {
     let Some(running) = entry.running.as_mut() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(status) = running
         .child
         .try_wait()
         .map_err(|err| format!("failed to poll running trigger: {err}"))?
     else {
-        return Ok(());
+        return Ok(false);
     };
+    let stdin_delivery_failed =
+        running
+            .stdin_writer
+            .take()
+            .is_some_and(|writer| match writer.join() {
+                Ok(Ok(())) => false,
+                Ok(Err(err)) => {
+                    eprintln!("failed to write trigger stdin: {err}");
+                    true
+                }
+                Err(_) => {
+                    eprintln!("trigger stdin writer panicked");
+                    true
+                }
+            });
     if !status.success() {
         let trigger_name = entry
             .definition
@@ -468,33 +423,11 @@ fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<(), String> {
             "<root>", trigger_name
         );
     }
+    if stdin_delivery_failed {
+        entry.since = running.previous_since.clone();
+    }
     entry.running = None;
-    Ok(())
-}
-
-fn query_clock_without_spawning(
-    view: &Arc<InMemoryView>,
-    since: &Option<String>,
-) -> Option<String> {
-    let query = json!({
-        "fields": ["name"],
-    });
-    let query = if let Some(since) = since {
-        let mut query = query;
-        query
-            .as_object_mut()
-            .unwrap()
-            .insert("since".to_string(), Value::String(since.clone()));
-        query
-    } else {
-        query
-    };
-    let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None, false);
-    result
-        .get("clock")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| since.clone())
+    Ok(stdin_delivery_failed)
 }
 
 fn build_trigger_query(definition: &Value, since: &Option<String>, fields: &[Value]) -> Value {
@@ -532,7 +465,7 @@ fn spawn_trigger_command(
     current_clock: &str,
     files: &[PathBuf],
     view: &Arc<InMemoryView>,
-) -> Result<Child, String> {
+) -> Result<SpawnedTrigger, String> {
     let command = definition
         .get("command")
         .and_then(Value::as_array)
@@ -618,18 +551,33 @@ fn spawn_trigger_command(
         let mut child = child
             .spawn()
             .map_err(|err| format!("failed to spawn trigger command: {err}"))?;
-        if let Some(mut handle) = child.stdin.take() {
-            handle
-                .write_all(&payload)
-                .map_err(|err| format!("failed to write trigger stdin: {err}"))?;
-        }
-        Ok(child)
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "trigger stdin pipe was not created".to_string())?;
+        let stdin_writer = match std::thread::Builder::new()
+            .name("watchman-trigger-stdin".to_string())
+            .spawn(move || write_trigger_stdin(stdin, payload))
+        {
+            Ok(writer) => writer,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to start trigger stdin writer: {err}"));
+            }
+        };
+        Ok((child, Some(stdin_writer)))
     } else {
         child.stdin(Stdio::null());
         child
             .spawn()
+            .map(|child| (child, None))
             .map_err(|err| format!("failed to spawn trigger command: {err}"))
     }
+}
+
+fn write_trigger_stdin(mut stdin: std::process::ChildStdin, payload: Vec<u8>) -> io::Result<()> {
+    stdin.write_all(&payload)
 }
 
 fn resolve_working_dir(root: &Path, definition: &Value) -> Result<PathBuf, String> {

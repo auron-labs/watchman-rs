@@ -593,6 +593,230 @@ fn trigger_command_failure_is_non_fatal_for_watched_root() {
 }
 
 #[test]
+fn trigger_spawn_failure_keeps_matching_work_pending_for_retry() {
+    let root = temp_root("trigger-spawn-retry");
+    let output = root.join("trigger-output.txt");
+    let script = root.join("created-after-failure.sh");
+    let changed = root.join("new.txt");
+    std::fs::write(&changed, b"x\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let registered = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name":"retry-spawn",
+                "command":[script.to_string_lossy().to_string()],
+                "append_files": true,
+                "expression": ["suffix", "txt"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+    assert_eq!(registered[0]["disposition"], "created");
+
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: changed,
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            output.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    make_executable(&script);
+
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: root.join("retry.txt"),
+            kind: FileChangeKind::Modify,
+        }]),
+    ));
+    assert!(poll_until_settled(&mut state).is_empty());
+    assert_trigger_output_contains(&output, "new.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn trigger_argument_overflow_keeps_work_for_a_smaller_retry() {
+    let root = temp_root("trigger-argument-overflow");
+    let output = root.join("trigger-output.txt");
+    let script = root.join("record-arguments.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            output.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&script);
+
+    let batch = root.join("batch");
+    let mut argument_directory = batch.clone();
+    for _ in 0..13 {
+        argument_directory.push("d".repeat(240));
+    }
+    std::fs::create_dir_all(&argument_directory).unwrap();
+    let files = (0..700)
+        .map(|index| argument_directory.join(format!("{index:04}-{}.txt", "x".repeat(230))))
+        .collect::<Vec<_>>();
+    for file in &files {
+        std::fs::write(file, b"x").unwrap();
+    }
+    for index in 0..10 {
+        std::fs::write(root.join(format!("keep-{index}.txt")), b"x").unwrap();
+    }
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let _ = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name":"argument-overflow",
+                "command":[script.to_string_lossy().to_string()],
+                "append_files": true,
+                "expression": ["suffix", "txt"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: batch.clone(),
+            kind: FileChangeKind::Modify,
+        }]),
+    ));
+    assert!(
+        !output.exists(),
+        "the oversized argument vector must not run"
+    );
+
+    std::fs::remove_dir_all(&batch).unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: batch,
+            kind: FileChangeKind::Delete,
+        }]),
+    ));
+    assert!(poll_until_settled(&mut state).is_empty());
+    assert_trigger_output_contains(&output, "keep-0.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn trigger_stdin_backpressure_does_not_block_other_requests() {
+    let root = temp_root("trigger-stdin-backpressure");
+    let mode = root.join("mode");
+    let runs = root.join("runs.txt");
+    let output = root.join("stdin.txt");
+    let script = root.join("stdin-trigger.sh");
+    std::fs::write(&mode, "fail\n").unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nmode=$(cat '{}')\nprintf '%s\\n' \"$mode\" >> '{}'\nif [ \"$mode\" = fail ]; then sleep 1; else cat > '{}'; fi\n",
+            mode.display(),
+            runs.display(),
+            output.display(),
+        ),
+    )
+    .unwrap();
+    make_executable(&script);
+    // Exceed Linux's maximum pipe capacity so `write_all` would block until
+    // the sleeping child exits if it ran on the daemon request thread.
+    let initial_name = format!("{:03}-{}.txt", 0, "x".repeat(190));
+    for index in 0..6000 {
+        std::fs::write(
+            root.join(format!("{:03}-{}.txt", index, "x".repeat(190))),
+            b"x",
+        )
+        .unwrap();
+    }
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let _ = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name":"backpressure",
+                "command":[script.to_string_lossy().to_string()],
+                "stdin": "NAME_PER_LINE",
+                "expression": ["suffix", "txt"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    let changed = root.join("changed.txt");
+    std::fs::write(&changed, b"changed").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: changed,
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+    let started = std::time::Instant::now();
+    assert_trigger_output_contains_while_polling(&mut state, &runs, "fail");
+    let response = state.handle_request(&[json!("get-pid")], "/tmp/sock");
+    assert!(response[0]["pid"].is_number());
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "a child that stops reading stdin must not block another request"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(state.poll_runtime_activity().is_empty());
+    for _ in 0..5 {
+        assert!(state.poll_runtime_activity().is_empty());
+    }
+    assert_eq!(
+        std::fs::read_to_string(&runs).unwrap(),
+        "fail\n",
+        "stdin delivery failure must retain work without immediately respawning"
+    );
+
+    std::fs::write(&mode, "success\n").unwrap();
+    let later = root.join("later.txt");
+    std::fs::write(&later, b"later").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: later,
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+    assert_trigger_output_contains_while_polling(&mut state, &output, "later.txt");
+    let payload = std::fs::read(&output).unwrap();
+    assert!(
+        payload
+            .windows(initial_name.len())
+            .any(|window| window == initial_name.as_bytes()),
+        "retry after a later watcher outcome must retain the pre-failure work"
+    );
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "fail\nsuccess\n");
+}
+
+#[test]
 fn non_matching_changes_advance_since_without_spawning_command() {
     let root = temp_root("trigger-non-matching");
     let output = root.join("trigger-output.txt");
@@ -629,7 +853,7 @@ fn non_matching_changes_advance_since_without_spawning_command() {
 
     assert!(!output.exists());
 
-    let matching = root.join("src/lib.rs");
+    let matching = root.join("src/LIB.RS");
     std::fs::write(&matching, b"fn main() {}\n").unwrap();
     assert!(state.apply_watcher_outcome_for_test(
         &root,
@@ -639,7 +863,46 @@ fn non_matching_changes_advance_since_without_spawning_command() {
         }]),
     ));
     assert!(poll_until_settled(&mut state).is_empty());
-    assert_trigger_output_contains(&output, "src/lib.rs");
+    assert_trigger_output_contains(&output, "src/LIB.RS");
+}
+
+#[test]
+fn directory_move_event_selects_matching_descendants_for_trigger_queries() {
+    let root = temp_root("trigger-directory-event");
+    let output = root.join("trigger-output.txt");
+    let script = write_trigger_script(&root, &output);
+    let source = temp_root("trigger-directory-source");
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    std::fs::write(source.join("nested/lib.rs"), b"pub fn moved() {}\n").unwrap();
+
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let _ = state.handle_request(
+        &[
+            json!("trigger"),
+            json!(root.clone()),
+            json!({
+                "name":"record-rs",
+                "command":[script.to_string_lossy().to_string()],
+                "append_files": true,
+                "expression": ["suffix", "rs"],
+            }),
+        ],
+        "/tmp/sock",
+    );
+
+    let moved = root.join("moved");
+    std::fs::rename(source, &moved).unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: moved,
+            kind: FileChangeKind::Create,
+        }]),
+    ));
+    assert!(poll_until_settled(&mut state).is_empty());
+
+    assert_trigger_output_contains(&output, "moved/nested/lib.rs");
 }
 
 #[test]
@@ -687,7 +950,7 @@ fn multiple_watcher_outcomes_batch_into_single_trigger_execution_pass() {
 }
 
 #[test]
-fn overlapping_trigger_runs_replace_the_inflight_process_with_latest_match() {
+fn running_trigger_completes_before_accumulated_matching_work_runs() {
     let root = temp_root("trigger-overlap-replace");
     let output = root.join("trigger-output.log");
     let script = root.join("sleepy-trigger.sh");
@@ -749,12 +1012,13 @@ fn overlapping_trigger_runs_replace_the_inflight_process_with_latest_match() {
         }]),
     ));
 
+    assert_trigger_output_contains_while_polling(&mut state, &output, "end args=src/one.txt");
     assert_trigger_output_contains_while_polling(&mut state, &output, "end args=src/two.txt");
     let contents = std::fs::read_to_string(&output).unwrap();
     assert!(contents.contains("start args=src/one.txt"));
     assert!(contents.contains("start args=src/two.txt"));
+    assert!(contents.contains("end args=src/one.txt"));
     assert!(contents.contains("end args=src/two.txt"));
-    assert!(!contents.contains("end args=src/one.txt"));
 }
 
 #[test]
