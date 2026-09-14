@@ -69,5 +69,6 @@ Cargo.lock
 !.env.example
 !.env.ci
 # END genignore
+!Cargo.lock
 /target/
 /parity.log

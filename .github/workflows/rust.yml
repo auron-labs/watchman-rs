@@ -24,10 +24,21 @@ jobs:
           components: rustfmt, clippy
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
+      - name: Verify committed lockfile
+        run: cargo generate-lockfile --locked
       - name: Check formatting
         run: cargo fmt --check
       - name: Lint workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  audit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+      - name: Audit committed lockfile for vulnerabilities
+        run: cargo audit --file Cargo.lock
 
   test:
     strategy:
@@ -44,9 +55,9 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
       - name: Build workspace
-        run: cargo build --workspace
+        run: cargo build --locked --workspace
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   parity:
     runs-on: ubuntu-24.04
@@ -88,10 +99,10 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install unison
       - name: Test helper protocol and native backend
-        run: cargo test -p unison-fsmonitor -- --test-threads=1
+        run: cargo test --locked -p unison-fsmonitor -- --test-threads=1
       - name: Build isolated Watchman daemon for acceptance
-        run: cargo build -p watchman
+        run: cargo build --locked -p watchman
       - name: Prove real Unison native watch mode
-        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=notify cargo test -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
+        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=notify cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
       - name: Prove real Unison Watchman watch mode
-        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman cargo test -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
+        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1

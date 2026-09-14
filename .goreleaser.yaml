@@ -10,6 +10,8 @@ builds:
     binary: watchman
     tool: cargo
     command: zigbuild
+    flags:
+      - --locked
     targets:
       - x86_64-unknown-linux-gnu
       - x86_64-apple-darwin
@@ -20,6 +22,8 @@ builds:
     binary: unison-fsmonitor
     tool: cargo
     command: zigbuild
+    flags:
+      - --locked
     targets:
       - x86_64-unknown-linux-gnu
       - x86_64-apple-darwin
