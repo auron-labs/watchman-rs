@@ -45,14 +45,40 @@ jobs:
         uses: mlugg/setup-zig@v2
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
-      - name: Publish release artifacts
+      - name: Build release artifacts
         uses: goreleaser/goreleaser-action@v6
         with:
           version: latest
-          args: release --clean --config .goreleaser.yaml
+          args: release --clean --skip=publish --config .goreleaser.yaml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           WATCHMAN_BUILDINFO: ${{ steps.buildinfo.outputs.value }}
       - name: Verify release archives
         run: bash scripts/verify-release-archives.sh dist
+      - name: Upload verified release artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.daemon_tag_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/checksums.txt
+      - name: Publish verified Homebrew formula
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.daemon_tag_name }}
+        run: |
+          set -euo pipefail
+          formula_path=dist/homebrew/Formula/watchman.rb
+          [[ -s "$formula_path" ]] || {
+            echo "generated Homebrew formula not found: $formula_path" >&2
+            exit 1
+          }
+          existing_sha=$(gh api /repos/aaronflorey/homebrew-tap/contents/Formula/watchman.rb --jq .sha 2>/dev/null || true)
+          sha_arg=()
+          [[ -z "$existing_sha" ]] || sha_arg=(-f "sha=$existing_sha")
+          gh api --method PUT /repos/aaronflorey/homebrew-tap/contents/Formula/watchman.rb \
+            -f "message=Brew formula update for watchman version $RELEASE_TAG" \
+            -f "content=$(base64 < "$formula_path" | tr -d '\n')" \
+            -f 'author[name]=goreleaserbot' \
+            -f 'author[email]=bot@goreleaser.com' \
+            "${sha_arg[@]}"

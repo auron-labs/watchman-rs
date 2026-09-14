@@ -12,6 +12,7 @@ builds:
     command: zigbuild
     flags:
       - --locked
+      - --release
     targets:
       - x86_64-unknown-linux-gnu
       - x86_64-apple-darwin
@@ -24,6 +25,7 @@ builds:
     command: zigbuild
     flags:
       - --locked
+      - --release
     targets:
       - x86_64-unknown-linux-gnu
       - x86_64-apple-darwin
@@ -48,10 +50,15 @@ checksum:
   name_template: checksums.txt
 
 brews:
-  - repository:
+  - name: watchman
+    directory: Formula
+    repository:
       owner: aaronflorey
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    # The workflow publishes this generated formula only after it verifies the
+    # archives and their checksums.
+    skip_upload: true
     homepage: "https://github.com/{{ .Env.GITHUB_REPOSITORY }}"
     description: "Standalone Rust Watchman daemon and diagnostics CLI"
     license: "MIT"

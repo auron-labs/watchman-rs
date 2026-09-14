@@ -26,6 +26,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Verify committed lockfile
         run: cargo generate-lockfile --locked
+      - name: Check release publication guardrails
+        run: bash scripts/check-release-publication-order.sh
+      - name: Test release archive verifier
+        run: bash scripts/test-verify-release-archives.sh
       - name: Check formatting
         run: cargo fmt --check
       - name: Lint workspace
