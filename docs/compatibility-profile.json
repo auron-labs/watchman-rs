@@ -40,6 +40,37 @@
     "max_request_frame_bytes": 16777216,
     "pending_unilateral_events": 256
   },
+  "configuration": {
+    "supported_sources": [
+      "WATCHMAN_CONFIG_FILE global JSON object",
+      "/etc/watchman.json global JSON object when WATCHMAN_CONFIG_FILE is unset",
+      ".watchmanconfig root-local JSON object"
+    ],
+    "unsupported_sources": [
+      "~/.watchman.json user configuration",
+      "<global-config>.default fallback"
+    ],
+    "root_admission": {
+      "keys": ["illegal_fstypes", "illegal_fstypes_advice", "enforce_root_files", "root_files", "root_restrict_files"],
+      "default_root_files": [".watchmanconfig", ".hg", ".git", ".svn"],
+      "default_enforce_root_files": false
+    },
+    "root_local": {
+      "ignore_dirs_default": [],
+      "ignore_vcs_default": [".git", ".svn", ".hg", ".jj"],
+      "settle_default_ms": 20,
+      "reload": "root-local configuration is fixed when a root is created and reloads after watch-del followed by watch"
+    },
+    "global_reload": "SIGHUP reloads the selected global file on the next runtime poll; malformed reloads retain the previous global configuration",
+    "malformed_file_behavior": "selected global malformed objects prevent startup or report reload failure; malformed root-local files reject that watch request; missing global files use an empty global configuration without fallback"
+  },
+  "discovery": {
+    "unix_request_precedence": ["--sockname", "WATCHMAN_SOCK", "published discovery file", "existing default socket"],
+    "published_file": "$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sockname (or $TMP/watchman-<euid>/watchman-<euid>.sockname)",
+    "published_file_format": "owner-only regular text file containing one socket path",
+    "auto_spawn": "binds the selected --sockname or WATCHMAN_SOCK endpoint, otherwise the default socket; --no-spawn prevents daemon launch",
+    "inherited_listener": "--inetd adopts stdin's Unix listener and publishes its configured socket path"
+  },
   "protocol": {
     "encodings": ["json", "bser-v1", "bser-v2"],
     "supported_commands": [

@@ -969,6 +969,85 @@ fn binary_no_save_state_skips_persisting_watch_and_trigger_state() {
 
 #[cfg(unix)]
 #[test]
+fn binary_legacy_trigger_invocation_preserves_end_of_options_separator() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    signals::reset_stop_state_for_test();
+
+    let socket = unique_path("legacy-trigger-cli.sock");
+    let pidfile = unique_path("legacy-trigger-cli.pid");
+    let logfile = unique_path("legacy-trigger-cli.log");
+    let statefile = unique_path("legacy-trigger-cli.state");
+    let watch_root = unique_path("legacy-trigger-cli-root");
+    std::fs::create_dir_all(&watch_root).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--sockname",
+            socket.to_str().unwrap(),
+            "--pidfile",
+            pidfile.to_str().unwrap(),
+            "--logfile",
+            logfile.to_str().unwrap(),
+            "--statefile",
+            statefile.to_str().unwrap(),
+        ])
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+    wait_for_socket(&socket);
+
+    let watch = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--sockname", socket.to_str().unwrap(), "watch"])
+        .arg(&watch_root)
+        .output()
+        .expect("watch request should run");
+    assert!(watch.status.success(), "watch request failed: {watch:?}");
+
+    let trigger = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args([
+            "--sockname",
+            socket.to_str().unwrap(),
+            "trigger",
+            watch_root.to_str().unwrap(),
+            "legacy",
+            "*.rs",
+            "--",
+            "echo",
+            "ok",
+        ])
+        .output()
+        .expect("legacy trigger request should run");
+    assert!(
+        trigger.status.success(),
+        "legacy trigger request failed: {trigger:?}"
+    );
+
+    let listed = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .args(["--sockname", socket.to_str().unwrap(), "trigger-list"])
+        .arg(&watch_root)
+        .output()
+        .expect("trigger-list request should run");
+    assert!(
+        listed.status.success(),
+        "trigger-list request failed: {listed:?}"
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["triggers"][0]["name"], "legacy");
+    assert_eq!(listed["triggers"][0]["command"], json!(["echo", "ok"]));
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let _ = std::fs::remove_file(&logfile);
+    let _ = std::fs::remove_file(&statefile);
+    let _ = std::fs::remove_dir_all(&watch_root);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn binary_background_startup_reports_bind_failures() {
     let _guard = lifecycle_test_lock();
 
@@ -1731,6 +1810,52 @@ fn binary_cli_request_mode_auto_spawns_daemon_when_discovery_is_missing() {
 
 #[cfg(unix)]
 #[test]
+fn binary_cli_request_auto_spawns_at_watchman_sock_in_clean_environment() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("cli-watchman-sock-spawn-runtime");
+    let socket = runtime_dir.join("sock");
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir.clone());
+    let discovery = runtime_dir
+        .join("watchman")
+        .join(format!("watchman-{}.sockname", unsafe { libc::geteuid() }));
+    let config = runtime_dir.join("watchman.json");
+    std::fs::write(&config, b"{}\n").expect("write empty global config");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WATCHMAN_CONFIG_FILE", &config)
+        .env("WATCHMAN_SOCK", &socket)
+        .args(["--output-encoding", "bser-v2", "get-sockname"])
+        .output()
+        .expect("watchman CLI should launch without PATH discovery");
+    assert!(
+        output.status.success(),
+        "WATCHMAN_SOCK request should auto-spawn successfully: {output:?}"
+    );
+    assert_independent_sockname_response(&output.stdout, &socket, true);
+    wait_for_socket(&socket);
+    wait_for_file(&discovery);
+    assert_eq!(
+        std::fs::read_to_string(&discovery)
+            .expect("spawned daemon should publish discovery")
+            .trim(),
+        socket.display().to_string()
+    );
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&discovery);
+    let _ = std::fs::remove_file(&config);
+    cleanup_runtime_dir(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn binary_cli_request_mode_explicit_sockname_auto_spawns_daemon() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock().lock().unwrap();
@@ -2212,6 +2337,39 @@ impl Drop for EnvVarGuard {
 }
 
 #[cfg(unix)]
+struct SpawnedDaemonCleanup {
+    socket: PathBuf,
+    runtime_dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl SpawnedDaemonCleanup {
+    fn new(socket: PathBuf, runtime_dir: PathBuf) -> Self {
+        Self {
+            socket,
+            runtime_dir,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SpawnedDaemonCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut stream) = UnixStream::connect(&self.socket) {
+            let _ = stream.write_all(b"[\"shutdown-server\"]\n");
+        }
+        for _ in 0..80 {
+            if !self.socket.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::set_permissions(&self.runtime_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&self.runtime_dir);
+    }
+}
+
+#[cfg(unix)]
 fn secure_runtime_dir(name: &str) -> PathBuf {
     let path = unique_path(name);
     ensure_runtime_directory(&path, Uid::effective()).unwrap();
@@ -2477,6 +2635,83 @@ fn binary_bare_sockname_alias_reconnects_to_running_daemon_with_same_spawn_flags
     let _ = std::fs::remove_file(&logfile);
     let _ = std::fs::remove_file(&statefile);
     let _ = std::fs::remove_dir_all(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_without_command_spawns_default_daemon_without_output() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("cli-null-command-runtime");
+    let socket = runtime_dir
+        .join("watchman")
+        .join(format!("watchman-{}.sock", unsafe { libc::geteuid() }));
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir.clone());
+    let discovery = runtime_dir
+        .join("watchman")
+        .join(format!("watchman-{}.sockname", unsafe { libc::geteuid() }));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env_remove("WATCHMAN_SOCK")
+        .output()
+        .expect("watchman null command should run");
+    assert!(
+        output.status.success(),
+        "null command should auto-spawn successfully: {output:?}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "null command should not write stdout"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "null command should not write stderr"
+    );
+    wait_for_socket(&socket);
+    wait_for_file(&discovery);
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&discovery);
+    cleanup_runtime_dir(&runtime_dir);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_rejects_malformed_selected_global_config() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let config = unique_path("malformed-global-config.json");
+    let socket = unique_path("malformed-global-config.sock");
+    std::fs::write(&config, b"{\"root_files\":[\".git\",]}\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .env("WATCHMAN_CONFIG_FILE", &config)
+        .args(["--foreground", "--sockname", socket.to_str().unwrap()])
+        .output()
+        .expect("watchman binary should run");
+
+    assert!(
+        !output.status.success(),
+        "malformed global config must prevent daemon startup: {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("failed to parse json"),
+        "startup failure should identify malformed config: {output:?}"
+    );
+    assert!(
+        !socket.exists(),
+        "daemon must not bind after config failure"
+    );
+
+    let _ = std::fs::remove_file(&config);
     signals::reset_stop_state_for_test();
 }
 

@@ -13,7 +13,7 @@ pub mod common;
 use watchman::config::{Configuration, DEFAULT_ROOT_FILES, reload_global_config};
 
 #[test]
-fn global_config_overlays_user_config() {
+fn global_config_does_not_load_unsupported_user_config() {
     let root = temp_path("overlay-root");
     let home = temp_path("overlay-home");
     fs::create_dir_all(&root).unwrap();
@@ -51,10 +51,58 @@ fn global_config_overlays_user_config() {
             Some(system.clone())
         );
         assert_eq!(config.get_string("string_value", "").unwrap(), "system");
-        assert_eq!(config.get_int("int_value", 0).unwrap(), 2);
-        assert!(config.get_bool("bool_value", false).unwrap());
-        assert_eq!(config.get_string("user_value", "").unwrap(), "present");
+        assert_eq!(config.get_int("int_value", 0).unwrap(), 1);
+        assert!(!config.get_bool("bool_value", true).unwrap());
+        assert_eq!(
+            config.get_string("user_value", "missing").unwrap(),
+            "missing"
+        );
     });
+}
+
+#[test]
+fn global_config_does_not_load_unsupported_default_fallback() {
+    let missing = temp_path("missing-config.json");
+    let fallback = PathBuf::from(format!("{}.default", missing.display()));
+    fs::write(&fallback, "{\n  \"unexpected\": true\n}\n").unwrap();
+
+    with_config_env(Some(&missing), None, || {
+        let config = Configuration::global().unwrap();
+        assert_eq!(config.global_config_file_path().unwrap(), None);
+        assert!(!config.get_bool("unexpected", false).unwrap());
+    });
+}
+
+#[test]
+fn global_config_rejects_malformed_selected_file_without_fallback() {
+    let config_path = temp_path("malformed-config.json");
+    let fallback = PathBuf::from(format!("{}.default", config_path.display()));
+    fs::write(&config_path, "{\"root_files\":[\".git\",]}\n").unwrap();
+    fs::write(&fallback, "{}\n").unwrap();
+
+    let _guard = common::env_lock().lock().unwrap();
+    let previous_config = std::env::var_os("WATCHMAN_CONFIG_FILE");
+    let previous_home = std::env::var_os("HOME");
+    std::env::set_var("WATCHMAN_CONFIG_FILE", &config_path);
+    std::env::remove_var("HOME");
+
+    let err = reload_global_config().unwrap_err();
+    assert!(
+        err.to_string().contains("failed to parse json"),
+        "selected malformed config should be reported: {err}"
+    );
+
+    if let Some(value) = previous_config {
+        std::env::set_var("WATCHMAN_CONFIG_FILE", value);
+    } else {
+        std::env::remove_var("WATCHMAN_CONFIG_FILE");
+    }
+    if let Some(value) = previous_home {
+        std::env::set_var("HOME", value);
+    } else {
+        std::env::remove_var("HOME");
+    }
+    let _ = reload_global_config();
 }
 
 #[test]

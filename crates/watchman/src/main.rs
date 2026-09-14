@@ -101,7 +101,7 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
             let stream = match UnixStream::connect(&socket) {
                 Ok(stream) => stream,
                 Err(err) if allow_spawn && error_kind_allows_spawn(&err) => {
-                    spawn_requested_daemon(&request)?;
+                    spawn_requested_daemon(&request, socket.clone())?;
                     if is_null_request {
                         return Ok(());
                     }
@@ -126,7 +126,7 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
         None => match connect_existing_request_socket() {
             Ok(result) => result,
             Err(err) if allow_spawn => {
-                spawn_requested_daemon(&request)?;
+                spawn_requested_daemon(&request, request_socket_path(&request))?;
                 if is_null_request {
                     return Ok(());
                 }
@@ -225,12 +225,15 @@ fn connect_existing_request_socket()
 }
 
 #[cfg(unix)]
-fn spawn_requested_daemon(request: &RequestCommand) -> anyhow::Result<()> {
+fn spawn_requested_daemon(
+    request: &RequestCommand,
+    socket_path: std::path::PathBuf,
+) -> anyhow::Result<()> {
     spawn_background(Args {
         foreground: false,
         inetd: false,
         no_site_spawner: request.no_site_spawner,
-        unix_listener_path: request_socket_path(request),
+        unix_listener_path: socket_path,
         named_pipe_path: request.named_pipe_path.clone(),
         logfile: request.logfile.clone(),
         log_level: request.log_level,

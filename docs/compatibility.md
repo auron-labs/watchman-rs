@@ -66,6 +66,26 @@ unilateral-event limit. Scenario runs use a five-second readiness bound, a
 may retry connection attempts, but each semantic scenario executes exactly
 once.
 
+## Configuration boundary
+
+The supported configuration sources are `WATCHMAN_CONFIG_FILE`, otherwise
+`/etc/watchman.json`, and the root-local `.watchmanconfig`. They must contain
+JSON objects. User `~/.watchman.json` files and adjacent `.default` fallback
+files are outside this profile and are not loaded. A missing supported global
+file is empty; malformed selected global files prevent startup or report a
+reload failure without replacing the previous global configuration. A malformed
+root-local file rejects its watch request.
+
+Global root admission uses `illegal_fstypes`, `illegal_fstypes_advice`,
+`enforce_root_files`, `root_files`, and legacy `root_restrict_files`. Root
+markers default to `.watchmanconfig`, `.hg`, `.git`, and `.svn`, and enforcement
+defaults to false. Root-local `ignore_dirs` defaults empty, `ignore_vcs`
+defaults to `.git`, `.svn`, `.hg`, and `.jj`, and local `settle` defaults to
+20 ms. Root-local configuration is fixed when a root is created; remove and
+re-watch a root to reload it. `SIGHUP` reloads the selected global config on
+the next daemon runtime poll, including dynamically read values such as idle
+reaping.
+
 ## Capability negotiation
 
 `list-capabilities` and `version` advertise only executable protocol paths:

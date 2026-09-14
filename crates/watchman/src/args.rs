@@ -447,6 +447,24 @@ where
     while index < argv.len() {
         let arg = argv[index].to_string_lossy().into_owned();
 
+        if arg == "--" {
+            // A legacy `trigger` request uses `--` as part of its daemon
+            // protocol arguments; other requests use it only to end CLI
+            // option parsing.
+            if positionals
+                .first()
+                .is_some_and(|command| command == "trigger")
+            {
+                positionals.push(arg);
+            }
+            positionals.extend(
+                argv[index + 1..]
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned()),
+            );
+            break;
+        }
+
         if arg == PRETTY {
             pretty = true;
             index += 1;
@@ -1481,6 +1499,42 @@ mod tests {
         assert!(request.command.is_empty());
         assert!(request.args.is_empty());
         assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
+    }
+
+    #[test]
+    fn compat_parser_stops_parsing_options_at_end_of_options() {
+        let Some(Ok(Invocation::Request(request))) =
+            parse_compat_invocation(["watchman", "--no-spawn", "get-sockname", "--", "--pretty"])
+        else {
+            panic!("expected request invocation");
+        };
+
+        assert!(request.no_spawn);
+        assert_eq!(request.command, "get-sockname");
+        assert_eq!(request.args, ["--pretty"]);
+        assert!(!request.pretty);
+    }
+
+    #[test]
+    fn compat_parser_preserves_legacy_trigger_separator() {
+        let Some(Ok(Invocation::Request(request))) = parse_compat_invocation([
+            "watchman",
+            "trigger",
+            "/tmp/root",
+            "legacy",
+            "*.rs",
+            "--",
+            "echo",
+            "ok",
+        ]) else {
+            panic!("expected request invocation");
+        };
+
+        assert_eq!(request.command, "trigger");
+        assert_eq!(
+            request.args,
+            ["/tmp/root", "legacy", "*.rs", "--", "echo", "ok"]
+        );
     }
 
     #[test]

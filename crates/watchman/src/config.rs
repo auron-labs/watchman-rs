@@ -18,7 +18,6 @@ pub const DEFAULT_ROOT_FILES: &[&str] = &[".watchmanconfig", ".hg", ".git", ".sv
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct EnvSignature {
     watchman_config_file: Option<OsString>,
-    home: Option<OsString>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -225,34 +224,11 @@ fn global_state() -> &'static RwLock<GlobalConfigState> {
 fn current_signature() -> EnvSignature {
     EnvSignature {
         watchman_config_file: std::env::var_os("WATCHMAN_CONFIG_FILE"),
-        home: home_dir_env(),
-    }
-}
-
-fn home_dir_env() -> Option<OsString> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE")
-    }
-
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
     }
 }
 
 fn load_global_config_files() -> io::Result<(Option<PathBuf>, Map<String, Value>)> {
-    let (system_path, mut config) = load_system_config()?;
-    if let Some(user_path) = user_config_path() {
-        if let Some(user_config) =
-            load_optional_config_object(&user_path, &user_path.display().to_string())?
-        {
-            for (key, value) in user_config {
-                config.insert(key, value);
-            }
-        }
-    }
-    Ok((system_path, config))
+    load_system_config()
 }
 
 fn load_system_config() -> io::Result<(Option<PathBuf>, Map<String, Value>)> {
@@ -263,21 +239,8 @@ fn load_system_config() -> io::Result<(Option<PathBuf>, Map<String, Value>)> {
 
     match load_optional_config_object(&config_path, &config_path.display().to_string())? {
         Some(config) => Ok((Some(config_path), config)),
-        None => {
-            let fallback_path = PathBuf::from(format!("{}.default", config_path.display()));
-            match load_optional_config_object(&fallback_path, &fallback_path.display().to_string())?
-            {
-                Some(config) => Ok((Some(fallback_path), config)),
-                None => Ok((None, Map::new())),
-            }
-        }
+        None => Ok((None, Map::new())),
     }
-}
-
-fn user_config_path() -> Option<PathBuf> {
-    home_dir_env()
-        .map(PathBuf::from)
-        .map(|path| path.join(".watchman.json"))
 }
 
 fn load_optional_config_object(path: &Path, label: &str) -> io::Result<Option<Map<String, Value>>> {

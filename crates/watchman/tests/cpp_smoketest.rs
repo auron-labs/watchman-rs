@@ -66,6 +66,8 @@ struct CompatibilityProfile {
     evidence_hosts: Vec<CompatibilityEvidenceHost>,
     rust_revision: RustRevision,
     relevant_defaults: RelevantDefaults,
+    configuration: ConfigurationProfile,
+    discovery: DiscoveryProfile,
     protocol: ProtocolProfile,
     test_configuration: TestConfiguration,
     explicit_exclusions: Vec<String>,
@@ -120,6 +122,44 @@ struct RelevantDefaults {
     settle_ms: u64,
     max_request_frame_bytes: u64,
     pending_unilateral_events: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigurationProfile {
+    supported_sources: Vec<String>,
+    unsupported_sources: Vec<String>,
+    root_admission: RootAdmissionProfile,
+    root_local: RootLocalConfigurationProfile,
+    global_reload: String,
+    malformed_file_behavior: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootAdmissionProfile {
+    keys: Vec<String>,
+    default_root_files: Vec<String>,
+    default_enforce_root_files: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootLocalConfigurationProfile {
+    ignore_dirs_default: Vec<String>,
+    ignore_vcs_default: Vec<String>,
+    settle_default_ms: u64,
+    reload: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryProfile {
+    unix_request_precedence: Vec<String>,
+    published_file: String,
+    published_file_format: String,
+    auto_spawn: String,
+    inherited_listener: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -381,6 +421,80 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     );
     assert!(profile.relevant_defaults.max_request_frame_bytes > 0);
     assert!(profile.relevant_defaults.pending_unilateral_events > 0);
+
+    let configuration = &profile.configuration;
+    assert_eq!(
+        configuration.supported_sources,
+        [
+            "WATCHMAN_CONFIG_FILE global JSON object",
+            "/etc/watchman.json global JSON object when WATCHMAN_CONFIG_FILE is unset",
+            ".watchmanconfig root-local JSON object",
+        ]
+    );
+    assert_eq!(
+        configuration.unsupported_sources,
+        [
+            "~/.watchman.json user configuration",
+            "<global-config>.default fallback",
+        ]
+    );
+    assert_eq!(
+        configuration.root_admission.keys,
+        [
+            "illegal_fstypes",
+            "illegal_fstypes_advice",
+            "enforce_root_files",
+            "root_files",
+            "root_restrict_files",
+        ]
+    );
+    assert_eq!(
+        configuration.root_admission.default_root_files,
+        [".watchmanconfig", ".hg", ".git", ".svn"]
+    );
+    assert!(!configuration.root_admission.default_enforce_root_files);
+    assert_eq!(
+        configuration.root_local.ignore_dirs_default,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        configuration.root_local.ignore_vcs_default,
+        [".git", ".svn", ".hg", ".jj"]
+    );
+    assert_eq!(configuration.root_local.settle_default_ms, 20);
+    assert_eq!(
+        configuration.root_local.reload,
+        "root-local configuration is fixed when a root is created and reloads after watch-del followed by watch"
+    );
+    assert_eq!(
+        configuration.global_reload,
+        "SIGHUP reloads the selected global file on the next runtime poll; malformed reloads retain the previous global configuration"
+    );
+    assert_eq!(
+        configuration.malformed_file_behavior,
+        "selected global malformed objects prevent startup or report reload failure; malformed root-local files reject that watch request; missing global files use an empty global configuration without fallback"
+    );
+
+    let discovery = &profile.discovery;
+    assert_eq!(
+        discovery.unix_request_precedence,
+        [
+            "--sockname",
+            "WATCHMAN_SOCK",
+            "published discovery file",
+            "existing default socket"
+        ]
+    );
+    assert_nonempty("discovery.published_file", &discovery.published_file);
+    assert_nonempty(
+        "discovery.published_file_format",
+        &discovery.published_file_format,
+    );
+    assert_nonempty("discovery.auto_spawn", &discovery.auto_spawn);
+    assert_nonempty(
+        "discovery.inherited_listener",
+        &discovery.inherited_listener,
+    );
 
     assert!(!profile.protocol.encodings.is_empty());
     assert!(!profile.protocol.supported_commands.is_empty());

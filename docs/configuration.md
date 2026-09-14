@@ -48,15 +48,20 @@ Persisted protocol state is a disposable, best-effort convenience state file. If
 
 Configuration is loaded by `crates/watchman/src/config.rs`:
 
-1. System config: `WATCHMAN_CONFIG_FILE`, if set.
-2. Otherwise the platform default path:
-   - Unix: `/etc/watchman.json`
-   - Windows: `C:/ProgramData/facebook/watchman.json`
-3. If the system file is missing, Watchman tries a `.default` file next to it.
-4. User config: `~/.watchman.json` (based on `HOME` on Unix or `USERPROFILE` on Windows) overlays the system config.
-5. Per-root `.watchmanconfig` overlays global values for that root.
+1. Global config: the path in `WATCHMAN_CONFIG_FILE`, if set.
+2. Otherwise, `/etc/watchman.json`.
+3. Per-root `.watchmanconfig` supplies root-local settings when the root is
+   watched.
 
-Config files must be valid JSON objects. If a file parses to anything else, startup fails with an error like `config <path> must be a JSON object`.
+The qualified compatibility profile does not support `~/.watchman.json` or a
+`<global-config>.default` fallback. They are deliberately not loaded, so an
+ambient home-directory or fallback file cannot change daemon behavior.
+
+Config files must be valid JSON objects. A malformed selected global file
+prevents startup (and a reload retains the previously loaded global config); a
+malformed `.watchmanconfig` rejects the affected `watch` or `watch-project`
+request. A missing supported global config is an empty global config. There is
+no fallback to another file.
 
 ### Client discovery
 
@@ -70,6 +75,15 @@ watchman --output-encoding bser-v2 get-sockname
 
 - `--socket=PATH` overrides `WATCHMAN_SOCK`.
 - `--watchman-cli-path=PATH` overrides the fallback CLI path without changing `PATH`.
+
+Unix compatibility request mode in the `watchman` binary does not shell out
+for its own daemon discovery. It reads the owner-only, single-line socket-path
+file at `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sockname` (or
+`$TMP/watchman-<euid>/watchman-<euid>.sockname` when `XDG_RUNTIME_DIR` is
+unset), then tries the corresponding default `.sock` path if it exists. The
+daemon writes this file when it starts, including when it adopts an inherited
+`--inetd` listener. `--sockname` and `WATCHMAN_SOCK` take precedence over the
+file; an unavailable selected endpoint is where request-mode auto-spawn binds.
 
 ### Test-only / support environment variables
 
@@ -104,9 +118,19 @@ watchman --output-encoding bser-v2 get-sockname
 | `gc_interval_seconds` | `gc_interval` | `86400` |
 | `idle_reap_age_seconds` | `idle_reap_age` | `0` |
 
-### Other config data surfaced to clients
+### Root-local settings
 
-`watchman_client::pdu::WatchmanConfig` currently models `ignore_dirs`, and `watchman audit` uses that list while diffing filesystem state.
+| Key | Type | Default | Scope and timing |
+| --- | --- | --- | --- |
+| `ignore_dirs` | array of strings | `[]` | Root-relative directories ignored when the root is created. |
+| `ignore_vcs` | array of strings | `['.git', '.svn', '.hg', '.jj']` | Root-relative VCS directories ignored when the root is created. |
+| `settle` | non-negative integer | `20` ms | `.watchmanconfig` only; read when the root is created. |
+| `idle_reap_age_seconds` | non-negative integer | `0` | Global value is read during idle reaping; a root-local value overrides it. |
+
+Changing `.watchmanconfig` does not alter an active root. Use `watch-del` and
+watch again to load its new root-local configuration. `SIGHUP` reloads the
+global file at the daemon's next runtime poll; dynamically read global values,
+including idle reaping, then affect active roots.
 
 ## Validation and failure modes
 
