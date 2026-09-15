@@ -1,8 +1,8 @@
 use std::env;
 use std::path::PathBuf;
 
-use serde_json::{json, Value};
 use watchman_client::Connector;
+use watchman_client::prelude::{CanonicalPath, NameOnly, QueryRequestCommon};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -13,23 +13,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("unexpected arguments".into());
     }
 
-    let client = Connector::new().unix_domain_socket(socket).connect().await?;
-    let version: Value = client.generic_request(vec![json!("version")]).await?;
-    let watch: Value = client
-        .generic_request(vec![json!("watch-project"), json!(root)])
+    let client = Connector::new()
+        .unix_domain_socket(socket)
+        .connect()
         .await?;
-    let watch_root = watch
-        .get("watch")
-        .and_then(Value::as_str)
-        .ok_or("watch-project response lacks watch")?;
-    let query: Value = client
-        .generic_request(vec![
-            json!("query"),
-            json!(watch_root),
-            json!({"fields": ["name"]}),
-        ])
+    let version = client.version().await?;
+    let watch = client
+        .resolve_root(CanonicalPath::canonicalize(root)?)
         .await?;
-    if version.get("version").is_none() || query.get("files").and_then(Value::as_array).is_none() {
+    let query = client
+        .query::<NameOnly>(&watch, QueryRequestCommon::default())
+        .await?;
+    if version.version.is_empty() || query.files.is_none() {
         return Err("unexpected Watchman response".into());
     }
 

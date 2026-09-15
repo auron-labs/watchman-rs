@@ -171,21 +171,63 @@ async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_ch
 
     let tracked = fixture.root.join("tracked.txt");
     std::fs::write(&tracked, b"created").expect("create tracked file");
-    wait_and_drain(&mut stdin, &mut stdout, "tracked.txt", "create").await;
+    wait_and_drain(&mut stdin, &mut stdout, "replica", "tracked.txt", "create").await;
 
     let mut permissions = std::fs::metadata(&tracked)
         .expect("read tracked metadata")
         .permissions();
     permissions.set_mode(0o600);
     std::fs::set_permissions(&tracked, permissions).expect("change tracked metadata");
-    wait_and_drain(&mut stdin, &mut stdout, "tracked.txt", "metadata").await;
+    wait_and_drain(
+        &mut stdin,
+        &mut stdout,
+        "replica",
+        "tracked.txt",
+        "metadata",
+    )
+    .await;
 
+    // Watchman may deliver the old and new rename paths in separate backend
+    // events. Drain through a later same-watch marker so this assertion covers
+    // the complete rename notification without accepting tracked.txt alone.
     let renamed = fixture.root.join("renamed.txt");
+    let marker = fixture.root.join("rename-marker.txt");
     std::fs::rename(&tracked, &renamed).expect("rename tracked file");
-    wait_and_drain(&mut stdin, &mut stdout, "renamed.txt", "rename").await;
+    std::fs::write(&marker, b"marker").expect("write rename marker");
+    let drained = drain_until_marker_and_path(
+        &mut stdin,
+        &mut stdout,
+        "replica",
+        "rename-marker.txt",
+        "renamed.txt",
+        "rename",
+    )
+    .await;
+    assert!(
+        drained
+            .iter()
+            .any(|line| reports_path_or_ancestor(line, "renamed.txt")),
+        "expected renamed.txt, an ancestor, or a conservative root rescan before the rename marker; drained {drained:?}"
+    );
 
+    let deletion_marker = fixture.root.join("deletion-marker.txt");
     std::fs::remove_file(&renamed).expect("delete renamed file");
-    wait_and_drain(&mut stdin, &mut stdout, "renamed.txt", "delete").await;
+    std::fs::write(&deletion_marker, b"marker").expect("write deletion marker");
+    let drained = drain_until_marker_and_path(
+        &mut stdin,
+        &mut stdout,
+        "replica",
+        "deletion-marker.txt",
+        "renamed.txt",
+        "delete",
+    )
+    .await;
+    assert!(
+        drained
+            .iter()
+            .any(|line| reports_path_or_ancestor(line, "renamed.txt")),
+        "expected renamed.txt, an ancestor, or a conservative root rescan before the deletion marker; drained {drained:?}"
+    );
 
     std::fs::create_dir_all(fixture.root.join("nested/tree")).expect("create nested tree");
     std::fs::write(fixture.root.join("nested/tree/file.txt"), b"nested")
@@ -193,6 +235,7 @@ async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_ch
     wait_and_drain(
         &mut stdin,
         &mut stdout,
+        "replica",
         "nested/tree/file.txt",
         "nested create",
     )
@@ -247,19 +290,14 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
         "OK"
     );
     std::fs::write(&watched, b"after").expect("modify file-root target");
-    stdin
-        .write_all(b"WAIT file\n")
-        .await
-        .expect("wait for file-root change");
-    assert_eq!(
-        next_line(&mut stdout, "file-root notification").await,
-        "CHANGES file"
-    );
-    stdin
-        .write_all(b"CHANGES file\n")
-        .await
-        .expect("drain file-root change");
-    assert_drain_contains(&mut stdout, "watched.txt", "file-root drain").await;
+    wait_and_drain(
+        &mut stdin,
+        &mut stdout,
+        "file",
+        "watched.txt",
+        "file-root drain",
+    )
+    .await;
 
     stdin
         .write_all(
@@ -278,19 +316,14 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
     std::fs::create_dir_all(fixture.root.join("nested")).expect("create missing parent");
     std::fs::write(fixture.root.join("nested/appearing.txt"), b"appeared")
         .expect("create missing path");
-    stdin
-        .write_all(b"WAIT missing\n")
-        .await
-        .expect("wait for missing-path change");
-    assert_eq!(
-        next_line(&mut stdout, "missing-path notification").await,
-        "CHANGES missing"
-    );
-    stdin
-        .write_all(b"CHANGES missing\n")
-        .await
-        .expect("drain missing-path change");
-    assert_drain_contains(&mut stdout, "nested/appearing.txt", "missing-path drain").await;
+    wait_and_drain(
+        &mut stdin,
+        &mut stdout,
+        "missing",
+        "nested/appearing.txt",
+        "missing-path drain",
+    )
+    .await;
 
     stdin
         .write_all(
@@ -307,27 +340,42 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
         "OK"
     );
     assert_eq!(next_line(&mut stdout, "link acknowledgement").await, "OK");
-    // The target's marker may be delivered as the subscription's initial
-    // batch. Drain it before creating the event this assertion is about.
-    stdin
-        .write_all(b"CHANGES link\n")
-        .await
-        .expect("drain initial followed-link state");
-    drain(&mut stdout, "initial followed-link drain").await;
+    // The target's marker may arrive in a later initial subscription batch.
+    // A same-watch marker drains all of those batches before the change under
+    // test is made.
+    std::fs::write(target.join("initial-marker.txt"), b"marker")
+        .expect("write initial followed-link marker");
+    drain_until_marker_and_path(
+        &mut stdin,
+        &mut stdout,
+        "link",
+        "linked/initial-marker.txt",
+        "linked/initial-marker.txt",
+        "initial followed-link drain",
+    )
+    .await;
     std::fs::write(target.join("changed.txt"), b"changed").expect("change link target");
-    stdin
-        .write_all(b"WAIT link\n")
-        .await
-        .expect("wait for followed-link change");
-    assert_eq!(
-        next_line(&mut stdout, "link notification").await,
-        "CHANGES link"
+    std::fs::write(target.join("changed-marker.txt"), b"marker")
+        .expect("write followed-link marker");
+    let drained = drain_until_marker_and_path(
+        &mut stdin,
+        &mut stdout,
+        "link",
+        "linked/changed-marker.txt",
+        "linked/changed.txt",
+        "followed-link drain",
+    )
+    .await;
+    assert!(
+        drained
+            .iter()
+            .any(|line| reports_path_or_ancestor(line, "linked/changed.txt")),
+        "expected linked/changed.txt, an ancestor, or a conservative root rescan before the followed-link marker; drained {drained:?}"
     );
     stdin
-        .write_all(b"CHANGES link\nRESET file\nRESET missing\nRESET link\n")
+        .write_all(b"RESET file\nRESET missing\nRESET link\n")
         .await
-        .expect("drain followed-link change and reset");
-    assert_drain_contains(&mut stdout, "linked/changed.txt", "followed-link drain").await;
+        .expect("reset followed-link watches");
 
     drop(stdin);
     let output = helper.wait_with_output().await.expect("wait helper");
@@ -343,33 +391,92 @@ async fn drain(
     stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     operation: &str,
 ) {
+    let _drained = drain_events(stdout, operation).await;
+}
+
+async fn drain_events(
+    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    operation: &str,
+) -> Vec<String> {
+    let mut drained = Vec::new();
     loop {
-        if next_line(stdout, operation).await == "DONE" {
-            return;
+        let line = next_line(stdout, operation).await;
+        if line == "DONE" {
+            return drained;
         }
+        drained.push(line);
     }
 }
 
 async fn wait_and_drain(
     stdin: &mut tokio::process::ChildStdin,
     stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    replica: &str,
     expected: &str,
     operation: &str,
 ) {
-    stdin
-        .write_all(b"WAIT replica\n")
-        .await
-        .unwrap_or_else(|error| panic!("wait for {operation}: {error}"));
-    assert_eq!(
-        next_line(stdout, operation).await,
-        "CHANGES replica",
-        "expected change notification for {operation}"
-    );
-    stdin
-        .write_all(b"CHANGES replica\n")
-        .await
-        .unwrap_or_else(|error| panic!("drain {operation}: {error}"));
-    assert_drain_contains(stdout, expected, operation).await;
+    loop {
+        stdin
+            .write_all(format!("WAIT {replica}\n").as_bytes())
+            .await
+            .unwrap_or_else(|error| panic!("wait for {operation}: {error}"));
+        assert_eq!(
+            next_line(stdout, operation).await,
+            format!("CHANGES {replica}"),
+            "expected change notification for {operation}"
+        );
+        stdin
+            .write_all(format!("CHANGES {replica}\n").as_bytes())
+            .await
+            .unwrap_or_else(|error| panic!("drain {operation}: {error}"));
+        let drained = drain_events(stdout, operation).await;
+        if drained
+            .iter()
+            .any(|line| reports_path_or_ancestor(line, expected))
+        {
+            return;
+        }
+    }
+}
+
+async fn drain_until_marker_and_path(
+    stdin: &mut tokio::process::ChildStdin,
+    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    replica: &str,
+    marker: &str,
+    expected: &str,
+    operation: &str,
+) -> Vec<String> {
+    let mut drained = Vec::new();
+    let mut saw_marker = false;
+    let mut saw_expected = false;
+    loop {
+        stdin
+            .write_all(format!("WAIT {replica}\n").as_bytes())
+            .await
+            .unwrap_or_else(|error| panic!("wait for {operation} marker: {error}"));
+        assert_eq!(
+            next_line(stdout, operation).await,
+            format!("CHANGES {replica}"),
+            "expected change notification for {operation} marker"
+        );
+        stdin
+            .write_all(format!("CHANGES {replica}\n").as_bytes())
+            .await
+            .unwrap_or_else(|error| panic!("drain {operation} marker: {error}"));
+        loop {
+            let line = next_line(stdout, operation).await;
+            if line == "DONE" {
+                break;
+            }
+            saw_marker |= reports_path_or_ancestor(&line, marker);
+            saw_expected |= reports_path_or_ancestor(&line, expected);
+            drained.push(line);
+        }
+        if saw_marker && saw_expected {
+            return drained;
+        }
+    }
 }
 
 async fn next_line(
@@ -383,34 +490,11 @@ async fn next_line(
         .expect("helper stdout closed")
 }
 
-async fn assert_drain_contains(
-    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    expected: &str,
-    operation: &str,
-) {
-    let expected = Path::new(expected);
-    let mut accepted = Vec::new();
-    let mut path = Some(expected);
-    while let Some(current) = path {
-        accepted.push(format!("RECURSIVE {}", current.display()));
-        path = current
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-    }
-    let mut saw_expected = false;
-    let mut observed = Vec::new();
-    loop {
-        let line = next_line(stdout, operation).await;
-        if line == "DONE" {
-            break;
-        }
-        observed.push(line.clone());
-        saw_expected |= accepted.iter().any(|candidate| candidate == &line) || line == "RECURSIVE ";
-    }
-    assert!(
-        saw_expected,
-        "expected {expected:?}, an ancestor, or a conservative root rescan; observed {observed:?}"
-    );
+fn reports_path_or_ancestor(line: &str, expected: &str) -> bool {
+    line.strip_prefix("RECURSIVE ").is_some_and(|value| {
+        let value = Path::new(value);
+        value.as_os_str().is_empty() || Path::new(expected).starts_with(value)
+    })
 }
 
 async fn start_daemon(fixture: &Fixture) -> Child {
@@ -504,6 +588,10 @@ impl Fixture {
         let root = base.join("root");
         std::fs::create_dir_all(&root).expect("create fixture root");
         std::fs::write(root.join(".watchmanconfig"), "{}\n").expect("write root marker");
+        // Cargo may place `target` behind a symlink. Watchman canonicalizes
+        // roots, so keep the helper's routing paths in that same namespace.
+        // Keep the runtime socket below the shorter logical target path.
+        let root = root.canonicalize().expect("canonicalize fixture root");
         Self {
             // The daemon creates and marks this directory itself; precreating
             // it would deliberately be rejected by its runtime-dir guard.

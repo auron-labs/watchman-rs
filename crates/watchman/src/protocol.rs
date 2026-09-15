@@ -2566,10 +2566,15 @@ pub fn handle_client_mode_request(
 }
 
 fn get_sockname_response(sockname: &str) -> serde_json::Value {
-    json!({
+    let mut response = json!({
         "version": crate::PACKAGE_VERSION,
         "sockname": sockname,
-    })
+    });
+    #[cfg(unix)]
+    {
+        response["unix_domain"] = json!(sockname);
+    }
+    response
 }
 
 fn unknown_command(cmd: &str) -> serde_json::Value {
@@ -3476,17 +3481,17 @@ mod tests {
     }
 
     #[test]
-    fn client_mode_get_sockname_uses_legacy_sockname_field() {
+    fn client_mode_get_sockname_matches_protocol_fields() {
         let responses =
             handle_client_mode_request(&[json!("get-sockname")], "/tmp/watchman.sock").unwrap();
 
-        assert_eq!(
-            responses,
-            vec![json!({
-                "version": crate::PACKAGE_VERSION,
-                "sockname": "/tmp/watchman.sock",
-            })]
-        );
+        let response = responses.into_iter().next().unwrap();
+        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert_eq!(response["sockname"], "/tmp/watchman.sock");
+        #[cfg(unix)]
+        assert_eq!(response["unix_domain"], "/tmp/watchman.sock");
+        #[cfg(not(unix))]
+        assert!(response.get("unix_domain").is_none());
     }
 
     #[test]

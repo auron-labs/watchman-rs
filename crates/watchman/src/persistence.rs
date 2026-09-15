@@ -56,6 +56,9 @@ pub fn snapshot(roots: &RootRegistry, triggers: &TriggerRegistry) -> PersistedSt
     let watched = roots
         .list_roots()
         .into_iter()
+        // JSON statefiles can only represent Unicode paths. Keep byte-path
+        // watches active, but omit them from the restart snapshot.
+        .filter(|path| path.to_str().is_some())
         .map(|path| PersistedRoot {
             triggers: triggers.list(&path),
             path,

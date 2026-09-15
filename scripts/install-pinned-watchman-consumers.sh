@@ -3,7 +3,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-python3 -m pip install --user --disable-pip-version-check \
+PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --user --force-reinstall --disable-pip-version-check \
   --requirement "$root/tests/compatibility-consumers/requirements.txt"
 npm ci --prefix "$root/tests/compatibility-consumers/node" --ignore-scripts --no-audit --no-fund
 if command -v mise >/dev/null 2>&1; then

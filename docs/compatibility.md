@@ -81,8 +81,10 @@ On a clean same-version restart, the daemon restores watched roots and trigger
 registrations from its statefile. This persistence is best-effort rather than
 crash-durable. An unusable, corrupt, unreadable, unsupported, or partially
 restored statefile causes conservative recovery and is not overwritten for that
-daemon run. The profile does not claim upstream state import or
-byte-identical statefile compatibility.
+daemon run. On Unix, watches rooted at non-UTF-8 paths remain usable at runtime
+but are omitted from the JSON statefile and must be registered again after a
+restart. The profile does not claim upstream state import or byte-identical
+statefile compatibility.
 
 To move from upstream without using its statefile, use this manual clean-switch
 procedure. It is not an automated or seamless migration:

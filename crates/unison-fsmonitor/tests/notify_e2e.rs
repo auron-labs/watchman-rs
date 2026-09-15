@@ -245,31 +245,6 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
         .expect("drain metadata change");
     assert_drain_contains(&mut stdout, "tracked.txt").await;
 
-    let renamed = first.join("renamed.txt");
-    std::fs::rename(&tracked, &renamed).expect("rename tracked file");
-    stdin
-        .write_all(b"WAIT first\n")
-        .await
-        .expect("wait for rename");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES first");
-    stdin
-        .write_all(b"CHANGES first\n")
-        .await
-        .expect("drain rename");
-    assert_drain_contains_any(&mut stdout, &["tracked.txt", "renamed.txt"]).await;
-
-    std::fs::remove_file(&renamed).expect("delete renamed file");
-    stdin
-        .write_all(b"WAIT first\n")
-        .await
-        .expect("wait for deletion");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES first");
-    stdin
-        .write_all(b"CHANGES first\n")
-        .await
-        .expect("drain deletion");
-    assert_drain_contains(&mut stdout, "renamed.txt").await;
-
     std::fs::create_dir_all(first.join("nested/tree")).expect("create nested tree");
     std::fs::write(first.join("nested/tree/file.txt"), b"nested").expect("create nested file");
     stdin
@@ -278,10 +253,41 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
         .expect("wait for nested tree");
     assert_eq!(next_line(&mut stdout).await, "CHANGES first");
     stdin
-        .write_all(b"CHANGES first\nRESET first\nRESET second\n")
+        .write_all(b"CHANGES first\n")
         .await
-        .expect("drain nested tree and reset");
+        .expect("drain nested tree");
     assert_drain_contains(&mut stdout, "nested/tree/file.txt").await;
+
+    // notify may send the two rename paths as separate backend events. Drain
+    // through a later same-watch marker so this assertion covers the complete
+    // rename notification without accepting the old path by itself.
+    let renamed = first.join("renamed.txt");
+    let marker = first.join("rename-marker.txt");
+    std::fs::rename(&tracked, &renamed).expect("rename tracked file");
+    std::fs::write(&marker, b"marker").expect("write rename marker");
+    let drained = drain_until_marker(&mut stdin, &mut stdout, "first", "rename-marker.txt").await;
+    assert!(
+        drained
+            .iter()
+            .any(|line| reports_path_or_ancestor(line, "renamed.txt")),
+        "expected renamed.txt, an ancestor, or a conservative root rescan before the rename marker; drained {drained:?}"
+    );
+
+    let deletion_marker = first.join("deletion-marker.txt");
+    std::fs::remove_file(&renamed).expect("delete renamed file");
+    std::fs::write(&deletion_marker, b"marker").expect("write deletion marker");
+    let drained = drain_until_marker(&mut stdin, &mut stdout, "first", "deletion-marker.txt").await;
+    assert!(
+        drained
+            .iter()
+            .any(|line| reports_path_or_ancestor(line, "renamed.txt")),
+        "expected renamed.txt, an ancestor, or a conservative root rescan before the deletion marker; drained {drained:?}"
+    );
+
+    stdin
+        .write_all(b"RESET first\nRESET second\n")
+        .await
+        .expect("reset replicas");
 
     drop(stdin);
     let output = child.wait_with_output().await.expect("wait helper");
@@ -357,56 +363,59 @@ async fn assert_drain_contains(
     stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     expected: &str,
 ) {
-    let expected = std::path::Path::new(expected);
-    let mut accepted_paths = Vec::new();
-    let mut current = Some(expected);
-    while let Some(path) = current {
-        accepted_paths.push(format!("RECURSIVE {}", path.display()));
-        current = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-    }
     let mut saw_expected = false;
+    let mut drained = Vec::new();
     loop {
         let line = next_line(stdout).await;
         if line == "DONE" {
             break;
         }
-        saw_expected |= accepted_paths.iter().any(|path| path == &line) || line == "RECURSIVE ";
+        drained.push(line.clone());
+        saw_expected |= reports_path_or_ancestor(&line, expected);
     }
     assert!(
         saw_expected,
-        "expected {expected:?}, an ancestor, or a conservative root rescan"
+        "expected {expected:?}, an ancestor, or a conservative root rescan; drained {drained:?}"
     );
 }
 
-async fn assert_drain_contains_any(
+async fn drain_until_marker(
+    stdin: &mut tokio::process::ChildStdin,
     stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    expected: &[&str],
-) {
-    let expected_paths = expected
-        .iter()
-        .map(std::path::Path::new)
-        .collect::<Vec<_>>();
-    let mut saw_expected = false;
+    replica: &str,
+    marker: &str,
+) -> Vec<String> {
+    let mut drained = Vec::new();
     loop {
-        let line = next_line(stdout).await;
-        if line == "DONE" {
-            break;
+        stdin
+            .write_all(format!("WAIT {replica}\n").as_bytes())
+            .await
+            .expect("wait for marker");
+        assert_eq!(next_line(stdout).await, format!("CHANGES {replica}"));
+        stdin
+            .write_all(format!("CHANGES {replica}\n").as_bytes())
+            .await
+            .expect("drain marker event");
+        let mut saw_marker = false;
+        loop {
+            let line = next_line(stdout).await;
+            if line == "DONE" {
+                break;
+            }
+            saw_marker |= reports_path_or_ancestor(&line, marker);
+            drained.push(line);
         }
-        saw_expected |= line == "RECURSIVE "
-            || expected_paths.iter().any(|path| {
-                let relative = line.strip_prefix("RECURSIVE ");
-                relative.is_some_and(|value| {
-                    let value = std::path::Path::new(value);
-                    value == *path || path.starts_with(value)
-                })
-            });
+        if saw_marker {
+            return drained;
+        }
     }
-    assert!(
-        saw_expected,
-        "expected one of {expected:?}, an ancestor, or a conservative root rescan"
-    );
+}
+
+fn reports_path_or_ancestor(line: &str, expected: &str) -> bool {
+    line.strip_prefix("RECURSIVE ").is_some_and(|value| {
+        let value = std::path::Path::new(value);
+        value.as_os_str().is_empty() || std::path::Path::new(expected).starts_with(value)
+    })
 }
 
 async fn next_line(

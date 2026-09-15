@@ -46,7 +46,7 @@ async fn rust_daemon_phase8_connector_discovery_and_request_parity() {
 
     let sockname: GetSockNameResponse = client.generic_request(&["get-sockname"]).await.unwrap();
     assert_eq!(sockname.sockname, Some(sock.clone()));
-    assert_eq!(sockname.unix_domain, None);
+    assert_eq!(sockname.unix_domain, Some(sock.clone()));
 
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(root.join("nested")).unwrap())
@@ -85,7 +85,7 @@ async fn rust_daemon_phase8_watchman_sock_precedence_over_cli_discovery() {
         .unwrap();
     let sockname: GetSockNameResponse = client.generic_request(&["get-sockname"]).await.unwrap();
     assert_eq!(sockname.sockname, Some(sock.clone()));
-    assert_eq!(sockname.unix_domain, None);
+    assert_eq!(sockname.unix_domain, Some(sock.clone()));
 
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(root.join("nested")).unwrap())

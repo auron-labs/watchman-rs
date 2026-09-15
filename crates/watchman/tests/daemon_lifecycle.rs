@@ -4800,5 +4800,11 @@ fn assert_independent_sockname_response(frame: &[u8], socket: &std::path::Path) 
         Some(IndependentBserStringKind::Byte),
         "CLI BSER output must retain Watchman's byte-string sockname field"
     );
-    assert!(response.object_field(b"unix_domain").is_none());
+    assert_eq!(
+        response
+            .object_field(b"unix_domain")
+            .and_then(IndependentBserValue::as_text),
+        Some(expected.as_str()),
+        "CLI BSER output must retain Watchman's unix_domain field"
+    );
 }

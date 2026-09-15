@@ -1412,7 +1412,7 @@ fn write_envelope(
             stream.write_all(&bytes)?;
         }
         Encoding::BserV2 => {
-            let envelope = bser_v2_response_with_byte_strings(envelope);
+            let envelope = bser_response_with_byte_sockname(envelope);
             let options = if envelope.get("error").is_some() {
                 serde_bser::ser::SerializerOptions::v2_error(encoding.capabilities)
             } else {
@@ -1427,37 +1427,6 @@ fn write_envelope(
         }
     }
     Ok(())
-}
-
-fn bser_v2_response_with_byte_strings(envelope: &serde_json::Value) -> serde_json::Value {
-    let mut envelope = bser_response_with_byte_sockname(envelope);
-    convert_response_text_to_byte_strings(&mut envelope, None);
-    envelope
-}
-
-fn convert_response_text_to_byte_strings(value: &mut serde_json::Value, field_name: Option<&str>) {
-    if protocol_value::as_byte_string(value).is_some() {
-        return;
-    }
-
-    match value {
-        serde_json::Value::Array(items) => {
-            for item in items {
-                convert_response_text_to_byte_strings(item, None);
-            }
-        }
-        serde_json::Value::Object(object) => {
-            for (key, item) in object {
-                convert_response_text_to_byte_strings(item, Some(key));
-            }
-        }
-        // Query clocks are protocol strings, unlike file names and most
-        // response text. Keep their JSON type when encoding BSER v2.
-        serde_json::Value::String(text) if !matches!(field_name, Some("version" | "clock")) => {
-            *value = protocol_value::byte_string_value(text.as_bytes());
-        }
-        _ => {}
-    }
 }
 
 /// Watchman's BSER `get-sockname` response carries the socket path as a byte
@@ -1969,18 +1938,25 @@ mod tests {
     }
 
     #[test]
-    fn writes_bser_v2_responses_with_byte_strings() {
+    fn writes_bser_v2_responses_with_text_for_valid_utf8_values() {
         let mut output = Vec::new();
         let expected =
             json!({"version": crate::PACKAGE_VERSION, "config": {"ignore_dirs": ["build"]}});
         write_envelope(&mut output, Encoding::BserV2, &expected).unwrap();
 
         let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
-        let decoded = bser_value_to_json(decoded).unwrap();
-        assert_eq!(decoded["version"], crate::PACKAGE_VERSION);
+        let serde_bser::value::Value::Object(decoded) = decoded else {
+            panic!("expected object response");
+        };
+        let serde_bser::value::Value::Object(config) = &decoded["config"] else {
+            panic!("expected config object");
+        };
+        let serde_bser::value::Value::Array(ignore_dirs) = &config["ignore_dirs"] else {
+            panic!("expected ignore_dirs array");
+        };
         assert_eq!(
-            crate::protocol_value::as_byte_string(&decoded["config"]["ignore_dirs"][0]),
-            Some(b"build".to_vec())
+            ignore_dirs[0],
+            serde_bser::value::Value::Utf8String("build".into())
         );
     }
 
@@ -1991,11 +1967,15 @@ mod tests {
         write_envelope(&mut output, Encoding::BserV2, &expected).unwrap();
 
         let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
-        let decoded = bser_value_to_json(decoded).unwrap();
-        assert_eq!(decoded["clock"], "c:1:2:3");
+        let serde_bser::value::Value::Object(decoded) = decoded else {
+            panic!("expected object response");
+        };
+        let serde_bser::value::Value::Array(files) = &decoded["files"] else {
+            panic!("expected files array");
+        };
         assert_eq!(
-            crate::protocol_value::as_byte_string(&decoded["files"][0]),
-            Some(b"file".to_vec())
+            files[0],
+            serde_bser::value::Value::Utf8String("file".into())
         );
     }
 

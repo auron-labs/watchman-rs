@@ -416,6 +416,42 @@ fn usable_same_version_statefile_is_updated_after_protocol_mutation() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_root_does_not_prevent_persisting_representable_roots_and_triggers() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let valid_root = temp_root("persist-valid-root");
+    let byte_root_parent = temp_root("persist-byte-root-parent");
+    let byte_root = byte_root_parent.join(OsStr::from_bytes(b"root\xff"));
+    fs::create_dir(&byte_root).unwrap();
+    let statefile = temp_root("persist-byte-root-state").join("state.json");
+
+    let mut roots = RootRegistry::default();
+    roots.watch_path(&valid_root).unwrap();
+    roots.watch_path(&byte_root).unwrap();
+    let mut triggers = TriggerRegistry::default();
+    triggers
+        .register(
+            &fs::canonicalize(&valid_root).unwrap(),
+            json!({"name":"build","command":["echo","ok"]}),
+            "c:0:0".to_string(),
+        )
+        .unwrap();
+
+    save_statefile(&statefile, &roots, &triggers).unwrap();
+
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(statefile).unwrap()).unwrap();
+    let watched = saved["watched"].as_array().unwrap();
+    assert_eq!(watched.len(), 1);
+    assert_eq!(
+        watched[0]["path"],
+        json!(fs::canonicalize(&valid_root).unwrap())
+    );
+    assert_eq!(watched[0]["triggers"][0]["name"], "build");
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "watchman-server-persistence-state-{}-{}",

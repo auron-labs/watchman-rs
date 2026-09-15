@@ -277,6 +277,7 @@ fn rejects_malformed_bser_fixture() {
     assert!(result.is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn get_sockname_fixtures_match_live_protocol_state_envelope() {
     let manifest = load_manifest();
