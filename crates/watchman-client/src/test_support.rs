@@ -47,3 +47,24 @@ where
 pub fn decode_bser_value(buf: &[u8]) -> Result<Value, Error> {
     bunser(buf)
 }
+
+pub fn decode_hex_fixture(input: &str) -> Vec<u8> {
+    let digits: Vec<_> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    assert_eq!(
+        digits.len() % 2,
+        0,
+        "fixture hex must contain complete bytes"
+    );
+    digits
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).expect("fixture hex must be ASCII");
+            u8::from_str_radix(text, 16).expect("fixture hex must be valid")
+        })
+        .collect()
+}

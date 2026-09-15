@@ -2,8 +2,9 @@
 
 ## Clean-checkout gate
 
-The `clean-checkout` CI job runs on supported Linux and macOS hosts. It uses
-locked dependencies and runs:
+The configured `clean-checkout` CI job targets Linux x86_64, macOS 15 Intel,
+and macOS 15 arm64 hosts. It verifies the declared architecture, uses locked
+dependencies, and runs:
 
 ```sh
 mise exec -- cargo build --locked --workspace
@@ -13,7 +14,7 @@ mise exec -- cargo test --locked --workspace --doc
 mise exec -- cargo test --locked --workspace --tests -- --test-threads=1
 ```
 
-After installing Unison, the same CI job also proves real `-repeat watch`
+After installing Unison, the same CI job requires real `-repeat watch`
 acceptance with each backend forced:
 
 ```sh
@@ -23,10 +24,18 @@ UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman \
   mise exec -- cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
 ```
 
-CI also retains a Windows locked build-and-test job and a dedicated Ubuntu
-parity job for the pinned, ignored Rust-vs-upstream C++ smoke test. The parity
-wrapper validates the full profile, rejects an absent or mismatched oracle, and
-requires exactly the declared scenario set.
+The workflow also configures a Windows locked build-and-test job plus dedicated
+Ubuntu and native macOS parity jobs. The latter builds the exact source-pinned
+upstream oracle rather than using Homebrew's Watchman binary, then runs the
+FSEvents case-rename, churn, and recrawl regression on temporary
+case-insensitive APFS and case-sensitive APFSX images. The source-build receipt
+is revalidated against the checkout and executable; its digest is local-build
+identity, not a cross-host reproducibility claim. The parity wrapper validates
+the full profile, rejects an absent or mismatched oracle, and requires exactly
+the declared scenario set. The APFS tests use host-generated ordinary FSEvents
+changes but inject the documented dropped-stream classification; they do not
+claim that hosted CI induces a kernel overflow. Workflow configuration is not a
+record of a successful CI run.
 
 ## What the tests cover
 

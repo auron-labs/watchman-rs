@@ -38,12 +38,33 @@ jobs:
       - name: Audit committed lockfile for vulnerabilities
         run: cargo audit --file Cargo.lock
 
+  protocol-corpus:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Replay checked-in protocol corpus and framing regressions
+        run: |
+          cargo test --locked -p serde_bser --lib protocol_corpus
+          cargo test --locked -p watchman-client --test framing
+          cargo test --locked -p watchman --lib \
+            daemon_framing_replays_fragmented_and_coalesced_protocol_corpus_frames
+          cargo test --locked -p watchman --lib \
+            daemon_rejects_malformed_protocol_corpus_values_after_framing
+
   clean-checkout:
     strategy:
       matrix:
-        os:
-          - ubuntu-22.04
-          - macos-latest
+        include:
+          - os: ubuntu-22.04
+            architecture: x86_64
+          - os: macos-15-intel
+            architecture: x86_64
+          - os: macos-15
+            architecture: arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -53,6 +74,13 @@ jobs:
           components: rustfmt, clippy
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
+      - name: Verify declared runner architecture
+        run: |
+          actual=$(uname -m)
+          if [[ "$actual" != "${{ matrix.architecture }}" ]]; then
+            echo "runner architecture does not match the declared profile host" >&2
+            exit 1
+          fi
       - name: Install Unison on Linux
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y unison
@@ -104,5 +132,70 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y /tmp/watchman.deb
           echo '2200f65fcfe997b91648ea44c003037fce03105368b599489f7c9c3c1d87410f  /usr/bin/watchman' | sha256sum --check
+      - name: Install pinned independent Watchman consumers
+        run: bash scripts/install-pinned-watchman-consumers.sh
       - name: Run Rust vs pinned upstream parity gate
         run: WATCHMAN_CPP_BIN=/usr/bin/watchman bash scripts/run-compatibility-parity.sh
+
+  macos-parity:
+    strategy:
+      matrix:
+        include:
+          - os: macos-15-intel
+            architecture: x86_64
+          - os: macos-15
+            architecture: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Verify declared runner architecture
+        run: |
+          actual=$(uname -m)
+          if [[ "$actual" != "${{ matrix.architecture }}" ]]; then
+            echo "runner architecture does not match the declared profile host" >&2
+            exit 1
+          fi
+      - name: Build pinned upstream Watchman oracle
+        run: bash scripts/install-pinned-macos-watchman.sh /tmp/watchman-oracle >> "$GITHUB_ENV"
+      - name: Install pinned independent Watchman consumers
+        run: bash scripts/install-pinned-watchman-consumers.sh
+      - name: Install Bash 5 for parity gate
+        run: brew install bash
+      - name: Run Rust vs pinned upstream parity gate
+        run: |
+          parity_bash="$(brew --prefix bash)/bin/bash"
+          bash_version=$("$parity_bash" --version | head -n1)
+          [[ $bash_version == 'GNU bash, version 5.'* ]] || {
+            echo "macOS parity requires Homebrew Bash 5" >&2
+            exit 1
+          }
+          "$parity_bash" scripts/run-compatibility-parity.sh
+      - name: Create APFS case-sensitivity roots
+        run: |
+          image_dir="$RUNNER_TEMP/watchman-apfs-images"
+          mkdir -p "$image_dir"
+          for mode in insensitive sensitive; do
+            image="$image_dir/$mode.dmg"
+            mount="$RUNNER_TEMP/watchman-apfs-$mode"
+            filesystem=APFS
+            environment=FSEVENTS_CASE_INSENSITIVE_ROOT
+            if [[ $mode == sensitive ]]; then
+              filesystem=APFSX
+              environment=FSEVENTS_CASE_SENSITIVE_ROOT
+            fi
+            hdiutil create -quiet -size 64m -fs "$filesystem" -volname "watchman-$mode" "$image"
+            mkdir "$mount"
+            hdiutil attach -nobrowse -mountpoint "$mount" "$image"
+            echo "$environment=$mount" >> "$GITHUB_ENV"
+          done
+      - name: Exercise native FSEvents, case, churn, and recrawl behavior
+        run: cargo test --locked -p watchman --test fsevents_watcher -- --ignored --test-threads=1
+      - name: Detach APFS case-sensitivity roots
+        if: always()
+        run: |
+          hdiutil detach "$RUNNER_TEMP/watchman-apfs-insensitive" || true
+          hdiutil detach "$RUNNER_TEMP/watchman-apfs-sensitive" || true

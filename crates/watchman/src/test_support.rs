@@ -7,7 +7,9 @@
 
 use std::sync::{Mutex, OnceLock};
 
-pub use watchman_client::test_support::{decode_bser, decode_bser_value, split_bser_frames};
+pub use watchman_client::test_support::{
+    decode_bser, decode_bser_value, decode_hex_fixture, split_bser_frames,
+};
 
 pub fn env_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();

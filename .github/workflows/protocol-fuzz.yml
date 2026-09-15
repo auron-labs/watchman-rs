@@ -1,0 +1,28 @@
+name: scheduled protocol fuzz regressions
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bounded-fuzz:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Run bounded codec fuzz regression
+        run: >-
+          timeout 180s cargo test --locked -p serde_bser --lib
+          bounded_codec_fuzz_regression -- --ignored
+      - name: Run bounded framing fuzz regression
+        run: >-
+          timeout 180s cargo test --locked -p watchman-client --test framing
+          bounded_framing_fuzz_regression -- --ignored

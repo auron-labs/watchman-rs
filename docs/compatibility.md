@@ -37,10 +37,16 @@ binary under test when it is the oracle. A distribution `watchman` found on
 
 ## Supported boundary
 
-The supported-host entries are the declared target boundary, not a claim that
-every target has completed platform-specific certification. C00 freezes this
-boundary and its Linux oracle; macOS FSEvents and APFS evidence is deferred to
-C08, as required by the compatibility specification.
+This is a declared, owner-only local boundary, not a claim that every gate has
+run for the checkout from which this document is read. Linux qualification uses
+the immutable Ubuntu package above. macOS qualification builds only upstream
+source revision `8e0ba724d85de2c89f48161807e878667b9ed089` with the exact
+command in `scripts/install-pinned-macos-watchman.sh`; it rejects any other
+revision and never substitutes a Homebrew `watchman` binary. Its build receipt
+records the clean checkout remote/revision, source directory, executable path,
+reported version, and executable SHA-256. The gate recomputes those live
+checkout and executable values; this digest identifies one local build and is
+not claimed to reproduce across hosts.
 
 | Surface | Supported profile |
 | --- | --- |
@@ -165,15 +171,19 @@ The complete omitted optional capability list in
 subscription, synchronization, state, direct-watch, SCM, and saved-state
 capabilities.
 
-## Current C00 evidence
+## Current compatibility evidence
 
-The required parity job currently runs on Ubuntu 24.04 amd64 against the
-pinned Ubuntu Watchman package and executable recorded above. This is the only
-host in `evidence_hosts` and is the only host for which this ticket claims
-process-level parity evidence. macOS remains a declared target, but its native
-FSEvents, case-sensitive/case-insensitive APFS, case-only rename, churn, and
-recrawl evidence belongs to C08; no macOS parity job is claimed here because
-the pinned oracle artifact is Linux-only.
+The configured qualification targets are Ubuntu 24.04 amd64, macOS 15 Intel,
+and macOS 15 arm64. The macOS gate builds the pinned source oracle, runs the
+fail-closed parity harness, and includes a real FSEvents watch, detected host
+case sensitivity, a case-only rename, rapid churn, and recrawl recovery on
+separate temporary APFS and APFSX images. The process parity scenario provides
+the daemon-level recrawl comparison; the native test proves both filesystems
+reach the live FSEvents ordinary-event path. It injects the documented
+FSEvents dropped-stream classification into that attached root's production
+watcher-outcome path; hosted CI does not claim to reliably cause a kernel
+overflow. The profile and workflow define required evidence; they do not report
+a successful CI execution.
 
 ## Evidence gate
 
@@ -199,6 +209,28 @@ skips. Every scenario named by `test_configuration.required_scenarios` must
 complete successfully, with no extra executed scenario. The readiness,
 socket-response, and shutdown bounds are five, 15, and three seconds
 respectively.
+
+## Independent consumer evidence
+
+The parity gate also runs three installed, pinned Watchman clients against each
+isolated daemon: `pywatchman` 3.0.0, `fb-watchman` 2.0.2, and Rust
+`watchman_client` 0.9.0. Their exact test inputs are recorded in
+`compatibility-profile.json` and locked in
+`tests/compatibility-consumers/`. Each client performs a version request,
+`watch-project`, and a name-only query through the daemon's isolated socket.
+The consumer runner does not discover or launch an upstream executable, and a
+missing client dependency is a failing parity result rather than a skip.
+
+## Release and helper qualification gates
+
+Before publishing a supported archive, the configured release gate verifies
+the checksum-selected, host-native archive in a clean runtime: packaged
+discovery and auto-spawn, watch, query, subscription acknowledgement and
+delivery, forced packaged Unison helper use, diagnostics, shutdown, and
+optional-state removal. Separately, the configured supported-host jobs run real
+Unison `-repeat watch` with `UNISON_FSMONITOR_BACKEND=watchman` and `=notify`;
+each forced mode must prove the backend it selected. These are required gates,
+not evidence that either gate has run in a particular local checkout.
 
 The compatibility profile is evidence for the declared surface only. It does
 not claim Windows release support, multi-user or remote operation, unsupported

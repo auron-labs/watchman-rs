@@ -1462,6 +1462,7 @@ mod tests {
     use crate::session::ClientSession;
     #[cfg(unix)]
     use crate::socket_perms::{DirectoryHandle, SockAccess};
+    use crate::test_support::decode_hex_fixture;
     use serde_bser::frame::MAX_FRAME_BYTES;
     use serde_json::json;
 
@@ -1527,6 +1528,40 @@ mod tests {
 
         frame.extend_from_slice(&truncated);
         assert_eq!(try_split_request(&frame).unwrap(), Some(frame.len()));
+    }
+
+    #[test]
+    fn daemon_framing_replays_fragmented_and_coalesced_protocol_corpus_frames() {
+        let success = decode_hex_fixture(include_str!(
+            "../../../tests/protocol-corpus/success-envelope.hex"
+        ));
+        let error = decode_hex_fixture(include_str!(
+            "../../../tests/protocol-corpus/error-envelope.hex"
+        ));
+
+        for split_at in 0..success.len() {
+            assert_eq!(try_split_request(&success[..split_at]).unwrap(), None);
+        }
+        assert_eq!(try_split_request(&success).unwrap(), Some(success.len()));
+
+        let mut coalesced = success;
+        coalesced.extend_from_slice(&error);
+        assert_eq!(
+            try_split_request(&coalesced).unwrap(),
+            Some(coalesced.len() - error.len())
+        );
+    }
+
+    #[test]
+    fn daemon_rejects_malformed_protocol_corpus_values_after_framing() {
+        for fixture in [
+            include_str!("../../../tests/protocol-corpus/malformed-negative-nested-length.hex"),
+            include_str!("../../../tests/protocol-corpus/malformed-payload-boundary.hex"),
+        ] {
+            let frame = decode_hex_fixture(fixture);
+            assert_eq!(try_split_request(&frame).unwrap(), Some(frame.len()));
+            assert!(decode_request(&frame).is_err());
+        }
     }
 
     #[test]

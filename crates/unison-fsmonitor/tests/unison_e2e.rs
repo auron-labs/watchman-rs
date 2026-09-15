@@ -44,6 +44,10 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
         .stderr(Stdio::null());
     if let Some(socket) = fixture.socket.as_ref() {
         command.env("WATCHMAN_SOCK", socket);
+    } else {
+        // A successful native run must not be explained by a daemon selected
+        // through the ambient environment.
+        command.env("WATCHMAN_SOCK", fixture.base.join("no-watchman.sock"));
     }
     let mut child = command.spawn().expect("start Unison repeat watch");
 
@@ -51,6 +55,9 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
     // event that proves helper-driven watch mode. The bounded polling below
     // is also the test timeout and kills the child on every exit path.
     tokio::time::sleep(Duration::from_secs(2)).await;
+    if backend == "watchman" {
+        assert_watchman_backend_selected(&fixture).await;
+    }
     std::fs::write(fixture.left.join("changed.txt"), b"changed").expect("write source change");
     let target = fixture.right.join("changed.txt");
     let mut synchronized = false;
@@ -68,6 +75,32 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
     assert!(
         synchronized,
         "Unison did not synchronize the watched file within ten seconds"
+    );
+}
+
+async fn assert_watchman_backend_selected(fixture: &Fixture) {
+    let watched_root = fixture
+        .left
+        .canonicalize()
+        .expect("canonicalize Watchman fixture root");
+    let output = Command::new(watchman_binary())
+        .args(["--no-spawn", "--output-encoding=json", "watch-list"])
+        .env(
+            "WATCHMAN_SOCK",
+            fixture.socket.as_ref().expect("Watchman fixture socket"),
+        )
+        .output()
+        .await
+        .expect("query isolated Watchman daemon");
+    assert!(
+        output.status.success(),
+        "Watchman backend query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response = String::from_utf8(output.stdout).expect("Watchman watch-list UTF-8 JSON");
+    assert!(
+        response.contains(watched_root.to_str().expect("UTF-8 Watchman fixture root")),
+        "forced Watchman acceptance did not register its root with the isolated daemon: {response}"
     );
 }
 

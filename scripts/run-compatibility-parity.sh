@@ -46,6 +46,54 @@ if (( ${#profile_digests[@]} != 1 )); then
   exit 2
 fi
 expected_digest=${profile_digests[0]}
+actual_digest=
+
+if [[ $(uname -s) == Darwin ]]; then
+  expected_revision=$(sed -nE '/"macos_oracle"/,/^[[:space:]]*}/ s/^[[:space:]]*"source_revision": "([0-9a-f]{40})",?$/\1/p' "$profile")
+  if [[ -z "$expected_revision" || ${WATCHMAN_ORACLE_SOURCE_REVISION:-} != "$expected_revision" ]]; then
+    printf 'macOS parity requires the pinned source-built oracle revision %s\n' "$expected_revision" >&2
+    exit 1
+  fi
+else
+  expected_revision=
+fi
+
+validate_macos_oracle() {
+  local receipt=${WATCHMAN_ORACLE_RECEIPT:-}
+  local source_dir=${WATCHMAN_ORACLE_SOURCE_DIR:-}
+  [[ -f "$receipt" && -n "$source_dir" ]] || {
+    printf 'macOS parity requires an oracle receipt and source directory\n' >&2
+    return 1
+  }
+  local repository revision receipt_source oracle version digest actual_digest
+  repository=$(sed -nE 's/^repository=(.+)$/\1/p' "$receipt")
+  revision=$(sed -nE 's/^revision=([0-9a-f]{40})$/\1/p' "$receipt")
+  receipt_source=$(sed -nE 's/^source_dir=(.+)$/\1/p' "$receipt")
+  oracle=$(sed -nE 's/^oracle=(.+)$/\1/p' "$receipt")
+  version=$(sed -nE 's/^version=(.+)$/\1/p' "$receipt")
+  digest=$(sed -nE 's/^sha256=([0-9a-f]{64})$/\1/p' "$receipt")
+  [[ $repository == https://github.com/facebook/watchman.git && $revision == "$expected_revision" &&
+     $receipt_source == "$source_dir" && $oracle == "$WATCHMAN_CPP_BIN" &&
+     $version == 4.9.0* && -n $digest ]] || {
+    printf 'macOS oracle receipt does not match the pinned source/build identity\n' >&2
+    return 1
+  }
+  [[ $(git -C "$source_dir" remote get-url origin) == "$repository" &&
+     $(git -C "$source_dir" rev-parse HEAD) == "$revision" &&
+     -z $(git -C "$source_dir" status --porcelain) ]] || {
+    printf 'macOS oracle source checkout provenance is invalid\n' >&2
+    return 1
+  }
+  actual_digest=$(shasum -a 256 "$WATCHMAN_CPP_BIN" | awk '{print $1}')
+  [[ $actual_digest == "$digest" ]] || {
+    printf 'macOS oracle executable digest differs from its build receipt\n' >&2
+    return 1
+  }
+  [[ $("$WATCHMAN_CPP_BIN" --version) == "$version" ]] || {
+    printf 'macOS oracle executable version differs from its build receipt\n' >&2
+    return 1
+  }
+}
 
 mapfile -t required_scenarios < <(
   sed -nE 's/.*COMPATIBILITY_REQUIRED_SCENARIO: ([[:alnum:]_]+)[[:space:]]*$/\1/p' "$profile_log"
@@ -55,7 +103,9 @@ if (( ${#required_scenarios[@]} == 0 )); then
   exit 2
 fi
 
-if command -v sha256sum >/dev/null 2>&1; then
+if [[ -n "$expected_revision" ]]; then
+  validate_macos_oracle
+elif command -v sha256sum >/dev/null 2>&1; then
   actual_digest=$(sha256sum "$WATCHMAN_CPP_BIN" | awk '{print $1}')
 elif command -v shasum >/dev/null 2>&1; then
   actual_digest=$(shasum -a 256 "$WATCHMAN_CPP_BIN" | awk '{print $1}')
@@ -63,7 +113,7 @@ else
   printf 'no SHA-256 utility is available to validate the oracle\n' >&2
   exit 2
 fi
-if [[ "$actual_digest" != "$expected_digest" ]]; then
+if [[ -z "$expected_revision" && "$actual_digest" != "$expected_digest" ]]; then
   printf 'oracle digest mismatch: expected %s, got %s\n' "$expected_digest" "$actual_digest" >&2
   exit 1
 fi

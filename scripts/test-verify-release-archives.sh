@@ -4,7 +4,17 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 verifier=(bash "$root/scripts/verify-release-archives.sh")
 temporary_dir=$(mktemp -d "${TMPDIR:-/tmp}/test-verify-release-archives.XXXXXX")
-trap 'rm -rf "$temporary_dir"' EXIT
+unrelated_pid=
+cleanup_test() {
+  if [[ -n "$unrelated_pid" ]]; then
+    kill "$unrelated_pid" 2>/dev/null || true
+    wait "$unrelated_pid" 2>/dev/null || true
+  fi
+  rm -rf "$temporary_dir"
+}
+trap cleanup_test EXIT
+export VERIFY_TEST_LOG="$temporary_dir/packaged-commands.log"
+: > "$VERIFY_TEST_LOG"
 
 case "$(uname -s)" in
   Darwin) archive_os=macos ;;
@@ -36,42 +46,55 @@ set -euo pipefail
 runtime_dir="$XDG_RUNTIME_DIR/watchman"
 socket="$runtime_dir/watchman-$(id -u).sock"
 statefile="${socket%.sock}.state"
-case "${1:-}" in
-  --version)
-    exit 0
+printf '%s\n' "$*" >> "$VERIFY_TEST_LOG"
+
+if [[ " $* " == *' --version '* ]]; then
+  exit 0
+fi
+if [[ " $* " == *' watch-project '* ]]; then
+  mkdir -p "$runtime_dir"
+  : > "$runtime_dir/daemon"
+  printf '%s\n' "$socket" > "$runtime_dir/watchman-$(id -u).sockname"
+  if [[ -n ${VERIFY_TEST_PIDFILE_PID:-} ]]; then
+    for ((index = 1; index <= $#; index++)); do
+      if [[ ${!index} == --pidfile ]]; then
+        next_index=$((index + 1))
+        printf '%s\n' "$VERIFY_TEST_PIDFILE_PID" > "${!next_index}"
+        break
+      fi
+    done
+  fi
+  printf '{"watch":"%s"}\n' "${!#}"
+  exit 0
+fi
+if [[ " $* " == *' get-sockname '* ]]; then
+  [[ -f "$runtime_dir/daemon" ]]
+  printf '{"sockname":"%s"}\n' "$socket"
+  exit 0
+fi
+if [[ " $* " == *' shutdown-server '* ]]; then
+  [[ -f "$runtime_dir/daemon" ]] || exit 1
+  printf 'state\n' > "$statefile"
+  rm -f "$runtime_dir/daemon"
+  printf '{"shutdown-server":true}\n'
+  exit 0
+fi
+if [[ ${1:-} == diag ]]; then
+  [[ ${2:-} == --watchman-cli-path && ${3:-} == "$0" ]]
+  [[ -f "$runtime_dir/daemon" ]]
+  printf 'watchman diag report\n\n## discovery\n'
+  exit 0
+fi
+
+request=$(cat)
+[[ -f "$runtime_dir/daemon" ]]
+case "$request" in
+  *'"query"'*) printf '{"files":["archive-smoke.txt"]}\n' ;;
+  *'"subscribe"'*)
+    printf '{"subscribe":"archive-smoke"}\n'
+    printf '{"subscription":"archive-smoke","unilateral":true}\n'
     ;;
-  --foreground)
-    mkdir -p "$runtime_dir"
-    printf '%s\n' "$socket" > "$runtime_dir/watchman-$(id -u).sockname"
-    trap 'exit 0' TERM INT
-    while [[ ! -e "$runtime_dir/shutdown" ]]; do sleep 0.01; done
-    printf 'state\n' > "$statefile"
-    exit 0
-    ;;
-  --no-spawn)
-    case "${2:-}" in
-      get-sockname)
-        [[ -f "$runtime_dir/watchman-$(id -u).sockname" ]]
-        printf '{"sockname":"%s"}\n' "$socket"
-        ;;
-      shutdown-server)
-        : > "$runtime_dir/shutdown"
-        printf '{"shutdown-server":true}\n'
-        ;;
-      *) exit 1 ;;
-    esac
-    ;;
-  diag)
-    [[ ${2:-} == --watchman-cli-path && ${3:-} == "$0" ]]
-    printf 'watchman diag report\n\n## discovery\n'
-    ;;
-  shutdown-server)
-    : > "$runtime_dir/shutdown"
-    printf '{"shutdown-server":true}\n'
-    ;;
-  *)
-    exit 1
-    ;;
+  *) exit 1 ;;
 esac
 EOF
   chmod +x "$package/watchman"
@@ -84,6 +107,7 @@ set -euo pipefail
 [[ -z ${WATCHMAN_CPP_BINARY+x} && -z ${WATCHMAN_BINARY+x} && -z ${WATCHMAN_USE_RUST+x} ]]
 [[ -z ${WATCHMAN_RUST_BINARY+x} && -z ${WATCHMAN_CONFIG_FILE+x} ]]
 "$UNISON_FSMONITOR_WATCHMAN" --no-spawn get-sockname >/dev/null
+[[ ${VERIFY_TEST_HELPER_FAIL:-} != 1 ]]
 while IFS= read -r request; do
   case "$request" in
     'VERSION 1') printf 'VERSION 1\n' ;;
@@ -115,6 +139,26 @@ write_checksums
 "${verifier[@]}" "$dist"
 
 if [[ "$archive_os" != other && "$archive_arch" != other ]]; then
+  grep -Fq 'watch-project' "$VERIFY_TEST_LOG"
+  grep -Fq 'get-sockname' "$VERIFY_TEST_LOG"
+  grep -Fq -- '--json-command' "$VERIFY_TEST_LOG"
+  grep -Fq 'diag --watchman-cli-path' "$VERIFY_TEST_LOG"
+  if grep -Fq -- '--foreground' "$VERIFY_TEST_LOG"; then
+    printf 'archive verifier must exercise detached auto-spawn, not foreground startup\n' >&2
+    exit 1
+  fi
+
+  sleep 30 &
+  unrelated_pid=$!
+  VERIFY_TEST_PIDFILE_PID=$unrelated_pid expect_failure
+  kill -0 "$unrelated_pid" 2>/dev/null || {
+    printf 'archive verifier signaled an unrelated PID from a stale pidfile\n' >&2
+    exit 1
+  }
+  kill "$unrelated_pid"
+  wait "$unrelated_pid" 2>/dev/null || true
+  unrelated_pid=
+
   rm "$archive"
   create_archive "$dist/watchman_0.0.0_other_other.tar.gz"
   write_checksums
@@ -134,6 +178,13 @@ if [[ "$archive_os" != other && "$archive_arch" != other ]]; then
   rm "$dist"/*.tar.gz
   create_archive "$archive"
   write_checksums
+
+  shutdown_count=$(grep -Fc 'shutdown-server' "$VERIFY_TEST_LOG" || true)
+  VERIFY_TEST_HELPER_FAIL=1 expect_failure
+  [[ $(grep -Fc 'shutdown-server' "$VERIFY_TEST_LOG" || true) -gt $shutdown_count ]] || {
+    printf 'archive verifier did not stop the auto-spawned daemon after a failed smoke\n' >&2
+    exit 1
+  }
 fi
 
 rm "$dist/checksums.txt"

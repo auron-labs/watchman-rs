@@ -23,9 +23,9 @@ fail() {
 [[ -f "$checksums_file" ]] || fail "release checksums not found: $checksums_file"
 
 temporary_dir=$(mktemp -d "${TMPDIR:-/tmp}/verify-release-archives.XXXXXX")
-archive_daemon_pid=
 archive_daemon_cli=
 archive_daemon_runtime=
+archive_daemon_pidfile=
 
 run_archive_shutdown() {
   [[ -n "$archive_daemon_cli" && -n "$archive_daemon_runtime" ]] || return 0
@@ -41,18 +41,59 @@ run_archive_shutdown() {
     "$archive_daemon_cli" --no-spawn shutdown-server >/dev/null 2>&1 || true
 }
 
-stop_archive_daemon() {
-  if [[ -n "${archive_daemon_pid:-}" ]] && kill -0 "$archive_daemon_pid" 2>/dev/null; then
-    run_archive_shutdown
-    for _ in {1..20}; do
-      kill -0 "$archive_daemon_pid" 2>/dev/null || break
-      sleep 0.05
-    done
-    kill "$archive_daemon_pid" 2>/dev/null || true
-    wait "$archive_daemon_pid" 2>/dev/null || true
-  fi
+is_archive_daemon_process() {
+  local pid=$1
+  local command
+
+  command=$(ps -ww -p "$pid" -o command= 2>/dev/null) || return 1
+  [[ "$command" == *"$archive_daemon_cli"* && "$command" == *"$archive_daemon_pidfile"* ]]
 }
-trap 'stop_archive_daemon; rm -rf "$temporary_dir"' EXIT
+
+stop_archive_daemon() {
+  local pid=
+
+  run_archive_shutdown
+  [[ -f "$archive_daemon_pidfile" ]] || return 0
+  pid=$(<"$archive_daemon_pidfile")
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+
+  for _ in {1..20}; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+  done
+
+  if ! is_archive_daemon_process "$pid"; then
+    echo "refusing to signal unverified archive daemon PID $pid" >&2
+    return 1
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in {1..20}; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+  done
+
+  if ! is_archive_daemon_process "$pid"; then
+    echo "refusing to force-stop unverified archive daemon PID $pid" >&2
+    return 1
+  fi
+  kill -KILL "$pid" 2>/dev/null || true
+  for _ in {1..20}; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+  done
+
+  echo "packaged archive daemon PID $pid did not stop" >&2
+  return 1
+}
+cleanup_archive_smoke() {
+  local result=$?
+
+  stop_archive_daemon || result=1
+  rm -rf "$temporary_dir"
+  trap - EXIT
+  exit "$result"
+}
+trap cleanup_archive_smoke EXIT
 archive_names="$temporary_dir/archive-names"
 checksum_names="$temporary_dir/checksum-names"
 
@@ -146,25 +187,33 @@ archive_smoke() {
   local archive_root
   local runtime_socket
   local statefile
+  local watch_output
+  local query_output
+  local subscription_output
   local discovered=
 
   archive_runtime=$(mktemp -d "$temporary_dir/runtime.XXXXXX")
   archive_daemon_cli=$watchman
   archive_daemon_runtime=$archive_runtime
+  archive_daemon_pidfile="$archive_runtime/watchman.pid"
   chmod 700 "$archive_runtime"
   runtime_socket="$archive_runtime/watchman/watchman-$(id -u).sock"
   statefile="${runtime_socket%.sock}.state"
   archive_root=$(mktemp -d "$temporary_dir/root.XXXXXX")
   chmod 700 "$archive_root"
   printf '{}\n' > "$archive_root/.watchmanconfig"
+  printf 'archive smoke\n' > "$archive_root/archive-smoke.txt"
   run_packaged "$watchman" --version
 
-  run_packaged "$watchman" --foreground >"$temporary_dir/watchman.log" 2>&1 &
-  archive_daemon_pid=$!
+  # This request starts the detached daemon through the archive's own CLI.
+  # Do not pre-start a foreground daemon: discovery and auto-spawn are part of
+  # the installed-artifact contract being checked here.
+  watch_output=$(run_packaged "$watchman" --pidfile "$archive_daemon_pidfile" watch-project "$archive_root")
+  grep -Fq '"watch"' <<<"$watch_output" ||
+    fail "packaged watchman did not watch the archive smoke root"
 
-  # Probe the packaged CLI until the foreground daemon has published its
-  # endpoint. This checks the same discovery route the helper uses, rather
-  # than assuming a startup delay or injecting WATCHMAN_SOCK.
+  # Probe the packaged CLI until the auto-spawned daemon has published its
+  # endpoint. This checks discovery instead of injecting WATCHMAN_SOCK.
   for _ in {1..100}; do
     if discovered=$(run_packaged "$watchman" --no-spawn get-sockname 2>/dev/null) &&
       grep -Fq "$runtime_socket" <<<"$discovered"; then
@@ -175,6 +224,18 @@ archive_smoke() {
   if [[ -z "$discovered" ]] || ! grep -Fq "$runtime_socket" <<<"$discovered"; then
     fail "packaged watchman did not publish its discovery socket"
   fi
+
+  query_output=$(printf '["query","%s",{"fields":["name"]}]\n' "$archive_root" |
+    run_packaged "$watchman" --no-spawn --json-command)
+  grep -Fq 'archive-smoke.txt' <<<"$query_output" ||
+    fail "packaged watchman query did not return the archive smoke file"
+
+  subscription_output=$(printf '["subscribe","%s","archive-smoke",{"fields":["name"]}]\n' "$archive_root" |
+    run_packaged "$watchman" --no-spawn --json-command)
+  grep -Fq '"subscribe":"archive-smoke"' <<<"$subscription_output" ||
+    fail "packaged watchman did not acknowledge the archive smoke subscription"
+  grep -Fq '"subscription":"archive-smoke"' <<<"$subscription_output" ||
+    fail "packaged watchman did not emit the archive smoke subscription result"
 
   # Forced Watchman mode cannot fall back to native notifications. The helper
   # receives the archive's daemon explicitly, while WATCHMAN_SOCK stays unset
@@ -204,15 +265,15 @@ EOF
   grep -Fq '## discovery' <<<"$diag_output" ||
     fail "packaged watchman diag did not discover the daemon"
 
-  run_archive_shutdown
-  wait "$archive_daemon_pid"
-  archive_daemon_pid=
-  archive_daemon_cli=
-  archive_daemon_runtime=
+  stop_archive_daemon
 
   [[ -f "$statefile" ]] || fail "packaged watchman did not write optional state"
   rm "$statefile"
   [[ ! -e "$statefile" ]] || fail "optional Watchman state could not be removed"
+
+  archive_daemon_cli=
+  archive_daemon_runtime=
+  archive_daemon_pidfile=
 }
 
 if [[ "$host_archive_os" != unsupported && "$host_archive_arch" != unsupported ]]; then

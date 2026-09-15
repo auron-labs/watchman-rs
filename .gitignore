@@ -72,3 +72,5 @@ Cargo.lock
 !Cargo.lock
 /target/
 /parity.log
+__pycache__/
+*.py[cod]

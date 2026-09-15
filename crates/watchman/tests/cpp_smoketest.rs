@@ -62,9 +62,11 @@ struct CompatibilityProfile {
     profile: String,
     claim: String,
     oracle: OracleProfile,
+    macos_oracle: MacosOracleProfile,
     supported_hosts: Vec<CompatibilityHost>,
     evidence_hosts: Vec<CompatibilityEvidenceHost>,
     rust_revision: RustRevision,
+    independent_consumers: Vec<IndependentConsumerProfile>,
     relevant_defaults: RelevantDefaults,
     configuration: ConfigurationProfile,
     discovery: DiscoveryProfile,
@@ -84,6 +86,17 @@ struct OracleProfile {
     distribution: String,
     package_sha256: String,
     executable_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MacosOracleProfile {
+    repository: String,
+    source_revision: String,
+    version: String,
+    installer: String,
+    build_command: String,
+    receipt: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +122,15 @@ struct RustRevision {
     source_revision: String,
     toolchain: String,
     build_features: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IndependentConsumerProfile {
+    language: String,
+    package: String,
+    version: String,
+    entry_point: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,6 +366,24 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
         "oracle.executable_sha256",
         &profile.oracle.executable_sha256,
     );
+    assert_eq!(
+        profile.macos_oracle.repository,
+        "https://github.com/facebook/watchman.git"
+    );
+    assert_eq!(
+        profile.macos_oracle.source_revision,
+        profile.oracle.source_revision
+    );
+    assert_eq!(profile.macos_oracle.version, profile.oracle.version);
+    assert_eq!(
+        profile.macos_oracle.installer,
+        "scripts/install-pinned-macos-watchman.sh"
+    );
+    assert_eq!(
+        profile.macos_oracle.build_command,
+        "./autogen.sh && ./configure --prefix=PREFIX && make -j2 && make install"
+    );
+    assert!(profile.macos_oracle.receipt.contains("SHA-256"));
 
     assert!(
         !profile.supported_hosts.is_empty(),
@@ -354,20 +394,20 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
         assert_nonempty("supported_hosts.architecture", &host.architecture);
         assert_nonempty("supported_hosts.watcher", &host.watcher);
     }
-    assert!(
-        profile
-            .supported_hosts
-            .iter()
-            .any(|host| host.os == "linux" && host.architecture == "x86_64"),
-        "supported_hosts must include Linux x86_64"
-    );
-    assert!(
-        profile
-            .supported_hosts
-            .iter()
-            .any(|host| host.os == "macos"),
-        "supported_hosts must include macOS"
-    );
+    let expected_hosts = [
+        ("linux", "x86_64", "inotify"),
+        ("macos", "x86_64", "fsevents"),
+        ("macos", "arm64", "fsevents"),
+    ];
+    assert_eq!(profile.supported_hosts.len(), expected_hosts.len());
+    for (os, architecture, watcher) in expected_hosts {
+        assert!(
+            profile.supported_hosts.iter().any(|host| {
+                host.os == os && host.architecture == architecture && host.watcher == watcher
+            }),
+            "supported_hosts must include {os} {architecture} with {watcher}"
+        );
+    }
 
     assert!(
         !profile.evidence_hosts.is_empty(),
@@ -385,6 +425,24 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
         }),
         "evidence_hosts must include the pinned Ubuntu parity runner"
     );
+    for (architecture, runner) in [("x86_64", "macos-15-intel"), ("arm64", "macos-15")] {
+        assert!(
+            profile.evidence_hosts.iter().any(|host| {
+                host.os == "macos" && host.architecture == architecture && host.runner == runner
+            }),
+            "evidence_hosts must include the pinned macOS {architecture} parity runner"
+        );
+    }
+    for host in &profile.evidence_hosts {
+        assert!(
+            profile.supported_hosts.iter().any(|supported| {
+                supported.os == host.os && supported.architecture == host.architecture
+            }),
+            "evidence host {} {} is not a declared supported host",
+            host.os,
+            host.architecture
+        );
+    }
 
     assert_nonempty(
         "rust_revision.source_revision",
@@ -400,6 +458,34 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
                 .all(|feature| !feature.is_empty()),
         "rust_revision.build_features contains an empty feature"
     );
+
+    assert_eq!(profile.independent_consumers.len(), 3);
+    let expected_consumers = [
+        ("python", "pywatchman", "3.0.0", "pywatchman.client"),
+        (
+            "node",
+            "fb-watchman",
+            "2.0.2",
+            "require('fb-watchman').Client",
+        ),
+        (
+            "rust",
+            "watchman_client",
+            "0.9.0",
+            "watchman_client::Connector",
+        ),
+    ];
+    for (language, package, version, entry_point) in expected_consumers {
+        assert!(
+            profile.independent_consumers.iter().any(|consumer| {
+                consumer.language == language
+                    && consumer.package == package
+                    && consumer.version == version
+                    && consumer.entry_point == entry_point
+            }),
+            "independent consumer is not pinned: {language} {package} {version}"
+        );
+    }
 
     assert!(!profile.relevant_defaults.root_files.is_empty());
     for root_file in &profile.relevant_defaults.root_files {
@@ -665,7 +751,20 @@ fn validate_configured_parity_binaries() {
         let profile = compatibility_profile();
         validate_compatibility_profile(&profile);
 
-        validate_parity_binaries(&oracle, &rust_bin, &profile.oracle.executable_sha256)
+        if cfg!(target_os = "macos") {
+            let revision = std::env::var("WATCHMAN_ORACLE_SOURCE_REVISION")
+                .map_err(|_| "macOS parity requires WATCHMAN_ORACLE_SOURCE_REVISION".to_string())?;
+            if revision != profile.macos_oracle.source_revision {
+                return Err(format!(
+                    "macOS oracle source revision mismatch: expected {}, got {revision}",
+                    profile.macos_oracle.source_revision
+                ));
+            }
+            let digest = executable_sha256(&oracle)?;
+            validate_parity_binaries(&oracle, &rust_bin, &digest)
+        } else {
+            validate_parity_binaries(&oracle, &rust_bin, &profile.oracle.executable_sha256)
+        }
     });
     if let Err(error) = result {
         panic!("compatibility profile gate failed: {error}");
@@ -3001,6 +3100,59 @@ async fn cpp_and_rust_daemons_match_on_trigger_overlap_scenario() {
         serde_json::to_string_pretty(&rust_snapshot).unwrap(),
         serde_json::to_string_pretty(&cpp_snapshot).unwrap()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned independent Python, Node, and Rust Watchman clients"]
+async fn cpp_and_rust_daemons_accept_pinned_independent_consumers() {
+    let _guard = cpp_parity_test_lock().await;
+    let cpp_bin = std::env::var_os("WATCHMAN_CPP_BIN")
+        .expect("compatibility profile gate requires WATCHMAN_CPP_BIN");
+    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
+        .map(PathBuf::from)
+        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
+
+    for implementation in [
+        Implementation::Rust { bin: rust_bin },
+        Implementation::Cpp {
+            bin: PathBuf::from(cpp_bin.clone()),
+        },
+    ] {
+        let paths = scenario_paths(&format!("independent-consumers-{}", implementation.name()));
+        fs::create_dir_all(&paths.root).expect("consumer root should be creatable");
+        fs::write(paths.root.join(".watchmanconfig"), b"{}\n")
+            .expect("consumer root configuration should be writable");
+        fs::write(paths.root.join("consumer.txt"), b"consumer evidence\n")
+            .expect("consumer fixture should be writable");
+
+        let mut daemon = spawn_daemon(&implementation, &paths);
+        wait_for_socket(&mut daemon, &paths.sock);
+        let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/run-independent-watchman-consumers.sh");
+        let output = Command::new(runner)
+            .arg(&paths.sock)
+            .arg(&paths.root)
+            .output()
+            .expect("independent consumer runner should launch");
+        assert!(
+            output.status.success(),
+            "{} independent consumers failed: stdout={} stderr={}",
+            implementation.name(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let shutdown = run_cli_json_request(
+            implementation.bin(),
+            &[
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "shutdown-server",
+            ],
+        );
+        assert!(shutdown.get("shutdown-server").is_some());
+        daemon.wait(Duration::from_secs(5));
+    }
 }
 
 #[derive(Clone)]

@@ -799,3 +799,113 @@ fn short_reader_still_decodes_a_valid_frame() {
         Value::Bool(true)
     );
 }
+
+fn corpus_hex(input: &str) -> Vec<u8> {
+    let digits: Vec<_> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    assert_eq!(
+        digits.len() % 2,
+        0,
+        "fixture hex must contain complete bytes"
+    );
+    digits
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).expect("fixture hex must be ASCII");
+            u8::from_str_radix(text, 16).expect("fixture hex must be valid")
+        })
+        .collect()
+}
+
+#[test]
+fn protocol_corpus_preserves_envelopes_byte_strings_templates_and_singletons() {
+    for (fixture, field) in [
+        (
+            include_str!("../../../../tests/protocol-corpus/success-envelope.hex"),
+            "version",
+        ),
+        (
+            include_str!("../../../../tests/protocol-corpus/error-envelope.hex"),
+            "error",
+        ),
+        (
+            include_str!("../../../../tests/protocol-corpus/unilateral-envelope.hex"),
+            "unilateral",
+        ),
+    ] {
+        let Value::Object(fields) = from_slice::<Value>(&corpus_hex(fixture)).unwrap() else {
+            panic!("corpus envelope should be an object");
+        };
+        assert!(fields.contains_key(field));
+    }
+
+    let Value::Object(byte_string) = from_slice::<Value>(&corpus_hex(include_str!(
+        "../../../../tests/protocol-corpus/byte-string.hex"
+    )))
+    .unwrap() else {
+        panic!("byte-string corpus value should be an object");
+    };
+    assert!(matches!(
+        byte_string.get("name"),
+        Some(Value::ByteString(bytes)) if **bytes == [0xff, 0x00]
+    ));
+
+    let Value::Array(rows) = from_slice::<Value>(&corpus_hex(include_str!(
+        "../../../../tests/protocol-corpus/template-skip-null.hex"
+    )))
+    .unwrap() else {
+        panic!("template corpus value should be an array");
+    };
+    let Value::Object(first) = &rows[0] else {
+        panic!("first template row should be an object");
+    };
+    assert_eq!(first.get("ghi"), Some(&Value::Null));
+    let Value::Object(second) = &rows[1] else {
+        panic!("second template row should be an object");
+    };
+    assert!(!second.contains_key("def"));
+
+    let Value::Object(result) = from_slice::<Value>(&corpus_hex(include_str!(
+        "../../../../tests/protocol-corpus/singleton-result.hex"
+    )))
+    .unwrap() else {
+        panic!("singleton corpus value should be an object");
+    };
+    let Some(Value::Array(files)) = result.get("files") else {
+        panic!("singleton corpus result should contain files");
+    };
+    assert_eq!(files.len(), 1);
+    assert!(
+        matches!(&files[0], Value::Object(file) if matches!(file.get("exists"), Some(Value::Bool(true))) && matches!(file.get("size"), Some(Value::Integer(1))))
+    );
+}
+
+#[test]
+fn protocol_corpus_rejects_malformed_nested_lengths_and_boundaries() {
+    for fixture in [
+        include_str!("../../../../tests/protocol-corpus/malformed-negative-nested-length.hex"),
+        include_str!("../../../../tests/protocol-corpus/malformed-payload-boundary.hex"),
+    ] {
+        assert!(from_slice::<Value>(&corpus_hex(fixture)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "scheduled bounded codec fuzz regression"]
+fn bounded_codec_fuzz_regression() {
+    let mut state = 0x6a09_e667_f3bc_c909_u64;
+    for _ in 0..20_000 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let len = (state as usize % 256) + 1;
+        let mut input = vec![0; len];
+        for byte in &mut input {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = (state >> 32) as u8;
+        }
+        let _ = from_slice::<Value>(&input);
+    }
+}

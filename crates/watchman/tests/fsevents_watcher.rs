@@ -19,6 +19,74 @@ use watchman::watcher::{
 };
 use watchman::watcher_fsevents::translate_fsevents_notify_event;
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the CI-created APFS case-sensitive and case-insensitive roots"]
+fn native_fsevents_observes_case_rename_churn_and_recrawl() {
+    use std::time::{Duration, Instant};
+    use watchman::fs_detect::detect_case_sensitivity;
+    for (variable, expected_case_sensitive) in [
+        ("FSEVENTS_CASE_INSENSITIVE_ROOT", false),
+        ("FSEVENTS_CASE_SENSITIVE_ROOT", true),
+    ] {
+        let mount = std::env::var_os(variable).unwrap_or_else(|| panic!("{variable} is required"));
+        let root = PathBuf::from(mount).join(format!("watchman-fsevents-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(
+            detect_case_sensitivity(&root).expect("detect APFS case sensitivity"),
+            expected_case_sensitive,
+            "{variable} has the wrong case-sensitivity mode"
+        );
+
+        let mut registry = RootRegistry::default();
+        let watched = registry.watch_path_with_watcher(&root, "fsevents").unwrap();
+        watched.prepare_for_use().unwrap();
+        assert_eq!(watched.backend_name().as_deref(), Some("fsevents"));
+
+        let before = root.join("CaseProbe");
+        let after = root.join("caseprobe");
+        fs::write(&before, b"before").unwrap();
+        fs::rename(&before, &after).unwrap();
+        for index in 0..128 {
+            fs::write(root.join(format!("churn-{index}")), b"change").unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut outcomes = Vec::new();
+        while Instant::now() < deadline {
+            outcomes.extend(watched.sync_from_backend().unwrap());
+            if !outcomes.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, WatcherOutcome::ApplyEvents(changes) if !changes.is_empty())),
+            "FSEvents did not report native filesystem activity for {variable}"
+        );
+        assert!(after.exists());
+        assert_eq!(before.exists(), !expected_case_sensitive);
+
+        // Ordinary changes above come from the host FSEvents stream. A dropped
+        // stream cannot be induced reliably on a hosted runner, so inject its
+        // documented classification and feed that production outcome through
+        // the same attached root's normal watcher application path.
+        let recrawl = classify_fsevents_event(&root, FseventsEvent::Dropped);
+        assert_eq!(
+            recrawl,
+            WatcherOutcome::DesyncedRecrawl {
+                reason: "UserDropped".to_string()
+            }
+        );
+        watched.apply_watcher_outcome(recrawl);
+        assert!(watched.is_fresh_instance());
+        assert_eq!(watched.view().recrawl_info().unwrap().reason, "UserDropped");
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
 #[test]
 fn dropped_fsevents_map_to_desynced_recrawl() {
     let outcome = classify_fsevents_event(Path::new("/tmp/root"), FseventsEvent::Dropped);

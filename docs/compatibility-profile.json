@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profile": "qualified-owner-only-local",
-  "claim": "owner-only local compatibility profile for the declared Linux and macOS targets; C00 parity evidence is Linux x86_64",
+  "claim": "declared owner-only local compatibility boundary for Linux x86_64/inotify and macOS x86_64/arm64/FSEvents; qualification requires the configured fail-closed gates and is not established by this profile alone",
   "oracle": {
     "project": "facebook/watchman",
     "version": "4.9.0",
@@ -11,6 +11,14 @@
     "distribution": "Ubuntu 24.04 amd64 package watchman 4.9.0-7build4",
     "package_sha256": "b043bdeaef144ea68fe8423d2e19fa7c3c9b40789609d8bdc3925d62af144ec2",
     "executable_sha256": "2200f65fcfe997b91648ea44c003037fce03105368b599489f7c9c3c1d87410f"
+  },
+  "macos_oracle": {
+    "repository": "https://github.com/facebook/watchman.git",
+    "source_revision": "8e0ba724d85de2c89f48161807e878667b9ed089",
+    "version": "4.9.0",
+    "installer": "scripts/install-pinned-macos-watchman.sh",
+    "build_command": "./autogen.sh && ./configure --prefix=PREFIX && make -j2 && make install",
+    "receipt": "repository, clean checkout revision, source directory, executable path, version, and executable SHA-256; the gate recomputes every live provenance field and digest"
   },
   "supported_hosts": [
     {"os": "linux", "architecture": "x86_64", "watcher": "inotify"},
@@ -23,6 +31,18 @@
       "architecture": "x86_64",
       "runner": "ubuntu-24.04",
       "oracle": "Ubuntu 24.04 amd64 watchman 4.9.0-7build4 package"
+    },
+    {
+      "os": "macos",
+      "architecture": "x86_64",
+      "runner": "macos-15-intel",
+      "oracle": "facebook/watchman source 8e0ba724d85de2c89f48161807e878667b9ed089 built by scripts/install-pinned-macos-watchman.sh"
+    },
+    {
+      "os": "macos",
+      "architecture": "arm64",
+      "runner": "macos-15",
+      "oracle": "facebook/watchman source 8e0ba724d85de2c89f48161807e878667b9ed089 built by scripts/install-pinned-macos-watchman.sh"
     }
   ],
   "rust_revision": {
@@ -30,6 +50,26 @@
     "toolchain": "stable (rustc 1.98.1)",
     "build_features": []
   },
+  "independent_consumers": [
+    {
+      "language": "python",
+      "package": "pywatchman",
+      "version": "3.0.0",
+      "entry_point": "pywatchman.client"
+    },
+    {
+      "language": "node",
+      "package": "fb-watchman",
+      "version": "2.0.2",
+      "entry_point": "require('fb-watchman').Client"
+    },
+    {
+      "language": "rust",
+      "package": "watchman_client",
+      "version": "0.9.0",
+      "entry_point": "watchman_client::Connector"
+    }
+  ],
   "relevant_defaults": {
     "root_files": [".watchmanconfig", ".hg", ".git", ".svn"],
     "default_socket": "$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock (or the system temp directory fallback)",
@@ -309,7 +349,8 @@
       "cpp_and_rust_daemons_match_on_trigger_restart_scenario",
       "cpp_and_rust_daemons_match_on_trigger_del_persistence_scenario",
       "cpp_and_rust_daemons_match_on_trigger_recrawl_scenario",
-      "cpp_and_rust_daemons_match_on_trigger_overlap_scenario"
+      "cpp_and_rust_daemons_match_on_trigger_overlap_scenario",
+      "cpp_and_rust_daemons_accept_pinned_independent_consumers"
     ],
     "approved_skips": [],
     "first_failure_trace": "operation and wire traces are printed with the first failure"

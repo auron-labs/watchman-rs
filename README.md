@@ -204,6 +204,10 @@ The pinned oracle, supported boundary, and evidence rules are documented in
 limited to executable paths in that profile; unsupported optional capabilities
 are documented there.
 
+The required parity job also installs the pinned Python, Node, and Rust
+Watchman client fixtures under `tests/compatibility-consumers/`; they are
+process-level evidence against both isolated daemons, not runtime dependencies.
+
 ## Documentation
 
 Start here if you want more detail:

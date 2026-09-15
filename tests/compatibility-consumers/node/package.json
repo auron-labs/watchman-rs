@@ -1,0 +1,8 @@
+{
+  "name": "watchman-independent-node-consumer",
+  "private": true,
+  "version": "0.1.0",
+  "dependencies": {
+    "fb-watchman": "2.0.2"
+  }
+}
