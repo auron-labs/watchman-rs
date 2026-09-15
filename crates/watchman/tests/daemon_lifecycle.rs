@@ -3157,6 +3157,12 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
     write_json_stream_request(&mut client, &json!(["watch", root.clone()]));
     let watch = read_json_stream_response(&mut client);
     assert!(watch["watch"].is_string(), "watch response: {watch}");
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        watch["watcher"],
+        json!("fsevents"),
+        "the macOS settling scenario must use the native watcher: {watch}"
+    );
 
     write_json_stream_request(
         &mut client,
