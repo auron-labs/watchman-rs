@@ -34,11 +34,15 @@ The workspace has three crates:
 
 ## Quick start
 
-### 1. Build or install `watchman`
+### 1. Choose a launch path
 
-If you want a released binary, the release workflow publishes archives and a Homebrew formula through `aaronflorey/homebrew-tap`.
+Supported releases are Linux x86_64 and macOS x86_64/arm64 `tar.gz` archives,
+each containing `watchman`, `unison-fsmonitor`, and `LICENSE` in one top-level
+directory. Only the latest release is supported. For checksum verification and
+the exact archive launch steps, see [Getting started](docs/getting-started.md).
 
-If you want to build from this checkout, the repo is pinned to stable Rust with `mise.toml`:
+To build from a clean checkout, the repo is pinned to stable Rust with
+`mise.toml`:
 
 ```sh
 mise exec -- cargo build --workspace
@@ -50,7 +54,7 @@ Without `mise`:
 cargo build --workspace
 ```
 
-If you want the binary on your `PATH` from this checkout:
+To install both binaries from this checkout on your `PATH`:
 
 ```sh
 cargo install --path crates/watchman
@@ -61,23 +65,8 @@ cargo install --path crates/unison-fsmonitor
 
 `watchman` daemonizes by default on Unix. Without `--unix-listener-path`, it binds the default per-user runtime socket (`$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`):
 
-### Use with Unison
-
-Install `unison-fsmonitor` on every machine hosting a local Unison replica,
-then place it beside `unison` or on `PATH`. It speaks only the V1 helper
-protocol on stdout; diagnostics are sent to stderr.
-
-By default the helper tries Watchman when its first watch is requested, then
-uses native recursive notifications if Watchman is unavailable. Set
-`UNISON_FSMONITOR_BACKEND=watchman` or `notify` to require one backend, and
-set `UNISON_FSMONITOR_WATCHMAN=/path/to/watchman` to select a daemon CLI. The
-Watchman discovery order is `WATCHMAN_SOCK`, this explicit executable, a
-sibling `watchman` binary, then `PATH`.
-
-For a bounded local smoke check, run Unison with `-repeat watch`, edit a file,
-and confirm one synchronization occurs without restarting Unison. Linux and
-macOS archives include both binaries. Windows is built and tested as a
-workspace platform, but no Windows release artifact is published yet.
+Use `--foreground` while first launching or troubleshooting so startup errors
+and logs stay in the terminal:
 
 ```sh
 watchman --foreground
@@ -106,13 +95,35 @@ Useful optional path overrides:
 Unless `--no-save-state` is used, the daemon saves best-effort state beside its
 selected Unix listener. The default `.sock` listener uses
 `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state` (or
-`$TMP/watchman-<euid>/watchman-<euid>.state` when the runtime directory is
-unset); a custom `/path/name.sock` listener uses `/path/name.sock.state`.
+`${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state` when the runtime
+directory is unset); a custom `/path/name.sock` listener uses
+`/path/name.sock.state`.
 Clean same-version restarts restore watched roots and trigger registrations.
 Unusable, corrupt, unreadable, unsupported, or partial state starts
 conservatively and is not overwritten for that daemon run. State is not
 crash-durable, and upstream state import or byte-identical state compatibility
 is not supported.
+
+### Use with Unison
+
+Install `unison-fsmonitor` on every machine hosting a local Unison replica,
+then place it beside `unison` or on `PATH`. It speaks only the V1 helper
+protocol on stdout; diagnostics are sent to stderr.
+
+By default the helper tries Watchman when its first watch is requested, then
+uses native recursive notifications if Watchman is unavailable. Set
+`UNISON_FSMONITOR_BACKEND=watchman` or `notify` to require one backend, and
+set `UNISON_FSMONITOR_WATCHMAN=/path/to/watchman` to select a daemon CLI. The
+Watchman discovery order is `WATCHMAN_SOCK`, this explicit executable, a
+sibling `watchman` binary, then `PATH`.
+
+For a bounded local smoke check, run Unison with `-repeat watch`, edit a file,
+and confirm one synchronization occurs without restarting Unison. Linux and
+macOS archives include both binaries. Windows is built and tested as a
+workspace platform, but no Windows release artifact is published yet.
+
+See [Getting started](docs/getting-started.md#use-with-unison) for an archive
+or checkout command that exposes the helper to Unison.
 
 ### 3. Talk to that daemon
 
@@ -140,6 +151,14 @@ watchman diag
 printing raw configuration, environment values, command output, state or log
 contents, or full local paths.
 
+### 4. Stop or remove it
+
+Press Ctrl-C to stop a foreground daemon. To stop a daemonized default daemon
+without starting a new one, run `watchman --no-spawn shutdown-server`. For an
+explicit socket, use `WATCHMAN_SOCK=/path/to/socket watchman --no-spawn
+shutdown-server`. See [Troubleshooting](docs/troubleshooting.md#stop-remove-or-downgrade)
+for optional-state removal and uninstall or downgrade steps.
+
 ## A few things worth knowing up front
 
 - On Unix, omitting `--foreground` causes a double-fork daemon launch. Use `--foreground` when you want logs and startup errors in the current terminal.
@@ -164,10 +183,11 @@ Local setup and release notes live in [`docs/development.md`](docs/development.m
 The CI-backed workspace commands are:
 
 ```sh
-mise exec -- cargo build --workspace
-mise exec -- cargo test --workspace
+mise exec -- cargo build --locked --workspace
 mise exec -- cargo fmt --check
-mise exec -- cargo clippy --workspace --all-targets -- -D warnings
+mise exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
+mise exec -- cargo test --locked --workspace --doc
+mise exec -- cargo test --locked --workspace --tests -- --test-threads=1
 ```
 
 Without `mise`, run the same `cargo` commands directly.

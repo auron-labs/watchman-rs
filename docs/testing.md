@@ -1,31 +1,32 @@
 # Testing
 
-## Primary checks
+## Clean-checkout gate
 
-The repository’s documented verification commands are:
+The `clean-checkout` CI job runs on supported Linux and macOS hosts. It uses
+locked dependencies and runs:
 
 ```sh
-mise exec -- cargo build --workspace
-mise exec -- cargo test --workspace
+mise exec -- cargo build --locked --workspace
 mise exec -- cargo fmt --check
-mise exec -- cargo clippy --workspace --all-targets -- -D warnings
+mise exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
+mise exec -- cargo test --locked --workspace --doc
+mise exec -- cargo test --locked --workspace --tests -- --test-threads=1
 ```
 
-Without `mise`:
+After installing Unison, the same CI job also proves real `-repeat watch`
+acceptance with each backend forced:
 
 ```sh
-cargo build --workspace
-cargo test --workspace
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=notify \
+  mise exec -- cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
+UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman \
+  mise exec -- cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
 ```
 
-CI runs workspace build/test on Linux, macOS, and Windows, then adds a
-dedicated Ubuntu parity job for the pinned, ignored Rust-vs-upstream C++ smoke
-test. The parity wrapper validates the full profile, rejects an absent or
-mismatched oracle, and requires exactly the declared scenario set.
-The separate Unison job runs the helper and real `-repeat watch` acceptance in
-both forced native and forced Watchman modes on Linux and macOS.
+CI also retains a Windows locked build-and-test job and a dedicated Ubuntu
+parity job for the pinned, ignored Rust-vs-upstream C++ smoke test. The parity
+wrapper validates the full profile, rejects an absent or mismatched oracle, and
+requires exactly the declared scenario set.
 
 ## What the tests cover
 
@@ -47,8 +48,7 @@ From the source tree, tests are concentrated around:
   `crates/unison-fsmonitor/tests`; its Watchman test creates an isolated daemon
   and marked runtime directory.
 - To run real Unison acceptance locally, use
-  `UNISON_BIN="$(command -v unison)" cargo test -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1`.
-  Set `UNISON_FSMONITOR_BACKEND=notify` or `watchman` to match either CI mode.
+  either forced-backend command above after installing Unison.
 - If you are debugging a failing `audit`, remember that exit code `2` means the Watchman query failed, while `1` means the diff found filesystem differences.
 - To run the required parity gate locally, provide the absolute path to the
   executable matching [`compatibility-profile.json`](compatibility-profile.json)

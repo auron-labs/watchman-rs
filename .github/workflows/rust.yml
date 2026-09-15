@@ -18,10 +18,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
-      - name: Install Rust stable with lint components
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
       - name: Verify committed lockfile
@@ -30,10 +28,6 @@ jobs:
         run: bash scripts/check-release-publication-order.sh
       - name: Test release archive verifier
         run: bash scripts/test-verify-release-archives.sh
-      - name: Check formatting
-        run: cargo fmt --check
-      - name: Lint workspace
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   audit:
     runs-on: ubuntu-22.04
@@ -44,14 +38,44 @@ jobs:
       - name: Audit committed lockfile for vulnerabilities
         run: cargo audit --file Cargo.lock
 
-  test:
+  clean-checkout:
     strategy:
       matrix:
         os:
           - ubuntu-22.04
           - macos-latest
-          - windows-latest
     runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust stable with verification components
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Install Unison on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y unison
+      - name: Install Unison on macOS
+        if: runner.os == 'macOS'
+        run: brew install unison
+      - name: Build locked workspace
+        run: cargo build --locked --workspace
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test workspace doctests
+        run: cargo test --locked --workspace --doc
+      - name: Test workspace
+        run: cargo test --locked --workspace --tests -- --test-threads=1
+      - name: Prove real Unison native watch mode
+        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=notify cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
+      - name: Prove real Unison Watchman watch mode
+        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
+
+  test:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust stable
@@ -82,31 +106,3 @@ jobs:
           echo '2200f65fcfe997b91648ea44c003037fce03105368b599489f7c9c3c1d87410f  /usr/bin/watchman' | sha256sum --check
       - name: Run Rust vs pinned upstream parity gate
         run: WATCHMAN_CPP_BIN=/usr/bin/watchman bash scripts/run-compatibility-parity.sh
-
-  unison:
-    strategy:
-      matrix:
-        os:
-          - ubuntu-22.04
-          - macos-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-      - name: Install Unison on Linux
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y unison
-      - name: Install Unison on macOS
-        if: runner.os == 'macOS'
-        run: brew install unison
-      - name: Test helper protocol and native backend
-        run: cargo test --locked -p unison-fsmonitor -- --test-threads=1
-      - name: Build isolated Watchman daemon for acceptance
-        run: cargo build --locked -p watchman
-      - name: Prove real Unison native watch mode
-        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=notify cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
-      - name: Prove real Unison Watchman watch mode
-        run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1

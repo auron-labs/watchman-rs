@@ -115,16 +115,21 @@ diagnostic report in all builds.
 
 ## Notes
 
+- `watchman --foreground` runs the daemon in the current terminal; Ctrl-C
+  stops it. A request-mode invocation without `--foreground` can auto-spawn a
+  background daemon. Stop a running daemon without spawning one with
+  `watchman --no-spawn shutdown-server`; set `WATCHMAN_SOCK` first for a custom
+  listener.
 - If the first argument is not `audit`, `diag`, or `rage`, `watchman` falls back to the daemon startup parser in `crates/watchman/src/args.rs`.
 - In Unix compatibility request mode, socket resolution is `--sockname`, then
   `WATCHMAN_SOCK`, then the published discovery file
   `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sockname` (or
-  `$TMP/watchman-<euid>/watchman-<euid>.sockname` when `XDG_RUNTIME_DIR` is
-  unset), then the default socket at the matching path with `.sock` in place
-  of `.sockname` when it exists. The discovery file is an owner-only regular
-  text file containing one socket path. If none connect, the CLI background
-  auto-spawns at the selected explicit/environment endpoint or default socket
-  unless `--no-spawn` is present.
+  `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sockname` when
+  `XDG_RUNTIME_DIR` is unset), then the default socket at the matching path
+  with `.sock` in place of `.sockname` when it exists. The discovery file is
+  an owner-only regular text file containing one socket path. If none connect,
+  the CLI background auto-spawns at the selected explicit/environment endpoint
+  or default socket unless `--no-spawn` is present.
 - Invoking `watchman` with no command now follows the upstream null-command behavior: it connects to the daemon, spawning it if needed, and exits successfully without printing a response.
 - The upstream short aliases `-U` / `-u` / `-o` / `-f` are accepted for compatibility alongside `--sockname`, `--unix-listener-path`, `--logfile`, and `--foreground`.
 - `--log-level=0|1|2` is accepted for daemon startup compatibility and currently maps to `off`, `error`, and `debug`.

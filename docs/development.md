@@ -33,8 +33,12 @@ Without `mise`, run the same `cargo` commands directly.
 
 Binary packaging builds both `watchman` and `unison-fsmonitor` for Linux
 x86_64, macOS x86_64, and macOS arm64. Archives include both executables and
-the license, and the Homebrew formula installs both. Windows is built and
-tested in the workspace but has no release artifact yet.
+the license under one `watchman_<version>_<platform>_<arch>` directory, and
+the Homebrew formula installs both. They are `tar.gz` assets accompanied by
+`checksums.txt`; the release workflow verifies the exact archives before
+uploading them or updating the formula. Windows is built and tested in the
+workspace but has no release artifact yet. Only the latest release is
+supported.
 
 `crates/serde_bser` gets its own `release-please` tag and GitHub release but is not published to crates.io by automation.
 

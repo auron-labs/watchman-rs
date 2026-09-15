@@ -49,17 +49,17 @@ C08, as required by the compatibility specification.
 | Protocol | JSON and the supported BSER v1/v2 negotiation paths |
 | Commands | `clock`, `find`, `get-config`, `get-pid`, `get-sockname`, `list-capabilities`, `query`, `shutdown-server`, `trigger`, `trigger-del`, `trigger-list`, `version`, `watch-del`, `watch-del-all`, `watch-list`, `watch-project` |
 | Root markers | `.watchmanconfig`, `.hg`, `.git`, `.svn` |
-| Default socket | `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`, or `$TMP/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is unset |
-| State | Unix default is adjacent to the selected listener: the normal `.sock` uses `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state` (or `$TMP/watchman-<euid>/watchman-<euid>.state` fallback); custom `/path/name` uses `/path/name.state`, including `name.sock.state` |
+| Default socket | `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`, or `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is unset |
+| State | Unix default is adjacent to the selected listener: the normal `.sock` uses `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state` (or `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state` fallback); custom `/path/name` uses `/path/name.state`, including `name.sock.state` |
 | Trigger settling | The local `.watchmanconfig` `settle` quiet period (upstream default 20 ms); upstream query `settle_period`/`settle_timeout` fields are not claimed |
 | Rust build | Stable Rust, with the revision and toolchain recorded in the machine-readable profile and parity evidence |
 
 The relevant defaults are root markers `.watchmanconfig`, `.hg`, `.git`, and
 `.svn`; the owner socket is `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`
-or `$TMP/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is
+or `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is
 unset. Unless `--no-save-state` is supplied, the normal default socket uses the
 adjacent `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state` statefile, or
-`$TMP/watchman-<euid>/watchman-<euid>.state` with the temporary-directory
+`${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state` with the temporary-directory
 fallback. A custom listener `/path/name` uses `/path/name.state`, so a custom
 `/path/name.sock` listener uses `/path/name.sock.state`. The profile records a 16 MiB request-frame limit,
 60-second query-lock and synchronization defaults, a 20-millisecond local

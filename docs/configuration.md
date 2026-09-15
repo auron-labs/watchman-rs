@@ -40,14 +40,14 @@ protocol error only if recovery is exhausted.
 | `--pidfile=PATH` | no | Write the daemon PID through a process lock file. |
 | `--named-pipe-path=PATH` | no (no-op on Unix) | Windows named-pipe path. It is accepted on Unix for CLI compatibility and ignored by the Unix-domain transport. |
 
-When `--unix-listener-path` is omitted for daemon startup, `watchman` binds the default per-user runtime socket path constructed by `default_socket_path()` in `crates/watchman/src/args.rs` and `crates/watchman/src/daemon.rs`: `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock` (falling back to `$TMP/watchman-<euid>/watchman-<euid>.sock` when `XDG_RUNTIME_DIR` is unset). An explicit `--unix-listener-path` or `--sockname` always wins over the default.
+When `--unix-listener-path` is omitted for daemon startup, `watchman` binds the default per-user runtime socket path constructed by `default_socket_path()` in `crates/watchman/src/args.rs` and `crates/watchman/src/daemon.rs`: `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock` (falling back to `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sock` when `XDG_RUNTIME_DIR` is unset). An explicit `--unix-listener-path` or `--sockname` always wins over the default.
 
 Unless `--no-save-state` is supplied, Unix daemon startup persists state adjacent
 to its selected listener. The normal default listener
 `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock` therefore uses
 `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state`; when `XDG_RUNTIME_DIR` is
 unset, the corresponding fallback is
-`$TMP/watchman-<euid>/watchman-<euid>.state`. A custom listener `/path/name`
+`${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state`. A custom listener `/path/name`
 uses `/path/name.state`, including `/path/name.sock.state` for a listener named
 `/path/name.sock`.
 
@@ -93,7 +93,7 @@ watchman --output-encoding bser-v2 get-sockname
 Unix compatibility request mode in the `watchman` binary does not shell out
 for its own daemon discovery. It reads the owner-only, single-line socket-path
 file at `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sockname` (or
-`$TMP/watchman-<euid>/watchman-<euid>.sockname` when `XDG_RUNTIME_DIR` is
+`${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sockname` when `XDG_RUNTIME_DIR` is
 unset), then tries the corresponding default `.sock` path if it exists. The
 daemon writes this file when it starts, including when it adopts an inherited
 `--inetd` listener. `--sockname` and `WATCHMAN_SOCK` take precedence over the

@@ -29,15 +29,69 @@ create_archive() {
   printf 'license\n' > "$package/LICENSE"
   cat > "$package/watchman" <<'EOF'
 #!/usr/bin/env bash
-[[ $1 == --version ]]
+set -euo pipefail
+
+[[ -z ${WATCHMAN_SOCK+x} && -z ${WATCHMAN_CPP_BINARY+x} && -z ${WATCHMAN_BINARY+x} ]]
+[[ -z ${WATCHMAN_USE_RUST+x} && -z ${WATCHMAN_RUST_BINARY+x} && -z ${WATCHMAN_CONFIG_FILE+x} ]]
+runtime_dir="$XDG_RUNTIME_DIR/watchman"
+socket="$runtime_dir/watchman-$(id -u).sock"
+statefile="${socket%.sock}.state"
+case "${1:-}" in
+  --version)
+    exit 0
+    ;;
+  --foreground)
+    mkdir -p "$runtime_dir"
+    printf '%s\n' "$socket" > "$runtime_dir/watchman-$(id -u).sockname"
+    trap 'exit 0' TERM INT
+    while [[ ! -e "$runtime_dir/shutdown" ]]; do sleep 0.01; done
+    printf 'state\n' > "$statefile"
+    exit 0
+    ;;
+  --no-spawn)
+    case "${2:-}" in
+      get-sockname)
+        [[ -f "$runtime_dir/watchman-$(id -u).sockname" ]]
+        printf '{"sockname":"%s"}\n' "$socket"
+        ;;
+      shutdown-server)
+        : > "$runtime_dir/shutdown"
+        printf '{"shutdown-server":true}\n'
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  diag)
+    [[ ${2:-} == --watchman-cli-path && ${3:-} == "$0" ]]
+    printf 'watchman diag report\n\n## discovery\n'
+    ;;
+  shutdown-server)
+    : > "$runtime_dir/shutdown"
+    printf '{"shutdown-server":true}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
 EOF
   chmod +x "$package/watchman"
   if [[ "$include_helper" == true ]]; then
     cat > "$package/unison-fsmonitor" <<'EOF'
 #!/usr/bin/env bash
-read -r request
-[[ $request == 'VERSION 1' ]]
-printf 'VERSION 1\n'
+set -euo pipefail
+[[ ${UNISON_FSMONITOR_BACKEND:-} == watchman ]]
+[[ -n ${UNISON_FSMONITOR_WATCHMAN:-} && -z ${WATCHMAN_SOCK+x} ]]
+[[ -z ${WATCHMAN_CPP_BINARY+x} && -z ${WATCHMAN_BINARY+x} && -z ${WATCHMAN_USE_RUST+x} ]]
+[[ -z ${WATCHMAN_RUST_BINARY+x} && -z ${WATCHMAN_CONFIG_FILE+x} ]]
+"$UNISON_FSMONITOR_WATCHMAN" --no-spawn get-sockname >/dev/null
+while IFS= read -r request; do
+  case "$request" in
+    'VERSION 1') printf 'VERSION 1\n' ;;
+    START\ *) printf 'OK\n' ;;
+    RESET\ *) ;;
+    *) exit 1 ;;
+  esac
+done
 EOF
     chmod +x "$package/unison-fsmonitor"
   fi

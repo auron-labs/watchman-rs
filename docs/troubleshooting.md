@@ -10,7 +10,10 @@
 - the daemon cannot write to the target directory,
 - an existing socket file is in the way.
 
-When `--unix-listener-path` is omitted, the default path is `$XDG_RUNTIME_DIR/watchman-<euid>.sock` (or the system temp dir if `XDG_RUNTIME_DIR` is unset). Ensure that directory exists and is writable.
+When `--unix-listener-path` is omitted, the default path is
+`$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock` (or
+`${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sock` when
+`XDG_RUNTIME_DIR` is unset). Ensure that directory exists and is writable.
 
 **Fix:** Use an existing writable directory, either by setting `XDG_RUNTIME_DIR` or by passing an explicit path:
 
@@ -85,6 +88,42 @@ Share the resulting `watchman diag` report rather than raw logs, state files,
 configuration, environment values, command arguments, or local paths.
 
 **Related code:** `crates/watchman/src/diag.rs`.
+
+## Stop, remove, or downgrade
+
+Press Ctrl-C to stop a daemon started with `watchman --foreground`. To stop a
+background daemon without starting one when none is running, use:
+
+```sh
+watchman --no-spawn shutdown-server
+```
+
+For a custom listener, set its endpoint for the same command:
+
+```sh
+WATCHMAN_SOCK=/tmp/watchman-rs.sock watchman --no-spawn shutdown-server
+```
+
+After it has stopped, optional saved state can be removed safely. The default
+state path is `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state`, or
+`${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state` when
+`XDG_RUNTIME_DIR` is unset. A custom `/path/name.sock` listener defaults to
+`/path/name.sock.state`; use the exact `--statefile` path when one was set.
+Removing state drops restored watches and triggers, not watched files:
+
+```sh
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  rm -f "$XDG_RUNTIME_DIR/watchman/watchman-$(id -u).state"
+else
+  rm -f "${TMPDIR:-/tmp}/watchman-$(id -u)/watchman-$(id -u).state"
+fi
+```
+
+For a checkout installation, run `cargo uninstall watchman unison-fsmonitor`.
+For an archive installation, remove its extracted top-level directory after
+stopping its daemon. To replace binaries with another release, stop the daemon
+and remove optional state first, then replace both `watchman` and
+`unison-fsmonitor` together. Only the latest release is supported.
 
 ## Root resolution fails
 

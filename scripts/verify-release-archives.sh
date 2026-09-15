@@ -23,7 +23,36 @@ fail() {
 [[ -f "$checksums_file" ]] || fail "release checksums not found: $checksums_file"
 
 temporary_dir=$(mktemp -d "${TMPDIR:-/tmp}/verify-release-archives.XXXXXX")
-trap 'rm -rf "$temporary_dir"' EXIT
+archive_daemon_pid=
+archive_daemon_cli=
+archive_daemon_runtime=
+
+run_archive_shutdown() {
+  [[ -n "$archive_daemon_cli" && -n "$archive_daemon_runtime" ]] || return 0
+
+  env \
+    -u WATCHMAN_SOCK \
+    -u WATCHMAN_CPP_BINARY \
+    -u WATCHMAN_BINARY \
+    -u WATCHMAN_USE_RUST \
+    -u WATCHMAN_RUST_BINARY \
+    -u WATCHMAN_CONFIG_FILE \
+    XDG_RUNTIME_DIR="$archive_daemon_runtime" \
+    "$archive_daemon_cli" --no-spawn shutdown-server >/dev/null 2>&1 || true
+}
+
+stop_archive_daemon() {
+  if [[ -n "${archive_daemon_pid:-}" ]] && kill -0 "$archive_daemon_pid" 2>/dev/null; then
+    run_archive_shutdown
+    for _ in {1..20}; do
+      kill -0 "$archive_daemon_pid" 2>/dev/null || break
+      sleep 0.05
+    done
+    kill "$archive_daemon_pid" 2>/dev/null || true
+    wait "$archive_daemon_pid" 2>/dev/null || true
+  fi
+}
+trap 'stop_archive_daemon; rm -rf "$temporary_dir"' EXIT
 archive_names="$temporary_dir/archive-names"
 checksum_names="$temporary_dir/checksum-names"
 
@@ -95,6 +124,97 @@ for archive in "${archives[@]}"; do
   native_archives+=("$archive")
 done
 
+run_packaged() {
+  env \
+    -u WATCHMAN_SOCK \
+    -u WATCHMAN_CPP_BINARY \
+    -u WATCHMAN_BINARY \
+    -u WATCHMAN_USE_RUST \
+    -u WATCHMAN_RUST_BINARY \
+    -u WATCHMAN_CONFIG_FILE \
+    -u UNISON_FSMONITOR_WATCHMAN \
+    -u UNISON_FSMONITOR_BACKEND \
+    XDG_RUNTIME_DIR="$archive_runtime" \
+    "$@"
+}
+
+archive_smoke() {
+  local package_dir=$1
+  local watchman="$package_dir/watchman"
+  local helper="$package_dir/unison-fsmonitor"
+  local archive_runtime
+  local archive_root
+  local runtime_socket
+  local statefile
+  local discovered=
+
+  archive_runtime=$(mktemp -d "$temporary_dir/runtime.XXXXXX")
+  archive_daemon_cli=$watchman
+  archive_daemon_runtime=$archive_runtime
+  chmod 700 "$archive_runtime"
+  runtime_socket="$archive_runtime/watchman/watchman-$(id -u).sock"
+  statefile="${runtime_socket%.sock}.state"
+  archive_root=$(mktemp -d "$temporary_dir/root.XXXXXX")
+  chmod 700 "$archive_root"
+  printf '{}\n' > "$archive_root/.watchmanconfig"
+  run_packaged "$watchman" --version
+
+  run_packaged "$watchman" --foreground >"$temporary_dir/watchman.log" 2>&1 &
+  archive_daemon_pid=$!
+
+  # Probe the packaged CLI until the foreground daemon has published its
+  # endpoint. This checks the same discovery route the helper uses, rather
+  # than assuming a startup delay or injecting WATCHMAN_SOCK.
+  for _ in {1..100}; do
+    if discovered=$(run_packaged "$watchman" --no-spawn get-sockname 2>/dev/null) &&
+      grep -Fq "$runtime_socket" <<<"$discovered"; then
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ -z "$discovered" ]] || ! grep -Fq "$runtime_socket" <<<"$discovered"; then
+    fail "packaged watchman did not publish its discovery socket"
+  fi
+
+  # Forced Watchman mode cannot fall back to native notifications. The helper
+  # receives the archive's daemon explicitly, while WATCHMAN_SOCK stays unset
+  # so its connector must discover the daemon through that packaged binary.
+  helper_output=$(env \
+    -u WATCHMAN_SOCK \
+    -u WATCHMAN_CPP_BINARY \
+    -u WATCHMAN_BINARY \
+    -u WATCHMAN_USE_RUST \
+    -u WATCHMAN_RUST_BINARY \
+    -u WATCHMAN_CONFIG_FILE \
+    UNISON_FSMONITOR_BACKEND=watchman \
+    UNISON_FSMONITOR_WATCHMAN="$watchman" \
+    XDG_RUNTIME_DIR="$archive_runtime" \
+    "$helper" <<EOF
+VERSION 1
+START archive-smoke $archive_root .
+RESET archive-smoke
+EOF
+  )
+  [[ "$helper_output" == $'VERSION 1\nOK' ]] ||
+    fail "packaged unison-fsmonitor did not complete the forced Watchman V1 smoke"
+
+  diag_output=$(run_packaged "$watchman" diag --watchman-cli-path "$watchman")
+  grep -Fq 'watchman diag report' <<<"$diag_output" ||
+    fail "packaged watchman diag did not produce a report"
+  grep -Fq '## discovery' <<<"$diag_output" ||
+    fail "packaged watchman diag did not discover the daemon"
+
+  run_archive_shutdown
+  wait "$archive_daemon_pid"
+  archive_daemon_pid=
+  archive_daemon_cli=
+  archive_daemon_runtime=
+
+  [[ -f "$statefile" ]] || fail "packaged watchman did not write optional state"
+  rm "$statefile"
+  [[ ! -e "$statefile" ]] || fail "optional Watchman state could not be removed"
+}
+
 if [[ "$host_archive_os" != unsupported && "$host_archive_arch" != unsupported ]]; then
   (( ${#native_archives[@]} == 1 )) || fail "expected exactly one host-native release archive, found ${#native_archives[@]}"
 
@@ -102,6 +222,5 @@ if [[ "$host_archive_os" != unsupported && "$host_archive_arch" != unsupported ]
   root=$(validated_archive_root "$native_archive")
   unpacked=$(mktemp -d "$temporary_dir/unpacked.XXXXXX")
   tar -xzf "$native_archive" -C "$unpacked" -- "$root/watchman" "$root/unison-fsmonitor"
-  "$unpacked/$root/watchman" --version
-  [[ "$(printf 'VERSION 1\n' | "$unpacked/$root/unison-fsmonitor")" == "VERSION 1" ]]
+  archive_smoke "$unpacked/$root"
 fi
