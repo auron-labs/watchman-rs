@@ -607,6 +607,7 @@ fn write_cli_responses(
         RequestOutputEncoding::Json => {
             for mut response in responses {
                 watchman::protocol_value::restore_reserved_keys(&mut response);
+                restore_sockname_text_for_json(&mut response);
                 let text = if request.pretty {
                     serde_json::to_string_pretty(&response)?
                 } else {
@@ -623,9 +624,17 @@ fn write_cli_responses(
                         Vec::new(),
                         watchman::protocol_value::ByteAware(&response),
                     )?,
+                    RequestOutputEncoding::BserV2
+                        if matches!(request.server_encoding, RequestServerEncoding::BserV2) =>
+                    {
+                        serde_bser::ser::serialize(
+                            Vec::new(),
+                            watchman::protocol_value::ByteAware(&response),
+                        )?
+                    }
                     RequestOutputEncoding::BserV2 => serde_bser::ser::serialize(
                         Vec::new(),
-                        watchman::protocol_value::ByteAware(&response),
+                        watchman::protocol_value::ByteStringAware(&response),
                     )?,
                     RequestOutputEncoding::Json => unreachable!("JSON handled above"),
                 };
@@ -635,6 +644,23 @@ fn write_cli_responses(
     }
 
     Ok(())
+}
+
+/// JSON cannot represent BSER byte strings. Watchman's `sockname` is a byte
+/// string on BSER, but its valid UTF-8 spelling remains text in JSON output.
+fn restore_sockname_text_for_json(response: &mut serde_json::Value) {
+    let Some(bytes) = response
+        .get("sockname")
+        .and_then(watchman::protocol_value::as_byte_string)
+    else {
+        return;
+    };
+    let Ok(sockname) = String::from_utf8(bytes) else {
+        return;
+    };
+    if let Some(object) = response.as_object_mut() {
+        object.insert("sockname".to_string(), serde_json::Value::String(sockname));
+    }
 }
 
 #[cfg(windows)]

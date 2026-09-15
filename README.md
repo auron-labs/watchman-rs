@@ -166,6 +166,7 @@ for optional-state removal and uninstall or downgrade steps.
 - The daemon and client use Unix domain sockets on Unix and named pipes on Windows. `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored there.
 - `watchman_client::Connector::new()` initializes its endpoint from `WATCHMAN_SOCK` when set, and otherwise falls back to `watchman --output-encoding bser-v2 get-sockname`. Calling `unix_domain_socket` or `watchman_cli_path` on the builder overrides the corresponding default. The daemon's `audit` and `diag` subcommands expose these as `--socket` and `--watchman-cli-path`.
 - Root detection defaults to `.watchmanconfig`, `.hg`, `.git`, and `.svn`.
+- Configuration uses `WATCHMAN_CONFIG_FILE` (or `/etc/watchman.json`) plus root-local `.watchmanconfig`: malformed selected-global config is logged and starts empty, malformed global reloads retain the prior value, and malformed root-local JSON is ignored for that root. See [Configuration](docs/configuration.md#global-and-local-watchman-config) for source, scope, and reload details.
 
 ## Troubleshooting
 

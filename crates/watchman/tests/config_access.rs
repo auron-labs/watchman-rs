@@ -106,6 +106,45 @@ fn global_config_rejects_malformed_selected_file_without_fallback() {
 }
 
 #[test]
+fn malformed_selected_global_reload_retains_previous_configuration() {
+    let config_path = temp_path("malformed-reload-config.json");
+    fs::write(&config_path, "{\"idle_reap_age_seconds\": 60}\n").unwrap();
+
+    with_config_env(Some(&config_path), None, || {
+        reload_global_config().unwrap();
+        fs::write(&config_path, "{\"idle_reap_age_seconds\": 1,}\n").unwrap();
+
+        let err = reload_global_config().unwrap_err();
+        assert!(err.to_string().contains("failed to parse json"));
+        assert_eq!(
+            Configuration::global()
+                .unwrap()
+                .get_int("idle_reap_age_seconds", 0)
+                .unwrap(),
+            60,
+            "a malformed reload must retain the previously loaded global configuration"
+        );
+    });
+}
+
+#[test]
+fn malformed_root_local_config_is_ignored() {
+    let root = temp_path("malformed-root-local-config");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join(".watchmanconfig"),
+        "{\"idle_reap_age_seconds\":7,}\n",
+    )
+    .unwrap();
+
+    with_config_env(None, None, || {
+        let config = Configuration::for_root(&root).unwrap();
+        assert_eq!(config.local_object(), None);
+        assert_eq!(config.get_int("idle_reap_age_seconds", 1).unwrap(), 1);
+    });
+}
+
+#[test]
 fn local_config_overrides_global_values() {
     let root = temp_path("local-override");
     fs::create_dir_all(&root).unwrap();

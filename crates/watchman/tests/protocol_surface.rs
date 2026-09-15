@@ -68,7 +68,7 @@ fn json_get_sockname_surface() {
     let responses = state.handle_request(&[json!("get-sockname")], "/tmp/sock");
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0]["sockname"], "/tmp/sock");
-    assert_eq!(responses[0]["unix_domain"], "/tmp/sock");
+    assert!(responses[0].get("unix_domain").is_none());
 }
 
 #[test]

@@ -7,7 +7,7 @@
 
 use crate::args::Args;
 #[cfg(unix)]
-use crate::config::Configuration;
+use crate::config::{Configuration, initialize_global_config_for_daemon};
 use crate::logging;
 #[cfg(windows)]
 use crate::named_pipe::NamedPipeServer;
@@ -421,7 +421,12 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
         args.verbose,
     )?;
     let owns_socket_path = !args.inetd;
-    let config = Configuration::global().context("loading global watchman config")?;
+    if let Some(err) =
+        initialize_global_config_for_daemon().context("loading global watchman config")?
+    {
+        eprintln!("failed to load global watchman config: {err}");
+    }
+    let config = Configuration::global().expect("daemon global config was initialized");
     let access =
         owner_only_access(&config).context("validating owner-only runtime socket configuration")?;
     let socket_permissions = if owns_socket_path {
@@ -1398,14 +1403,16 @@ fn write_envelope(
             stream.write_all(&text)?;
         }
         Encoding::BserV1 => {
+            let envelope = bser_response_with_byte_sockname(envelope);
             let bytes = serde_bser::ser::serialize_with_options(
                 Vec::new(),
-                protocol_value::ByteAware(envelope),
+                protocol_value::ByteAware(&envelope),
                 serde_bser::ser::SerializerOptions::v1(),
             )?;
             stream.write_all(&bytes)?;
         }
         Encoding::BserV2 => {
+            let envelope = bser_v2_response_with_byte_strings(envelope);
             let options = if envelope.get("error").is_some() {
                 serde_bser::ser::SerializerOptions::v2_error(encoding.capabilities)
             } else {
@@ -1413,13 +1420,64 @@ fn write_envelope(
             };
             let bytes = serde_bser::ser::serialize_with_options(
                 Vec::new(),
-                protocol_value::ByteAware(envelope),
+                protocol_value::ByteAware(&envelope),
                 options,
             )?;
             stream.write_all(&bytes)?;
         }
     }
     Ok(())
+}
+
+fn bser_v2_response_with_byte_strings(envelope: &serde_json::Value) -> serde_json::Value {
+    let mut envelope = bser_response_with_byte_sockname(envelope);
+    convert_response_text_to_byte_strings(&mut envelope, None);
+    envelope
+}
+
+fn convert_response_text_to_byte_strings(value: &mut serde_json::Value, field_name: Option<&str>) {
+    if protocol_value::as_byte_string(value).is_some() {
+        return;
+    }
+
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                convert_response_text_to_byte_strings(item, None);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            for (key, item) in object {
+                convert_response_text_to_byte_strings(item, Some(key));
+            }
+        }
+        // Query clocks are protocol strings, unlike file names and most
+        // response text. Keep their JSON type when encoding BSER v2.
+        serde_json::Value::String(text) if !matches!(field_name, Some("version" | "clock")) => {
+            *value = protocol_value::byte_string_value(text.as_bytes());
+        }
+        _ => {}
+    }
+}
+
+/// Watchman's BSER `get-sockname` response carries the socket path as a byte
+/// string even when that path is valid UTF-8. JSON responses retain text.
+fn bser_response_with_byte_sockname(envelope: &serde_json::Value) -> serde_json::Value {
+    let mut envelope = envelope.clone();
+    let Some(sockname) = envelope
+        .get("sockname")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return envelope;
+    };
+    if let Some(object) = envelope.as_object_mut() {
+        object.insert(
+            "sockname".to_string(),
+            protocol_value::byte_string_value(sockname.as_bytes()),
+        );
+    }
+    envelope
 }
 
 fn command_error_response(message: &str) -> serde_json::Value {
@@ -1907,6 +1965,37 @@ mod tests {
             crate::protocol_value::as_byte_string(&decoded["version"]),
             Some(crate::PACKAGE_VERSION.as_bytes().to_vec()),
             "BSER v1 must write strings as byte strings: {decoded:?}"
+        );
+    }
+
+    #[test]
+    fn writes_bser_v2_responses_with_byte_strings() {
+        let mut output = Vec::new();
+        let expected =
+            json!({"version": crate::PACKAGE_VERSION, "config": {"ignore_dirs": ["build"]}});
+        write_envelope(&mut output, Encoding::BserV2, &expected).unwrap();
+
+        let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
+        let decoded = bser_value_to_json(decoded).unwrap();
+        assert_eq!(decoded["version"], crate::PACKAGE_VERSION);
+        assert_eq!(
+            crate::protocol_value::as_byte_string(&decoded["config"]["ignore_dirs"][0]),
+            Some(b"build".to_vec())
+        );
+    }
+
+    #[test]
+    fn writes_bser_v2_query_clock_as_text() {
+        let mut output = Vec::new();
+        let expected = json!({"clock": "c:1:2:3", "files": ["file"]});
+        write_envelope(&mut output, Encoding::BserV2, &expected).unwrap();
+
+        let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
+        let decoded = bser_value_to_json(decoded).unwrap();
+        assert_eq!(decoded["clock"], "c:1:2:3");
+        assert_eq!(
+            crate::protocol_value::as_byte_string(&decoded["files"][0]),
+            Some(b"file".to_vec())
         );
     }
 

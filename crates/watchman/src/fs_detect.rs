@@ -20,6 +20,26 @@ pub fn detect_filesystem_type(path: &Path) -> io::Result<String> {
     }
 }
 
+/// Reports the filesystem label exposed by the pinned Watchman compatibility
+/// profile. Linux Watchman 4.9 reports `unknown` for the profile's ext4 and
+/// tmpfs roots, so protocol root status and `illegal_fstypes` admission use
+/// that label while [`detect_filesystem_type`] remains the native detector for
+/// non-contract callers.
+pub fn detect_watchman_filesystem_type(path: &Path) -> io::Result<String> {
+    let native_type = detect_filesystem_type(path)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = native_type;
+        Ok("unknown".to_string())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(native_type)
+    }
+}
+
 pub fn detect_case_sensitivity(path: &Path) -> io::Result<bool> {
     #[cfg(target_os = "macos")]
     {
@@ -84,6 +104,18 @@ fn detect_linux_filesystem_type(path: &Path) -> io::Result<String> {
     }
 
     Ok(best_fs.to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{detect_filesystem_type, detect_watchman_filesystem_type};
+
+    #[test]
+    fn linux_profile_maps_native_filesystem_type_to_unknown() {
+        let path = std::env::current_dir().unwrap();
+        assert!(!detect_filesystem_type(&path).unwrap().is_empty());
+        assert_eq!(detect_watchman_filesystem_type(&path).unwrap(), "unknown");
+    }
 }
 
 #[cfg(target_os = "macos")]

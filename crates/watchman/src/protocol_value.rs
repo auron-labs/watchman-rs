@@ -290,7 +290,20 @@ impl Serialize for ByteAware<'_> {
     where
         S: serde::Serializer,
     {
-        serialize_value(self.0, serializer)
+        serialize_value(self.0, serializer, false)
+    }
+}
+
+/// Serializes a protocol value for a CLI BSER conversion, where Watchman's
+/// client renderer writes ordinary text as BSER byte strings.
+pub struct ByteStringAware<'a>(pub &'a Value);
+
+impl Serialize for ByteStringAware<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serialize_value(self.0, serializer, true)
     }
 }
 
@@ -314,7 +327,11 @@ impl Serialize for ByteAwareArray<'_> {
     }
 }
 
-fn serialize_value<S>(value: &Value, serializer: S) -> Result<S::Ok, S::Error>
+fn serialize_value<S>(
+    value: &Value,
+    serializer: S,
+    strings_as_bytes: bool,
+) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
@@ -324,7 +341,7 @@ where
 
             let mut seq = serializer.serialize_seq(Some(items.len()))?;
             for item in items {
-                seq.serialize_element(&ByteAware(item))?;
+                seq.serialize_element(&ByteStringMode(item, strings_as_bytes))?;
             }
             seq.end()
         }
@@ -336,19 +353,34 @@ where
 
             let mut map = serializer.serialize_map(Some(object.len()))?;
             for (key, item) in object {
-                map.serialize_entry(restore_reserved_key(key), &ByteAware(item))?;
+                map.serialize_entry(
+                    restore_reserved_key(key),
+                    &ByteStringMode(item, strings_as_bytes),
+                )?;
             }
             map.end()
         }
+        Value::String(text) if strings_as_bytes => serializer.serialize_bytes(text.as_bytes()),
         other => other.serialize(serializer),
+    }
+}
+
+struct ByteStringMode<'a>(&'a Value, bool);
+
+impl Serialize for ByteStringMode<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serialize_value(self.0, serializer, self.1)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ByteAware, as_byte_string, byte_string_value, escape_reserved_keys, from_bser_response,
-        from_bser_value, normalize_request_text, path_from_value, path_value,
+        ByteAware, ByteStringAware, as_byte_string, byte_string_value, escape_reserved_keys,
+        from_bser_response, from_bser_value, normalize_request_text, path_from_value, path_value,
         restore_reserved_keys,
     };
     use serde_json::json;
@@ -380,6 +412,30 @@ mod tests {
             );
         }
         assert_ne!(byte_string_value(b"hello".to_vec()), json!("hello"));
+    }
+
+    #[test]
+    fn cli_bser_conversion_writes_plain_text_as_byte_strings() {
+        let frame = serde_bser::ser::serialize(
+            Vec::new(),
+            ByteStringAware(&json!({"version": "4.9.0", "sockname": "/tmp/watchman.sock"})),
+        )
+        .unwrap();
+        let serde_bser::value::Value::Object(response) =
+            serde_bser::from_slice::<serde_bser::value::Value>(&frame).unwrap()
+        else {
+            panic!("expected object");
+        };
+
+        for field in ["version", "sockname"] {
+            assert!(
+                matches!(
+                    response.get(field),
+                    Some(serde_bser::value::Value::ByteString(_))
+                ),
+                "{field} must be a BSER byte string: {response:?}"
+            );
+        }
     }
 
     #[test]

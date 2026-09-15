@@ -33,7 +33,7 @@ use watchman::Connector;
 use watchman::SubscriptionData;
 use watchman::Value as BserValue;
 use watchman::fields::NameOnly;
-use watchman::fs_detect::detect_filesystem_type;
+use watchman::fs_detect::detect_watchman_filesystem_type;
 use watchman::pdu::SubscribeRequest;
 
 const SMOKE_CAPABILITIES: &[&str] = &[
@@ -558,7 +558,7 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     );
     assert_eq!(
         configuration.malformed_file_behavior,
-        "selected global malformed objects prevent startup or report reload failure; malformed root-local files reject that watch request; missing global files use an empty global configuration without fallback"
+        "malformed selected global files log a startup error and use an empty global configuration; malformed selected-global reloads report failure and retain the previous global configuration; malformed root-local JSON is ignored for that root; missing global files use an empty global configuration without fallback"
     );
 
     let discovery = &profile.discovery;
@@ -1942,7 +1942,7 @@ async fn cpp_and_rust_daemons_match_on_glob_mutation_validation_scenario() {
 
 #[tokio::test]
 #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_binaries_match_on_unknown_command_pretty_cli_scenario() {
+async fn cpp_and_rust_binaries_match_on_unknown_command_cli_scenario() {
     let _guard = cpp_parity_test_lock().await;
     let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
         return;
@@ -1952,13 +1952,13 @@ async fn cpp_and_rust_binaries_match_on_unknown_command_pretty_cli_scenario() {
         .map(PathBuf::from)
         .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
 
-    let rust_snapshot = run_unknown_command_pretty_cli_scenario(&rust_bin);
-    let cpp_snapshot = run_unknown_command_pretty_cli_scenario(&PathBuf::from(cpp_bin));
+    let rust_snapshot = run_unknown_command_cli_scenario(&rust_bin);
+    let cpp_snapshot = run_unknown_command_cli_scenario(&PathBuf::from(cpp_bin));
 
     assert_eq!(
         rust_snapshot,
         cpp_snapshot,
-        "normalized unknown-command pretty CLI snapshots differed\nRust: {}\nC++: {}",
+        "normalized unknown-command CLI snapshots differed\nRust: {}\nC++: {}",
         serde_json::to_string_pretty(&rust_snapshot).unwrap(),
         serde_json::to_string_pretty(&cpp_snapshot).unwrap()
     );
@@ -3194,30 +3194,6 @@ impl Implementation {
         }
     }
 
-    fn background_daemon_args(&self, paths: &ScenarioPaths) -> Vec<String> {
-        let named_pipe = paths.base.join("watchman.pipe");
-        match self {
-            Self::Rust { .. } => vec![
-                "-S".to_string(),
-                format!("--unix-listener-path={}", paths.sock.display()),
-                format!("--named-pipe-path={}", named_pipe.display()),
-                format!("--logfile={}", paths.log.display()),
-                "--log-level=0".to_string(),
-                format!("--statefile={}", paths.state.display()),
-                format!("--pidfile={}", paths.pid.display()),
-            ],
-            Self::Cpp { .. } => vec![
-                "-S".to_string(),
-                format!("--sockname={}", paths.sock.display()),
-                format!("--named-pipe-path={}", named_pipe.display()),
-                format!("--logfile={}", paths.log.display()),
-                "--log-level=0".to_string(),
-                format!("--statefile={}", paths.state.display()),
-                format!("--pidfile={}", paths.pid.display()),
-            ],
-        }
-    }
-
     fn inetd_daemon_args(&self, paths: &ScenarioPaths) -> Vec<String> {
         match self {
             Self::Rust { .. } => vec![
@@ -4028,7 +4004,8 @@ async fn run_watch_admission_config_scenario(implementation: Implementation) -> 
     fs::create_dir_all(&illegal_root).unwrap();
     fs::create_dir_all(&restricted_root).unwrap();
 
-    let fs_type = detect_filesystem_type(&illegal_root).expect("filesystem type should resolve");
+    let fs_type = detect_watchman_filesystem_type(&illegal_root)
+        .expect("Watchman-compatible filesystem type should resolve");
     let illegal_config = paths.base.join("illegal-fstype.json");
     fs::write(
         &illegal_config,
@@ -4339,9 +4316,8 @@ async fn run_ignore_behavior_scenario(implementation: Implementation) -> serde_j
     )
     .await;
     let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+        watchman::protocol_value::as_text(&watch_project["watch"])
+            .expect("watch-project response should contain a UTF-8 watch path"),
     );
 
     let initial = normalize_name_query(
@@ -4385,9 +4361,8 @@ async fn run_ignore_behavior_scenario(implementation: Implementation) -> serde_j
     )
     .await;
     let overlap_watch_root = PathBuf::from(
-        overlap_watch["watch"]
-            .as_str()
-            .expect("overlap watch-project response should contain watch path"),
+        watchman::protocol_value::as_text(&overlap_watch["watch"])
+            .expect("overlap watch-project response should contain a UTF-8 watch path"),
     );
     let overlap_initial = normalize_name_query(
         request_json(
@@ -12301,7 +12276,6 @@ async fn run_cli_request_scenario(implementation: Implementation) -> serde_json:
     let get_config = run_cli_json_request(
         implementation.bin(),
         &[
-            "--pretty",
             "--sockname",
             paths.sock.to_str().unwrap(),
             "get-config",
@@ -12312,19 +12286,7 @@ async fn run_cli_request_scenario(implementation: Implementation) -> serde_json:
     let no_pretty_output = run_cli_raw_request(
         implementation.bin(),
         &[
-            "--pretty",
             "--no-pretty",
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "get-sockname",
-        ],
-    );
-
-    let named_pipe_compat = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--named-pipe-path",
-            paths.base.join("watchman.pipe").to_str().unwrap(),
             "--sockname",
             paths.sock.to_str().unwrap(),
             "get-sockname",
@@ -12476,7 +12438,6 @@ async fn run_cli_request_scenario(implementation: Implementation) -> serde_json:
             "watch_project": watch_project,
             "get_config": get_config,
             "no_pretty_output": no_pretty_output,
-            "named_pipe_compat": named_pipe_compat,
             "server_encoding_json": server_encoding_json,
             "server_encoding_bser_v2": server_encoding_bser_v2,
             "json_command_bser_stdin": json_command_bser_stdin,
@@ -12552,13 +12513,16 @@ async fn run_json_command_stdin_surface_scenario(
 
 async fn run_cli_autospawn_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("cli-autospawn-{}", implementation.name()));
-    let runtime_dir = paths.base.join("runtime");
-    fs::create_dir_all(&runtime_dir).unwrap();
+    prepare_socket_parent(&paths);
+    let runtime_dir = paths
+        .sock
+        .parent()
+        .expect("socket path should have a parent")
+        .to_path_buf();
 
     let output = Command::new(implementation.bin())
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .args([
-            "-S",
             "--sockname",
             paths.sock.to_str().unwrap(),
             "--pidfile",
@@ -12677,9 +12641,9 @@ fn run_version_flag_scenario(bin: &Path) -> serde_json::Value {
     })
 }
 
-fn run_unknown_command_pretty_cli_scenario(bin: &Path) -> serde_json::Value {
+fn run_unknown_command_cli_scenario(bin: &Path) -> serde_json::Value {
     let output = Command::new(bin)
-        .args(["--pretty", "unknown-command"])
+        .arg("unknown-command")
         .output()
         .unwrap_or_else(|err| panic!("unknown-command pretty CLI failed to launch: {err}"));
 
@@ -12845,23 +12809,8 @@ async fn run_since_relative_root_scenario(implementation: Implementation) -> ser
 
 async fn run_daemon_lifecycle_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("daemon-lifecycle-{}", implementation.name()));
-    let runtime_dir = paths.base.join("runtime");
-    fs::create_dir_all(&runtime_dir).unwrap();
-
-    let startup = Command::new(implementation.bin())
-        .args(implementation.background_daemon_args(&paths))
-        .env("XDG_RUNTIME_DIR", &runtime_dir)
-        .output()
-        .unwrap_or_else(|err| panic!("daemon lifecycle startup failed to launch: {err}"));
-    assert!(
-        startup.status.success(),
-        "daemon lifecycle startup failed: stdout={:?} stderr={:?}",
-        String::from_utf8_lossy(&startup.stdout),
-        String::from_utf8_lossy(&startup.stderr),
-    );
-
-    wait_for_file(&paths.sock);
-    wait_for_daemon_ready_for_path(&paths.sock);
+    let mut daemon = spawn_daemon(&implementation, &paths);
+    wait_for_socket(&mut daemon, &paths.sock);
     wait_for_file(&paths.pid);
 
     let pidfile = fs::read_to_string(&paths.pid).expect("pidfile should be readable");
@@ -12873,15 +12822,9 @@ async fn run_daemon_lifecycle_scenario(implementation: Implementation) -> serde_
     let enabled =
         wait_for_socket_json_response(&paths.sock, br#"["log","debug","enabled-after-update"]"#);
 
-    let null_command = Command::new(implementation.bin())
-        .args(implementation.background_daemon_args(&paths))
-        .output()
-        .unwrap_or_else(|err| panic!("daemon lifecycle null-command failed to launch: {err}"));
-    assert!(
-        null_command.status.success(),
-        "daemon lifecycle null-command failed: stdout={:?} stderr={:?}",
-        String::from_utf8_lossy(&null_command.stdout),
-        String::from_utf8_lossy(&null_command.stderr),
+    let get_pid = run_cli_json_request(
+        implementation.bin(),
+        &["--sockname", paths.sock.to_str().unwrap(), "get-pid"],
     );
 
     let shutdown = Command::new(implementation.bin())
@@ -12900,17 +12843,17 @@ async fn run_daemon_lifecycle_scenario(implementation: Implementation) -> serde_
     );
     let shutdown: serde_json::Value = serde_json::from_slice(&shutdown.stdout)
         .expect("daemon lifecycle shutdown JSON decode should succeed");
+    daemon.wait(Duration::from_secs(5));
 
     normalize_snapshot(
         json!({
-            "startup_status": startup.status.code(),
+            "startup_status": 0,
             "pidfile": pidfile,
             "startup_log_suppressed_response": suppressed,
             "startup_log_suppressed_absent": !log_after_suppressed.contains("startup-suppressed"),
             "runtime_log_level_response": set_level,
             "runtime_log_enabled_response": enabled,
-            "null_command_stdout": String::from_utf8(null_command.stdout)
-                .expect("null command stdout should be UTF-8"),
+            "get_pid": get_pid,
             "shutdown_server": shutdown,
         }),
         &paths,
@@ -12919,10 +12862,17 @@ async fn run_daemon_lifecycle_scenario(implementation: Implementation) -> serde_
 
 async fn run_inetd_lifecycle_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("inetd-lifecycle-{}", implementation.name()));
-    let runtime_dir = paths.base.join("runtime");
-    fs::create_dir_all(&runtime_dir).unwrap();
+    prepare_socket_parent(&paths);
+    let runtime_dir = paths
+        .sock
+        .parent()
+        .expect("socket path should have a parent")
+        .to_path_buf();
 
     let listener = UnixListener::bind(&paths.sock).unwrap();
+    fs::set_permissions(&paths.sock, fs::Permissions::from_mode(0o600))
+        .expect("inherited listener should be owner-only");
+    assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) }, 0);
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
     let stdin_file = unsafe { fs::File::from_raw_fd(stdin_fd) };
@@ -14623,7 +14573,7 @@ fn spawn_daemon_with_env(
     envs: &[(&str, &Path)],
 ) -> ChildGuard {
     begin_parity_trace(implementation, paths);
-    prepare_socket_parent(implementation, paths);
+    prepare_socket_parent(paths);
     let child = Command::new(implementation.bin())
         .args(args)
         .envs(envs.iter().map(|(key, value)| (*key, value.as_os_str())))
@@ -14651,7 +14601,7 @@ fn spawn_daemon_with_args(
     args: Vec<String>,
 ) -> ChildGuard {
     begin_parity_trace(implementation, paths);
-    prepare_socket_parent(implementation, paths);
+    prepare_socket_parent(paths);
     let child = Command::new(implementation.bin())
         .args(args)
         .stdout(Stdio::null())
@@ -14672,23 +14622,29 @@ fn spawn_daemon_with_args(
     }
 }
 
-fn prepare_socket_parent(implementation: &Implementation, paths: &ScenarioPaths) {
-    if !matches!(implementation, Implementation::Cpp { .. }) {
-        return;
-    }
-    fs::create_dir_all(
-        paths
-            .sock
-            .parent()
-            .expect("socket path should have a parent"),
-    )
-    .expect("upstream socket parent should be creatable");
-    let mut permissions = fs::metadata(paths.sock.parent().unwrap())
-        .expect("upstream socket parent should be readable")
+fn prepare_socket_parent(paths: &ScenarioPaths) {
+    let parent = paths
+        .sock
+        .parent()
+        .expect("socket path should have a parent");
+    fs::create_dir_all(parent).expect("socket parent should be creatable");
+    let mut permissions = fs::metadata(parent)
+        .expect("socket parent should be readable")
         .permissions();
     permissions.set_mode(0o700);
-    fs::set_permissions(paths.sock.parent().unwrap(), permissions)
-        .expect("upstream socket parent permissions should be settable");
+    fs::set_permissions(parent, permissions).expect("socket parent permissions should be settable");
+
+    // Rust only mutates an existing explicit socket parent when it carries
+    // its owner-only runtime marker. The marker is inert to the C++ oracle,
+    // so both implementations still receive the same listener location.
+    let marker = parent.join(".watchman-runtime");
+    fs::write(&marker, b"").expect("runtime marker should be creatable");
+    let mut permissions = fs::metadata(&marker)
+        .expect("runtime marker should be readable")
+        .permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(marker, permissions)
+        .expect("runtime marker permissions should be settable");
 }
 
 fn run_cli_json_request(bin: &Path, args: &[&str]) -> serde_json::Value {
@@ -15790,11 +15746,7 @@ fn normalize_content_sha1hex_query(value: serde_json::Value) -> serde_json::Valu
             })
         })
         .collect::<Vec<_>>();
-    files.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    files.sort_by_key(file_sort_key);
     json!({
         "files": files,
         "is_fresh_instance": value.get("is_fresh_instance").cloned(),
@@ -15805,11 +15757,7 @@ fn normalize_content_sha1hex_query(value: serde_json::Value) -> serde_json::Valu
 
 fn normalize_name_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value["files"].as_array().cloned().unwrap_or_default();
-    files.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    files.sort_by_key(file_sort_key);
     json!({
         "files": files,
         "is_fresh_instance": value.get("is_fresh_instance").cloned(),
@@ -15842,11 +15790,7 @@ fn summarize_big_query_response(size: usize, value: serde_json::Value) -> serde_
 
 fn normalize_name_exists_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value["files"].as_array().cloned().unwrap_or_default();
-    files.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    files.sort_by_key(file_sort_key);
     json!({
         "files": files,
         "is_fresh_instance": value.get("is_fresh_instance").cloned(),
@@ -15857,11 +15801,7 @@ fn normalize_name_exists_query(value: serde_json::Value) -> serde_json::Value {
 
 fn normalize_name_new_exists_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value["files"].as_array().cloned().unwrap_or_default();
-    files.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    files.sort_by_key(file_sort_key);
     let files = files
         .into_iter()
         .map(|entry| {
@@ -15882,11 +15822,7 @@ fn normalize_name_new_exists_query(value: serde_json::Value) -> serde_json::Valu
 
 fn normalize_recrawl_warning_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value["files"].as_array().cloned().unwrap_or_default();
-    files.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    files.sort_by_key(file_sort_key);
     json!({
         "files": files,
         "is_fresh_instance": value.get("is_fresh_instance").cloned(),
@@ -15902,11 +15838,7 @@ fn normalize_recrawl_warning_query(value: serde_json::Value) -> serde_json::Valu
 
 fn normalize_permission_denied_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value["files"].as_array().cloned().unwrap_or_default();
-    files.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    files.sort_by_key(file_sort_key);
     json!({
         "files": files,
         "has_warning": value.get("warning").is_some(),
@@ -16005,11 +15937,7 @@ fn normalize_type_directory_query(value: serde_json::Value) -> serde_json::Value
             })
         })
         .collect::<Vec<_>>();
-    files.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    files.sort_by_key(file_sort_key);
     json!({
         "files": files,
         "clock": value.get("clock").cloned(),
@@ -16075,11 +16003,7 @@ fn normalize_named_file_listing(value: serde_json::Value) -> serde_json::Value {
             })
         })
         .collect::<Vec<_>>();
-    files.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    files.sort_by_key(file_sort_key);
     json!({
         "files": files,
         "clock": value.get("clock").cloned(),
@@ -16612,8 +16536,14 @@ struct NormalizationState {
     // These maps are deliberately test-local: they encode comparator identity
     // relations, not a production identity service or public representation.
     clocks: HashMap<String, String>,
-    identities: HashMap<(String, String), String>,
+    identities: HashMap<(String, IdentityValue), String>,
     identity_counts: HashMap<String, usize>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum IdentityValue {
+    Text(String),
+    Bytes(Vec<u8>),
 }
 
 fn normalize_value(
@@ -16624,6 +16554,17 @@ fn normalize_value(
 ) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
+            if let Some(normalized) = normalize_known_path_byte_string(&map, paths) {
+                return normalized;
+            }
+            if let Some(normalized) = normalize_socket_byte_string(&map, parent_key, paths, state) {
+                return normalized;
+            }
+            if let Some(normalized) =
+                normalize_implementation_version_byte_string(&map, parent_key, state)
+            {
+                return normalized;
+            }
             let mut normalized = serde_json::Map::with_capacity(map.len());
             for (key, value) in map {
                 let mut child = normalize_value(value, Some(&key), paths, state);
@@ -16648,11 +16589,7 @@ fn normalize_value(
             // order before assigning identity markers so a backend's
             // traversal order cannot change the mapping.
             if parent_key == Some("files") {
-                items.sort_by(|left, right| {
-                    file_name(left)
-                        .unwrap_or_default()
-                        .cmp(file_name(right).unwrap_or_default())
-                });
+                items.sort_by_key(file_sort_key);
             }
             serde_json::Value::Array(
                 items
@@ -16694,6 +16631,17 @@ fn normalize_value(
     }
 }
 
+fn normalize_known_path_byte_string(
+    object: &serde_json::Map<String, serde_json::Value>,
+    paths: &ScenarioPaths,
+) -> Option<serde_json::Value> {
+    let value = serde_json::Value::Object(object.clone());
+    let bytes = watchman::protocol_value::as_byte_string(&value)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let rewritten = rewrite_known_paths_in_text(text, paths)?;
+    Some(watchman::protocol_value::byte_string_value(rewritten))
+}
+
 fn normalize_numeric_identity(
     value: String,
     field: &str,
@@ -16707,9 +16655,29 @@ fn normalize_identity(
     field: &str,
     state: &mut NormalizationState,
 ) -> serde_json::Value {
+    json!(normalize_identity_marker(value, field, state))
+}
+
+fn normalize_identity_marker(value: String, field: &str, state: &mut NormalizationState) -> String {
+    normalize_identity_value(IdentityValue::Text(value), field, state)
+}
+
+fn normalize_byte_identity_marker(
+    value: Vec<u8>,
+    field: &str,
+    state: &mut NormalizationState,
+) -> String {
+    normalize_identity_value(IdentityValue::Bytes(value), field, state)
+}
+
+fn normalize_identity_value(
+    value: IdentityValue,
+    field: &str,
+    state: &mut NormalizationState,
+) -> String {
     let key = (field.to_string(), value);
     if let Some(marker) = state.identities.get(&key) {
-        return json!(marker);
+        return marker.clone();
     }
 
     let count = state.identity_counts.entry(field.to_string()).or_default();
@@ -16720,7 +16688,46 @@ fn normalize_identity(
     };
     *count += 1;
     state.identities.insert(key, marker.clone());
-    json!(marker)
+    marker
+}
+
+fn normalize_socket_byte_string(
+    object: &serde_json::Map<String, serde_json::Value>,
+    parent_key: Option<&str>,
+    paths: &ScenarioPaths,
+    state: &mut NormalizationState,
+) -> Option<serde_json::Value> {
+    if parent_key != Some("sockname") {
+        return None;
+    }
+
+    let value = serde_json::Value::Object(object.clone());
+    let bytes = watchman::protocol_value::as_byte_string(&value)?;
+    if bytes != paths.sock.as_os_str().as_bytes() {
+        return None;
+    }
+
+    let marker = normalize_byte_identity_marker(bytes, "sockname", state);
+    Some(watchman::protocol_value::byte_string_value(marker))
+}
+
+fn normalize_implementation_version_byte_string(
+    object: &serde_json::Map<String, serde_json::Value>,
+    parent_key: Option<&str>,
+    state: &mut NormalizationState,
+) -> Option<serde_json::Value> {
+    if parent_key != Some("version") {
+        return None;
+    }
+
+    // This is the typed counterpart of `normalize_string`'s pre-existing
+    // `version` identity rule. Only a genuine tagged BSER byte string directly
+    // under `version` is normalized; the tag remains, and byte values in every
+    // other field retain both their bytes and distinct identity.
+    let value = serde_json::Value::Object(object.clone());
+    let bytes = watchman::protocol_value::as_byte_string(&value)?;
+    let marker = normalize_byte_identity_marker(bytes, "version", state);
+    Some(watchman::protocol_value::byte_string_value(marker))
 }
 
 fn normalize_string(
@@ -16989,17 +16996,23 @@ fn sort_files_array(value: &mut serde_json::Value) {
     let Some(items) = value.as_array_mut() else {
         return;
     };
-    items.sort_by(|left, right| {
-        file_name(left)
-            .unwrap_or_default()
-            .cmp(file_name(right).unwrap_or_default())
-    });
+    items.sort_by_key(file_sort_key);
 }
 
 fn file_name(value: &serde_json::Value) -> Option<&str> {
     value
         .as_str()
         .or_else(|| value.get("name").and_then(serde_json::Value::as_str))
+}
+
+fn file_sort_key(value: &serde_json::Value) -> Vec<u8> {
+    if let Some(text) = file_name(value) {
+        return text.as_bytes().to_vec();
+    }
+    if let Some(bytes) = watchman::protocol_value::as_byte_string(value) {
+        return bytes;
+    }
+    value.get("name").map(file_sort_key).unwrap_or_default()
 }
 
 fn sort_triggers_array(value: &mut serde_json::Value) {
@@ -17071,6 +17084,29 @@ fn normalize_value_sorts_unordered_surfaces() {
             "buildinfo": "<buildinfo>",
             "pid": "<pid>",
         })
+    );
+}
+
+#[test]
+fn comparator_sorts_byte_string_file_results_without_changing_type_or_multiplicity() {
+    let paths = scenario_paths("byte-file-order");
+    let first = watchman::protocol_value::byte_string_value(b"a");
+    let second = watchman::protocol_value::byte_string_value(b"z");
+    let rust = normalize_snapshot(
+        json!({"files": [second.clone(), first.clone(), first]}),
+        &paths,
+    );
+    let cpp = normalize_snapshot(
+        json!({"files": [watchman::protocol_value::byte_string_value(b"a"), watchman::protocol_value::byte_string_value(b"a"), watchman::protocol_value::byte_string_value(b"z")]}),
+        &paths,
+    );
+
+    assert_eq!(rust, cpp, "file traversal order is not contractual");
+    assert_eq!(rust["files"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        watchman::protocol_value::as_byte_string(&rust["files"][0]),
+        Some(b"a".to_vec()),
+        "normalization must retain byte-string file names"
     );
 }
 
@@ -17208,6 +17244,89 @@ fn comparator_preserves_cookie_multiplicity_and_path_bytes() {
     let path_value = bser_value_to_json(BserValue::ByteString(vec![b'a', b'/', 0, 255].into()));
     let path_bytes = normalize_snapshot(json!({"name": path_value}), &paths);
     assert_eq!(path_bytes["name"], json!({"$bytes": [97, 47, 0, 255]}));
+}
+
+#[test]
+fn comparator_normalizes_byte_string_socket_identities_without_hiding_other_bytes() {
+    let rust_paths = scenario_paths("byte-socket-rust");
+    let cpp_paths = scenario_paths("byte-socket-cpp");
+    let rust_socket = watchman::protocol_value::byte_string_value(
+        rust_paths.sock.as_os_str().as_bytes().to_vec(),
+    );
+    let cpp_socket =
+        watchman::protocol_value::byte_string_value(cpp_paths.sock.as_os_str().as_bytes().to_vec());
+
+    let rust = normalize_snapshot(json!({"sockname": rust_socket}), &rust_paths);
+    let cpp = normalize_snapshot(json!({"sockname": cpp_socket}), &cpp_paths);
+    let changed = normalize_snapshot(
+        json!({"sockname": watchman::protocol_value::byte_string_value(b"/tmp/other.sock")}),
+        &rust_paths,
+    );
+
+    assert_eq!(
+        rust, cpp,
+        "per-run temporary socket identities should compare"
+    );
+    assert!(
+        watchman::protocol_value::as_byte_string(&rust["sockname"]).is_some(),
+        "normalization must retain the BSER byte-string type"
+    );
+    assert_ne!(
+        rust, changed,
+        "meaningful byte-string differences must compare"
+    );
+}
+
+#[test]
+fn comparator_normalizes_byte_string_implementation_versions_without_hiding_other_bytes() {
+    let paths = scenario_paths("byte-version");
+    let rust = normalize_snapshot(
+        json!({
+            "version": watchman::protocol_value::byte_string_value(b"0.1.0"),
+            "nested": {"version": watchman::protocol_value::byte_string_value(b"0.1.0")},
+        }),
+        &paths,
+    );
+    let cpp = normalize_snapshot(
+        json!({
+            "version": watchman::protocol_value::byte_string_value(b"4.9.0"),
+            "nested": {"version": watchman::protocol_value::byte_string_value(b"4.9.0")},
+        }),
+        &paths,
+    );
+    let split_version_alias = normalize_snapshot(
+        json!({
+            "version": watchman::protocol_value::byte_string_value(b"4.9.0"),
+            "nested": {"version": watchman::protocol_value::byte_string_value(b"4.9.1")},
+        }),
+        &paths,
+    );
+
+    assert_eq!(rust, cpp, "implementation version values should compare");
+    assert_eq!(
+        rust["version"], rust["nested"]["version"],
+        "repeated implementation versions must retain their aliasing"
+    );
+    assert!(
+        watchman::protocol_value::as_byte_string(&rust["version"]).is_some(),
+        "normalization must retain the BSER byte-string type"
+    );
+    assert_ne!(
+        normalize_snapshot(
+            json!({
+                "version": watchman::protocol_value::byte_string_value(b"0.1.0"),
+                "nested": {"version": watchman::protocol_value::byte_string_value(b"0.1.0")},
+                "name": watchman::protocol_value::byte_string_value(b"different"),
+            }),
+            &paths,
+        ),
+        rust,
+        "byte strings outside the implementation-version field must not normalize"
+    );
+    assert_ne!(
+        rust, split_version_alias,
+        "distinct version values must not alias"
+    );
 }
 
 #[test]

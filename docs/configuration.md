@@ -71,11 +71,13 @@ The qualified compatibility profile does not support `~/.watchman.json` or a
 `<global-config>.default` fallback. They are deliberately not loaded, so an
 ambient home-directory or fallback file cannot change daemon behavior.
 
-Config files must be valid JSON objects. A malformed selected global file
-prevents startup (and a reload retains the previously loaded global config); a
-malformed `.watchmanconfig` rejects the affected `watch` or `watch-project`
-request. A missing supported global config is an empty global config. There is
-no fallback to another file.
+Selected global config must be a valid JSON object. At daemon startup, a
+malformed selected global file is logged and the daemon continues with an empty
+global config. A malformed selected-global reload reports failure and retains
+the previously loaded global config. Malformed JSON in `.watchmanconfig` is
+ignored for that root; non-object root-local files still reject the affected
+`watch` or `watch-project` request. A missing supported global config is an
+empty global config. There is no fallback to another file.
 
 ### Client discovery
 
@@ -121,6 +123,11 @@ file; an unavailable selected endpoint is where request-mode auto-spawn binds.
 | `root_restrict_files` | array of strings | legacy fallback | Same as `root_files`, but also forces enforcement. |
 
 `root_files` and `root_restrict_files` are normalized so `.watchmanconfig` is always first.
+On Linux, the pinned Watchman 4.9 compatibility profile reports `unknown` for
+the filesystem label used by `illegal_fstypes` admission and protocol root
+status (including the profiled ext4 and tmpfs roots). Native filesystem
+detection remains available to non-contract Rust callers; it is not the label
+exposed through these compatibility surfaces.
 
 ### Housekeeping timers
 

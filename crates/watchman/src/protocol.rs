@@ -59,21 +59,17 @@ fn watch_path_resolution_error(path: &Path, err: &std::io::Error) -> String {
     }
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         if message.contains("illegal_fstypes")
-            || message.contains("configured watchman to prevent watching path")
+            || message.contains("configured watchman to prevent watching this path")
             || message.contains("cannot watch ")
         {
-            return format!(
-                "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: {message}"
-            );
+            return format!("unable to resolve root {path}: {message}");
         }
         return format!(
             "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: opendir({path}) -> Permission denied"
         );
     }
     if err.kind() == std::io::ErrorKind::InvalidData {
-        return format!(
-            "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: {err}"
-        );
+        return format!("unable to resolve root {path}: {err}");
     }
     format!(
         "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: {err}"
@@ -99,9 +95,7 @@ fn watch_project_resolution_error(path: &Path, err: &std::io::Error) -> String {
         );
     }
     if err.kind() == std::io::ErrorKind::InvalidData {
-        return format!(
-            "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: {err}"
-        );
+        return format!("unable to resolve root {path}: {err}");
     }
     format!(
         "watchman::RootResolveError: failed to resolve root: unable to resolve root {path}: failed to resolve root: {err}"
@@ -2575,7 +2569,6 @@ fn get_sockname_response(sockname: &str) -> serde_json::Value {
     json!({
         "version": crate::PACKAGE_VERSION,
         "sockname": sockname,
-        "unix_domain": sockname,
     })
 }
 
@@ -2656,7 +2649,12 @@ fn handle_client_mode_query(request: &[serde_json::Value]) -> serde_json::Value 
     };
 
     let query = inject_relative_root(query, root.relative_path.as_deref());
-    crate::query::execute_query(root.root.view(), &query, None, &[], None, false)
+    let mut response =
+        crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
+    if let Some(response) = response.as_object_mut() {
+        response.remove("debug");
+    }
+    response
 }
 
 fn resolve_root_for_client_mode(request: &[serde_json::Value]) -> Option<RootResolution> {
@@ -3387,6 +3385,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn invalid_root_config_errors_do_not_add_a_root_resolve_wrapper() {
+        let path = PathBuf::from("/tmp/root");
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ignore_vcs must be an array of strings",
+        );
+
+        assert_eq!(
+            super::watch_path_resolution_error(&path, &error),
+            "unable to resolve root /tmp/root: ignore_vcs must be an array of strings"
+        );
+        assert_eq!(
+            super::watch_project_resolution_error(&path, &error),
+            "unable to resolve root /tmp/root: ignore_vcs must be an array of strings"
+        );
+    }
+
+    #[test]
     fn parse_sync_timeout_rejects_large_u64_values() {
         let options = json!({"sync_timeout": u64::MAX});
 
@@ -3460,7 +3476,7 @@ mod tests {
     }
 
     #[test]
-    fn client_mode_get_sockname_matches_unix_response_shape() {
+    fn client_mode_get_sockname_uses_legacy_sockname_field() {
         let responses =
             handle_client_mode_request(&[json!("get-sockname")], "/tmp/watchman.sock").unwrap();
 
@@ -3469,9 +3485,34 @@ mod tests {
             vec![json!({
                 "version": crate::PACKAGE_VERSION,
                 "sockname": "/tmp/watchman.sock",
-                "unix_domain": "/tmp/watchman.sock",
             })]
         );
+    }
+
+    #[test]
+    fn client_mode_query_omits_local_debug_diagnostics() {
+        let root = std::env::temp_dir().join(format!(
+            "watchman-client-mode-query-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("file.txt"), b"contents").unwrap();
+
+        let responses = handle_client_mode_request(
+            &[json!("query"), json!(root), json!({"fields": ["name"]})],
+            "/tmp/watchman.sock",
+        )
+        .unwrap();
+
+        assert_eq!(responses.len(), 1);
+        assert!(responses[0].get("debug").is_none());
+        assert_eq!(responses[0]["files"], json!(["file.txt"]));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

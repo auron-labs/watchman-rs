@@ -47,7 +47,7 @@ impl Configuration {
     pub fn for_root(root: &Path) -> io::Result<Self> {
         ensure_global_config_loaded()?;
         Ok(Self {
-            local: load_optional_config_object(&root.join(".watchmanconfig"), ".watchmanconfig")?,
+            local: load_optional_root_config_object(&root.join(".watchmanconfig"))?,
         })
     }
 
@@ -192,6 +192,25 @@ pub fn reload_global_config() -> io::Result<()> {
     Ok(())
 }
 
+/// Initializes global configuration for a daemon process.
+///
+/// Watchman reports malformed selected global configuration at startup but
+/// continues with an empty global configuration. Explicit reloads remain
+/// strict so a malformed replacement leaves the active configuration intact.
+pub fn initialize_global_config_for_daemon() -> io::Result<Option<io::Error>> {
+    match ensure_global_config_loaded() {
+        Ok(()) => Ok(None),
+        Err(err) if err.kind() == ErrorKind::InvalidData => {
+            let mut state = global_state().write().expect("global config lock poisoned");
+            state.signature = Some(current_signature());
+            state.config_file_path = None;
+            state.config = Map::new();
+            Ok(Some(err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn default_global_config_path() -> PathBuf {
     #[cfg(windows)]
     {
@@ -244,30 +263,54 @@ fn load_system_config() -> io::Result<(Option<PathBuf>, Map<String, Value>)> {
 }
 
 fn load_optional_config_object(path: &Path, label: &str) -> io::Result<Option<Map<String, Value>>> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(io::Error::new(
-                err.kind(),
-                format!("failed to load {label}: {err}"),
-            ));
-        }
+    let Some(raw) = read_optional_config(path, label)? else {
+        return Ok(None);
     };
 
-    let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+    parse_config_object(&raw, label).map(Some)
+}
+
+fn load_optional_root_config_object(path: &Path) -> io::Result<Option<Map<String, Value>>> {
+    let Some(raw) = read_optional_config(path, ".watchmanconfig")? else {
+        return Ok(None);
+    };
+
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(_) => return Ok(None),
+    };
+    config_object(parsed, ".watchmanconfig").map(Some)
+}
+
+fn read_optional_config(path: &Path, label: &str) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("failed to load {label}: {err}"),
+        )),
+    }
+}
+
+fn parse_config_object(raw: &str, label: &str) -> io::Result<Map<String, Value>> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|err| {
         io::Error::new(
             ErrorKind::InvalidData,
             format!("failed to parse json from {label}: {err}"),
         )
     })?;
+    config_object(parsed, label)
+}
+
+fn config_object(parsed: Value, label: &str) -> io::Result<Map<String, Value>> {
     let Some(object) = parsed.as_object() else {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("config {label} must be a JSON object"),
         ));
     };
-    Ok(Some(object.clone()))
+    Ok(object.clone())
 }
 
 fn prepend_watchmanconfig(root_files: &mut Vec<String>) {

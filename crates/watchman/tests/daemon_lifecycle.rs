@@ -1219,7 +1219,7 @@ fn binary_cli_request_mode_discovers_socket_and_proxies_get_sockname() {
         .expect("watchman cli request should run");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    assert_independent_sockname_response(&output.stdout, &socket, true);
+    assert_independent_sockname_response(&output.stdout, &socket);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1260,7 +1260,7 @@ fn binary_cli_request_mode_accepts_no_spawn_compat_flag() {
         .expect("watchman cli request should run");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    assert_independent_sockname_response(&output.stdout, &socket, true);
+    assert_independent_sockname_response(&output.stdout, &socket);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1633,7 +1633,7 @@ fn binary_cli_request_mode_server_encoding_json_is_independent_of_output_encodin
         output.stdout.get(..8).unwrap_or(&output.stdout)
     );
 
-    assert_independent_sockname_response(&output.stdout, &socket, false);
+    assert_independent_sockname_response(&output.stdout, &socket);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1693,7 +1693,7 @@ fn binary_cli_request_mode_accepts_bser_json_command_stdin_and_defaults_output_t
         output.stdout.get(..8).unwrap_or(&output.stdout)
     );
 
-    assert_independent_sockname_response(&output.stdout, &socket, false);
+    assert_independent_sockname_response(&output.stdout, &socket);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -1848,7 +1848,7 @@ fn binary_cli_request_mode_auto_spawns_daemon_when_discovery_is_missing() {
         .expect("watchman cli request should auto-spawn");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    assert_independent_sockname_response(&output.stdout, &socket, true);
+    assert_independent_sockname_response(&output.stdout, &socket);
     wait_for_socket(&socket);
     wait_for_file(&discovery);
 
@@ -1898,7 +1898,7 @@ fn binary_cli_request_auto_spawns_at_watchman_sock_in_clean_environment() {
         output.status.success(),
         "WATCHMAN_SOCK request should auto-spawn successfully: {output:?}"
     );
-    assert_independent_sockname_response(&output.stdout, &socket, true);
+    assert_independent_sockname_response(&output.stdout, &socket);
     wait_for_socket(&socket);
     wait_for_file(&discovery);
     assert_eq!(
@@ -1952,7 +1952,7 @@ fn binary_cli_request_mode_explicit_sockname_auto_spawns_daemon() {
         .expect("watchman cli request should auto-spawn with explicit sockname");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    assert_independent_sockname_response(&output.stdout, &socket, true);
+    assert_independent_sockname_response(&output.stdout, &socket);
     wait_for_socket(&socket);
     wait_for_file(&pidfile);
 
@@ -2016,7 +2016,7 @@ fn binary_cli_request_mode_no_spawn_uses_default_socket_when_discovery_is_missin
         .expect("watchman cli request should run without spawning");
     assert!(output.status.success(), "cli request failed: {output:?}");
 
-    assert_independent_sockname_response(&output.stdout, &socket, true);
+    assert_independent_sockname_response(&output.stdout, &socket);
 
     send_shutdown_server(&socket);
     wait_for_absence(&socket);
@@ -2745,35 +2745,44 @@ fn binary_without_command_spawns_default_daemon_without_output() {
 
 #[cfg(unix)]
 #[test]
-fn binary_rejects_malformed_selected_global_config() {
+fn binary_logs_malformed_selected_global_config_and_listens() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();
     signals::reset_stop_state_for_test();
 
-    let config = unique_path("malformed-global-config.json");
-    let socket = unique_path("malformed-global-config.sock");
+    let runtime_dir = secure_runtime_dir("malformed-global-config-runtime");
+    let config = runtime_dir.join("watchman.json");
+    let socket = runtime_dir.join("watchman.sock");
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
     std::fs::write(&config, b"{\"root_files\":[\".git\",]}\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+    let child = Command::new(env!("CARGO_BIN_EXE_watchman"))
         .env("WATCHMAN_CONFIG_FILE", &config)
         .args(["--foreground", "--sockname", socket.to_str().unwrap()])
-        .output()
-        .expect("watchman binary should run");
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("watchman binary should start");
+
+    wait_for_socket(&socket);
+    send_shutdown_server(&socket);
+    let output = child
+        .wait_with_output()
+        .expect("watchman binary should exit after shutdown");
 
     assert!(
-        !output.status.success(),
-        "malformed global config must prevent daemon startup: {output:?}"
+        output.status.success(),
+        "malformed global config must not prevent daemon startup: {output:?}"
     );
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("failed to parse json"),
-        "startup failure should identify malformed config: {output:?}"
+        "startup warning should identify malformed config: {output:?}"
     );
     assert!(
         !socket.exists(),
-        "daemon must not bind after config failure"
+        "daemon should remove its listener after shutdown"
     );
 
-    let _ = std::fs::remove_file(&config);
     signals::reset_stop_state_for_test();
 }
 
@@ -4766,11 +4775,7 @@ fn decode_bser_v1_response(frame: &[u8]) -> IndependentBserValue {
 }
 
 #[cfg(unix)]
-fn assert_independent_sockname_response(
-    frame: &[u8],
-    socket: &std::path::Path,
-    expect_unix_domain_alias: bool,
-) {
+fn assert_independent_sockname_response(frame: &[u8], socket: &std::path::Path) {
     let (version, capabilities, response) = decode_independent_bser_frame(frame).unwrap();
     assert_eq!(version, 2);
     assert_eq!(capabilities, 0);
@@ -4781,12 +4786,13 @@ fn assert_independent_sockname_response(
             .and_then(IndependentBserValue::as_text),
         Some(expected.as_str())
     );
-    if expect_unix_domain_alias {
-        assert_eq!(
-            response
-                .object_field(b"unix_domain")
-                .and_then(IndependentBserValue::as_text),
-            Some(expected.as_str())
-        );
-    }
+    assert_eq!(
+        response
+            .object_field(b"sockname")
+            .and_then(IndependentBserValue::string)
+            .map(|value| value.kind),
+        Some(IndependentBserStringKind::Byte),
+        "CLI BSER output must retain Watchman's byte-string sockname field"
+    );
+    assert!(response.object_field(b"unix_domain").is_none());
 }

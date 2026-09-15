@@ -13,7 +13,7 @@ pub mod common;
 
 use serde_json::json;
 use watchman::config::reload_global_config;
-use watchman::fs_detect::detect_filesystem_type;
+use watchman::fs_detect::detect_watchman_filesystem_type;
 use watchman::protocol::ProtocolState;
 use watchman::root::RootRegistry;
 use watchman::watcher::WatcherOutcome;
@@ -274,7 +274,7 @@ fn watch_path_rejects_illegal_filesystem_types_from_global_config() {
         let root = temp_path("illegal-fstype");
         fs::create_dir_all(&root).unwrap();
 
-        let fstype = detect_filesystem_type(&root).unwrap();
+        let fstype = detect_watchman_filesystem_type(&root).unwrap();
         let config = temp_path("illegal-fstype-config.json");
         fs::write(
             &config,
@@ -311,13 +311,9 @@ fn watch_path_rejects_missing_enforced_root_markers() {
         let mut registry = RootRegistry::default();
         let err = with_watchman_config(&config, || registry.watch_path(&root).unwrap_err());
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-        assert!(
-            err.to_string().contains(config.to_string_lossy().as_ref()),
-            "error should mention global config path: {err}"
-        );
-        assert!(
-            err.to_string().contains(".watchmanconfig") && err.to_string().contains(".hg"),
-            "error should include expected marker files: {err}"
+        assert_eq!(
+            err.to_string(),
+            "Your watchman administrator has configured watchman to prevent watching this path.  None of the files listed in global config root_files are present and enforce_root_files is set to true"
         );
     });
 }
@@ -338,9 +334,9 @@ fn watch_path_honors_legacy_root_restrict_files_fallback() {
         let mut registry = RootRegistry::default();
         let err = with_watchman_config(&config, || registry.watch_path(&root).unwrap_err());
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-        assert!(
-            err.to_string().contains(".git"),
-            "legacy root_restrict_files should be part of validation output: {err}"
+        assert_eq!(
+            err.to_string(),
+            "Your watchman administrator has configured watchman to prevent watching this path.  None of the files listed in global config root_files are present and enforce_root_files is set to true"
         );
     });
 }

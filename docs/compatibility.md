@@ -132,12 +132,14 @@ root and trigger.
 ## Configuration boundary
 
 The supported configuration sources are `WATCHMAN_CONFIG_FILE`, otherwise
-`/etc/watchman.json`, and the root-local `.watchmanconfig`. They must contain
-JSON objects. User `~/.watchman.json` files and adjacent `.default` fallback
-files are outside this profile and are not loaded. A missing supported global
-file is empty; malformed selected global files prevent startup or report a
-reload failure without replacing the previous global configuration. A malformed
-root-local file rejects its watch request.
+`/etc/watchman.json`, and the root-local `.watchmanconfig`. Valid parsed
+configuration is a JSON object. User `~/.watchman.json` files and adjacent
+`.default` fallback files are outside this profile and are not loaded. A missing supported global
+file is empty. A malformed selected global file logs an error at daemon startup
+and uses an empty global configuration; a malformed reload reports failure
+without replacing the previous global configuration. Malformed root-local JSON
+is ignored for that root, while a non-object root-local file rejects its watch
+request.
 
 Global root admission uses `illegal_fstypes`, `illegal_fstypes_advice`,
 `enforce_root_files`, `root_files`, and legacy `root_restrict_files`. Root

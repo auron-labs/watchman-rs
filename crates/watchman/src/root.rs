@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::{Configuration, default_global_config_path};
+use crate::config::Configuration;
 use crate::cookie_sync::{CookieSync, SyncResult};
-use crate::fs_detect::{detect_case_sensitivity, detect_filesystem_type};
+use crate::fs_detect::{detect_case_sensitivity, detect_watchman_filesystem_type};
 use crate::view::{ExpensiveFieldCacheStats, IgnoreRules, InMemoryView, QueryableView};
 use crate::watcher::{
     WatcherBackendRuntime, WatcherNameStatus, WatcherOutcome, attach_watcher_backend,
@@ -391,7 +391,8 @@ impl WatchedRoot {
     }
 
     pub fn filesystem_type(&self) -> String {
-        detect_filesystem_type(&self.canonical_path).unwrap_or_else(|_| "unknown".to_string())
+        detect_watchman_filesystem_type(&self.canonical_path)
+            .unwrap_or_else(|_| "unknown".to_string())
     }
 
     pub fn set_parallel_crawl(&self, enabled: bool) {
@@ -861,7 +862,7 @@ fn validate_allowed_fs(path: &Path, config: &Configuration) -> io::Result<()> {
     let Some(illegal) = config.get_string_array("illegal_fstypes")? else {
         return Ok(());
     };
-    let detected = detect_filesystem_type(path)?;
+    let detected = detect_watchman_filesystem_type(path)?;
     if illegal.iter().any(|name| name == &detected) {
         let advice = config.get_string(
             "illegal_fstypes_advice",
@@ -888,21 +889,9 @@ fn validate_root_restrictions(path: &Path, config: &Configuration) -> io::Result
         return Ok(());
     }
 
-    let cfg_path = config
-        .global_config_file_path()?
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| default_global_config_path().display().to_string());
-    let listed = root_files
-        .iter()
-        .map(|name| format!("`{name}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
     Err(io::Error::new(
         ErrorKind::PermissionDenied,
-        format!(
-            "Your watchman administrator has configured watchman to prevent watching path `{}`.  None of the files listed in global config root_files are present and enforce_root_files is set to true.  root_files is defined by the `{cfg_path}` config file and includes {listed}.  One or more of these files must be present in order to allow a watch.  Try pulling and checking out a newer version of the project?",
-            path.display()
-        ),
+        "Your watchman administrator has configured watchman to prevent watching this path.  None of the files listed in global config root_files are present and enforce_root_files is set to true",
     ))
 }
 

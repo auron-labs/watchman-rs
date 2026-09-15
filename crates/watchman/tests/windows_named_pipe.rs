@@ -124,7 +124,7 @@ async fn foreground_named_pipe_handles_framing_concurrent_clients_and_shutdown()
 
     let sockname = request_json(&pipe, serde_json::json!(["get-sockname"])).await;
     assert_eq!(sockname["sockname"], pipe.display().to_string());
-    assert_eq!(sockname["unix_domain"], pipe.display().to_string());
+    assert!(sockname.get("unix_domain").is_none());
 
     let mut malformed = connect(&pipe).await;
     malformed

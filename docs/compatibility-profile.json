@@ -102,7 +102,7 @@
       "reload": "root-local configuration is fixed when a root is created and reloads after watch-del followed by watch"
     },
     "global_reload": "SIGHUP reloads the selected global file on the next runtime poll; malformed reloads retain the previous global configuration",
-    "malformed_file_behavior": "selected global malformed objects prevent startup or report reload failure; malformed root-local files reject that watch request; missing global files use an empty global configuration without fallback"
+    "malformed_file_behavior": "malformed selected global files log a startup error and use an empty global configuration; malformed selected-global reloads report failure and retain the previous global configuration; malformed root-local JSON is ignored for that root; missing global files use an empty global configuration without fallback"
   },
   "discovery": {
     "unix_request_precedence": ["--sockname", "WATCHMAN_SOCK", "published discovery file", "existing default socket"],
@@ -306,7 +306,7 @@
       "cpp_and_rust_daemons_match_on_dirname_depth_scenario",
       "cpp_and_rust_daemons_match_on_remove_flow_scenario",
       "cpp_and_rust_daemons_match_on_glob_mutation_validation_scenario",
-      "cpp_and_rust_binaries_match_on_unknown_command_pretty_cli_scenario",
+      "cpp_and_rust_binaries_match_on_unknown_command_cli_scenario",
       "cpp_and_rust_daemons_match_on_since_relative_root_scenario",
       "cpp_and_rust_daemons_match_on_path_churn_scenario",
       "cpp_and_rust_daemons_match_on_query_name_expression_scenario",
