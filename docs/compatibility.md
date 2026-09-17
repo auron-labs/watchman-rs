@@ -60,6 +60,16 @@ not claimed to reproduce across hosts.
 | Trigger settling | The local `.watchmanconfig` `settle` quiet period (upstream default 20 ms); upstream query `settle_period`/`settle_timeout` fields are not claimed |
 | Rust build | Stable Rust, with the revision and toolchain recorded in the machine-readable profile and parity evidence |
 
+## Response shape
+
+The pinned 4.9.0 response shape is preserved at the protocol boundary. A
+`version` response omits `buildinfo` when the oracle has no build information;
+`get-sockname` returns `version` and `sockname` without the Rust-only
+`unix_domain` alias; and regular `query`/`since` responses do not expose the
+Rust query engine's internal cookie-debug object. The `BUILDINFO` value remains
+available to standalone Rust diagnostics, and the client keeps optional
+response fields tolerant for other Watchman servers.
+
 The relevant defaults are root markers `.watchmanconfig`, `.hg`, `.git`, and
 `.svn`; the owner socket is `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`
 or `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is
@@ -81,10 +91,12 @@ On a clean same-version restart, the daemon restores watched roots and trigger
 registrations from its statefile. This persistence is best-effort rather than
 crash-durable. An unusable, corrupt, unreadable, unsupported, or partially
 restored statefile causes conservative recovery and is not overwritten for that
-daemon run. On Unix, watches rooted at non-UTF-8 paths remain usable at runtime
-but are omitted from the JSON statefile and must be registered again after a
-restart. The profile does not claim upstream state import or byte-identical
-statefile compatibility.
+daemon run. On Unix filesystems that can represent non-UTF-8 path components,
+watches rooted at such paths remain usable at runtime but are omitted from the
+JSON statefile and must be registered again after a restart. Filesystems that
+cannot represent those names (such as APFS on macOS) reject the path with
+`EILSEQ`, so such a watch cannot be established there. The profile does not
+claim upstream state import or byte-identical statefile compatibility.
 
 To move from upstream without using its statefile, use this manual clean-switch
 procedure. It is not an automated or seamless migration:
@@ -181,13 +193,13 @@ The configured qualification targets are Ubuntu 24.04 amd64, macOS 15 Intel,
 and macOS 15 arm64. The macOS gate builds the pinned source oracle, runs the
 fail-closed parity harness, and includes a real FSEvents watch, detected host
 case sensitivity, a case-only rename, rapid churn, and recrawl recovery on
-separate temporary APFS and APFSX images. The process parity scenario provides
-the daemon-level recrawl comparison; the native test proves both filesystems
-reach the live FSEvents ordinary-event path. It injects the documented
-FSEvents dropped-stream classification into that attached root's production
-watcher-outcome path; hosted CI does not claim to reliably cause a kernel
-overflow. The profile and workflow define required evidence; they do not report
-a successful CI execution.
+separate temporary APFS and case-sensitive APFS images. The process parity
+scenario provides the daemon-level recrawl comparison; the native test proves
+both filesystems reach the live FSEvents ordinary-event path. It injects the
+documented FSEvents dropped-stream classification into that attached root's
+production watcher-outcome path; hosted CI does not claim to reliably cause a
+kernel overflow. The profile and workflow define required evidence; they do not
+report a successful CI execution.
 
 ## Evidence gate
 

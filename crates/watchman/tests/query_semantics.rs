@@ -13,6 +13,7 @@ use sha1::{Digest, Sha1};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 use watchman::fs_detect::detect_case_sensitivity;
 use watchman::prelude::*;
 use watchman::protocol::ProtocolState;
@@ -25,6 +26,14 @@ use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+
+pub mod byte_paths;
+
+/// A positive clock sync timeout must leave the platform watcher enough time
+/// to observe the cookie. FSEvents scheduling is not bounded by the minimum
+/// sync interval, so tests that require a genuine sync use this budget; a
+/// tighter bound makes the assertion depend on watcher latency.
+const CLOCK_SYNC_TIMEOUT_MS: u64 = 2_000;
 
 query_result_type! {
     struct TimestampQueryResultFields {
@@ -72,12 +81,16 @@ fn clock_validates_sync_timeout_argument_shape() {
         &[
             json!("clock"),
             json!(root.clone()),
-            json!({"sync_timeout": 1}),
+            json!({"sync_timeout": CLOCK_SYNC_TIMEOUT_MS}),
         ],
         "/tmp/sock",
     );
     let next = state.handle_request(
-        &[json!("clock"), json!(root), json!({"sync_timeout": 1})],
+        &[
+            json!("clock"),
+            json!(root),
+            json!({"sync_timeout": CLOCK_SYNC_TIMEOUT_MS}),
+        ],
         "/tmp/sock",
     );
     assert_ne!(ok[0]["clock"], next[0]["clock"]);
@@ -118,7 +131,7 @@ fn clock_sync_timeout_semantics_match_cpp_contract() {
         &[
             json!("clock"),
             json!(root.clone()),
-            json!({"sync_timeout": 100}),
+            json!({"sync_timeout": CLOCK_SYNC_TIMEOUT_MS}),
         ],
         "/tmp/sock",
     )[0]["clock"]
@@ -129,7 +142,7 @@ fn clock_sync_timeout_semantics_match_cpp_contract() {
 }
 
 #[test]
-fn query_sync_timeout_controls_cookie_debug_payload() {
+fn query_response_omits_internal_cookie_debug_payload() {
     let root = temp_root("query-sync-semantics");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
 
@@ -144,8 +157,7 @@ fn query_sync_timeout_controls_cookie_debug_payload() {
         ],
         "/tmp/sock",
     );
-    let default_cookie_files = default_sync[0]["debug"]["cookie_files"].as_array().unwrap();
-    assert!(!default_cookie_files.is_empty());
+    assert!(default_sync[0].get("debug").is_none());
 
     let sync_disabled = state.handle_request(
         &[
@@ -155,7 +167,7 @@ fn query_sync_timeout_controls_cookie_debug_payload() {
         ],
         "/tmp/sock",
     );
-    assert_eq!(sync_disabled[0]["debug"]["cookie_files"], json!([]));
+    assert!(sync_disabled[0].get("debug").is_none());
 }
 
 #[test]
@@ -375,7 +387,8 @@ fn query_since_tick_returns_changed_files_and_requested_metadata() {
             json!(root),
             json!({
                 "fields": ["name", "exists", "cclock", "oclock"],
-                "since": clock
+                "since": clock,
+                "sync_timeout": 0
             }),
         ],
         "/tmp/sock",
@@ -1327,6 +1340,7 @@ fn query_since_unions_with_path_generator_and_only_dedups_when_requested() {
             json!({
                 "fields": ["name"],
                 "since": clock.clone(),
+                "sync_timeout": 0,
                 "path": [
                     {"path": "scoped/keep.txt", "depth": 0},
                     {"path": "scoped/overlap.txt", "depth": 0},
@@ -1352,6 +1366,7 @@ fn query_since_unions_with_path_generator_and_only_dedups_when_requested() {
             json!({
                 "fields": ["name"],
                 "since": clock,
+                "sync_timeout": 0,
                 "path": [
                     {"path": "scoped/keep.txt", "depth": 0},
                     {"path": "scoped/overlap.txt", "depth": 0},
@@ -1416,6 +1431,7 @@ fn query_since_unions_with_glob_generator_and_dedups_overlap() {
             json!({
                 "fields": ["name"],
                 "since": clock,
+                "sync_timeout": 0,
                 "glob": ["**/*.rs"],
             }),
         ],
@@ -1532,7 +1548,7 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
         &[
             json!("query"),
             json!(root.clone()),
-            json!({"fields": ["name"], "expression": "name"}),
+            json!({"fields": ["name"], "expression": "name", "case_sensitive": true}),
         ],
         "/tmp/sock",
     );
@@ -1547,7 +1563,7 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
         &[
             json!("query"),
             json!(root.clone()),
-            json!({"fields": ["name"], "expression": ["name", "one", "two", "three"]}),
+            json!({"fields": ["name"], "expression": ["name", "one", "two", "three"], "case_sensitive": true}),
         ],
         "/tmp/sock",
     );
@@ -1562,7 +1578,7 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
         &[
             json!("query"),
             json!(root.clone()),
-            json!({"fields": ["name"], "expression": ["name", 2]}),
+            json!({"fields": ["name"], "expression": ["name", 2], "case_sensitive": true}),
         ],
         "/tmp/sock",
     );
@@ -1574,7 +1590,7 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
         &[
             json!("query"),
             json!(root.clone()),
-            json!({"fields": ["name"], "expression": ["name", "tracked.txt", "oops"]}),
+            json!({"fields": ["name"], "expression": ["name", "tracked.txt", "oops"], "case_sensitive": true}),
         ],
         "/tmp/sock",
     );
@@ -1766,6 +1782,7 @@ fn query_name_expression_validates_scope_argument_type() {
             json!({
                 "fields": ["name"],
                 "expression": ["name", "one", 2],
+                "case_sensitive": true,
             }),
         ],
         "/tmp/sock",
@@ -2783,6 +2800,7 @@ fn since_command_returns_default_object_fields_for_null_clock() {
     );
 
     assert_eq!(response[0]["is_fresh_instance"], json!(true));
+    assert!(response[0].get("debug").is_none());
     let files = response[0]["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     let file = files[0].as_object().unwrap();
@@ -2852,7 +2870,9 @@ fn temp_root(name: &str) -> std::path::PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    root
+    // The daemon canonicalizes watched roots, so fixtures compare against the
+    // canonical path on platforms where the temp dir is a symlink.
+    std::fs::canonicalize(&root).unwrap()
 }
 
 fn wait_until(mut retries: usize, mut predicate: impl FnMut() -> bool) {
@@ -2926,6 +2946,11 @@ fn query_renders_distinct_invalid_utf8_names_without_replacement_aliasing() {
     use std::os::unix::ffi::OsStrExt;
 
     let root = temp_root("query-invalid-utf8-names");
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&root) {
+        return;
+    }
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe").unwrap();
 
@@ -2963,6 +2988,11 @@ fn query_name_matching_does_not_alias_invalid_utf8_through_replacement_char() {
     use std::os::unix::ffi::OsStrExt;
 
     let root = temp_root("query-invalid-utf8-matching");
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&root) {
+        return;
+    }
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe").unwrap();
     std::fs::write(root.join("bad.txt"), b"plain").unwrap();

@@ -33,6 +33,9 @@ async fn rust_daemon_phase9_watchman_config_file_controls_root_resolution() {
     let root = temp_path("phase9-root-resolution-root");
     fs::create_dir_all(root.join("nested")).unwrap();
     fs::write(root.join(".phase9-root"), b"marker\n").unwrap();
+    // Root resolution canonicalizes, so fixtures compare canonical paths on
+    // platforms where the temp dir is a symlink.
+    let root = fs::canonicalize(&root).unwrap();
 
     let sock = temp_path("phase9-root-resolution-sock");
     let _ = fs::remove_file(&sock);
@@ -127,6 +130,9 @@ async fn rust_daemon_phase9_local_root_config_overrides_reloaded_global_idle_rea
 
     let root = temp_path("phase9-local-override-root");
     fs::create_dir_all(&root).unwrap();
+    // Root resolution canonicalizes, so fixtures compare canonical paths on
+    // platforms where the temp dir is a symlink.
+    let root = fs::canonicalize(&root).unwrap();
     fs::write(
         root.join(".watchmanconfig"),
         b"{\"idle_reap_age_seconds\":60}\n",
@@ -278,11 +284,9 @@ fn wait_for_socket(sock: &Path) {
 }
 
 fn temp_path(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "watchman-client-phase9-{}-{}",
-        std::process::id(),
-        name
-    ));
+    // A compact prefix keeps socket fixtures under Darwin's SUN_LEN even when
+    // the host TMPDIR is long.
+    let path = std::env::temp_dir().join(format!("wcp9-{}-{}", std::process::id(), name));
     let _ = fs::remove_dir_all(&path);
     let _ = fs::remove_file(&path);
     path

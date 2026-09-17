@@ -33,7 +33,6 @@
       "normalization": {
         "replace": {
           "sockname": "<sockname>",
-          "unix_domain": "<sockname>",
           "version": "<version>"
         }
       },
@@ -53,7 +52,6 @@
       "normalization": {
         "replace": {
           "sockname": "<sockname>",
-          "unix_domain": "<sockname>",
           "version": "<version>"
         }
       },
@@ -73,7 +71,6 @@
       "normalization": {
         "replace": {
           "sockname": "<sockname>",
-          "unix_domain": "<sockname>",
           "version": "<version>"
         }
       },
@@ -93,7 +90,6 @@
       "normalization": {
         "replace": {
           "sockname": "<sockname>",
-          "unix_domain": "<sockname>",
           "version": "<version>"
         }
       },

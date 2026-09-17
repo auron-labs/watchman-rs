@@ -65,6 +65,9 @@ async fn phase1_typed_client_observes_live_watcher_backed_watch_flow() {
     let root = temp_path("phase1-root");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    // Root registration canonicalizes, so compare against the canonical fixture
+    // path on platforms where the temp dir is a symlink.
+    let root = fs::canonicalize(&root).unwrap();
 
     let sock = temp_path("phase1-sock");
     let _ = fs::remove_file(&sock);

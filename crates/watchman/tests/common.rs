@@ -75,7 +75,7 @@ pub enum DebugStatusBehavior {
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 pub enum WatcherKind {
-    Inotify,
+    PlatformNative,
     #[allow(dead_code)]
     Eden,
 }
@@ -84,7 +84,13 @@ pub enum WatcherKind {
 impl WatcherKind {
     fn as_str(self) -> &'static str {
         match self {
-            WatcherKind::Inotify => "inotify",
+            WatcherKind::PlatformNative => {
+                if cfg!(target_os = "macos") {
+                    "fsevents"
+                } else {
+                    "inotify"
+                }
+            }
             WatcherKind::Eden => "eden",
         }
     }

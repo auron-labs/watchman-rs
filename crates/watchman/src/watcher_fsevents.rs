@@ -107,26 +107,33 @@ pub fn translate_fsevents_notify_event(
                     });
                 }
             }
+            // FSEvents cannot associate the two sides of a rename, so notify
+            // reports each path as `Name(Any)`. Classify a side by its current
+            // state: the destination now exists (create) while the source does
+            // not (delete). Dropping these would lose the new name entirely.
+            RenameMode::Any => {
+                for path in event.paths {
+                    if let Some(path) = normalize_if_under_root(root_path, path) {
+                        push_existence_classified(
+                            root_path,
+                            path,
+                            FileChangeKind::Create,
+                            &mut changes,
+                        );
+                    }
+                }
+            }
             _ => {}
         },
         EventKind::Modify(_) => {
             for path in event.paths {
                 if let Some(path) = normalize_if_under_root(root_path, path) {
-                    let exists = path_exists_for_fsevents(&path);
-                    let path = if exists {
-                        current_filesystem_path(root_path, path)
-                    } else {
-                        path
-                    };
-                    let kind = if exists {
-                        FileChangeKind::Modify
-                    } else {
-                        FileChangeKind::Delete
-                    };
-                    if !exists {
-                        push_nearest_existing_ancestor(root_path, &path, &mut changes);
-                    }
-                    changes.push(FileChange { path, kind });
+                    push_existence_classified(
+                        root_path,
+                        path,
+                        FileChangeKind::Modify,
+                        &mut changes,
+                    );
                 }
             }
         }
@@ -149,6 +156,34 @@ pub fn translate_fsevents_notify_event(
 
 fn path_exists_for_fsevents(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
+}
+
+/// Classify a path whose precise event kind FSEvents could not determine. An
+/// existing path becomes `existing_kind`; a missing one becomes a delete and
+/// conservatively marks its nearest existing ancestor as modified.
+fn push_existence_classified(
+    root_path: &Path,
+    path: PathBuf,
+    existing_kind: FileChangeKind,
+    changes: &mut Vec<FileChange>,
+) {
+    let exists = path_exists_for_fsevents(&path);
+    let path = if exists {
+        current_filesystem_path(root_path, path)
+    } else {
+        path
+    };
+    if !exists {
+        push_nearest_existing_ancestor(root_path, &path, changes);
+    }
+    changes.push(FileChange {
+        path,
+        kind: if exists {
+            existing_kind
+        } else {
+            FileChangeKind::Delete
+        },
+    });
 }
 
 fn current_filesystem_path(root_path: &Path, path: PathBuf) -> PathBuf {

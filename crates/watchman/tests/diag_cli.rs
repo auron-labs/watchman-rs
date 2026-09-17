@@ -27,7 +27,7 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
 
     let sock = temp_path("diag-cli-explicit.sock");
     let _ = fs::remove_file(&sock);
-    let server = spawn_server(&sock, &root, WatcherKind::Inotify, 10);
+    let server = spawn_server(&sock, &root, WatcherKind::PlatformNative, 10);
     wait_for_socket(&sock);
 
     let cli = temp_path("diag-cli-explicit-watchman");
@@ -111,7 +111,7 @@ fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
 
     let sock = temp_path("diag-cli-discovery.sock");
     let _ = fs::remove_file(&sock);
-    let server = spawn_server(&sock, &root, WatcherKind::Inotify, 10);
+    let server = spawn_server(&sock, &root, WatcherKind::PlatformNative, 10);
     wait_for_socket(&sock);
 
     let cli = temp_path("diag-cli-discovery-watchman");
@@ -184,7 +184,7 @@ fn diag_binary_omits_sensitive_failed_probe_output() {
 
     let sock = temp_path("diag-cli-redacted.sock");
     let _ = fs::remove_file(&sock);
-    let server = spawn_server(&sock, &root, WatcherKind::Inotify, 10);
+    let server = spawn_server(&sock, &root, WatcherKind::PlatformNative, 10);
     wait_for_socket(&sock);
 
     let cli = temp_path("diag-cli-redacted-watchman");

@@ -184,7 +184,7 @@ jobs:
             filesystem=APFS
             environment=FSEVENTS_CASE_INSENSITIVE_ROOT
             if [[ $mode == sensitive ]]; then
-              filesystem=APFSX
+              filesystem="Case-sensitive APFS"
               environment=FSEVENTS_CASE_SENSITIVE_ROOT
             fi
             hdiutil create -quiet -size 64m -fs "$filesystem" -volname "watchman-$mode" "$image"

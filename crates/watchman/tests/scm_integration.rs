@@ -11,6 +11,8 @@ use serde_json::json;
 use watchman::protocol::ProtocolState;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
+pub mod byte_paths;
+
 #[test]
 fn git_scm_query_returns_changed_files_and_scm_clock() {
     if !tool_available("git") {
@@ -330,6 +332,11 @@ fn git_scm_query_preserves_distinct_invalid_utf8_names_and_backslashes() {
         return;
     }
     let root = temp_root("git-byte-paths");
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&root) {
+        return;
+    }
     init_git_repo(&root);
     run(&root, "git", &["checkout", "-b", "feature"]);
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff\n").unwrap();

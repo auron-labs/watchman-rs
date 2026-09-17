@@ -46,6 +46,15 @@ impl LogLevel {
         }
     }
 
+    /// The `--log-level` startup spelling accepted by [`Self::from_startup_value`].
+    pub fn startup_value(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Err => 1,
+            Self::Debug => 2,
+        }
+    }
+
     pub fn allows(self, level: Self) -> bool {
         match self {
             Self::Off => false,

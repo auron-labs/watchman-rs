@@ -185,6 +185,7 @@ fn cancel_root_outcome_flows_through_root_lifecycle_state() {
     assert!(root.is_canceled());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn watched_root_reports_inotify_watcher_identity() {
     let root_path = temp_path("identity");

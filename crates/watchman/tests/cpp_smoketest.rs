@@ -381,7 +381,7 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     );
     assert_eq!(
         profile.macos_oracle.build_command,
-        "./autogen.sh && ./configure --prefix=PREFIX && make -j2 && make install"
+        "./autogen.sh && ./configure --prefix=PREFIX --enable-lenient --without-python --disable-cppclient --disable-statedir && make -j2 && make install"
     );
     assert!(profile.macos_oracle.receipt.contains("SHA-256"));
 
@@ -497,7 +497,7 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     );
     assert_eq!(
         profile.relevant_defaults.statefile,
-        "Unix default: adjacent to the selected listener; $XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock uses $XDG_RUNTIME_DIR/watchman/watchman-<euid>.state (or ${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state fallback); custom /path/name uses /path/name.state, including /path/name.sock.state. Clean same-version restarts restore watched roots and trigger registrations. Persistence is best-effort and not crash-durable. Unusable, corrupt, unreadable, unsupported, or partial state starts conservatively and is not overwritten for that daemon run. Non-UTF-8 Unix watched roots remain usable at runtime but are omitted from the JSON statefile and must be registered again after restart. Upstream state import and byte-identical state compatibility are not claimed."
+        "Unix default: adjacent to the selected listener; $XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock uses $XDG_RUNTIME_DIR/watchman/watchman-<euid>.state (or ${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state fallback); custom /path/name uses /path/name.state, including /path/name.sock.state. Clean same-version restarts restore watched roots and trigger registrations. Persistence is best-effort and not crash-durable. Unusable, corrupt, unreadable, unsupported, or partial state starts conservatively and is not overwritten for that daemon run. On Unix filesystems that can represent non-UTF-8 path components, watched roots with such names remain usable at runtime but are omitted from the JSON statefile and must be registered again after restart; filesystems that cannot represent them (such as APFS on macOS) reject the path with EILSEQ, so such a watch cannot be registered. Upstream state import and byte-identical state compatibility are not claimed."
     );
     assert!(profile.relevant_defaults.query_lock_timeout_ms > 0);
     assert!(profile.relevant_defaults.sync_timeout_ms > 0);
@@ -5195,8 +5195,7 @@ async fn run_capability_surface_scenario(implementation: Implementation) -> serd
                 "optional": [
                     "cmd-get-pid",
                     "term-match",
-                    "field-atime",
-                    expected_watcher_capability(),
+                    "field-atime"
                 ],
                 "required": [
                     "cmd-shutdown-server",
@@ -5224,18 +5223,18 @@ async fn run_capability_surface_scenario(implementation: Implementation) -> serd
     daemon.wait(Duration::from_secs(5));
 
     let mut all_capabilities = list_capabilities["capabilities"].clone();
-    sort_string_array(&mut all_capabilities);
+    normalize_capabilities(&mut all_capabilities);
 
     normalize_snapshot(
         json!({
             "version_plain": {
                 "version": version_plain["version"].clone(),
-                "buildinfo": version_plain["buildinfo"].clone(),
+                "has_buildinfo": version_plain.get("buildinfo").is_some(),
                 "has_capabilities": version_plain.get("capabilities").is_some(),
             },
             "version_negotiated": {
                 "version": version_negotiated["version"].clone(),
-                "buildinfo": version_negotiated["buildinfo"].clone(),
+                "has_buildinfo": version_negotiated.get("buildinfo").is_some(),
                 "requested": version_negotiated["capabilities"].clone(),
                 "error": version_negotiated["error"].clone(),
             },
@@ -12872,7 +12871,6 @@ async fn run_inetd_lifecycle_scenario(implementation: Implementation) -> serde_j
     let listener = UnixListener::bind(&paths.sock).unwrap();
     fs::set_permissions(&paths.sock, fs::Permissions::from_mode(0o600))
         .expect("inherited listener should be owner-only");
-    assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) }, 0);
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
     let stdin_file = unsafe { fs::File::from_raw_fd(stdin_fd) };
@@ -15318,7 +15316,7 @@ async fn request_json(
         .generic_request(request)
         .await
         .expect("watchman request should succeed");
-    let response = bser_value_to_json(response);
+    let response = decode_parity_response(response);
     record_parity_trace(
         "client.generic_request",
         json!(request_for_trace),
@@ -15327,10 +15325,25 @@ async fn request_json(
     response
 }
 
+/// Decodes a socket response for the comparator.
+///
+/// The pinned upstream oracle carries ordinary text (paths, watcher names,
+/// query field names, versions, and errors) as BSER byte strings, while this
+/// implementation writes the same values as BSER UTF-8 strings. A byte string
+/// whose bytes are valid UTF-8 is therefore the oracle's rendering of text,
+/// not a meaningful byte-string value, so project it to text exactly like the
+/// JSON and CLI surfaces do. Bytes that are not valid UTF-8 remain tagged, so
+/// the comparator still separates real byte strings from text.
+fn decode_parity_response(value: BserValue) -> serde_json::Value {
+    watchman::protocol_value::from_bser_response(value, true)
+}
+
 fn bser_value_to_json(value: BserValue) -> serde_json::Value {
     // Reuse the daemon's conversion so the comparator sees the same distinct
     // representations: a BSER byte string becomes the `$bytes` tag while an
-    // ordinary object whose key resembles that tag stays an object.
+    // ordinary object whose key resembles that tag stays an object. This is
+    // deliberately stricter than `decode_parity_response`; the comparator's
+    // value-distinction regressions use it directly.
     watchman::protocol_value::from_bser_value(value)
 }
 
@@ -16947,21 +16960,6 @@ fn normalize_capabilities(value: &mut serde_json::Value) {
             .is_some_and(|capability| SMOKE_CAPABILITIES.contains(&capability))
     });
     sort_string_array(value);
-}
-
-#[cfg(target_os = "macos")]
-fn expected_watcher_capability() -> &'static str {
-    "watcher-fsevents"
-}
-
-#[cfg(target_os = "linux")]
-fn expected_watcher_capability() -> &'static str {
-    "watcher-inotify"
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn expected_watcher_capability() -> &'static str {
-    "watcher-unknown"
 }
 
 fn normalize_files_array(

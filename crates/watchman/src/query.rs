@@ -188,6 +188,8 @@ pub fn execute_query(
         )
     };
 
+    // Keep this diagnostic data in the query engine result; protocol handlers
+    // remove it before returning compatibility responses.
     let cookie_files: Vec<Value> = cookie_files
         .iter()
         .map(|path| crate::protocol_value::path_value(path))
@@ -2021,6 +2023,28 @@ mod tests {
 
     fn query_field_value(response: &Value, field: &str) -> Value {
         response["files"][0][field].clone()
+    }
+
+    #[test]
+    fn execute_query_retains_cookie_debug_for_internal_consumers() {
+        let root = temp_root("cookie-debug-internal");
+        let view = Arc::new(InMemoryView::new_pending(root.clone(), "test", 1));
+        view.reconcile_with_disk();
+        let cookie = root.join(".watchman-cookie-test-1");
+
+        let response = execute_query(
+            view,
+            &json!({"fields": ["name"]}),
+            None,
+            std::slice::from_ref(&cookie),
+            None,
+            false,
+        );
+
+        assert_eq!(
+            response["debug"]["cookie_files"],
+            json!([crate::protocol_value::path_value(&cookie)])
+        );
     }
 
     #[test]

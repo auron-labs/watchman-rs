@@ -24,6 +24,9 @@ async fn rust_daemon_phase7_watch_project_preserves_identity_and_resolution_shap
     let root = temp_path("watch-project-root");
     fs::create_dir_all(root.join("nested")).unwrap();
     fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    // Root resolution canonicalizes, so the fixture must compare canonical
+    // paths on platforms where the temp dir is a symlink.
+    let root = fs::canonicalize(&root).unwrap();
 
     let sock = temp_path("watch-project-sock");
     let _ = fs::remove_file(&sock);

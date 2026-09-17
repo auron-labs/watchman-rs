@@ -69,9 +69,13 @@ async fn rust_daemon_phase3_resolve_root_and_clock() {
 }
 
 fn spawn_server(sock: &Path, expected_requests: usize) -> thread::JoinHandle<()> {
-    let sock = sock.to_path_buf();
+    // Bind and listen before spawning the accept loop. Rust's `UnixListener`
+    // creates the socket file during `bind`, before `listen` enables
+    // connections, so binding inside the thread leaves a window where a client
+    // that observes the file can still get `ECONNREFUSED`. Binding here makes
+    // the observed socket immediately connectable.
+    let listener = UnixListener::bind(sock).unwrap();
     thread::spawn(move || {
-        let listener = UnixListener::bind(&sock).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         serve_requests(&mut stream, expected_requests);
     })

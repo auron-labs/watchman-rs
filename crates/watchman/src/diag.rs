@@ -1081,7 +1081,8 @@ mod tests {
         fs::create_dir_all(&state_dir).unwrap();
         fs::write(state_dir.join("state"), b"pid=123\nstate=ok\n").unwrap();
         fs::write(state_dir.join("log"), b"first\nsecond\n").unwrap();
-        let server = spawn_server(&sock, &root, WatcherKind::Inotify, 10);
+        let watcher = WatcherKind::PlatformNative;
+        let server = spawn_server(&sock, &root, watcher, 10);
         wait_for_socket(&sock);
 
         let bin_dir = temp_path("diag-bin");
@@ -1133,7 +1134,10 @@ mod tests {
         assert!(report.contains("roots: 1"), "{report}");
         assert!(report.contains("## watch 1"), "{report}");
         assert!(!report.contains(&root.display().to_string()), "{report}");
-        assert!(report.contains("watcher: inotify"), "{report}");
+        assert!(
+            report.contains(&format!("watcher: {}", watcher.as_str())),
+            "{report}"
+        );
         assert!(report.contains("get-config: ok"), "{report}");
         assert!(report.contains("subscriptions: ok"), "{report}");
         assert!(report.contains("subscriptions count: 1"), "{report}");
@@ -1554,14 +1558,20 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum WatcherKind {
-        Inotify,
+        PlatformNative,
         Eden,
     }
 
     impl WatcherKind {
         fn as_str(self) -> &'static str {
             match self {
-                WatcherKind::Inotify => "inotify",
+                WatcherKind::PlatformNative => {
+                    if cfg!(target_os = "macos") {
+                        "fsevents"
+                    } else {
+                        "inotify"
+                    }
+                }
                 WatcherKind::Eden => "eden",
             }
         }

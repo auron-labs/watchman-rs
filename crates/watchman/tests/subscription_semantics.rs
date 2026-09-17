@@ -766,7 +766,9 @@ fn temp_root(name: &str) -> std::path::PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    root
+    // The daemon canonicalizes watched roots, so fixtures compare against the
+    // canonical path on platforms where the temp dir is a symlink.
+    std::fs::canonicalize(&root).unwrap()
 }
 
 fn configured_temp_root(name: &str, config: &[u8]) -> std::path::PathBuf {

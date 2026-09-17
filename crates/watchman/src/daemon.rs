@@ -20,7 +20,7 @@ use crate::signals;
 use crate::socket_perms::{
     DirectoryHandle, SockAccess, apply_mode, apply_mode_to_directory, directory_mode,
     ensure_runtime_directory, owner_only_access, socket_mode, validate_directory_handle,
-    validate_socket_fd, validate_socket_with_display,
+    validate_socket_fd, validate_socket_stat, validate_socket_with_display,
 };
 use anyhow::Context;
 use anyhow::anyhow;
@@ -57,16 +57,22 @@ const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(unix)]
-fn apply_socket_timeout(result: std::io::Result<()>, operation: &str) -> anyhow::Result<()> {
+fn apply_socket_timeout(result: std::io::Result<()>) -> anyhow::Result<()> {
     match result {
         Ok(()) => Ok(()),
+        // A timeout only bounds I/O; callers still observe EOF or a
+        // nonblocking WouldBlock. Some platforms reject socket timeouts
+        // outright, and Darwin returns EINVAL from setsockopt(SO_RCVTIMEO/
+        // SO_SNDTIMEO) once the peer has already closed the connection. Leave
+        // the timeout unset in those cases. The standard library's own
+        // rejected zero-duration timeout carries no OS errno, so it stays an
+        // error instead of being mistaken for the closed-peer condition.
         Err(err)
             if matches!(
                 err.kind(),
                 ErrorKind::PermissionDenied | ErrorKind::Unsupported
-            ) =>
+            ) || err.raw_os_error() == Some(libc::EINVAL) =>
         {
-            let _ = operation;
             Ok(())
         }
         Err(err) => Err(err.into()),
@@ -78,7 +84,7 @@ pub fn set_unix_stream_read_timeout(
     stream: &std::os::unix::net::UnixStream,
     duration: Option<std::time::Duration>,
 ) -> anyhow::Result<()> {
-    apply_socket_timeout(stream.set_read_timeout(duration), "read")
+    apply_socket_timeout(stream.set_read_timeout(duration))
 }
 
 #[cfg(unix)]
@@ -86,7 +92,7 @@ pub fn set_unix_stream_write_timeout(
     stream: &std::os::unix::net::UnixStream,
     duration: Option<std::time::Duration>,
 ) -> anyhow::Result<()> {
-    apply_socket_timeout(stream.set_write_timeout(duration), "write")
+    apply_socket_timeout(stream.set_write_timeout(duration))
 }
 
 struct SessionCleanup {
@@ -148,6 +154,16 @@ impl Drop for SessionCleanup {
 }
 
 pub fn run_foreground(args: Args) -> anyhow::Result<()> {
+    // A background daemon re-execs this same binary in `--foreground` mode and
+    // hands over the inherited startup-status and pidfile-lock descriptors
+    // through the environment. Forking the live client process would abort on
+    // Darwin once CoreFoundation/FSEvents has been initialized, so the daemon
+    // always starts from a freshly executed process instead.
+    #[cfg(unix)]
+    if let Some(startup) = BackgroundStartup::from_env()? {
+        return run_background_daemon(args, startup);
+    }
+
     let _process_lock = acquire_lock(&args)?;
     publish_pid(&args, _process_lock.as_ref())?;
     serve(args, None)
@@ -155,55 +171,145 @@ pub fn run_foreground(args: Args) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 pub fn spawn_background(args: Args) -> anyhow::Result<()> {
+    // Acquire the lock in the launcher so a competing instance fails before a
+    // daemon is started, then hand the still-locked descriptor to the child.
     let process_lock = acquire_lock(&args)?;
-    let (mut parent_pipe, mut child_fd) = startup_status_pipe()?;
+    let lock_fd = process_lock
+        .as_ref()
+        .map(ProcessLock::make_inheritable)
+        .transpose()?;
 
-    unsafe {
-        let first = libc::fork();
-        if first < 0 {
-            return Err(std::io::Error::last_os_error()).context("first fork failed");
-        }
-        if first > 0 {
-            drop(child_fd);
-            wait_for_startup_status(&mut parent_pipe, first)?;
-            return Ok(());
-        }
-
-        drop(parent_pipe);
-
-        if libc::setsid() == -1 {
-            let err = std::io::Error::last_os_error();
-            let _ = write_startup_status(
-                &mut child_fd,
-                Err(anyhow::Error::new(err).context("setsid failed")),
-            );
-            return Err(std::io::Error::last_os_error()).context("setsid failed");
-        }
-
-        let second = libc::fork();
-        if second < 0 {
-            let err = std::io::Error::last_os_error();
-            let _ = write_startup_status(
-                &mut child_fd,
-                Err(anyhow::Error::new(err).context("second fork failed")),
-            );
-            return Err(std::io::Error::last_os_error()).context("second fork failed");
-        }
-        if second > 0 {
-            libc::_exit(0);
-        }
+    let (mut parent_pipe, child_fd) = startup_status_pipe()?;
+    let mut command = background_daemon_command(&args)?;
+    command.env(
+        BACKGROUND_STARTUP_STATUS_FD_ENV,
+        child_fd.as_raw_fd().to_string(),
+    );
+    if let Some(lock_fd) = lock_fd {
+        command.env(BACKGROUND_LOCK_FD_ENV, lock_fd.to_string());
     }
 
+    let mut child = command
+        .spawn()
+        .context("spawning the background watchman daemon")?;
+    drop(child_fd);
+    drop(process_lock);
+
+    let status = read_startup_status(&mut parent_pipe);
+    // The daemon is long-lived, so only reap it when it already exited (for
+    // example, the exit-after-bind test hook); otherwise the launcher exits and
+    // the daemon is reparented while still holding the inherited lock.
+    let _ = child.try_wait();
+    status
+}
+
+/// Builds the `--foreground` re-exec of this binary that becomes the background
+/// daemon. Every daemon argument travels through the existing CLI parser so the
+/// child reconstructs exactly the same `Args` as the launcher.
+#[cfg(unix)]
+fn background_daemon_command(args: &Args) -> anyhow::Result<std::process::Command> {
+    use crate::args::{
+        FOREGROUND, LOGFILE, NO_SAVE_STATE, NO_SITE_SPAWNER, PIDFILE, STARTUP_LOG_LEVEL, STATEFILE,
+        UNIX_LISTENER_PATH, VERBOSE,
+    };
+
+    let executable = std::env::current_exe().context("resolving the watchman executable path")?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg(FOREGROUND)
+        .arg(UNIX_LISTENER_PATH)
+        .arg(&args.unix_listener_path);
+    if let Some(logfile) = args.logfile.as_ref() {
+        command.arg(LOGFILE).arg(logfile);
+    }
+    if let Some(log_level) = args.log_level {
+        command
+            .arg(STARTUP_LOG_LEVEL)
+            .arg(log_level.startup_value().to_string());
+    }
+    if let Some(statefile) = args.statefile.as_ref() {
+        command.arg(STATEFILE).arg(statefile);
+    }
+    if args.no_save_state {
+        command.arg(NO_SAVE_STATE);
+    }
+    if let Some(pidfile) = args.pidfile.as_ref() {
+        command.arg(PIDFILE).arg(pidfile);
+    }
+    if args.verbose {
+        command.arg(VERBOSE);
+    }
+    if args.no_site_spawner {
+        command.arg(NO_SITE_SPAWNER);
+    }
+    Ok(command)
+}
+
+#[cfg(unix)]
+const BACKGROUND_STARTUP_STATUS_FD_ENV: &str = "WATCHMAN_RUST_BACKGROUND_STATUS_FD";
+#[cfg(unix)]
+const BACKGROUND_LOCK_FD_ENV: &str = "WATCHMAN_RUST_BACKGROUND_LOCK_FD";
+
+/// Startup descriptors handed to a re-exec'd background daemon.
+#[cfg(unix)]
+struct BackgroundStartup {
+    status: std::fs::File,
+    lock: Option<ProcessLock>,
+}
+
+#[cfg(unix)]
+impl BackgroundStartup {
+    fn from_env() -> anyhow::Result<Option<Self>> {
+        let Some(status_fd) = take_inherited_fd(BACKGROUND_STARTUP_STATUS_FD_ENV)? else {
+            return Ok(None);
+        };
+        let status = unsafe { std::fs::File::from_raw_fd(status_fd) };
+        set_close_on_exec(status_fd, true)?;
+        let lock = match take_inherited_fd(BACKGROUND_LOCK_FD_ENV)? {
+            Some(fd) => Some(ProcessLock::from_inherited_fd(fd)?),
+            None => None,
+        };
+        Ok(Some(Self { status, lock }))
+    }
+}
+
+#[cfg(unix)]
+fn take_inherited_fd(key: &str) -> anyhow::Result<Option<std::os::fd::RawFd>> {
+    let Some(value) = std::env::var_os(key) else {
+        return Ok(None);
+    };
+    // Drop the internal contract from the environment so daemon-spawned
+    // children cannot inherit a stale descriptor number.
+    std::env::remove_var(key);
+    let text = value
+        .to_str()
+        .ok_or_else(|| anyhow!("{key} is not valid UTF-8"))?;
+    let fd = text
+        .parse::<std::os::fd::RawFd>()
+        .with_context(|| format!("parsing {key}"))?;
+    Ok(Some(fd))
+}
+
+#[cfg(unix)]
+fn run_background_daemon(args: Args, mut startup: BackgroundStartup) -> anyhow::Result<()> {
     let result = (|| -> anyhow::Result<()> {
-        std::env::set_current_dir("/").context("failed to chdir to root")?;
-        detach_stdio_to_dev_null(args.verbose)?;
-        publish_pid(&args, process_lock.as_ref())?;
-        serve(args, Some(&mut child_fd))
+        detach_background_daemon(args.verbose)?;
+        publish_pid(&args, startup.lock.as_ref())?;
+        serve(args, Some(&mut startup.status))
     })();
     if let Err(err) = &result {
-        let _ = write_startup_status(&mut child_fd, Err(anyhow!(err.to_string())));
+        let _ = write_startup_status(&mut startup.status, Err(anyhow!(err.to_string())));
     }
     result
+}
+
+#[cfg(unix)]
+fn detach_background_daemon(keep_stderr: bool) -> anyhow::Result<()> {
+    if unsafe { libc::setsid() } == -1 {
+        return Err(std::io::Error::last_os_error()).context("setsid failed");
+    }
+    std::env::set_current_dir("/").context("failed to chdir to root")?;
+    detach_stdio_to_dev_null(keep_stderr)
 }
 
 #[cfg(windows)]
@@ -676,13 +782,14 @@ fn validate_inherited_listener_path(
     let directory_stat = directory
         .stat_entry(socket_name)
         .with_context(|| format!("checking inherited socket {}", socket_path.display()))?;
-    let socket_mode = directory_stat.st_mode as u32;
-    if socket_mode & libc::S_IFMT != libc::S_IFSOCK {
-        anyhow::bail!(
-            "configured socket path {} is not a Unix socket",
-            socket_path.display()
-        );
-    }
+    // The directory-relative stat is the authority for the socket type, owner,
+    // and permissions. It does not follow a final symlink, and the inode
+    // comparison below proves the pathname still resolves to this entry. On
+    // Darwin this is the only authority for owner-only permissions, because
+    // fstat on the socket FD reports synthetic 0666 bits and fchmod is
+    // unsupported.
+    validate_socket_stat(&directory_stat, socket_path, Uid::effective())
+        .with_context(|| format!("checking inherited socket {}", socket_path.display()))?;
 
     let path_metadata = std::fs::symlink_metadata(socket_path)
         .with_context(|| format!("checking inherited socket {}", socket_path.display()))?;
@@ -813,14 +920,22 @@ fn inherited_inetd_listener(socket_path: &std::path::Path) -> anyhow::Result<Uni
         return Err(std::io::Error::last_os_error()).context("failed to dup inetd listener fd");
     }
     let listener = unsafe { UnixListener::from_raw_fd(fd) };
-    validate_socket_fd(listener.as_raw_fd(), socket_path, Uid::effective()).with_context(|| {
+    validate_inherited_listener(&listener, socket_path).with_context(|| {
         format!(
             "refusing to use inherited listener for socket {}",
             socket_path.display()
         )
     })?;
-    validate_inherited_listener_path(&listener, socket_path)?;
     Ok(listener)
+}
+
+#[cfg(unix)]
+fn validate_inherited_listener(
+    listener: &UnixListener,
+    socket_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    validate_socket_fd(listener.as_raw_fd(), socket_path, Uid::effective())?;
+    validate_inherited_listener_path(listener, socket_path)
 }
 
 #[cfg(unix)]
@@ -830,11 +945,31 @@ fn startup_status_pipe() -> anyhow::Result<(std::fs::File, std::fs::File)> {
         if libc::pipe(fds.as_mut_ptr()) != 0 {
             return Err(std::io::Error::last_os_error()).context("pipe failed");
         }
-        Ok((
-            std::fs::File::from_raw_fd(fds[0]),
-            std::fs::File::from_raw_fd(fds[1]),
-        ))
     }
+    let read_pipe = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let write_pipe = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    // Only the write end crosses `exec` into the re-exec'd daemon; the read end
+    // stays in the launcher.
+    set_close_on_exec(fds[0], true)?;
+    set_close_on_exec(fds[1], false)?;
+    Ok((read_pipe, write_pipe))
+}
+
+#[cfg(unix)]
+fn set_close_on_exec(fd: std::os::fd::RawFd, enabled: bool) -> anyhow::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error()).context("reading descriptor flags");
+    }
+    let updated = if enabled {
+        flags | libc::FD_CLOEXEC
+    } else {
+        flags & !libc::FD_CLOEXEC
+    };
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, updated) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("updating descriptor flags");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -851,12 +986,9 @@ fn write_startup_status(
 }
 
 #[cfg(unix)]
-fn wait_for_startup_status(pipe: &mut std::fs::File, child_pid: libc::pid_t) -> anyhow::Result<()> {
+fn read_startup_status(pipe: &mut std::fs::File) -> anyhow::Result<()> {
     let mut status = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(pipe), &mut status)?;
-    unsafe {
-        let _ = libc::waitpid(child_pid, std::ptr::null_mut(), 0);
-    }
     match status.trim() {
         "ok" => Ok(()),
         "" => Err(anyhow!(
@@ -1394,16 +1526,18 @@ fn write_envelope(
     envelope: &serde_json::Value,
 ) -> anyhow::Result<()> {
     let encoding = encoding.into();
+    let mut envelope = envelope.clone();
+    normalize_wire_error(&mut envelope);
     match encoding.format {
         Encoding::Json => {
-            let mut restored = envelope.clone();
+            let mut restored = envelope;
             protocol_value::restore_reserved_keys(&mut restored);
             let mut text = serde_json::to_vec(&restored)?;
             text.push(b'\n');
             stream.write_all(&text)?;
         }
         Encoding::BserV1 => {
-            let envelope = bser_response_with_byte_sockname(envelope);
+            let envelope = bser_response_with_byte_sockname(&envelope);
             let bytes = serde_bser::ser::serialize_with_options(
                 Vec::new(),
                 protocol_value::ByteAware(&envelope),
@@ -1412,7 +1546,7 @@ fn write_envelope(
             stream.write_all(&bytes)?;
         }
         Encoding::BserV2 => {
-            let envelope = bser_response_with_byte_sockname(envelope);
+            let envelope = bser_response_with_byte_sockname(&envelope);
             let options = if envelope.get("error").is_some() {
                 serde_bser::ser::SerializerOptions::v2_error(encoding.capabilities)
             } else {
@@ -1427,6 +1561,62 @@ fn write_envelope(
         }
     }
     Ok(())
+}
+
+/// Translate the internal Rust error context to the pinned Watchman wire
+/// wording. Protocol handlers retain their typed error strings for logs and
+/// direct Rust callers; only the daemon serialization boundary applies these
+/// exact compatibility mappings.
+fn normalize_wire_error(envelope: &mut serde_json::Value) {
+    let Some(error) = envelope.get("error").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let Some(message) = pinned_wire_error_message(error) else {
+        return;
+    };
+    if let Some(object) = envelope.as_object_mut() {
+        object.insert("error".to_string(), serde_json::Value::String(message));
+    }
+}
+
+fn pinned_wire_error_message(error: &str) -> Option<String> {
+    const COMMAND_ERROR_PREFIX: &str =
+        "watchman::CommandValidationError: failed to validate command: ";
+    const QUERY_ERROR_PREFIX: &str = "watchman::QueryParseError: failed to parse query: ";
+    const ROOT_ERROR_PREFIX: &str = "watchman::RootResolveError: failed to resolve root: ";
+    const REQUIRED_CAPABILITIES_PREFIX: &str = "client required capabilities [";
+    const REQUIRED_CAPABILITIES_SUFFIX: &str = "] not supported by this server";
+
+    if let Some(message) = error.strip_prefix(COMMAND_ERROR_PREFIX) {
+        return message
+            .starts_with("unknown command ")
+            .then(|| message.to_string());
+    }
+
+    if let Some(message) = error.strip_prefix(QUERY_ERROR_PREFIX) {
+        return Some(if message.starts_with("failed to parse query:") {
+            message.to_string()
+        } else {
+            format!("failed to parse query: {message}")
+        });
+    }
+
+    if let Some(message) = error.strip_prefix(ROOT_ERROR_PREFIX) {
+        let (root, detail) = message.split_once(": failed to resolve root: ")?;
+        if root.starts_with("unable to resolve root ")
+            && detail.starts_with("directory ")
+            && detail.ends_with(" is not watched")
+        {
+            return Some(format!("{root}: {detail}"));
+        }
+    }
+
+    let capabilities = error.strip_prefix(REQUIRED_CAPABILITIES_PREFIX)?;
+    let capabilities = capabilities.strip_suffix(REQUIRED_CAPABILITIES_SUFFIX)?;
+    let first_capability = capabilities.split(", ").next()?;
+    Some(format!(
+        "client required capability `{first_capability}` is not supported by this server"
+    ))
 }
 
 /// Watchman's BSER `get-sockname` response carries the socket path as a byte
@@ -1485,6 +1675,8 @@ mod tests {
         malformed_request_error, parse_bser_request_len, proxy_connection, read_request,
         select_statefile, try_split_request, write_envelope,
     };
+    #[cfg(unix)]
+    use super::{PROXY_IO_TIMEOUT, set_unix_stream_read_timeout, set_unix_stream_write_timeout};
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
     #[cfg(unix)]
@@ -2115,6 +2307,36 @@ mod tests {
     }
 
     #[test]
+    fn formats_pinned_protocol_errors_only_at_the_wire_boundary() {
+        let cases = [
+            (
+                "watchman::CommandValidationError: failed to validate command: unknown command unknown-command",
+                "unknown command unknown-command",
+            ),
+            (
+                "watchman::QueryParseError: failed to parse query: unknown field name 'unknown_field'",
+                "failed to parse query: unknown field name 'unknown_field'",
+            ),
+            (
+                "watchman::RootResolveError: failed to resolve root: unable to resolve root /tmp/root/nested: failed to resolve root: directory /tmp/root/nested is not watched",
+                "unable to resolve root /tmp/root/nested: directory /tmp/root/nested is not watched",
+            ),
+            (
+                "client required capabilities [cmd-unknown-capability, other-capability] not supported by this server",
+                "client required capability `cmd-unknown-capability` is not supported by this server",
+            ),
+            ("bad request", "bad request"),
+        ];
+
+        for (internal, expected) in cases {
+            let mut output = Vec::new();
+            write_envelope(&mut output, Encoding::Json, &json!({"error": internal})).unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["error"], expected);
+        }
+    }
+
+    #[test]
     fn response_encoding_reads_v2_capabilities_from_request_header() {
         let request = [0, 2, 3, 0, 0, 0, super::BSER_INT8, 0];
         let encoding = super::response_encoding_for_request_bytes(&request);
@@ -2141,6 +2363,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+        // Daemon registration canonicalizes roots, so compare against the
+        // canonical fixture path on platforms where the temp dir is a symlink.
+        let root = std::fs::canonicalize(&root).unwrap();
 
         let state = Arc::new(Mutex::new(ProtocolState::default()));
         let mut session = ClientSession::default();
@@ -2279,9 +2504,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn socket_timeout_setup_tolerates_closed_peer_but_rejects_zero_duration() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        set_unix_stream_read_timeout(&stream, Some(PROXY_IO_TIMEOUT))
+            .expect("a closed peer should not fail read timeout setup");
+        set_unix_stream_write_timeout(&stream, None)
+            .expect("a closed peer should not fail write timeout setup");
+
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let err = set_unix_stream_read_timeout(&stream, Some(Duration::ZERO))
+            .expect_err("a zero duration is not a valid timeout");
+        assert!(err.to_string().contains("0 duration"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn configure_socket_file_enforces_owner_only_permissions() {
+        // Abbreviated name keeps the path under Darwin's SUN_LEN.
         let socket_path = std::env::temp_dir().join(format!(
-            "watchman-configure-socket-file-{}-{}.sock",
+            "wm-cfg-{}-{}.sock",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

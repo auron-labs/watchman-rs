@@ -568,6 +568,11 @@ mod tests {
         std::fs::create_dir_all(&root).expect("create root");
         std::fs::create_dir_all(&target).expect("create target");
         symlink(&target, root.join("linked")).expect("create followed link");
+        // A followed link is watched at its canonical target, so backend events
+        // arrive under the canonical path even when TMPDIR is a symlinked
+        // spelling such as macOS's /var -> /private/var.
+        let canonical_target =
+            std::fs::canonicalize(root.join("linked")).expect("resolve followed link");
 
         let mut monitor = Monitor::new(FakeBackend::default());
         monitor
@@ -581,7 +586,7 @@ mod tests {
             monitor.command(Command::Link(b"linked".to_vec())).unwrap(),
             vec![Response::Ok]
         );
-        monitor.event(BackendEvent::Changed(target.join("changed.txt")));
+        monitor.event(BackendEvent::Changed(canonical_target.join("changed.txt")));
         assert_eq!(
             monitor.command(Command::Changes(b"one".to_vec())).unwrap(),
             vec![

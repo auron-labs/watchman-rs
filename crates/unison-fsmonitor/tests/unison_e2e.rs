@@ -196,6 +196,13 @@ impl Fixture {
         for path in [&bin, &home, &left, &right] {
             std::fs::create_dir_all(path).expect("create fixture directory");
         }
+        // Unison defaults to an OS-specific private state directory: on macOS
+        // it is `$HOME/Library/Application Support/Unison`, whose parents it
+        // does not create, so an isolated `HOME` makes Unison abort before it
+        // ever starts the helper. An existing `$HOME/.unison` takes precedence
+        // there and is also the Unix default, keeping the fixture self-contained
+        // on every supported host.
+        std::fs::create_dir_all(home.join(".unison")).expect("create Unison state directory");
         std::fs::write(left.join(".watchmanconfig"), "{}\n").expect("write left root marker");
         std::fs::write(right.join(".watchmanconfig"), "{}\n").expect("write right root marker");
         let watchman =

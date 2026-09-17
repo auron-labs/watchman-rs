@@ -6,11 +6,13 @@
  */
 
 #[cfg(unix)]
+use anyhow::Context;
+#[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -56,6 +58,41 @@ impl ProcessLock {
         self.lock_file.sync_all()?;
         Ok(())
     }
+
+    /// Clear close-on-exec so a re-exec'd background daemon inherits this
+    /// descriptor and therefore keeps the pidfile lock held across `exec`.
+    pub(crate) fn make_inheritable(&self) -> anyhow::Result<RawFd> {
+        set_close_on_exec(self.lock_file.as_raw_fd(), false)?;
+        Ok(self.lock_file.as_raw_fd())
+    }
+
+    /// Adopt a lock descriptor inherited from the spawning process. The
+    /// descriptor is marked close-on-exec so daemon-spawned children cannot
+    /// keep the pidfile locked after the daemon exits.
+    pub(crate) fn from_inherited_fd(fd: RawFd) -> anyhow::Result<Self> {
+        let lock_file = unsafe { std::fs::File::from_raw_fd(fd) };
+        set_close_on_exec(fd, true)?;
+        Ok(Self { lock_file })
+    }
+}
+
+#[cfg(unix)]
+fn set_close_on_exec(fd: RawFd, enabled: bool) -> anyhow::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error())
+            .context("reading pidfile lock descriptor flags");
+    }
+    let updated = if enabled {
+        flags | libc::FD_CLOEXEC
+    } else {
+        flags & !libc::FD_CLOEXEC
+    };
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, updated) } == -1 {
+        return Err(std::io::Error::last_os_error())
+            .context("updating pidfile lock descriptor flags");
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]

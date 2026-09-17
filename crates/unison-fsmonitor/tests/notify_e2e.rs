@@ -7,15 +7,7 @@ use tokio::time::{Duration, timeout};
 
 #[tokio::test]
 async fn native_backend_reports_a_created_file_to_a_waiter() {
-    let root = std::env::temp_dir().join(format!(
-        "unison-fsmonitor-notify-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system time after epoch")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&root).expect("create temporary root");
+    let root = temporary_root("created-file");
     let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     let mut child = Command::new(executable)
         .env("UNISON_FSMONITOR_BACKEND", "notify")
@@ -29,28 +21,16 @@ async fn native_backend_reports_a_created_file_to_a_waiter() {
     let mut stdout = BufReader::new(stdout).lines();
 
     stdin
-        .write_all(format!("START replica {} .\nWAIT replica\n", root.display()).as_bytes())
+        .write_all(format!("START replica {} .\n", root.display()).as_bytes())
         .await
         .expect("start native watch");
     assert_eq!(next_line(&mut stdout).await, "OK");
     std::fs::write(root.join("changed.txt"), b"changed").expect("create changed file");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES replica");
+    wait_and_drain(&mut stdin, &mut stdout, "replica", "changed.txt").await;
     stdin
-        .write_all(b"CHANGES replica\nRESET replica\n")
+        .write_all(b"RESET replica\n")
         .await
-        .expect("drain and reset");
-    let mut saw_file = false;
-    loop {
-        let line = next_line(&mut stdout).await;
-        if line == "DONE" {
-            break;
-        }
-        saw_file |= line == "RECURSIVE changed.txt" || line == "RECURSIVE ";
-    }
-    assert!(
-        saw_file,
-        "expected changed file or conservative root rescan"
-    );
+        .expect("reset replica");
     drop(stdin);
     let output = child.wait_with_output().await.expect("wait helper");
     assert!(
@@ -82,16 +62,11 @@ async fn auto_backend_falls_back_to_native_before_the_first_watch() {
         .expect("start auto backend");
     assert_eq!(next_line(&mut stdout).await, "OK");
     std::fs::write(root.join("fallback.txt"), b"changed").expect("create changed file");
+    wait_and_drain(&mut stdin, &mut stdout, "replica", "fallback.txt").await;
     stdin
-        .write_all(b"WAIT replica\n")
+        .write_all(b"RESET replica\n")
         .await
-        .expect("wait for native fallback event");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES replica");
-    stdin
-        .write_all(b"CHANGES replica\nRESET replica\n")
-        .await
-        .expect("drain fallback event and reset");
-    assert_drain_contains(&mut stdout, "fallback.txt").await;
+        .expect("reset fallback replica");
 
     drop(stdin);
     let output = child.wait_with_output().await.expect("wait helper");
@@ -126,16 +101,7 @@ async fn native_backend_routes_file_and_missing_start_paths_without_duplication(
         .expect("start file-root watch");
     assert_eq!(next_line(&mut stdout).await, "OK");
     std::fs::write(&watched, b"after").expect("modify watched file");
-    stdin
-        .write_all(b"WAIT file\n")
-        .await
-        .expect("wait for file-root change");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES file");
-    stdin
-        .write_all(b"CHANGES file\n")
-        .await
-        .expect("drain file-root change");
-    assert_drain_contains(&mut stdout, "watched.txt").await;
+    wait_and_drain(&mut stdin, &mut stdout, "file", "watched.txt").await;
 
     stdin
         .write_all(format!("START missing {} nested/appearing.txt\n", root.display()).as_bytes())
@@ -144,16 +110,11 @@ async fn native_backend_routes_file_and_missing_start_paths_without_duplication(
     assert_eq!(next_line(&mut stdout).await, "OK");
     std::fs::create_dir_all(root.join("nested")).expect("create missing parent");
     std::fs::write(root.join("nested/appearing.txt"), b"appeared").expect("create missing file");
+    wait_and_drain(&mut stdin, &mut stdout, "missing", "nested/appearing.txt").await;
     stdin
-        .write_all(b"WAIT missing\n")
+        .write_all(b"RESET file\nRESET missing\n")
         .await
-        .expect("wait for missing path change");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES missing");
-    stdin
-        .write_all(b"CHANGES missing\nRESET file\nRESET missing\n")
-        .await
-        .expect("drain missing path change and reset");
-    assert_drain_contains(&mut stdout, "nested/appearing.txt").await;
+        .expect("reset file and missing replicas");
 
     drop(stdin);
     let output = child.wait_with_output().await.expect("wait helper");
@@ -205,58 +166,22 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
     let independent = second.join("independent.txt");
     std::fs::write(&tracked, b"created").expect("create tracked file");
     std::fs::write(&independent, b"independent").expect("create independent file");
-    stdin
-        .write_all(b"WAIT first\n")
-        .await
-        .expect("wait for first create");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES first");
-    stdin
-        .write_all(b"CHANGES first\n")
-        .await
-        .expect("drain first create");
-    assert_drain_contains(&mut stdout, "tracked.txt").await;
+    wait_and_drain(&mut stdin, &mut stdout, "first", "tracked.txt").await;
 
     // Draining the first replica must not consume the second replica's
     // independent pending change.
-    stdin
-        .write_all(b"WAIT second\n")
-        .await
-        .expect("wait for second create");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES second");
-    stdin
-        .write_all(b"CHANGES second\n")
-        .await
-        .expect("drain second create");
-    assert_drain_contains(&mut stdout, "independent.txt").await;
+    wait_and_drain(&mut stdin, &mut stdout, "second", "independent.txt").await;
 
     let mut permissions = std::fs::metadata(&tracked)
         .expect("read tracked metadata")
         .permissions();
     permissions.set_mode(0o600);
     std::fs::set_permissions(&tracked, permissions).expect("change tracked metadata");
-    stdin
-        .write_all(b"WAIT first\n")
-        .await
-        .expect("wait for metadata change");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES first");
-    stdin
-        .write_all(b"CHANGES first\n")
-        .await
-        .expect("drain metadata change");
-    assert_drain_contains(&mut stdout, "tracked.txt").await;
+    wait_and_drain(&mut stdin, &mut stdout, "first", "tracked.txt").await;
 
     std::fs::create_dir_all(first.join("nested/tree")).expect("create nested tree");
     std::fs::write(first.join("nested/tree/file.txt"), b"nested").expect("create nested file");
-    stdin
-        .write_all(b"WAIT first\n")
-        .await
-        .expect("wait for nested tree");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES first");
-    stdin
-        .write_all(b"CHANGES first\n")
-        .await
-        .expect("drain nested tree");
-    assert_drain_contains(&mut stdout, "nested/tree/file.txt").await;
+    wait_and_drain(&mut stdin, &mut stdout, "first", "nested/tree/file.txt").await;
 
     // notify may send the two rename paths as separate backend events. Drain
     // through a later same-watch marker so this assertion covers the complete
@@ -328,13 +253,22 @@ async fn native_backend_reports_followed_link_changes_through_the_link_path() {
         .expect("start root and link watches");
     assert_eq!(next_line(&mut stdout).await, "OK");
     assert_eq!(next_line(&mut stdout).await, "OK");
+    // Both writes happen before the first WAIT. Draining through a later
+    // same-watch marker guarantees the change event was delivered before the
+    // assertion runs instead of racing WAIT against the native backend.
     std::fs::write(target.join("changed.txt"), b"changed").expect("change link target");
+    std::fs::write(target.join("marker.txt"), b"marker").expect("write link marker");
+    let drained = drain_until_marker(&mut stdin, &mut stdout, "replica", "linked/marker.txt").await;
+    assert!(
+        drained
+            .iter()
+            .any(|line| reports_path_or_ancestor(line, "linked/changed.txt")),
+        "expected linked/changed.txt, an ancestor, or a conservative root rescan before the link marker; drained {drained:?}"
+    );
     stdin
-        .write_all(b"WAIT replica\nCHANGES replica\nRESET replica\n")
+        .write_all(b"RESET replica\n")
         .await
-        .expect("drain link change and reset");
-    assert_eq!(next_line(&mut stdout).await, "CHANGES replica");
-    assert_drain_contains(&mut stdout, "linked/changed.txt").await;
+        .expect("reset replica");
 
     drop(stdin);
     let output = child.wait_with_output().await.expect("wait helper");
@@ -356,27 +290,44 @@ fn temporary_root(case: &str) -> std::path::PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir_all(&root).expect("create temporary root");
-    root
+    // FSEvents reports canonical paths, so register the replica root under the
+    // same namespace even when TMPDIR is a symlinked spelling such as macOS's
+    // /var -> /private/var. Otherwise backend events never match the route.
+    root.canonicalize().expect("canonicalize temporary root")
 }
 
-async fn assert_drain_contains(
+/// Issue `WAIT`/`CHANGES` until the expected path, one of its ancestors, or a
+/// conservative root rescan is drained. Native notifications can deliver the
+/// paths of a single change across several batches, so a lone drain does not
+/// synchronize with the backend.
+async fn wait_and_drain(
+    stdin: &mut tokio::process::ChildStdin,
     stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    replica: &str,
     expected: &str,
 ) {
-    let mut saw_expected = false;
-    let mut drained = Vec::new();
     loop {
-        let line = next_line(stdout).await;
-        if line == "DONE" {
-            break;
+        stdin
+            .write_all(format!("WAIT {replica}\n").as_bytes())
+            .await
+            .expect("wait for expected change");
+        assert_eq!(next_line(stdout).await, format!("CHANGES {replica}"));
+        stdin
+            .write_all(format!("CHANGES {replica}\n").as_bytes())
+            .await
+            .expect("drain expected change");
+        let mut saw_expected = false;
+        loop {
+            let line = next_line(stdout).await;
+            if line == "DONE" {
+                break;
+            }
+            saw_expected |= reports_path_or_ancestor(&line, expected);
         }
-        drained.push(line.clone());
-        saw_expected |= reports_path_or_ancestor(&line, expected);
+        if saw_expected {
+            return;
+        }
     }
-    assert!(
-        saw_expected,
-        "expected {expected:?}, an ancestor, or a conservative root rescan; drained {drained:?}"
-    );
 }
 
 async fn drain_until_marker(

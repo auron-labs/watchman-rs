@@ -339,16 +339,16 @@ pub(crate) fn validate_socket_with_display(
     expected_uid: Uid,
 ) -> io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
+    let mode = metadata.mode() as libc::mode_t;
     validate_socket_attributes(
         display_path,
-        metadata.mode() & libc::S_IFMT,
+        mode & libc::S_IFMT,
         metadata.uid(),
-        metadata.mode(),
+        mode,
         expected_uid,
     )
 }
 
-#[allow(clippy::unnecessary_cast)]
 pub(crate) fn validate_socket_fd(
     fd: RawFd,
     display_path: &Path,
@@ -360,18 +360,55 @@ pub(crate) fn validate_socket_fd(
         return Err(io::Error::last_os_error());
     }
     let stat = unsafe { stat.assume_init() };
-    let mode = stat.st_mode as u32;
-    let uid = stat.st_uid as u32;
     // The path is used only to make errors actionable. The FD is the authority
-    // for the socket type, owner, and permission bits.
-    validate_socket_attributes(display_path, mode & libc::S_IFMT, uid, mode, expected_uid)
+    // for the socket type and owner on every Unix platform. It is also the
+    // authority for the permission bits on Linux, where fstat reports them.
+    validate_socket_identity(
+        display_path,
+        stat.st_mode & libc::S_IFMT,
+        stat.st_uid,
+        expected_uid,
+    )?;
+    // Darwin reports synthetic 0666 permission bits from fstat on socket FDs
+    // and rejects fchmod, so the bound pathname entry has to enforce owner-only
+    // access there; `validate_inherited_listener_path` performs that check.
+    #[cfg(not(target_os = "macos"))]
+    validate_socket_owner_only(display_path, stat.st_mode)?;
+    Ok(())
+}
+
+/// Validates a socket filesystem entry. `stat` must come from a stat of the
+/// bound pathname that does not follow a final symlink, such as the
+/// directory-relative `fstatat` performed by `validate_inherited_listener_path`.
+pub(crate) fn validate_socket_stat(
+    stat: &libc::stat,
+    display_path: &Path,
+    expected_uid: Uid,
+) -> io::Result<()> {
+    validate_socket_attributes(
+        display_path,
+        stat.st_mode & libc::S_IFMT,
+        stat.st_uid,
+        stat.st_mode,
+        expected_uid,
+    )
 }
 
 fn validate_socket_attributes(
     path: &Path,
-    file_type: u32,
+    file_type: libc::mode_t,
     uid: u32,
-    mode: u32,
+    mode: libc::mode_t,
+    expected_uid: Uid,
+) -> io::Result<()> {
+    validate_socket_identity(path, file_type, uid, expected_uid)?;
+    validate_socket_owner_only(path, mode)
+}
+
+fn validate_socket_identity(
+    path: &Path,
+    file_type: libc::mode_t,
+    uid: u32,
     expected_uid: Uid,
 ) -> io::Result<()> {
     if file_type != libc::S_IFSOCK {
@@ -391,6 +428,10 @@ fn validate_socket_attributes(
             ),
         ));
     }
+    Ok(())
+}
+
+fn validate_socket_owner_only(path: &Path, mode: libc::mode_t) -> io::Result<()> {
     if mode & 0o022 != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -674,7 +715,7 @@ mod tests {
     #[test]
     fn socket_fd_validation_uses_fd_metadata() {
         let path = std::env::temp_dir().join(format!(
-            "watchman-socket-fd-validation-{}-{}.sock",
+            "wm-fd-{}-{}.sock",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -684,18 +725,90 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o666) }, 0);
 
-        let err = validate_socket_fd(listener.as_raw_fd(), &path, Uid::effective()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-        assert!(err.to_string().contains("allow group or others to write"));
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o666) }, 0);
 
-        assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) }, 0);
+            let err =
+                validate_socket_fd(listener.as_raw_fd(), &path, Uid::effective()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains("allow group or others to write"));
 
-        validate_socket_fd(listener.as_raw_fd(), &path, Uid::effective()).unwrap();
+            assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) }, 0);
+
+            validate_socket_fd(listener.as_raw_fd(), &path, Uid::effective()).unwrap();
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // Darwin sockets report broad synthetic permission bits through
+            // fstat and reject fchmod, so the FD check only proves the socket
+            // type and owner here. Owner-only permissions are enforced from the
+            // bound pathname entry by `validate_socket_stat` instead.
+            validate_socket_fd(listener.as_raw_fd(), &path, Uid::effective())
+                .expect("Darwin socket FDs report synthetic permissions, not the pathname mode");
+        }
 
         drop(listener);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    fn socket_entry_stat(path: &Path) -> libc::stat {
+        let directory = DirectoryHandle::open(path.parent().unwrap()).unwrap();
+        directory
+            .stat_entry(Path::new(path.file_name().unwrap()))
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_entry_validation_enforces_owner_only_permissions() {
+        let path = std::env::temp_dir().join(format!(
+            "wm-path-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let err =
+            validate_socket_stat(&socket_entry_stat(&path), &path, Uid::effective()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("allow group or others to write"));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        validate_socket_stat(&socket_entry_stat(&path), &path, Uid::effective()).unwrap();
+
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_entry_validation_rejects_non_sockets() {
+        let path = std::env::temp_dir().join(format!(
+            "wm-path-reg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"not a socket").unwrap();
+
+        let err =
+            validate_socket_stat(&socket_entry_stat(&path), &path, Uid::effective()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("is not a Unix socket"));
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

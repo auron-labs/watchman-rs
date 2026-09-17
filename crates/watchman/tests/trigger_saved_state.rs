@@ -19,6 +19,8 @@ use watchman::delegate::CppDelegate;
 use watchman::protocol::ProtocolState;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
+pub mod byte_paths;
+
 #[test]
 fn trigger_registration_listing_and_deletion_follow_existing_command_names() {
     let root = temp_root("trigger-contract");
@@ -424,6 +426,11 @@ fn trigger_delivers_exact_invalid_utf8_path_bytes_to_the_child() {
     use std::os::unix::ffi::OsStrExt;
 
     let root = temp_root("trigger-byte-paths");
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&root) {
+        return;
+    }
     let script_dir = temp_root("trigger-byte-paths-script");
     let (script, stdin_out, args_out) = write_capture_script(&script_dir);
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
@@ -484,6 +491,11 @@ fn trigger_structured_stdin_preserves_invalid_utf8_names() {
     use std::os::unix::ffi::OsStrExt;
 
     let root = temp_root("trigger-structured-byte-paths");
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&root) {
+        return;
+    }
     let script_dir = temp_root("trigger-structured-byte-paths-script");
     let (script, payload_out, _args_out) = write_capture_script(&script_dir);
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
@@ -663,14 +675,17 @@ fn trigger_argument_overflow_keeps_work_for_a_smaller_retry() {
     .unwrap();
     make_executable(&script);
 
+    // Keep every path comfortably under Darwin's PATH_MAX (1024 bytes) while
+    // producing an argument vector whose total size exceeds ARG_MAX on both
+    // macOS (1 MiB) and Linux (2 MiB), so the child cannot be spawned.
     let batch = root.join("batch");
     let mut argument_directory = batch.clone();
-    for _ in 0..13 {
-        argument_directory.push("d".repeat(240));
+    for _ in 0..3 {
+        argument_directory.push("d".repeat(200));
     }
     std::fs::create_dir_all(&argument_directory).unwrap();
-    let files = (0..700)
-        .map(|index| argument_directory.join(format!("{index:04}-{}.txt", "x".repeat(230))))
+    let files = (0..3_000)
+        .map(|index| argument_directory.join(format!("{index:04}-{}.txt", "x".repeat(200))))
         .collect::<Vec<_>>();
     for file in &files {
         std::fs::write(file, b"x").unwrap();
@@ -707,7 +722,16 @@ fn trigger_argument_overflow_keeps_work_for_a_smaller_retry() {
         "the oversized argument vector must not run"
     );
 
-    std::fs::remove_dir_all(&batch).unwrap();
+    // The batch leaves the watched tree via a single rename to a sibling that
+    // is outside the watch root. Deleting thousands of files in place would
+    // emit a per-file FSEvents storm, which is irrelevant to this retry
+    // contract and dominates the test runtime.
+    let removed_batch = std::env::temp_dir().join(format!(
+        "wtrig-{}-argument-overflow-gone",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&removed_batch);
+    std::fs::rename(&batch, &removed_batch).unwrap();
     assert!(state.apply_watcher_outcome_for_test(
         &root,
         WatcherOutcome::ApplyEvents(vec![FileChange {
@@ -717,6 +741,7 @@ fn trigger_argument_overflow_keeps_work_for_a_smaller_retry() {
     ));
     assert!(poll_until_settled(&mut state).is_empty());
     assert_trigger_output_contains(&output, "keep-0.txt");
+    let _ = std::fs::remove_dir_all(&removed_batch);
 }
 
 #[cfg(unix)]
@@ -775,8 +800,12 @@ fn trigger_stdin_backpressure_does_not_block_other_requests() {
             kind: FileChangeKind::Create,
         }]),
     ));
-    let started = std::time::Instant::now();
+    // The marker is the readiness signal that the child is running and has
+    // stopped reading stdin (it sleeps without draining the pipe). Measure the
+    // next request from there so the assertion isolates request-thread
+    // blocking from trigger startup latency.
     assert_trigger_output_contains_while_polling(&mut state, &runs, "fail");
+    let started = std::time::Instant::now();
     let response = state.handle_request(&[json!("get-pid")], "/tmp/sock");
     assert!(response[0]["pid"].is_number());
     assert!(
@@ -1229,14 +1258,14 @@ fn trigger_registration_resyncs_cpp_delegate_with_current_definitions() {
 }
 
 fn temp_root(name: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "watchman-server-trigger-saved-state-{}-{}",
-        std::process::id(),
-        name
-    ));
+    // A compact prefix keeps the delegate socket fixtures under Darwin's
+    // SUN_LEN even when the host TMPDIR is long.
+    let root = std::env::temp_dir().join(format!("wtrig-{}-{}", std::process::id(), name));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    root
+    // The daemon canonicalizes watched roots, so fixtures compare against the
+    // canonical path on platforms where the temp dir is a symlink.
+    std::fs::canonicalize(&root).unwrap()
 }
 
 fn tool_available(program: &str) -> bool {
@@ -1367,13 +1396,24 @@ fn wait_for_nonempty(path: &std::path::Path) -> Vec<u8> {
 }
 
 fn extract_last_json_line(path: &std::path::Path) -> Value {
-    let contents = std::fs::read_to_string(path).unwrap();
-    let line = contents
-        .lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with('['))
-        .unwrap_or_else(|| panic!("no JSON payload line found in {}", path.display()));
-    serde_json::from_str(line).unwrap()
+    // The child records its environment before it drains stdin, so the payload
+    // can arrive after the trigger is observed as settled. Poll the file for a
+    // complete JSON line instead of racing the child's stdin copy.
+    for _ in 0..300 {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            if let Some(line) = contents
+                .lines()
+                .rev()
+                .find(|line| line.trim_start().starts_with('['))
+            {
+                if let Ok(payload) = serde_json::from_str(line) {
+                    return payload;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("no JSON payload line found in {}", path.display());
 }
 
 fn assert_trigger_output_contains(path: &std::path::Path, needle: &str) {

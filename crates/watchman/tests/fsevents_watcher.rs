@@ -359,6 +359,43 @@ fn notify_rename_and_rescan_map_to_expected_outcomes() {
 }
 
 #[test]
+fn unpaired_fsevents_rename_sides_classify_by_current_existence() {
+    let root = temp_path("unpaired-rename");
+    fs::create_dir_all(&root).unwrap();
+    let destination = root.join("to.txt");
+    fs::write(&destination, b"moved").unwrap();
+    let source = root.join("from.txt");
+
+    let to_event = Event {
+        kind: EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        paths: vec![destination.clone()],
+        attrs: Default::default(),
+    };
+    assert_eq!(
+        translate_fsevents_notify_event(&root, to_event).unwrap(),
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: destination,
+            kind: FileChangeKind::Create,
+        }])
+    );
+
+    let from_event = Event {
+        kind: EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        paths: vec![source.clone()],
+        attrs: Default::default(),
+    };
+    assert_eq!(
+        translate_fsevents_notify_event(&root, from_event).unwrap(),
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: source,
+            kind: FileChangeKind::Delete,
+        }])
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn root_escaping_paths_are_filtered_from_notify_translation() {
     let root = Path::new("/tmp/root");
     let event = Event {

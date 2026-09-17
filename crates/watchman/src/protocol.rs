@@ -932,6 +932,7 @@ impl ProtocolState {
         if response.get("error").is_some() {
             return response;
         }
+        remove_query_debug(&mut response);
         attach_root_warning(&mut response, root.root.warning());
         let mut response = json!({
             "version": crate::PACKAGE_VERSION,
@@ -1016,6 +1017,7 @@ impl ProtocolState {
 
         let mut response =
             crate::query::execute_query(root.root.view(), &query, None, &cookie_files, None, false);
+        remove_query_debug(&mut response);
         attach_root_warning(&mut response, root.root.warning());
         response
     }
@@ -1060,6 +1062,7 @@ impl ProtocolState {
             None,
             false,
         );
+        remove_query_debug(&mut response);
         attach_root_warning(&mut response, root.root.warning());
         response
     }
@@ -1110,6 +1113,7 @@ impl ProtocolState {
             scm.changed_files.as_ref(),
             scm.always_include_directories_supported,
         );
+        remove_query_debug(&mut response);
         if scm_since_has_prior_clock {
             response["is_fresh_instance"] = json!(false);
         }
@@ -2566,15 +2570,10 @@ pub fn handle_client_mode_request(
 }
 
 fn get_sockname_response(sockname: &str) -> serde_json::Value {
-    let mut response = json!({
+    json!({
         "version": crate::PACKAGE_VERSION,
         "sockname": sockname,
-    });
-    #[cfg(unix)]
-    {
-        response["unix_domain"] = json!(sockname);
-    }
-    response
+    })
 }
 
 fn unknown_command(cmd: &str) -> serde_json::Value {
@@ -2656,9 +2655,7 @@ fn handle_client_mode_query(request: &[serde_json::Value]) -> serde_json::Value 
     let query = inject_relative_root(query, root.relative_path.as_deref());
     let mut response =
         crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
-    if let Some(response) = response.as_object_mut() {
-        response.remove("debug");
-    }
+    remove_query_debug(&mut response);
     response
 }
 
@@ -2698,6 +2695,12 @@ fn inject_relative_root(
 
 fn command_error(message: &str) -> serde_json::Value {
     json!({"version":crate::PACKAGE_VERSION, "error": message})
+}
+
+fn remove_query_debug(response: &mut serde_json::Value) {
+    if let Some(response) = response.as_object_mut() {
+        response.remove("debug");
+    }
 }
 
 fn attach_root_warning(response: &mut serde_json::Value, warning: Option<String>) {
@@ -3194,10 +3197,6 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
         "version".to_string(),
         serde_json::Value::String(crate::PACKAGE_VERSION.to_string()),
     );
-    response.insert(
-        "buildinfo".to_string(),
-        serde_json::Value::String(crate::BUILDINFO.to_string()),
-    );
     if requested_capabilities {
         response.insert(
             "capabilities".to_string(),
@@ -3488,9 +3487,6 @@ mod tests {
         let response = responses.into_iter().next().unwrap();
         assert_eq!(response["version"], crate::PACKAGE_VERSION);
         assert_eq!(response["sockname"], "/tmp/watchman.sock");
-        #[cfg(unix)]
-        assert_eq!(response["unix_domain"], "/tmp/watchman.sock");
-        #[cfg(not(unix))]
         assert!(response.get("unix_domain").is_none());
     }
 
@@ -3834,6 +3830,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("create root");
         std::fs::write(root.join(".watchmanconfig"), "{}\n").expect("write root marker");
+        // Watch registration canonicalizes the root, so the fixture must emit
+        // watcher events under the same canonical path on platforms where the
+        // temp dir is a symlink.
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
 
         let mut state = super::ProtocolState::default();
         let mut subscriber = ClientSession::default();
@@ -3976,6 +3976,9 @@ mod tests {
         std::fs::create_dir_all(&root).expect("create root");
         std::fs::write(root.join(".watchmanconfig"), br#"{"settle":500}"#).expect("write config");
         std::fs::write(root.join("changed.txt"), b"changed").expect("write changed file");
+        // Daemon registration canonicalizes roots, so the fixture must use the
+        // canonical path on platforms where the temp dir is a symlink.
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
 
         let mut state = super::ProtocolState::default();
         let mut session = ClientSession::default();

@@ -133,6 +133,22 @@ expect_failure() {
   fi
 }
 
+expect_rejected_checksum() {
+  local description=$1
+  local entry=$2
+
+  printf '%s\n' "$entry" > "$dist/checksums.txt"
+  if "${verifier[@]}" "$dist" 2>"$temporary_dir/verify.err"; then
+    printf 'expected archive verifier to reject %s\n' "$description" >&2
+    exit 1
+  fi
+  grep -Fq 'invalid release checksum entry' "$temporary_dir/verify.err" || {
+    printf 'archive verifier rejected %s for the wrong reason\n' "$description" >&2
+    cat "$temporary_dir/verify.err" >&2
+    exit 1
+  }
+}
+
 archive="$dist/watchman_0.0.0_${archive_os}_${archive_arch}.tar.gz"
 create_archive "$archive"
 write_checksums
@@ -193,6 +209,19 @@ expect_failure
 write_checksums
 printf '%064d  %s\n' 0 "$(basename "$archive")" > "$dist/checksums.txt"
 expect_failure
+
+# The validator must reject hashes that are not exactly 64 hexadecimal
+# characters and archive names that escape the release set on BSD awk too.
+archive_name=$(basename "$archive")
+archive_stem=${archive_name%.tar.gz}
+expect_rejected_checksum "a short checksum" \
+  "$(printf '%063d' 0)  $archive_name"
+expect_rejected_checksum "a non-hexadecimal checksum" \
+  "$(printf 'g%.0s' {1..64})  $archive_name"
+expect_rejected_checksum "an archive name with a path separator" \
+  "$(printf '%064d' 0)  nested/$archive_name"
+expect_rejected_checksum "an archive name with the wrong extension" \
+  "$(printf '%064d' 0)  $archive_stem.zip"
 
 create_archive "$archive" false
 write_checksums

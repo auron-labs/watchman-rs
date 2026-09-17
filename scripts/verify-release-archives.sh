@@ -106,8 +106,12 @@ done | LC_ALL=C sort > "$archive_names"
 
 # GoReleaser writes SHA-256 checksums as "hash  filename". Restrict entries
 # to the release archives so a stale or unrelated checksum set cannot pass.
+# The explicit length and slash checks avoid constructs that some BSD awk
+# builds reject: interval regexes like {64} and bracket expressions that
+# contain "/".
 if ! awk '
-  NF != 2 || $1 !~ /^[[:xdigit:]]{64}$/ || $2 !~ /^[^/]+\.tar\.gz$/ { exit 1 }
+  NF != 2 || length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/ ||
+    length($2) <= 7 || index($2, "/") != 0 || $2 !~ /\.tar\.gz$/ { exit 1 }
   { filename = $2; sub(/^\*/, "", filename); print filename }
 ' "$checksums_file" | LC_ALL=C sort > "$checksum_names"; then
   fail "invalid release checksum entry in $checksums_file"

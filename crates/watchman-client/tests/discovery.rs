@@ -59,14 +59,11 @@ struct TempDir(PathBuf);
 #[cfg(unix)]
 impl TempDir {
     fn new(label: &str) -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system time should be after the Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "watchman-client-{label}-{}-{nonce}",
-            std::process::id()
-        ));
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A compact prefix plus a process counter keeps the socket fixture
+        // under Darwin's SUN_LEN even when the host TMPDIR is long.
+        let path = std::env::temp_dir().join(format!("wc-{label}-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&path).expect("create test directory");
         Self(path)
     }

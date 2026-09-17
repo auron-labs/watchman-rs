@@ -1,10 +1,9 @@
 {
   "normalized_response": {
     "sockname": "<sockname>",
-    "unix_domain": "<sockname>",
     "version": "<version>"
   },
   "request_text": "[\"get-sockname\"]",
-  "response_text": "{\n    \"version\": \"20260417.043236.0\",\n    \"sockname\": \"/tmp/watchman-protocol-cpp-oracle-json-compact-get-sockname/sock\",\n    \"unix_domain\": \"/tmp/watchman-protocol-cpp-oracle-json-compact-get-sockname/sock\"\n}\n",
+  "response_text": "{\n    \"version\": \"4.9.0\",\n    \"sockname\": \"/tmp/watchman-protocol-cpp-oracle-json-compact-get-sockname/sock\"\n}\n",
   "scenario": "json-compact-get-sockname"
 }

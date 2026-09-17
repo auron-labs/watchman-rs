@@ -33,6 +33,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(unix)]
 use std::time::Duration;
 
+pub mod byte_paths;
 pub mod common;
 
 #[cfg(unix)]
@@ -75,19 +76,39 @@ impl QueryFieldList for InvalidSubscriptionFields {
     }
 }
 
+// Darwin caps Unix socket paths at SUN_LEN, and the default TMPDIR is already
+// long. Keep the shared fixture root and per-fixture leaf compact so every
+// derived socket, pidfile, and discovery path stays well under the limit.
+const FIXTURE_ROOT_PREFIX: &str = "wm";
+const FIXTURE_SLUG_LEN: usize = 8;
+
+fn fixture_slug(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(FIXTURE_SLUG_LEN)
+        .collect();
+    if slug.is_empty() {
+        "fixture".to_string()
+    } else {
+        slug
+    }
+}
+
 fn unique_path(name: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     static RUNTIME_DIR: OnceLock<PathBuf> = OnceLock::new();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let base = RUNTIME_DIR.get_or_init(|| {
-        let base = std::env::temp_dir().join(format!("watchman-tests-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("{FIXTURE_ROOT_PREFIX}-{}", std::process::id()));
         #[cfg(unix)]
         ensure_runtime_directory(&base, Uid::effective()).unwrap();
         #[cfg(not(unix))]
         std::fs::create_dir_all(&base).unwrap();
         base
     });
-    base.join(format!("watchman-{name}-{}-{id}", std::process::id()))
+    base.join(format!("{}-{id}", fixture_slug(name)))
 }
 
 fn lifecycle_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -669,7 +690,6 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     let listener = UnixListener::bind(&socket).expect("inetd listener should bind");
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .expect("inetd listener should be owner-only");
-    assert_eq!(unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) }, 0);
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
     let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
@@ -802,6 +822,9 @@ fn binary_restart_makes_saved_clock_fresh() {
     let root = unique_path("restart-fresh-root");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("before.txt"), b"before").unwrap();
+    // The daemon canonicalizes registered roots, so compare against the real
+    // path on platforms where the temp directory is a symlink.
+    let root = std::fs::canonicalize(&root).unwrap();
 
     let start = || {
         let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
@@ -860,6 +883,9 @@ fn binary_restart_restores_default_statefile_watches_and_triggers() {
     let statefile = runtime_dir.join("watchman.sock.state");
     let watch_root = runtime_dir.join("watched-root");
     std::fs::create_dir_all(&watch_root).expect("watch root should be created");
+    // The daemon canonicalizes registered roots, so compare against the real
+    // path on platforms where the temp directory is a symlink.
+    let watch_root = std::fs::canonicalize(&watch_root).expect("watch root should canonicalize");
     let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
 
     let start = || {
@@ -1425,7 +1451,7 @@ fn cli_preserves_v2_response_byte_string_provenance() {
         let socket = unique_path(&format!("cli-value-distinctions-{name}.sock"));
         let root = unique_path(&format!("cli-value-distinctions-{name}-root"));
         std::fs::create_dir_all(&root).unwrap();
-        let server = common::spawn_server(&socket, &root, common::WatcherKind::Inotify, 1);
+        let server = common::spawn_server(&socket, &root, common::WatcherKind::PlatformNative, 1);
         common::wait_for_socket(&socket);
 
         let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
@@ -2478,10 +2504,11 @@ fn run_inetd_startup_with_path(
     socket_mode: u32,
 ) -> std::process::Output {
     let listener = UnixListener::bind(bound_socket).unwrap();
+    // The pathname entry is the sole authority for the inherited socket's
+    // permissions; Darwin rejects fchmod on socket descriptors.
     std::fs::set_permissions(bound_socket, std::fs::Permissions::from_mode(socket_mode)).unwrap();
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
-    assert_eq!(unsafe { libc::fchmod(stdin_fd, socket_mode) }, 0);
     let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
 
     let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
@@ -3494,6 +3521,11 @@ fn daemon_carries_byte_path_names_and_symlink_targets_on_the_wire() {
     let pidfile = unique_path("byte-paths.pid");
     let root = unique_path("byte-paths-root");
     std::fs::create_dir_all(&root).unwrap();
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&root) {
+        return;
+    }
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"a").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"b").unwrap();
@@ -3647,6 +3679,11 @@ fn daemon_accepts_a_byte_string_root_argument_losslessly() {
     let pidfile = unique_path("byte-root.pid");
     let base = unique_path("byte-root-base");
     std::fs::create_dir_all(&base).unwrap();
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&base) {
+        return;
+    }
     let root = base.join(OsStr::from_bytes(b"root\xff"));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
@@ -3734,6 +3771,11 @@ fn daemon_subscription_delivers_exact_byte_paths_and_byte_string_root() {
     let pidfile = unique_path("byte-subscription.pid");
     let base = unique_path("byte-subscription-base");
     std::fs::create_dir_all(&base).unwrap();
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&base) {
+        return;
+    }
     let root = base.join(OsStr::from_bytes(b"root\xff"));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
@@ -4063,6 +4105,11 @@ fn daemon_preserves_json_value_distinctions() {
     let pidfile = unique_path("json-distinctions.pid");
     let root = unique_path("json-distinctions-root");
     std::fs::create_dir_all(&root).unwrap();
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&root) {
+        return;
+    }
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::fs::write(root.join("text.txt"), b"x").unwrap();
     std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"bad\xff")), b"y").unwrap();
@@ -4800,11 +4847,8 @@ fn assert_independent_sockname_response(frame: &[u8], socket: &std::path::Path) 
         Some(IndependentBserStringKind::Byte),
         "CLI BSER output must retain Watchman's byte-string sockname field"
     );
-    assert_eq!(
-        response
-            .object_field(b"unix_domain")
-            .and_then(IndependentBserValue::as_text),
-        Some(expected.as_str()),
-        "CLI BSER output must retain Watchman's unix_domain field"
+    assert!(
+        response.object_field(b"unix_domain").is_none(),
+        "CLI BSER output must omit the upstream-incompatible unix_domain field"
     );
 }

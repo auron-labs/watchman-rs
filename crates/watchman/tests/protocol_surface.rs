@@ -28,6 +28,12 @@ fn string_set(value: &serde_json::Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// A positive sync timeout must leave the platform watcher enough time to
+/// observe the cookie. FSEvents is not guaranteed to report within the
+/// minimum sync interval, so the witness uses a time budget that is large
+/// enough to absorb watcher scheduling without weakening the observation.
+const CLOCK_SYNC_TIMEOUT_MS: u64 = 2_000;
+
 #[test]
 fn shutdown_server_sets_stop_state() {
     let _guard = protocol_surface_test_lock();
@@ -68,9 +74,6 @@ fn json_get_sockname_surface() {
     let responses = state.handle_request(&[json!("get-sockname")], "/tmp/sock");
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0]["sockname"], "/tmp/sock");
-    #[cfg(unix)]
-    assert_eq!(responses[0]["unix_domain"], "/tmp/sock");
-    #[cfg(not(unix))]
     assert!(responses[0].get("unix_domain").is_none());
 }
 
@@ -196,7 +199,7 @@ fn version_with_capability_negotiation_surface() {
 
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(responses[0]["buildinfo"], watchman::BUILDINFO);
+    assert!(responses[0].get("buildinfo").is_none());
     assert_eq!(responses[0]["capabilities"]["cmd-get-pid"], true);
     assert_eq!(
         responses[0]["capabilities"]["cmd-unknown-capability"],
@@ -376,7 +379,11 @@ fn witness_commands(
     let successful = [
         (
             "cmd-clock",
-            vec![json!("clock"), json!(root), json!({"sync_timeout": 1})],
+            vec![
+                json!("clock"),
+                json!(root),
+                json!({"sync_timeout": CLOCK_SYNC_TIMEOUT_MS}),
+            ],
         ),
         ("cmd-find", vec![json!("find"), json!(root)]),
         ("cmd-get-config", vec![json!("get-config"), json!(root)]),
@@ -532,10 +539,14 @@ fn witness_query_capabilities(
     witnessed.extend(["wildmatch".to_owned(), "wildmatch-multislash".to_owned()]);
 
     let clock = state.handle_request(
-        &[json!("clock"), json!(root), json!({"sync_timeout": 1})],
+        &[
+            json!("clock"),
+            json!(root),
+            json!({"sync_timeout": CLOCK_SYNC_TIMEOUT_MS}),
+        ],
         "/tmp/sock",
     );
-    assert!(clock[0]["clock"].as_str().is_some());
+    assert!(clock[0]["clock"].as_str().is_some(), "{clock:?}");
     witnessed.insert("clock-sync-timeout".to_owned());
 }
 
@@ -564,14 +575,14 @@ fn version_required_capability_error_matches_upstream_spacing() {
     );
 }
 #[test]
-fn version_without_capability_queries_omits_capabilities_but_keeps_buildinfo() {
+fn version_without_capability_queries_omit_capabilities_and_buildinfo() {
     let _guard = protocol_surface_test_lock();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!("version")], "/tmp/sock");
 
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(responses[0]["buildinfo"], watchman::BUILDINFO);
+    assert!(responses[0].get("buildinfo").is_none());
     assert!(responses[0].get("capabilities").is_none());
 }
 
@@ -1849,6 +1860,9 @@ fn phase11_debug_commands_report_and_mutate_root_state() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::fs::write(root.join("file.txt"), b"hello\n").unwrap();
+    // The daemon canonicalizes watched roots, so compare against the canonical
+    // fixture path on platforms where the temp dir is a symlink.
+    let root = std::fs::canonicalize(&root).unwrap();
 
     let mut state = ProtocolState::default();
     state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
@@ -2131,6 +2145,9 @@ fn debug_cache_commands_reset_after_watch_del_and_rewatch() {
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::fs::write(root.join("hashed.txt"), b"one\n").unwrap();
     symlink("hashed.txt", root.join("link")).unwrap();
+    // The daemon canonicalizes watched roots, so compare against the canonical
+    // fixture path on platforms where the temp dir is a symlink.
+    let root = std::fs::canonicalize(&root).unwrap();
 
     let mut state = ProtocolState::default();
     state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");

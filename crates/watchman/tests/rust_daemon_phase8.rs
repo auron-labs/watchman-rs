@@ -27,6 +27,9 @@ async fn rust_daemon_phase8_connector_discovery_and_request_parity() {
     let root = temp_path("phase8-root");
     fs::create_dir_all(root.join("nested")).unwrap();
     fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    // Root resolution canonicalizes, so the fixture must compare canonical
+    // paths on platforms where the temp dir is a symlink.
+    let root = fs::canonicalize(&root).unwrap();
 
     let sock = temp_path("phase8-sock");
     let _ = fs::remove_file(&sock);
@@ -46,7 +49,7 @@ async fn rust_daemon_phase8_connector_discovery_and_request_parity() {
 
     let sockname: GetSockNameResponse = client.generic_request(&["get-sockname"]).await.unwrap();
     assert_eq!(sockname.sockname, Some(sock.clone()));
-    assert_eq!(sockname.unix_domain, Some(sock.clone()));
+    assert_eq!(sockname.unix_domain, None);
 
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(root.join("nested")).unwrap())
@@ -67,6 +70,9 @@ async fn rust_daemon_phase8_watchman_sock_precedence_over_cli_discovery() {
     let root = temp_path("phase8-watchman-sock-root");
     fs::create_dir_all(root.join("nested")).unwrap();
     fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    // Root resolution canonicalizes, so the fixture must compare canonical
+    // paths on platforms where the temp dir is a symlink.
+    let root = fs::canonicalize(&root).unwrap();
 
     let sock = temp_path("phase8-watchman-sock");
     let _ = fs::remove_file(&sock);
@@ -85,7 +91,7 @@ async fn rust_daemon_phase8_watchman_sock_precedence_over_cli_discovery() {
         .unwrap();
     let sockname: GetSockNameResponse = client.generic_request(&["get-sockname"]).await.unwrap();
     assert_eq!(sockname.sockname, Some(sock.clone()));
-    assert_eq!(sockname.unix_domain, Some(sock.clone()));
+    assert_eq!(sockname.unix_domain, None);
 
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(root.join("nested")).unwrap())

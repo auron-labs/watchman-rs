@@ -15,6 +15,8 @@ use watchman::root::RootRegistry;
 use watchman::trigger::TriggerRegistry;
 use watchman::watcher::WatcherOutcome;
 
+pub mod byte_paths;
+
 #[test]
 fn statefile_stores_watched_roots_and_triggers_under_compatible_keys() {
     let root = temp_root("shape-root");
@@ -424,6 +426,11 @@ fn non_utf8_root_does_not_prevent_persisting_representable_roots_and_triggers() 
 
     let valid_root = temp_root("persist-valid-root");
     let byte_root_parent = temp_root("persist-byte-root-parent");
+    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
+    // product code runs, so this scenario only applies where they exist.
+    if !byte_paths::supported(&byte_root_parent) {
+        return;
+    }
     let byte_root = byte_root_parent.join(OsStr::from_bytes(b"root\xff"));
     fs::create_dir(&byte_root).unwrap();
     let statefile = temp_root("persist-byte-root-state").join("state.json");

@@ -26,6 +26,12 @@ use watchman::protocol::{Encoding, ProtocolState};
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 use watchman::{CanonicalPath, Connector, Value};
 
+/// A positive clock sync must leave the platform watcher enough time to
+/// observe the cookie. FSEvents scheduling is not bounded by the minimum sync
+/// interval, so a tighter bound makes clock comparisons depend on watcher
+/// latency instead of the sync contract.
+const POSITIVE_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_000);
+
 #[tokio::test]
 async fn rust_daemon_phase5_trigger_lifecycle_contract() {
     let root = temp_path("trigger-root");
@@ -636,17 +642,11 @@ async fn rust_daemon_phase5_query_and_clock_contract() {
     assert!(absolute_glob_error.contains("is an absolute path"));
 
     let clock1 = client
-        .clock(
-            &resolved,
-            SyncTimeout::from(std::time::Duration::from_millis(1)),
-        )
+        .clock(&resolved, SyncTimeout::from(POSITIVE_SYNC_TIMEOUT))
         .await
         .unwrap();
     let clock2 = client
-        .clock(
-            &resolved,
-            SyncTimeout::from(std::time::Duration::from_millis(1)),
-        )
+        .clock(&resolved, SyncTimeout::from(POSITIVE_SYNC_TIMEOUT))
         .await
         .unwrap();
     assert_ne!(clock1, clock2);
@@ -683,10 +683,7 @@ async fn rust_daemon_phase5_sync_timeout_cookie_contract() {
         .await
         .unwrap();
     let clock_positive = client
-        .clock(
-            &resolved,
-            SyncTimeout::from(std::time::Duration::from_millis(1)),
-        )
+        .clock(&resolved, SyncTimeout::from(POSITIVE_SYNC_TIMEOUT))
         .await
         .unwrap();
     assert!(
@@ -712,14 +709,9 @@ async fn rust_daemon_phase5_sync_timeout_cookie_contract() {
         )
         .await
         .unwrap();
-    let query_default_cookies = query_sync_default
-        .debug
-        .as_ref()
-        .and_then(|debug| debug.cookie_files.as_ref())
-        .expect("query debug.cookie_files missing for default sync");
     assert!(
-        !query_default_cookies.is_empty(),
-        "default sync should produce cookie files"
+        query_sync_default.debug.is_none(),
+        "regular query responses must omit internal debug data"
     );
 
     let query_sync_disabled = client
@@ -733,14 +725,9 @@ async fn rust_daemon_phase5_sync_timeout_cookie_contract() {
         )
         .await
         .unwrap();
-    let query_disabled_cookies = query_sync_disabled
-        .debug
-        .as_ref()
-        .and_then(|debug| debug.cookie_files.as_ref())
-        .expect("query debug.cookie_files missing for disabled sync");
     assert!(
-        query_disabled_cookies.is_empty(),
-        "disabled sync should produce no cookie files"
+        query_sync_disabled.debug.is_none(),
+        "regular query responses must omit internal debug data"
     );
 
     drop(client);
@@ -1053,11 +1040,9 @@ fn query_raw_on_stream(
 }
 
 fn temp_path(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "watchman-client-phase5-{}-{}",
-        std::process::id(),
-        name
-    ));
+    // A compact prefix keeps socket fixtures under Darwin's SUN_LEN even when
+    // the host TMPDIR is long.
+    let path = std::env::temp_dir().join(format!("wcp5-{}-{}", std::process::id(), name));
     let _ = fs::remove_dir_all(&path);
     let _ = fs::remove_file(&path);
     path
