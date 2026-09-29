@@ -313,6 +313,37 @@ async fn malformed_input_returns_protocol_error_and_fails() {
 }
 
 #[tokio::test]
+async fn version_and_debug_do_not_initialize_a_backend() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "watchman")
+        .env("UNISON_FSMONITOR_WATCHMAN", "/definitely/no/watchman")
+        .env("WATCHMAN_SOCK", "/definitely/no/watchman.sock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(b"VERSION 1\nDEBUG\n")
+        .await
+        .expect("write version and debug commands");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Backend selection is lazy, so VERSION and DEBUG answer without ever
+    // touching the unavailable forced backend.
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "VERSION 1\n");
+}
+
+#[tokio::test]
 async fn forced_watchman_does_not_fall_back_after_start() {
     let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     let root = std::env::current_dir().expect("current directory");
