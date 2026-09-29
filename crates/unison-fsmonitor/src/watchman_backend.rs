@@ -10,7 +10,7 @@ use watchman_client::fields::NameOnly;
 use watchman_client::pdu::{SubscribeRequest, SyncTimeout};
 use watchman_client::{CanonicalPath, Client, Connector, SubscriptionData};
 
-use crate::backend::{Backend, BackendEvent, BackendWatch, WatchRequest};
+use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
 use crate::protocol::ProtocolError;
 
 /// Watchman subscription backend. Each physical watch owns a pump task which
@@ -34,13 +34,24 @@ struct WatchSlot {
 
 impl WatchmanBackend {
     pub async fn connect(connector: Connector) -> Result<Self, ProtocolError> {
+        Self::connect_with_capacity(
+            connector,
+            BackendLimits::default().callback_channel_capacity,
+        )
+        .await
+    }
+
+    pub async fn connect_with_capacity(
+        connector: Connector,
+        capacity: usize,
+    ) -> Result<Self, ProtocolError> {
         let client = connector
             .clone()
             .connect()
             .await
             .map_err(|_| ProtocolError::Backend)?;
         client.version().await.map_err(|_| ProtocolError::Backend)?;
-        let (event_tx, events) = mpsc::channel(256);
+        let (event_tx, events) = mpsc::channel(capacity.max(1));
         Ok(Self {
             client,
             connector,
@@ -304,23 +315,19 @@ async fn cancel_slots(slots: HashMap<u64, WatchSlot>) {
 }
 
 impl Backend for WatchmanBackend {
-    fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.watch_async(request))
-        })
+    async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
+        self.watch_async(request).await
     }
 
-    fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.unwatch_async(watch))
-        });
+    async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
+        self.unwatch_async(watch).await;
         Ok(())
     }
 
-    fn shutdown(&mut self) -> Result<(), ProtocolError> {
+    async fn shutdown(&mut self) -> Result<(), ProtocolError> {
         let watches: Vec<_> = self.watches.keys().copied().map(BackendWatch).collect();
         for watch in watches {
-            self.unwatch(watch)?;
+            self.unwatch(watch).await?;
         }
         Ok(())
     }

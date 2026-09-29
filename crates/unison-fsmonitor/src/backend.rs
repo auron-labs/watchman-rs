@@ -21,11 +21,27 @@ pub enum BackendEvent {
     Failed,
 }
 
-/// Backend operations are synchronous at the ownership boundary. Backends
-/// deliver events separately to the process task, which keeps protocol state
-/// and stdout owned by one task.
+/// Backend operations may perform asynchronous I/O. Backends deliver events
+/// separately to the process task, which owns protocol state and stdout.
+#[allow(async_fn_in_trait)]
 pub trait Backend: Send {
-    fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError>;
-    fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError>;
-    fn shutdown(&mut self) -> Result<(), ProtocolError>;
+    async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError>;
+    async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError>;
+    async fn shutdown(&mut self) -> Result<(), ProtocolError>;
+}
+
+/// Runtime bounds that can be reduced in deterministic tests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BackendLimits {
+    pub callback_channel_capacity: usize,
+    pub max_pending_paths: usize,
+}
+
+impl Default for BackendLimits {
+    fn default() -> Self {
+        Self {
+            callback_channel_capacity: 256,
+            max_pending_paths: 4_096,
+        }
+    }
 }
