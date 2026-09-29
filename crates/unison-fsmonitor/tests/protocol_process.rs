@@ -313,6 +313,38 @@ async fn malformed_input_returns_protocol_error_and_fails() {
 }
 
 #[tokio::test]
+async fn auto_without_watchman_falls_back_to_native_notifications() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let root = std::env::current_dir().expect("current directory");
+    let input = format!("START replica {} .\n", root.display());
+    let output = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "auto")
+        .env("UNISON_FSMONITOR_WATCHMAN", "/definitely/no/watchman")
+        .env("WATCHMAN_SOCK", "/definitely/no/watchman.sock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    let mut child = output;
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(input.as_bytes())
+        .await
+        .expect("write start command");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "OK\n");
+}
+
+#[tokio::test]
 async fn forced_watchman_does_not_fall_back_after_start() {
     let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     let root = std::env::current_dir().expect("current directory");
