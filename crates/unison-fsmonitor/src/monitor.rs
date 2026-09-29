@@ -469,6 +469,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_on_a_dirty_replica_notifies_immediately() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        let root = start(&mut monitor, b"one").await;
+        monitor.event(BackendEvent::Changed(root.join("dirty")));
+        assert_eq!(
+            monitor
+                .command(Command::Wait(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Changes(b"one".to_vec())]
+        );
+        // Draining clears pending, so a later WAIT parks until the next event.
+        monitor
+            .command(Command::Changes(b"one".to_vec()))
+            .await
+            .unwrap();
+        assert!(
+            monitor
+                .command(Command::Wait(b"one".to_vec()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn reset_is_idempotent_and_shared_watches_outlive_one_owner() {
         let mut monitor = Monitor::new(FakeBackend::default());
         start(&mut monitor, b"one").await;
