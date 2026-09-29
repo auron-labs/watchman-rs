@@ -31,7 +31,18 @@ pub enum BackendEvent {
 /// monitor can reject late events whose watch has already been removed.
 /// `None` marks a backend-global signal (terminal failure or callback-channel
 /// overflow) that must never be dropped.
-pub type TaggedBackendEvent = (Option<BackendWatch>, BackendEvent);
+///
+/// `generation` is a monotonically increasing sequence assigned by the
+/// backend when the event was produced. Owners joining a shared physical
+/// watch record the backend's current generation so deliveries produced
+/// before their membership can be rejected for them while remaining valid
+/// for older owners.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaggedBackendEvent {
+    pub watch: Option<BackendWatch>,
+    pub generation: u64,
+    pub event: BackendEvent,
+}
 
 /// Backend operations may perform asynchronous I/O. Backends deliver events
 /// separately to the process task, which owns protocol state and stdout.
@@ -40,6 +51,10 @@ pub trait Backend: Send {
     async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError>;
     async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError>;
     async fn shutdown(&mut self) -> Result<(), ProtocolError>;
+    /// The backend's current event-generation counter: every delivered event
+    /// carries a `generation` at or below this value. Used to record what a
+    /// newly joined owner may still receive.
+    fn event_generation(&self) -> u64;
 }
 
 /// Runtime bounds that can be reduced in deterministic tests.

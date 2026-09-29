@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch};
+use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, TaggedBackendEvent};
 use crate::path_codec::path_from_bytes;
 use crate::protocol::{Command, ProtocolError, Response};
 use crate::registry::WatchRegistry;
@@ -110,22 +110,24 @@ impl<B: Backend> Monitor<B> {
     /// Route a normalized backend event. Uncertain events conservatively
     /// schedule a whole-replica rescan.
     pub fn event(&mut self, event: BackendEvent) -> Vec<Response> {
-        self.event_tagged(None, event)
+        self.event_tagged(TaggedBackendEvent {
+            watch: None,
+            generation: u64::MAX,
+            event,
+        })
     }
 
     /// Route an event tagged with the physical watch that produced it. Late
     /// events from a watch that has already been removed are rejected rather
-    /// than allowed to dirty a replica's newer generation.
-    pub fn event_tagged(
-        &mut self,
-        watch: Option<BackendWatch>,
-        event: BackendEvent,
-    ) -> Vec<Response> {
-        if self.is_stale(watch) {
-            tracing::debug!(?watch, "dropping late event from a removed watch");
+    /// than allowed to dirty a replica's newer generation. For a shared watch
+    /// that outlives an owner, the delivery is rejected only for owners that
+    /// (re)joined after the event was produced.
+    pub fn event_tagged(&mut self, tagged: TaggedBackendEvent) -> Vec<Response> {
+        if self.is_stale(tagged.watch) {
+            tracing::debug!(watch = ?tagged.watch, "dropping late event from a removed watch");
             return Vec::new();
         }
-        self.route_event(event)
+        self.route_event(tagged.watch, tagged.generation, tagged.event)
     }
 
     /// Whether an event tag refers to a watch that is no longer live.
@@ -133,12 +135,27 @@ impl<B: Backend> Monitor<B> {
         watch.is_some_and(|watch| !self.watches.is_live(watch))
     }
 
-    fn route_event(&mut self, event: BackendEvent) -> Vec<Response> {
+    fn route_event(
+        &mut self,
+        watch: Option<BackendWatch>,
+        generation: u64,
+        event: BackendEvent,
+    ) -> Vec<Response> {
         let max_pending_paths = self.limits.max_pending_paths;
         match event {
             BackendEvent::Changed(path) => {
                 for replica in self.replicas.values_mut() {
-                    for route in &replica.routes {
+                    for (logical_id, route) in
+                        replica.logical_watches.iter().zip(replica.routes.iter())
+                    {
+                        if watch.is_some_and(|handle| {
+                            stale_link(&self.watches, *logical_id, handle, generation)
+                        }) {
+                            // Queued before this owner (re)joined: a new
+                            // replica generation must not be dirtied by the
+                            // previous incarnation's shared-watch event.
+                            continue;
+                        }
                         if let Ok(relative) = path.strip_prefix(&route.source) {
                             let mapped = if relative.as_os_str().is_empty() {
                                 route.report.clone()
@@ -164,6 +181,9 @@ impl<B: Backend> Monitor<B> {
             }
             BackendEvent::RescanRequired(path) | BackendEvent::WatchFailed(path) => {
                 for replica in self.replicas.values_mut() {
+                    if stale_replica(&self.watches, replica, watch, generation) {
+                        continue;
+                    }
                     if path.as_os_str().is_empty()
                         || path.starts_with(&replica.fspath)
                         || replica.fspath.starts_with(&path)
@@ -174,6 +194,9 @@ impl<B: Backend> Monitor<B> {
             }
             BackendEvent::Failed => {
                 for replica in self.replicas.values_mut() {
+                    if stale_replica(&self.watches, replica, watch, generation) {
+                        continue;
+                    }
                     queue_path(&mut replica.pending, PathBuf::new(), max_pending_paths);
                 }
             }
@@ -403,6 +426,46 @@ fn path_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
         .ok_or(ProtocolError::InvalidPath)
 }
 
+/// Whether an owner link to `handle` was created after a `generation` event
+/// was produced, making the event stale for that owner.
+fn stale_link(
+    watches: &WatchRegistry,
+    logical_id: u64,
+    handle: BackendWatch,
+    generation: u64,
+) -> bool {
+    watches
+        .owner_join(logical_id, handle)
+        .is_some_and(|joined_after| generation < joined_after)
+}
+
+/// Whether every owner link this replica holds on the tagged watch was
+/// created after the event was produced. A replica with no link to the watch
+/// is never stale, preserving the conservative path-based fallback.
+fn stale_replica(
+    watches: &WatchRegistry,
+    replica: &Replica,
+    watch: Option<BackendWatch>,
+    generation: u64,
+) -> bool {
+    let Some(handle) = watch else {
+        return false;
+    };
+    let mut linked = false;
+    for joined_after in replica
+        .logical_watches
+        .iter()
+        .filter_map(|id| watches.owner_join(*id, handle))
+    {
+        if generation >= joined_after {
+            // A live link makes the event meaningful for this replica.
+            return false;
+        }
+        linked = true;
+    }
+    linked
+}
+
 fn queue_path(pending: &mut BTreeSet<PathBuf>, path: PathBuf, max_pending_paths: usize) {
     if pending.iter().any(|ancestor| path.starts_with(ancestor)) {
         return;
@@ -587,7 +650,11 @@ mod tests {
         // A late event from the removed watch is rejected: nothing queues.
         assert!(
             monitor
-                .event_tagged(Some(dead), BackendEvent::Changed(root.join("stale")))
+                .event_tagged(TaggedBackendEvent {
+                    watch: Some(dead),
+                    generation: 1,
+                    event: BackendEvent::Changed(root.join("stale")),
+                })
                 .is_empty()
         );
         assert_eq!(
@@ -598,13 +665,117 @@ mod tests {
             vec![Response::Done]
         );
         // The live watch's events still route to the new generation.
-        monitor.event_tagged(Some(live), BackendEvent::Changed(root.join("live")));
+        monitor
+            .backend
+            .emit_for(live, BackendEvent::Changed(root.join("live")))
+            .expect("queue live event");
+        let tagged = monitor.backend.next_event().await.expect("queued event");
+        monitor.event_tagged(tagged);
         assert_eq!(
             monitor
                 .command(Command::Changes(b"one".to_vec()))
                 .await
                 .unwrap(),
             vec![Response::Recursive(b"live".to_vec()), Response::Done]
+        );
+    }
+
+    /// Shared physical watch: an event queued before replica "one" resets and
+    /// re-STARTs must still reach surviving owner "two" while being rejected
+    /// for the restarted generation — never dirtying it.
+    #[tokio::test]
+    async fn shared_watch_rejects_stale_events_for_one_owner_only() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        let root = start(&mut monitor, b"one").await;
+        start(&mut monitor, b"two").await;
+        assert_eq!(monitor.watches.physical_count(), 1);
+        let shared = match monitor.backend.operations().last() {
+            Some(crate::fake_backend::Operation::Watch(_, handle)) => *handle,
+            other => panic!("expected a watch operation, got {other:?}"),
+        };
+        // Queue the event before "one" resets: it predates the new generation.
+        monitor
+            .backend
+            .emit_for(shared, BackendEvent::Changed(root.join("queued")))
+            .expect("queue shared event");
+        monitor
+            .command(Command::Reset(b"one".to_vec()))
+            .await
+            .unwrap();
+        start(&mut monitor, b"one").await;
+        assert_eq!(monitor.watches.physical_count(), 1);
+        let tagged = monitor.backend.next_event().await.expect("queued event");
+        monitor.event_tagged(tagged);
+        // The stale event dirties surviving owner "two" but not restarted "one".
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Done]
+        );
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"two".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"queued".to_vec()), Response::Done]
+        );
+        // Events produced after the rejoin still reach the new generation.
+        monitor
+            .backend
+            .emit_for(shared, BackendEvent::Changed(root.join("fresh")))
+            .expect("queue fresh event");
+        let tagged = monitor.backend.next_event().await.expect("fresh event");
+        monitor.event_tagged(tagged);
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"fresh".to_vec()), Response::Done]
+        );
+    }
+
+    /// A terminal failure queued on a watch whose last owner is reset before
+    /// the failure is consumed is a late event: rejected per tag instead of
+    /// dirtying replicas as a backend-global failure would.
+    #[tokio::test]
+    async fn queued_failure_from_a_removed_watch_is_rejected() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        start(&mut monitor, b"one").await;
+        let handle = match monitor.backend.operations().last() {
+            Some(crate::fake_backend::Operation::Watch(_, handle)) => *handle,
+            other => panic!("expected a watch operation, got {other:?}"),
+        };
+        // The replica drains first so a stray global failure would be visible.
+        monitor.event(BackendEvent::Changed(
+            std::env::current_dir()
+                .expect("current directory")
+                .join("drained"),
+        ));
+        monitor
+            .command(Command::Changes(b"one".to_vec()))
+            .await
+            .unwrap();
+        monitor
+            .backend
+            .emit_for(handle, BackendEvent::Failed)
+            .expect("queue watch failure");
+        monitor
+            .command(Command::Reset(b"one".to_vec()))
+            .await
+            .unwrap();
+        let tagged = monitor.backend.next_event().await.expect("queued failure");
+        assert!(monitor.is_stale(tagged.watch));
+        assert!(monitor.event_tagged(tagged).is_empty());
+        start(&mut monitor, b"one").await;
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Done]
         );
     }
 

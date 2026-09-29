@@ -84,6 +84,14 @@ impl RuntimeBackend {
 }
 
 impl Backend for RuntimeBackend {
+    fn event_generation(&self) -> u64 {
+        match self.selected.as_ref() {
+            Some(SelectedBackend::Notify(backend)) => backend.event_generation(),
+            Some(SelectedBackend::Watchman(backend)) => backend.event_generation(),
+            None => 0,
+        }
+    }
+
     async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
         match self.select().await? {
             SelectedBackend::Notify(backend) => backend.watch(request).await,

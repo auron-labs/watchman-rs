@@ -1,13 +1,22 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::backend::{Backend, BackendWatch, WatchRequest};
 use crate::protocol::ProtocolError;
 
+/// One logical owner of a shared physical watch.
+#[derive(Debug)]
+struct OwnerEntry {
+    /// The backend's next event generation at the moment this owner
+    /// (re)joined. Events tagged below it were produced before the owner's
+    /// membership and must not be delivered to its replica.
+    joined_after: u64,
+}
+
 #[derive(Debug)]
 struct PhysicalWatch {
     handle: BackendWatch,
-    owners: HashSet<u64>,
+    owners: HashMap<u64, OwnerEntry>,
 }
 
 /// Owns physical watches independently from replicas. An identical physical
@@ -32,8 +41,9 @@ impl WatchRegistry {
             }
             self.remove(backend, logical_id).await?;
         }
+        let joined_after = backend.event_generation();
         if let Some(watch) = self.physical.get_mut(&path) {
-            watch.owners.insert(logical_id);
+            watch.owners.insert(logical_id, OwnerEntry { joined_after });
         } else {
             let handle = backend
                 .watch(WatchRequest {
@@ -46,7 +56,7 @@ impl WatchRegistry {
                 path.clone(),
                 PhysicalWatch {
                     handle,
-                    owners: HashSet::from([logical_id]),
+                    owners: HashMap::from([(logical_id, OwnerEntry { joined_after })]),
                 },
             );
         }
@@ -95,6 +105,22 @@ impl WatchRegistry {
     /// live while at least one logical owner keeps its physical watch open.
     pub fn is_live(&self, handle: BackendWatch) -> bool {
         self.physical.values().any(|watch| watch.handle == handle)
+    }
+
+    /// The event generation `logical_id` joined `handle` after, when that
+    /// logical watch owns a share of the physical watch. `None` means the
+    /// logical watch maps to a different physical watch (or is unmapped), so
+    /// deliveries tagged with this handle do not apply to it.
+    pub fn owner_join(&self, logical_id: u64, handle: BackendWatch) -> Option<u64> {
+        let path = self.logical_to_physical.get(&logical_id)?;
+        let watch = self.physical.get(path)?;
+        if watch.handle != handle {
+            return None;
+        }
+        watch
+            .owners
+            .get(&logical_id)
+            .map(|owner| owner.joined_after)
     }
 
     #[cfg(test)]

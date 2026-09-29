@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -24,6 +24,7 @@ pub struct WatchmanBackend {
     event_tx: mpsc::Sender<TaggedBackendEvent>,
     overflowed: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     watches: HashMap<u64, WatchSlot>,
     next: u64,
 }
@@ -61,21 +62,42 @@ impl WatchmanBackend {
             event_tx,
             overflowed: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(1)),
             watches: HashMap::new(),
             next: 1,
         })
     }
 
+    /// A backend-global signal: never tagged with a watch, so it is never
+    /// rejected as a late event.
+    fn global_event(&self, event: BackendEvent) -> TaggedBackendEvent {
+        TaggedBackendEvent {
+            watch: None,
+            generation: self.generation.fetch_add(1, Ordering::AcqRel),
+            event,
+        }
+    }
+
     pub async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
         if self.failed.swap(false, Ordering::AcqRel) {
-            return Some((None, BackendEvent::Failed));
+            return Some(self.global_event(BackendEvent::Failed));
         }
         if self.overflowed.swap(false, Ordering::AcqRel) {
             tracing::warn!("Watchman event channel overflowed; scheduling full rescan");
-            return Some((None, BackendEvent::RescanRequired(PathBuf::new())));
+            return Some(self.global_event(BackendEvent::RescanRequired(PathBuf::new())));
         }
-        let event = self.events.recv().await?;
-        if !matches!(event.1, BackendEvent::Failed) {
+        let event = loop {
+            let event = self.events.recv().await?;
+            if is_dead_watch_failure(&self.watches, &event) {
+                // A queued terminal signal from a watch that has since been
+                // removed is a late event: drop it rather than run recovery
+                // and globalize the failure.
+                tracing::debug!(watch = ?event.watch, "dropping failure from a removed watch");
+                continue;
+            }
+            break event;
+        };
+        if !matches!(event.event, BackendEvent::Failed) {
             return Some(event);
         }
         tracing::warn!("Watchman subscription ended; attempting bounded recovery");
@@ -86,10 +108,10 @@ impl WatchmanBackend {
             // The connection gap is inherently uncertain. Conservatively
             // rescan every replica instead of relying on the first batch from
             // a replacement subscription.
-            Some((None, BackendEvent::RescanRequired(PathBuf::new())))
+            Some(self.global_event(BackendEvent::RescanRequired(PathBuf::new())))
         } else {
             tracing::error!("Watchman recovery exhausted; helper will terminate");
-            Some((None, BackendEvent::Failed))
+            Some(self.global_event(BackendEvent::Failed))
         }
     }
 
@@ -101,6 +123,7 @@ impl WatchmanBackend {
             self.event_tx.clone(),
             Arc::clone(&self.overflowed),
             Arc::clone(&self.failed),
+            Arc::clone(&self.generation),
             BackendWatch(id),
             request.clone(),
         )
@@ -153,6 +176,7 @@ impl WatchmanBackend {
                     self.event_tx.clone(),
                     Arc::clone(&self.overflowed),
                     Arc::clone(&self.failed),
+                    Arc::clone(&self.generation),
                     BackendWatch(id),
                     request.clone(),
                 )
@@ -210,6 +234,7 @@ async fn subscribe(
     event_tx: mpsc::Sender<TaggedBackendEvent>,
     overflowed: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     watch: BackendWatch,
     request: WatchRequest,
 ) -> Result<(oneshot::Sender<()>, JoinHandle<()>), ProtocolError> {
@@ -249,7 +274,9 @@ async fn subscribe(
                                 &event_tx,
                                 &overflowed,
                                 &failed,
-                                (Some(watch), BackendEvent::RescanRequired(root_path.clone())),
+                                &generation,
+                                Some(watch),
+                                BackendEvent::RescanRequired(root_path.clone()),
                             )
                         {
                             return;
@@ -260,7 +287,9 @@ async fn subscribe(
                                 &event_tx,
                                 &overflowed,
                                 &failed,
-                                (Some(watch), BackendEvent::Changed(root_path.join(path))),
+                                &generation,
+                                Some(watch),
+                                BackendEvent::Changed(root_path.join(path)),
                             ) {
                                 return;
                             }
@@ -277,7 +306,9 @@ async fn subscribe(
                             &event_tx,
                             &overflowed,
                             &failed,
-                            (Some(watch), BackendEvent::Failed),
+                            &generation,
+                            Some(watch),
+                            BackendEvent::Failed,
                         );
                         return;
                     }
@@ -296,11 +327,20 @@ fn queue_event(
     event_tx: &mpsc::Sender<TaggedBackendEvent>,
     overflowed: &AtomicBool,
     failed: &AtomicBool,
-    event: TaggedBackendEvent,
+    generation: &AtomicU64,
+    watch: Option<BackendWatch>,
+    event: BackendEvent,
 ) -> bool {
-    match event_tx.try_send(event) {
+    let tagged = TaggedBackendEvent {
+        watch,
+        generation: generation.fetch_add(1, Ordering::AcqRel),
+        event,
+    };
+    match event_tx.try_send(tagged) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full((_, BackendEvent::Failed))) => {
+        Err(mpsc::error::TrySendError::Full(tagged))
+            if matches!(tagged.event, BackendEvent::Failed) =>
+        {
             failed.store(true, Ordering::Release);
             true
         }
@@ -310,6 +350,16 @@ fn queue_event(
         }
         Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
+}
+
+/// Whether an event is a terminal failure tagged with a watch the backend no
+/// longer owns. Such an event was queued before `unwatch` removed the watch's
+/// slot; it must be dropped rather than trigger recovery or surface globally.
+fn is_dead_watch_failure(watches: &HashMap<u64, WatchSlot>, event: &TaggedBackendEvent) -> bool {
+    matches!(event.event, BackendEvent::Failed)
+        && event
+            .watch
+            .is_some_and(|watch| !watches.contains_key(&watch.0))
 }
 
 async fn cancel_slot(slot: WatchSlot) {
@@ -325,6 +375,10 @@ async fn cancel_slots(slots: HashMap<u64, WatchSlot>) {
 }
 
 impl Backend for WatchmanBackend {
+    fn event_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
         self.watch_async(request).await
     }
@@ -347,23 +401,34 @@ impl Backend for WatchmanBackend {
 mod tests {
     use super::*;
 
+    fn queued(watch: Option<BackendWatch>, event: BackendEvent) -> TaggedBackendEvent {
+        TaggedBackendEvent {
+            watch,
+            generation: 1,
+            event,
+        }
+    }
+
     #[test]
     fn full_watchman_event_channel_requests_a_conservative_rescan() {
         let (event_tx, _events) = mpsc::channel(1);
         event_tx
-            .try_send((None, BackendEvent::Changed(PathBuf::from("already-queued"))))
+            .try_send(queued(
+                None,
+                BackendEvent::Changed(PathBuf::from("already-queued")),
+            ))
             .expect("fill event channel");
         let overflowed = AtomicBool::new(false);
         let failed = AtomicBool::new(false);
+        let generation = AtomicU64::new(1);
 
         assert!(queue_event(
             &event_tx,
             &overflowed,
             &failed,
-            (
-                Some(BackendWatch(1)),
-                BackendEvent::Changed(PathBuf::from("dropped"))
-            ),
+            &generation,
+            Some(BackendWatch(1)),
+            BackendEvent::Changed(PathBuf::from("dropped")),
         ));
         assert!(overflowed.load(Ordering::Acquire));
         assert!(!failed.load(Ordering::Acquire));
@@ -373,18 +438,64 @@ mod tests {
     fn terminal_loss_is_not_hidden_by_a_full_watchman_event_channel() {
         let (event_tx, _events) = mpsc::channel(1);
         event_tx
-            .try_send((None, BackendEvent::Changed(PathBuf::from("already-queued"))))
+            .try_send(queued(
+                None,
+                BackendEvent::Changed(PathBuf::from("already-queued")),
+            ))
             .expect("fill event channel");
         let overflowed = AtomicBool::new(false);
         let failed = AtomicBool::new(false);
+        let generation = AtomicU64::new(1);
 
         assert!(queue_event(
             &event_tx,
             &overflowed,
             &failed,
-            (Some(BackendWatch(1)), BackendEvent::Failed),
+            &generation,
+            Some(BackendWatch(1)),
+            BackendEvent::Failed,
         ));
         assert!(!overflowed.load(Ordering::Acquire));
         assert!(failed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_removed_watchs_queued_failure_is_dead_not_global() {
+        // A live watch keeps its slot; a queued failure tagged with a watch
+        // whose slot is already gone (removed after the failure was produced)
+        // must be dropped rather than converted into a global recovery cycle.
+        let mut watches = HashMap::new();
+        let (cancel, _) = oneshot::channel();
+        watches.insert(
+            2,
+            WatchSlot {
+                request: WatchRequest {
+                    logical_id: 1,
+                    generation: 1,
+                    path: PathBuf::from("/watched"),
+                },
+                cancel,
+                task: tokio::spawn(async {}),
+            },
+        );
+
+        assert!(is_dead_watch_failure(
+            &watches,
+            &queued(Some(BackendWatch(1)), BackendEvent::Failed),
+        ));
+        // A live watch's failure still takes the recovery path.
+        assert!(!is_dead_watch_failure(
+            &watches,
+            &queued(Some(BackendWatch(2)), BackendEvent::Failed),
+        ));
+        // Non-failure events and backend-global failures are never dropped.
+        assert!(!is_dead_watch_failure(
+            &watches,
+            &queued(Some(BackendWatch(1)), BackendEvent::Changed("path".into())),
+        ));
+        assert!(!is_dead_watch_failure(
+            &watches,
+            &queued(None, BackendEvent::Failed),
+        ));
     }
 }
