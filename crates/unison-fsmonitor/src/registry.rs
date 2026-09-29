@@ -23,6 +23,7 @@ impl WatchRegistry {
         &mut self,
         backend: &mut B,
         logical_id: u64,
+        generation: u64,
         path: PathBuf,
     ) -> Result<(), ProtocolError> {
         if let Some(existing) = self.logical_to_physical.get(&logical_id) {
@@ -37,6 +38,7 @@ impl WatchRegistry {
             let handle = backend
                 .watch(WatchRequest {
                     logical_id,
+                    generation,
                     path: path.clone(),
                 })
                 .await?;
@@ -87,6 +89,12 @@ impl WatchRegistry {
             self.remove(backend, logical_id).await?;
         }
         Ok(())
+    }
+
+    /// Whether events carrying this handle are still meaningful: a handle is
+    /// live while at least one logical owner keeps its physical watch open.
+    pub fn is_live(&self, handle: BackendWatch) -> bool {
+        self.physical.values().any(|watch| watch.handle == handle)
     }
 
     #[cfg(test)]

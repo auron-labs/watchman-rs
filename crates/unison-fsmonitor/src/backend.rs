@@ -10,6 +10,10 @@ pub struct BackendWatch(pub u64);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WatchRequest {
     pub logical_id: u64,
+    /// Generation of the replica registering this watch. Generations let
+    /// consumers identify a replica's current incarnation; late events from
+    /// an older incarnation are rejected after `RESET`/`START` replacement.
+    pub generation: u64,
     pub path: PathBuf,
 }
 
@@ -20,6 +24,14 @@ pub enum BackendEvent {
     WatchFailed(PathBuf),
     Failed,
 }
+
+/// One event delivered through a backend's bounded callback channel.
+///
+/// `watch` identifies the physical watch that produced the event, so the
+/// monitor can reject late events whose watch has already been removed.
+/// `None` marks a backend-global signal (terminal failure or callback-channel
+/// overflow) that must never be dropped.
+pub type TaggedBackendEvent = (Option<BackendWatch>, BackendEvent);
 
 /// Backend operations may perform asynchronous I/O. Backends deliver events
 /// separately to the process task, which owns protocol state and stdout.

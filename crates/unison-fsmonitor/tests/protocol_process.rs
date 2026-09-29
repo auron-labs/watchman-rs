@@ -313,6 +313,30 @@ async fn malformed_input_returns_protocol_error_and_fails() {
 }
 
 #[tokio::test]
+async fn broken_stdout_terminates_the_helper() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    // Close the read end: the next response write hits EPIPE and the checked
+    // writer must terminate the process rather than log and continue.
+    drop(child.stdout.take());
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(b"VERSION 1\n")
+        .await
+        .expect("write version command");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(!output.status.success());
+}
+
+#[tokio::test]
 async fn forced_watchman_does_not_fall_back_after_start() {
     let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     let root = std::env::current_dir().expect("current directory");

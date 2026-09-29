@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
+use crate::backend::{Backend, BackendLimits, BackendWatch, TaggedBackendEvent, WatchRequest};
 use crate::config::{BackendMode, Config};
 use crate::notify_backend::NotifyBackend;
 use crate::protocol::ProtocolError;
@@ -33,7 +33,7 @@ impl RuntimeBackend {
         }
     }
 
-    pub async fn next_event(&mut self) -> Option<BackendEvent> {
+    pub async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
         match self.selected.as_mut() {
             Some(SelectedBackend::Notify(backend)) => backend.next_event().await,
             Some(SelectedBackend::Watchman(backend)) => backend.next_event().await,

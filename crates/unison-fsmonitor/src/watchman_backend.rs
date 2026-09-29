@@ -10,7 +10,9 @@ use watchman_client::fields::NameOnly;
 use watchman_client::pdu::{SubscribeRequest, SyncTimeout};
 use watchman_client::{CanonicalPath, Client, Connector, SubscriptionData};
 
-use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
+use crate::backend::{
+    Backend, BackendEvent, BackendLimits, BackendWatch, TaggedBackendEvent, WatchRequest,
+};
 use crate::protocol::ProtocolError;
 
 /// Watchman subscription backend. Each physical watch owns a pump task which
@@ -18,8 +20,8 @@ use crate::protocol::ProtocolError;
 pub struct WatchmanBackend {
     client: Client,
     connector: Connector,
-    events: mpsc::Receiver<BackendEvent>,
-    event_tx: mpsc::Sender<BackendEvent>,
+    events: mpsc::Receiver<TaggedBackendEvent>,
+    event_tx: mpsc::Sender<TaggedBackendEvent>,
     overflowed: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     watches: HashMap<u64, WatchSlot>,
@@ -64,16 +66,16 @@ impl WatchmanBackend {
         })
     }
 
-    pub async fn next_event(&mut self) -> Option<BackendEvent> {
+    pub async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
         if self.failed.swap(false, Ordering::AcqRel) {
-            return Some(BackendEvent::Failed);
+            return Some((None, BackendEvent::Failed));
         }
         if self.overflowed.swap(false, Ordering::AcqRel) {
             tracing::warn!("Watchman event channel overflowed; scheduling full rescan");
-            return Some(BackendEvent::RescanRequired(PathBuf::new()));
+            return Some((None, BackendEvent::RescanRequired(PathBuf::new())));
         }
         let event = self.events.recv().await?;
-        if !matches!(event, BackendEvent::Failed) {
+        if !matches!(event.1, BackendEvent::Failed) {
             return Some(event);
         }
         tracing::warn!("Watchman subscription ended; attempting bounded recovery");
@@ -84,24 +86,25 @@ impl WatchmanBackend {
             // The connection gap is inherently uncertain. Conservatively
             // rescan every replica instead of relying on the first batch from
             // a replacement subscription.
-            Some(BackendEvent::RescanRequired(PathBuf::new()))
+            Some((None, BackendEvent::RescanRequired(PathBuf::new())))
         } else {
             tracing::error!("Watchman recovery exhausted; helper will terminate");
-            Some(BackendEvent::Failed)
+            Some((None, BackendEvent::Failed))
         }
     }
 
     async fn watch_async(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
         let (cancel, task) = subscribe(
             self.client.clone(),
             self.event_tx.clone(),
             Arc::clone(&self.overflowed),
             Arc::clone(&self.failed),
+            BackendWatch(id),
             request.clone(),
         )
         .await?;
-        let id = self.next;
-        self.next = self.next.saturating_add(1);
         self.watches.insert(
             id,
             WatchSlot {
@@ -150,6 +153,7 @@ impl WatchmanBackend {
                     self.event_tx.clone(),
                     Arc::clone(&self.overflowed),
                     Arc::clone(&self.failed),
+                    BackendWatch(id),
                     request.clone(),
                 )
                 .await
@@ -203,9 +207,10 @@ impl WatchmanBackend {
 
 async fn subscribe(
     client: Client,
-    event_tx: mpsc::Sender<BackendEvent>,
+    event_tx: mpsc::Sender<TaggedBackendEvent>,
     overflowed: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    watch: BackendWatch,
     request: WatchRequest,
 ) -> Result<(oneshot::Sender<()>, JoinHandle<()>), ProtocolError> {
     let canonical =
@@ -244,7 +249,7 @@ async fn subscribe(
                                 &event_tx,
                                 &overflowed,
                                 &failed,
-                                BackendEvent::RescanRequired(root_path.clone()),
+                                (Some(watch), BackendEvent::RescanRequired(root_path.clone())),
                             )
                         {
                             return;
@@ -255,7 +260,7 @@ async fn subscribe(
                                 &event_tx,
                                 &overflowed,
                                 &failed,
-                                BackendEvent::Changed(root_path.join(path)),
+                                (Some(watch), BackendEvent::Changed(root_path.join(path))),
                             ) {
                                 return;
                             }
@@ -267,7 +272,7 @@ async fn subscribe(
                             &event_tx,
                             &overflowed,
                             &failed,
-                            BackendEvent::Failed,
+                            (Some(watch), BackendEvent::Failed),
                         );
                         return;
                     }
@@ -283,14 +288,14 @@ async fn subscribe(
 /// rescan; a terminal loss remains terminal even if the queue was already
 /// full.
 fn queue_event(
-    event_tx: &mpsc::Sender<BackendEvent>,
+    event_tx: &mpsc::Sender<TaggedBackendEvent>,
     overflowed: &AtomicBool,
     failed: &AtomicBool,
-    event: BackendEvent,
+    event: TaggedBackendEvent,
 ) -> bool {
     match event_tx.try_send(event) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(BackendEvent::Failed)) => {
+        Err(mpsc::error::TrySendError::Full((_, BackendEvent::Failed))) => {
             failed.store(true, Ordering::Release);
             true
         }
@@ -341,7 +346,7 @@ mod tests {
     fn full_watchman_event_channel_requests_a_conservative_rescan() {
         let (event_tx, _events) = mpsc::channel(1);
         event_tx
-            .try_send(BackendEvent::Changed(PathBuf::from("already-queued")))
+            .try_send((None, BackendEvent::Changed(PathBuf::from("already-queued"))))
             .expect("fill event channel");
         let overflowed = AtomicBool::new(false);
         let failed = AtomicBool::new(false);
@@ -350,7 +355,10 @@ mod tests {
             &event_tx,
             &overflowed,
             &failed,
-            BackendEvent::Changed(PathBuf::from("dropped")),
+            (
+                Some(BackendWatch(1)),
+                BackendEvent::Changed(PathBuf::from("dropped"))
+            ),
         ));
         assert!(overflowed.load(Ordering::Acquire));
         assert!(!failed.load(Ordering::Acquire));
@@ -360,7 +368,7 @@ mod tests {
     fn terminal_loss_is_not_hidden_by_a_full_watchman_event_channel() {
         let (event_tx, _events) = mpsc::channel(1);
         event_tx
-            .try_send(BackendEvent::Changed(PathBuf::from("already-queued")))
+            .try_send((None, BackendEvent::Changed(PathBuf::from("already-queued"))))
             .expect("fill event channel");
         let overflowed = AtomicBool::new(false);
         let failed = AtomicBool::new(false);
@@ -369,7 +377,7 @@ mod tests {
             &event_tx,
             &overflowed,
             &failed,
-            BackendEvent::Failed,
+            (Some(BackendWatch(1)), BackendEvent::Failed),
         ));
         assert!(!overflowed.load(Ordering::Acquire));
         assert!(failed.load(Ordering::Acquire));

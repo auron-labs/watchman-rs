@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
-use crate::backend::{Backend, BackendEvent, BackendWatch, WatchRequest};
+use crate::backend::{Backend, BackendEvent, BackendWatch, TaggedBackendEvent, WatchRequest};
 use crate::protocol::ProtocolError;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -16,8 +16,8 @@ pub enum Operation {
 
 /// A controllable mock backend with bounded event delivery and an operation log.
 pub struct FakeBackend {
-    event_tx: Sender<BackendEvent>,
-    events: Receiver<BackendEvent>,
+    event_tx: Sender<TaggedBackendEvent>,
+    events: Receiver<TaggedBackendEvent>,
     overflowed: Arc<AtomicBool>,
     operations: Vec<Operation>,
     next_handle: u64,
@@ -36,20 +36,39 @@ impl FakeBackend {
         }
     }
 
+    /// Queue a backend-global event (no watch tag), like the real backends'
+    /// overflow and terminal-failure signals.
     pub fn emit(&self, event: BackendEvent) -> Result<(), BackendEvent> {
-        self.event_tx.try_send(event).map_err(|error| {
+        self.event_tx.try_send((None, event)).map_err(|error| {
             self.overflowed.store(true, Ordering::Release);
-            error.into_inner()
+            error.into_inner().1
         })
     }
 
-    pub async fn next_event(&mut self) -> Option<BackendEvent> {
+    /// Queue an event attributed to a watch, like real backends tagging each
+    /// delivery with the physical watch that produced it.
+    pub fn emit_for(&self, watch: BackendWatch, event: BackendEvent) -> Result<(), BackendEvent> {
+        self.event_tx
+            .try_send((Some(watch), event))
+            .map_err(|error| {
+                self.overflowed.store(true, Ordering::Release);
+                error.into_inner().1
+            })
+    }
+
+    pub async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
         if self.overflowed.swap(false, Ordering::AcqRel) {
-            return Some(BackendEvent::RescanRequired(std::path::PathBuf::new()));
+            return Some((
+                None,
+                BackendEvent::RescanRequired(std::path::PathBuf::new()),
+            ));
         }
         let event = self.events.recv().await?;
         if self.overflowed.swap(false, Ordering::AcqRel) {
-            Some(BackendEvent::RescanRequired(std::path::PathBuf::new()))
+            Some((
+                None,
+                BackendEvent::RescanRequired(std::path::PathBuf::new()),
+            ))
         } else {
             Some(event)
         }
@@ -102,7 +121,7 @@ mod tests {
         );
         assert_eq!(
             backend.next_event().await,
-            Some(BackendEvent::RescanRequired("".into()))
+            Some((None, BackendEvent::RescanRequired("".into())))
         );
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use crate::backend::{Backend, BackendEvent, BackendLimits};
+use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch};
 use crate::path_codec::path_from_bytes;
 use crate::protocol::{Command, ProtocolError, Response};
 use crate::registry::WatchRegistry;
@@ -110,6 +110,30 @@ impl<B: Backend> Monitor<B> {
     /// Route a normalized backend event. Uncertain events conservatively
     /// schedule a whole-replica rescan.
     pub fn event(&mut self, event: BackendEvent) -> Vec<Response> {
+        self.event_tagged(None, event)
+    }
+
+    /// Route an event tagged with the physical watch that produced it. Late
+    /// events from a watch that has already been removed are rejected rather
+    /// than allowed to dirty a replica's newer generation.
+    pub fn event_tagged(
+        &mut self,
+        watch: Option<BackendWatch>,
+        event: BackendEvent,
+    ) -> Vec<Response> {
+        if self.is_stale(watch) {
+            tracing::debug!(?watch, "dropping late event from a removed watch");
+            return Vec::new();
+        }
+        self.route_event(event)
+    }
+
+    /// Whether an event tag refers to a watch that is no longer live.
+    pub fn is_stale(&self, watch: Option<BackendWatch>) -> bool {
+        watch.is_some_and(|watch| !self.watches.is_live(watch))
+    }
+
+    fn route_event(&mut self, event: BackendEvent) -> Vec<Response> {
         let max_pending_paths = self.limits.max_pending_paths;
         match event {
             BackendEvent::Changed(path) => {
@@ -197,7 +221,7 @@ impl<B: Backend> Monitor<B> {
         }
         let logical_id = self.allocate_logical_id();
         self.watches
-            .add(&mut self.backend, logical_id, physical.clone())
+            .add(&mut self.backend, logical_id, generation, physical.clone())
             .await?;
         tracing::debug!(replica = ?replica, watch = %physical.display(), "added replica watch");
         self.replicas.insert(
@@ -261,8 +285,13 @@ impl<B: Backend> Monitor<B> {
             )
         };
         let logical_id = self.allocate_logical_id();
+        let generation = self
+            .replicas
+            .get(&replica_id)
+            .ok_or(ProtocolError::InvalidState)?
+            .generation;
         self.watches
-            .add(&mut self.backend, logical_id, physical.clone())
+            .add(&mut self.backend, logical_id, generation, physical.clone())
             .await?;
         self.replicas
             .get_mut(&replica_id)
@@ -472,12 +501,56 @@ mod tests {
                 crate::fake_backend::Operation::Watch(
                     crate::backend::WatchRequest {
                         logical_id: 1,
+                        generation: 1,
                         path: std::env::current_dir().expect("current directory"),
                     },
                     crate::backend::BackendWatch(1),
                 ),
                 crate::fake_backend::Operation::Unwatch(crate::backend::BackendWatch(1))
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn late_events_from_a_removed_watch_are_rejected() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        let root = start(&mut monitor, b"one").await;
+        let dead = match monitor.backend_mut().operations().last() {
+            Some(crate::fake_backend::Operation::Watch(_, handle)) => *handle,
+            other => panic!("expected a watch operation, got {other:?}"),
+        };
+        monitor
+            .command(Command::Reset(b"one".to_vec()))
+            .await
+            .unwrap();
+        // Re-START the same replica: the generation advances and the fresh
+        // physical watch gets a new handle.
+        start(&mut monitor, b"one").await;
+        let live = match monitor.backend_mut().operations().last() {
+            Some(crate::fake_backend::Operation::Watch(_, handle)) => *handle,
+            other => panic!("expected a watch operation, got {other:?}"),
+        };
+        // A late event from the removed watch is rejected: nothing queues.
+        assert!(
+            monitor
+                .event_tagged(Some(dead), BackendEvent::Changed(root.join("stale")))
+                .is_empty()
+        );
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Done]
+        );
+        // The live watch's events still route to the new generation.
+        monitor.event_tagged(Some(live), BackendEvent::Changed(root.join("live")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"live".to_vec()), Response::Done]
         );
     }
 
