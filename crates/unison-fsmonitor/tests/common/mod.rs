@@ -103,7 +103,10 @@ pub fn watchman_binary() -> PathBuf {
 }
 
 /// Start an isolated foreground daemon on the fixture's unique endpoint and
-/// wait until the socket accepts connections.
+/// wait until the socket accepts connections. Unix-only: the daemon listener
+/// is a Unix socket and `tokio::net::UnixStream` does not exist on Windows,
+/// where these tests never run.
+#[cfg(unix)]
 pub async fn start_daemon(socket: &Path, log: &Path, pid: &Path) -> Child {
     let mut child = Command::new(watchman_binary())
         .args([
@@ -253,8 +256,51 @@ pub async fn drain_until_marker(
     }
 }
 
+/// Like [`drain_until_marker`] but keeps draining until BOTH the expected
+/// path and the marker have been observed across batches. Backends may split
+/// a change and the marker into different batches, so returning on the marker
+/// alone could end before the expected path arrives; callers then assert the
+/// expected path is somewhere in the accumulated drain.
+pub async fn drain_until_marker_and_path(
+    stdin: &mut ChildStdin,
+    stdout: &mut StdoutLines,
+    replica: &str,
+    marker: &str,
+    expected: &str,
+    operation: &str,
+) -> Vec<String> {
+    let mut drained = Vec::new();
+    let mut saw_marker = false;
+    let mut saw_expected = false;
+    loop {
+        stdin
+            .write_all(format!("WAIT {replica}\n").as_bytes())
+            .await
+            .unwrap_or_else(|error| panic!("wait for {operation} marker: {error}"));
+        assert_eq!(
+            next_line(stdout, operation).await,
+            format!("CHANGES {replica}"),
+            "expected change notification for {operation} marker"
+        );
+        stdin
+            .write_all(format!("CHANGES {replica}\n").as_bytes())
+            .await
+            .unwrap_or_else(|error| panic!("drain {operation} marker: {error}"));
+        for line in drain_events(stdout, operation).await {
+            saw_marker |= reports_path_or_ancestor(&line, marker);
+            saw_expected |= reports_path_or_ancestor(&line, expected);
+            drained.push(line);
+        }
+        if saw_marker && saw_expected {
+            return drained;
+        }
+    }
+}
+
 /// Isolated daemon endpoint: unique runtime socket, log, pidfile, and a
 /// marked root, all beneath one workspace-owned base that is removed on drop.
+/// Unix-only like [`start_daemon`].
+#[cfg(unix)]
 pub struct DaemonFixture {
     pub base: PathBuf,
     pub root: PathBuf,
@@ -263,6 +309,7 @@ pub struct DaemonFixture {
     pub pid: PathBuf,
 }
 
+#[cfg(unix)]
 impl DaemonFixture {
     pub fn new(case: &str) -> Self {
         let base = workspace_base(case);
@@ -284,6 +331,7 @@ impl DaemonFixture {
     }
 }
 
+#[cfg(unix)]
 impl Drop for DaemonFixture {
     fn drop(&mut self) {
         let _ignored = std::fs::remove_dir_all(&self.base);

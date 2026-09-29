@@ -5,8 +5,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 mod common;
 
 use common::{
-    DaemonFixture, drain, drain_until_marker, helper_command, next_line, reports_path_or_ancestor,
-    stop, wait_and_drain,
+    DaemonFixture, drain, drain_until_marker, drain_until_marker_and_path, helper_command,
+    next_line, reports_path_or_ancestor, stop, wait_and_drain,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -183,11 +183,12 @@ async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_ch
     let marker = fixture.root.join("rename-marker.txt");
     std::fs::rename(&tracked, &renamed).expect("rename tracked file");
     std::fs::write(&marker, b"marker").expect("write rename marker");
-    let drained = drain_until_marker(
+    let drained = drain_until_marker_and_path(
         &mut stdin,
         &mut stdout,
         "replica",
         "rename-marker.txt",
+        "renamed.txt",
         "rename",
     )
     .await;
@@ -201,11 +202,12 @@ async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_ch
     let deletion_marker = fixture.root.join("deletion-marker.txt");
     std::fs::remove_file(&renamed).expect("delete renamed file");
     std::fs::write(&deletion_marker, b"marker").expect("write deletion marker");
-    let drained = drain_until_marker(
+    let drained = drain_until_marker_and_path(
         &mut stdin,
         &mut stdout,
         "replica",
         "deletion-marker.txt",
+        "renamed.txt",
         "delete",
     )
     .await;
@@ -339,11 +341,12 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
     std::fs::write(target.join("changed.txt"), b"changed").expect("change link target");
     std::fs::write(target.join("changed-marker.txt"), b"marker")
         .expect("write followed-link marker");
-    let drained = drain_until_marker(
+    let drained = drain_until_marker_and_path(
         &mut stdin,
         &mut stdout,
         "link",
         "linked/changed-marker.txt",
+        "linked/changed.txt",
         "followed-link drain",
     )
     .await;

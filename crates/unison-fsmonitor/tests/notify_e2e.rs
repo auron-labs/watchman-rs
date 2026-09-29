@@ -2,10 +2,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 mod common;
 
-use common::{
-    drain_until_marker, helper_command, next_line, reports_path_or_ancestor, temporary_root,
-    wait_and_drain,
-};
+#[cfg(unix)]
+use common::{drain_until_marker_and_path, reports_path_or_ancestor};
+use common::{helper_command, next_line, temporary_root, wait_and_drain};
 
 #[tokio::test]
 async fn native_backend_reports_a_created_file_to_a_waiter() {
@@ -213,11 +212,12 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
     let marker = first.join("rename-marker.txt");
     std::fs::rename(&tracked, &renamed).expect("rename tracked file");
     std::fs::write(&marker, b"marker").expect("write rename marker");
-    let drained = drain_until_marker(
+    let drained = drain_until_marker_and_path(
         &mut stdin,
         &mut stdout,
         "first",
         "rename-marker.txt",
+        "renamed.txt",
         "rename",
     )
     .await;
@@ -231,11 +231,12 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
     let deletion_marker = first.join("deletion-marker.txt");
     std::fs::remove_file(&renamed).expect("delete renamed file");
     std::fs::write(&deletion_marker, b"marker").expect("write deletion marker");
-    let drained = drain_until_marker(
+    let drained = drain_until_marker_and_path(
         &mut stdin,
         &mut stdout,
         "first",
         "deletion-marker.txt",
+        "renamed.txt",
         "delete",
     )
     .await;
@@ -291,11 +292,12 @@ async fn native_backend_reports_followed_link_changes_through_the_link_path() {
     // assertion runs instead of racing WAIT against the native backend.
     std::fs::write(target.join("changed.txt"), b"changed").expect("change link target");
     std::fs::write(target.join("marker.txt"), b"marker").expect("write link marker");
-    let drained = drain_until_marker(
+    let drained = drain_until_marker_and_path(
         &mut stdin,
         &mut stdout,
         "replica",
         "linked/marker.txt",
+        "linked/changed.txt",
         "followed link",
     )
     .await;

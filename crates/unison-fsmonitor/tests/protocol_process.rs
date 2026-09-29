@@ -1,13 +1,20 @@
 use std::process::Stdio;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdout, Command};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::process::ChildStdout;
+use tokio::process::Command;
 use unison_fsmonitor::protocol::MAX_LINE_BYTES;
 
 mod common;
 
-use common::{helper_command, temporary_root};
+use common::helper_command;
+#[cfg(unix)]
+use common::temporary_root;
 
+#[cfg(unix)]
 async fn next_line(stdout: &mut BufReader<ChildStdout>) -> String {
     let mut line = String::new();
     match tokio::time::timeout(
