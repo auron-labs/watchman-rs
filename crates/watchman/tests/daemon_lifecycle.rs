@@ -678,8 +678,7 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     signals::reset_stop_state_for_test();
 
     let runtime_dir = secure_runtime_dir("inetd-runtime");
-    let previous_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
-    std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+    let _runtime_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
 
     let socket = unique_path("inetd.sock");
     let pidfile = unique_path("inetd.pid");
@@ -690,6 +689,20 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     let listener = UnixListener::bind(&socket).expect("inetd listener should bind");
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .expect("inetd listener should be owner-only");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) },
+        0,
+        "inetd listener descriptor should be owner-only"
+    );
+    assert_eq!(
+        std::fs::metadata(&socket)
+            .expect("inetd socket metadata should be available")
+            .mode()
+            & 0o777,
+        0o600,
+        "inetd listener should have owner-only permissions before handoff"
+    );
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
     let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
@@ -746,11 +759,6 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     let _ = std::fs::remove_file(&logfile);
     let _ = std::fs::remove_file(&statefile);
     let _ = std::fs::remove_dir_all(&runtime_dir);
-    if let Some(value) = previous_runtime_dir {
-        std::env::set_var("XDG_RUNTIME_DIR", value);
-    } else {
-        std::env::remove_var("XDG_RUNTIME_DIR");
-    }
     signals::reset_stop_state_for_test();
 }
 
@@ -2504,9 +2512,15 @@ fn run_inetd_startup_with_path(
     socket_mode: u32,
 ) -> std::process::Output {
     let listener = UnixListener::bind(bound_socket).unwrap();
-    // The pathname entry is the sole authority for the inherited socket's
-    // permissions; Darwin rejects fchmod on socket descriptors.
+    // Linux validates permissions from the descriptor, while Darwin rejects
+    // fchmod on socket descriptors and validates the pathname entry instead.
     std::fs::set_permissions(bound_socket, std::fs::Permissions::from_mode(socket_mode)).unwrap();
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        unsafe { libc::fchmod(listener.as_raw_fd(), socket_mode) },
+        0,
+        "inetd listener descriptor permissions should match its pathname"
+    );
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
     let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
