@@ -224,6 +224,73 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
     std::fs::remove_dir_all(base).expect("remove temporary root");
 }
 
+#[tokio::test]
+async fn native_backend_shares_one_watch_across_replicas_and_cleans_up_after_the_last_reset() {
+    let root = temporary_root("shared");
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut stdout = BufReader::new(stdout).lines();
+
+    // Two replicas on the same root own one shared physical watch.
+    stdin
+        .write_all(
+            format!(
+                "START first {} .\nSTART second {} .\n",
+                root.display(),
+                root.display()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("start shared-watch replicas");
+    assert_eq!(next_line(&mut stdout).await, "OK");
+    assert_eq!(next_line(&mut stdout).await, "OK");
+
+    // One backend event reaches each owner's independent pending set.
+    std::fs::write(root.join("shared.txt"), b"shared").expect("write shared change");
+    wait_and_drain(&mut stdin, &mut stdout, "first", "shared.txt").await;
+    wait_and_drain(&mut stdin, &mut stdout, "second", "shared.txt").await;
+
+    // Resetting one owner keeps the shared watch alive for the survivor.
+    stdin
+        .write_all(b"RESET first\n")
+        .await
+        .expect("reset first owner");
+    std::fs::write(root.join("after-reset.txt"), b"survived").expect("write survivor change");
+    wait_and_drain(&mut stdin, &mut stdout, "second", "after-reset.txt").await;
+
+    // Resetting the last owner tears the watch down; a fresh replica on the
+    // same root watches cleanly and sees only live changes.
+    stdin
+        .write_all(format!("RESET second\nSTART third {} .\n", root.display()).as_bytes())
+        .await
+        .expect("reset last owner and start replacement replica");
+    assert_eq!(next_line(&mut stdout).await, "OK");
+    std::fs::write(root.join("live.txt"), b"live").expect("write live change");
+    wait_and_drain(&mut stdin, &mut stdout, "third", "live.txt").await;
+
+    stdin
+        .write_all(b"RESET third\n")
+        .await
+        .expect("reset replacement replica");
+    drop(stdin);
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(root).expect("remove temporary root");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn native_backend_reports_followed_link_changes_through_the_link_path() {
