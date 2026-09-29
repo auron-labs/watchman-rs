@@ -680,6 +680,77 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shared_link_target_routes_per_owner_and_outlives_one_owner() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let base = std::env::temp_dir().join(format!(
+            "unison-fsmonitor-shared-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        let target = base.join("target");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::create_dir_all(&target).expect("create target");
+        symlink(&target, root.join("one")).expect("create first link");
+        symlink(&target, root.join("two")).expect("create second link");
+        let canonical = std::fs::canonicalize(&target).expect("resolve target");
+        let root_bytes = path_bytes(&root).expect("encode root");
+
+        let mut monitor = Monitor::new(FakeBackend::default());
+        for (replica, link) in [(b"one", "one"), (b"two", "two")] {
+            monitor
+                .command(Command::Start {
+                    replica: replica.to_vec(),
+                    fspath: root_bytes.clone(),
+                    path: Vec::new(),
+                })
+                .await
+                .expect("start replica");
+            assert_eq!(
+                monitor
+                    .command(Command::Link(link.as_bytes().to_vec()))
+                    .await
+                    .unwrap(),
+                vec![Response::Ok]
+            );
+        }
+        // Root plus one shared followed-link target.
+        assert_eq!(monitor.watches.physical_count(), 2);
+
+        monitor.event(BackendEvent::Changed(canonical.join("changed")));
+        for (replica, link) in [(b"one", "one"), (b"two", "two")] {
+            assert_eq!(
+                monitor
+                    .command(Command::Changes(replica.to_vec()))
+                    .await
+                    .unwrap(),
+                vec![
+                    Response::Recursive(format!("{link}/changed").into_bytes()),
+                    Response::Done
+                ]
+            );
+        }
+
+        monitor
+            .command(Command::Reset(b"one".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(monitor.watches.physical_count(), 2);
+        monitor
+            .command(Command::Reset(b"two".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(monitor.watches.physical_count(), 0);
+        std::fs::remove_dir_all(base).expect("remove temporary root");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn followed_link_events_are_reported_through_the_link_path() {
         use std::os::unix::fs::symlink;
         use std::time::{SystemTime, UNIX_EPOCH};
