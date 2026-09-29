@@ -447,6 +447,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_context_switches_to_latest_start_and_done_is_idempotent() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        start(&mut monitor, b"one").await;
+        monitor.command(Command::Done).await.unwrap();
+        // DONE without an active scan is harmless.
+        monitor.command(Command::Done).await.unwrap();
+        assert_eq!(
+            monitor.command(Command::Dir(b"x".to_vec())).await,
+            Err(ProtocolError::InvalidState)
+        );
+        // A new START replaces the stale scan context: this DIR charges
+        // replica "two", not "one".
+        start(&mut monitor, b"two").await;
+        assert_eq!(
+            monitor.command(Command::Dir(b"x".to_vec())).await.unwrap(),
+            vec![Response::Ok]
+        );
+        assert_eq!(monitor.replicas[b"two".as_slice()].logical_watches.len(), 2);
+        assert_eq!(monitor.replicas[b"one".as_slice()].logical_watches.len(), 1);
+    }
+
+    #[tokio::test]
     async fn reset_is_idempotent_and_shared_watches_outlive_one_owner() {
         let mut monitor = Monitor::new(FakeBackend::default());
         start(&mut monitor, b"one").await;
