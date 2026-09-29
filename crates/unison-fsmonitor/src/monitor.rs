@@ -148,9 +148,7 @@ impl<B: Backend> Monitor<B> {
                     for (logical_id, route) in
                         replica.logical_watches.iter().zip(replica.routes.iter())
                     {
-                        if watch.is_some_and(|handle| {
-                            stale_link(&self.watches, *logical_id, handle, generation)
-                        }) {
+                        if watch.is_some() && stale_link(&self.watches, *logical_id, generation) {
                             // Queued before this owner (re)joined: a new
                             // replica generation must not be dirtied by the
                             // previous incarnation's shared-watch event.
@@ -426,36 +424,35 @@ fn path_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
         .ok_or(ProtocolError::InvalidPath)
 }
 
-/// Whether an owner link to `handle` was created after a `generation` event
-/// was produced, making the event stale for that owner.
-fn stale_link(
-    watches: &WatchRegistry,
-    logical_id: u64,
-    handle: BackendWatch,
-    generation: u64,
-) -> bool {
+/// Whether an event carrying `generation` was produced before this owner
+/// joined its physical watch, making it stale for that owner. The check is
+/// against the owner's own membership, not the tag's handle: a fallback
+/// route on another watch must not accept an event its owner never
+/// witnessed as a member.
+fn stale_link(watches: &WatchRegistry, logical_id: u64, generation: u64) -> bool {
     watches
-        .owner_join(logical_id, handle)
+        .owner_join_own(logical_id)
         .is_some_and(|joined_after| generation < joined_after)
 }
 
-/// Whether every owner link this replica holds on the tagged watch was
-/// created after the event was produced. A replica with no link to the watch
-/// is never stale, preserving the conservative path-based fallback.
+/// Whether every owner link this replica's current incarnation holds was
+/// created after the event was produced. A replica with a live link — one
+/// that predates the event — treats it as meaningful, preserving the
+/// conservative path-based fallback.
 fn stale_replica(
     watches: &WatchRegistry,
     replica: &Replica,
     watch: Option<BackendWatch>,
     generation: u64,
 ) -> bool {
-    let Some(handle) = watch else {
+    if watch.is_none() {
         return false;
-    };
+    }
     let mut linked = false;
     for joined_after in replica
         .logical_watches
         .iter()
-        .filter_map(|id| watches.owner_join(*id, handle))
+        .filter_map(|id| watches.owner_join_own(*id))
     {
         if generation >= joined_after {
             // A live link makes the event meaningful for this replica.
@@ -735,6 +732,93 @@ mod tests {
                 .unwrap(),
             vec![Response::Recursive(b"fresh".to_vec()), Response::Done]
         );
+    }
+
+    /// The queued event is stale for the restarted replica as a whole, not
+    /// only for the shared link it arrived on: a fallback route registered
+    /// after the reset must not accept it either. Reproduces a shared /root
+    /// event queued before RESET+START that would otherwise dirty the new
+    /// incarnation through a later `DIR sub` route on a different physical
+    /// watch — while surviving owner "two" still receives it.
+    #[tokio::test]
+    async fn shared_watch_rejects_stale_events_on_fallback_routes() {
+        let base = std::env::temp_dir().join(format!(
+            "unison-fsmonitor-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).expect("create root and sub");
+        let root_bytes = path_bytes(&root).expect("encode root");
+
+        let mut monitor = Monitor::new(FakeBackend::default());
+        for replica in [b"one", b"two"] {
+            monitor
+                .command(Command::Start {
+                    replica: replica.to_vec(),
+                    fspath: root_bytes.clone(),
+                    path: Vec::new(),
+                })
+                .await
+                .expect("start replica on shared root");
+        }
+        assert_eq!(monitor.watches.physical_count(), 1);
+        let shared = match monitor.backend.operations().last() {
+            Some(crate::fake_backend::Operation::Watch(_, handle)) => *handle,
+            other => panic!("expected a watch operation, got {other:?}"),
+        };
+
+        // Queue the event under the future fallback path, before "one"
+        // resets and re-registers.
+        monitor
+            .backend
+            .emit_for(shared, BackendEvent::Changed(root.join("sub/queued.txt")))
+            .expect("queue shared event");
+        monitor
+            .command(Command::Reset(b"one".to_vec()))
+            .await
+            .unwrap();
+        monitor
+            .command(Command::Start {
+                replica: b"one".to_vec(),
+                fspath: root_bytes.clone(),
+                path: Vec::new(),
+            })
+            .await
+            .expect("restart replica");
+        // The new incarnation registers a fallback route on its own physical
+        // watch — created after the queued event's generation.
+        monitor
+            .command(Command::Dir(b"sub".to_vec()))
+            .await
+            .expect("register fallback route");
+        assert_eq!(monitor.watches.physical_count(), 2);
+
+        let tagged = monitor.backend.next_event().await.expect("queued event");
+        monitor.event_tagged(tagged);
+        // Neither "one"'s restarted root route nor its post-join fallback
+        // route may accept the stale event; "two" still receives it.
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Done]
+        );
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"two".to_vec()))
+                .await
+                .unwrap(),
+            vec![
+                Response::Recursive(b"sub/queued.txt".to_vec()),
+                Response::Done
+            ]
+        );
+        std::fs::remove_dir_all(base).expect("remove temporary root");
     }
 
     /// A terminal failure queued on a watch whose last owner is reset before

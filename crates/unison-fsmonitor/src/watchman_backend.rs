@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -23,7 +23,11 @@ pub struct WatchmanBackend {
     events: mpsc::Receiver<TaggedBackendEvent>,
     event_tx: mpsc::Sender<TaggedBackendEvent>,
     overflowed: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
+    /// A terminal failure that could not enter the bounded event channel.
+    /// The whole tagged event is preserved — including its watch and
+    /// generation — so a watch removed before consumption is still
+    /// identified as dead rather than surfacing as a global failure.
+    failed: Arc<Mutex<Option<TaggedBackendEvent>>>,
     generation: Arc<AtomicU64>,
     watches: HashMap<u64, WatchSlot>,
     next: u64,
@@ -61,7 +65,7 @@ impl WatchmanBackend {
             events,
             event_tx,
             overflowed: Arc::new(AtomicBool::new(false)),
-            failed: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(1)),
             watches: HashMap::new(),
             next: 1,
@@ -79,14 +83,21 @@ impl WatchmanBackend {
     }
 
     pub async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
-        if self.failed.swap(false, Ordering::AcqRel) {
-            return Some(self.global_event(BackendEvent::Failed));
-        }
-        if self.overflowed.swap(false, Ordering::AcqRel) {
-            tracing::warn!("Watchman event channel overflowed; scheduling full rescan");
-            return Some(self.global_event(BackendEvent::RescanRequired(PathBuf::new())));
-        }
         let event = loop {
+            // An overflowed terminal failure takes priority over queued and
+            // rescan traffic, but still passes the dead-watch check: a watch
+            // removed after the failure was produced leaves a late event.
+            if let Some(event) = self.failed.lock().expect("failed slot").take() {
+                if is_dead_watch_failure(&self.watches, &event) {
+                    tracing::debug!(watch = ?event.watch, "dropping overflowed failure from a removed watch");
+                    continue;
+                }
+                break event;
+            }
+            if self.overflowed.swap(false, Ordering::AcqRel) {
+                tracing::warn!("Watchman event channel overflowed; scheduling full rescan");
+                return Some(self.global_event(BackendEvent::RescanRequired(PathBuf::new())));
+            }
             let event = self.events.recv().await?;
             if is_dead_watch_failure(&self.watches, &event) {
                 // A queued terminal signal from a watch that has since been
@@ -233,7 +244,7 @@ async fn subscribe(
     client: Client,
     event_tx: mpsc::Sender<TaggedBackendEvent>,
     overflowed: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<Mutex<Option<TaggedBackendEvent>>>,
     generation: Arc<AtomicU64>,
     watch: BackendWatch,
     request: WatchRequest,
@@ -326,7 +337,7 @@ async fn subscribe(
 fn queue_event(
     event_tx: &mpsc::Sender<TaggedBackendEvent>,
     overflowed: &AtomicBool,
-    failed: &AtomicBool,
+    failed: &Mutex<Option<TaggedBackendEvent>>,
     generation: &AtomicU64,
     watch: Option<BackendWatch>,
     event: BackendEvent,
@@ -341,7 +352,10 @@ fn queue_event(
         Err(mpsc::error::TrySendError::Full(tagged))
             if matches!(tagged.event, BackendEvent::Failed) =>
         {
-            failed.store(true, Ordering::Release);
+            // A terminal loss remains terminal even if the queue was already
+            // full, and it keeps its ownership tag so a watch removed before
+            // consumption is dropped as a late event, not a global exit.
+            *failed.lock().expect("failed slot") = Some(tagged);
             true
         }
         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -419,7 +433,7 @@ mod tests {
             ))
             .expect("fill event channel");
         let overflowed = AtomicBool::new(false);
-        let failed = AtomicBool::new(false);
+        let failed = Mutex::new(None);
         let generation = AtomicU64::new(1);
 
         assert!(queue_event(
@@ -431,7 +445,7 @@ mod tests {
             BackendEvent::Changed(PathBuf::from("dropped")),
         ));
         assert!(overflowed.load(Ordering::Acquire));
-        assert!(!failed.load(Ordering::Acquire));
+        assert!(failed.lock().expect("failed slot").is_none());
     }
 
     #[test]
@@ -444,7 +458,7 @@ mod tests {
             ))
             .expect("fill event channel");
         let overflowed = AtomicBool::new(false);
-        let failed = AtomicBool::new(false);
+        let failed = Mutex::new(None);
         let generation = AtomicU64::new(1);
 
         assert!(queue_event(
@@ -456,7 +470,63 @@ mod tests {
             BackendEvent::Failed,
         ));
         assert!(!overflowed.load(Ordering::Acquire));
-        assert!(failed.load(Ordering::Acquire));
+        let stored = failed
+            .lock()
+            .expect("failed slot")
+            .take()
+            .expect("overflowed failure was preserved");
+        assert_eq!(stored.watch, Some(BackendWatch(1)));
+        assert_eq!(stored.event, BackendEvent::Failed);
+    }
+
+    /// A terminal failure that missed a full channel keeps its watch tag, so
+    /// a watch reset out from under the queued failure is recognized as dead
+    /// — the event drops instead of surfacing as an untagged global failure.
+    #[tokio::test]
+    async fn an_overflowed_failure_from_a_removed_watch_is_dead_not_global() {
+        let (event_tx, _events) = mpsc::channel(1);
+        event_tx
+            .try_send(queued(
+                None,
+                BackendEvent::Changed(PathBuf::from("already-queued")),
+            ))
+            .expect("fill event channel");
+        let overflowed = AtomicBool::new(false);
+        let failed = Mutex::new(None);
+        let generation = AtomicU64::new(1);
+
+        assert!(queue_event(
+            &event_tx,
+            &overflowed,
+            &failed,
+            &generation,
+            Some(BackendWatch(7)),
+            BackendEvent::Failed,
+        ));
+        let stored = failed
+            .lock()
+            .expect("failed slot")
+            .take()
+            .expect("overflowed failure was preserved");
+        // The watch was reset before the failure was consumed: the preserved
+        // tag makes the stored event a dead-watch failure.
+        assert!(is_dead_watch_failure(&HashMap::new(), &stored));
+        // A watch that still owns its slot would take the recovery path.
+        let mut watches = HashMap::new();
+        let (cancel, _) = oneshot::channel();
+        watches.insert(
+            7,
+            WatchSlot {
+                request: WatchRequest {
+                    logical_id: 1,
+                    generation: 1,
+                    path: PathBuf::from("/watched"),
+                },
+                cancel,
+                task: tokio::spawn(async {}),
+            },
+        );
+        assert!(!is_dead_watch_failure(&watches, &stored));
     }
 
     #[tokio::test]

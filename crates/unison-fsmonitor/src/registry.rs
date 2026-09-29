@@ -107,6 +107,20 @@ impl WatchRegistry {
         self.physical.values().any(|watch| watch.handle == handle)
     }
 
+    /// The event generation `logical_id` joined its physical watch after,
+    /// when the logical watch is mapped. Staleness is judged by this owner's
+    /// own membership: an event produced before the owner joined must not
+    /// reach it through any route, including a fallback route belonging to a
+    /// different physical watch.
+    pub fn owner_join_own(&self, logical_id: u64) -> Option<u64> {
+        let path = self.logical_to_physical.get(&logical_id)?;
+        self.physical
+            .get(path)?
+            .owners
+            .get(&logical_id)
+            .map(|owner| owner.joined_after)
+    }
+
     /// The event generation `logical_id` joined `handle` after, when that
     /// logical watch owns a share of the physical watch. `None` means the
     /// logical watch maps to a different physical watch (or is unmapped), so
