@@ -1,6 +1,6 @@
 {
-  "crates/serde_bser": "0.4.0",
-  "crates/unison-fsmonitor": "0.1.0",
-  "crates/watchman-client": "0.1.0",
-  "crates/watchman": "0.1.0"
+  "crates/serde_bser": "0.5.0",
+  "crates/unison-fsmonitor": "0.2.0",
+  "crates/watchman-client": "0.2.0",
+  "crates/watchman": "0.2.0"
 }

@@ -1,6 +1,6 @@
 [package]
 name = "unison-fsmonitor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Unison V1 filesystem-monitor helper backed by Watchman or native notifications"
 license = "MIT"
@@ -20,7 +20,7 @@ thiserror = "2.0"
 tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-watchman-client = { version = "0.1.0", path = "../watchman-client" }
+watchman-client = { version = "0.2.0", path = "../watchman-client" }
 
 [dev-dependencies]
 tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
