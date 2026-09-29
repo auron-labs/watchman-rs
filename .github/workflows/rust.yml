@@ -23,7 +23,11 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
       - name: Verify committed lockfile
-        run: cargo generate-lockfile --locked
+        # `generate-lockfile --locked` re-resolves to the newest satisfying
+        # versions, so it breaks whenever the registry publishes an update even
+        # though the committed lockfile is still valid. `metadata --locked`
+        # instead verifies the lockfile satisfies the manifests.
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Check release publication guardrails
         run: bash scripts/check-release-publication-order.sh
       - name: Test release archive verifier
