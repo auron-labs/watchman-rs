@@ -1516,7 +1516,9 @@ mod tests {
     fn diag_report_writes_progress_markers_when_configured() {
         let cmd = DiagCmd {
             socket: Some(temp_path("diag-progress.sock")),
-            watchman_cli_path: None,
+            // A missing CLI keeps the debug-status probe failing without
+            // resolving `watchman` through PATH, which other tests poison.
+            watchman_cli_path: Some(temp_path("diag-progress-missing-watchman")),
         };
         let mut out = Vec::new();
         let mut progress = Vec::new();

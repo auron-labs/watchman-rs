@@ -266,7 +266,12 @@ async fn subscribe(
                             }
                         }
                     }
-                    Ok(SubscriptionData::StateEnter { .. } | SubscriptionData::StateLeave { .. }) => {}
+                    Ok(SubscriptionData::StateEnter { state_name, .. }) => {
+                        tracing::debug!(state = %state_name, "Watchman state enter");
+                    }
+                    Ok(SubscriptionData::StateLeave { state_name, .. }) => {
+                        tracing::debug!(state = %state_name, "Watchman state leave");
+                    }
                     Ok(SubscriptionData::Canceled) | Err(_) => {
                         let _ignored = queue_event(
                             &event_tx,
