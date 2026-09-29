@@ -447,6 +447,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_context_switches_to_latest_start_and_done_is_idempotent() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        start(&mut monitor, b"one").await;
+        monitor.command(Command::Done).await.unwrap();
+        // DONE without an active scan is harmless.
+        monitor.command(Command::Done).await.unwrap();
+        assert_eq!(
+            monitor.command(Command::Dir(b"x".to_vec())).await,
+            Err(ProtocolError::InvalidState)
+        );
+        // A new START replaces the stale scan context: this DIR charges
+        // replica "two", not "one".
+        start(&mut monitor, b"two").await;
+        assert_eq!(
+            monitor.command(Command::Dir(b"x".to_vec())).await.unwrap(),
+            vec![Response::Ok]
+        );
+        assert_eq!(monitor.replicas[b"two".as_slice()].logical_watches.len(), 2);
+        assert_eq!(monitor.replicas[b"one".as_slice()].logical_watches.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wait_on_a_dirty_replica_notifies_immediately() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        let root = start(&mut monitor, b"one").await;
+        monitor.event(BackendEvent::Changed(root.join("dirty")));
+        assert_eq!(
+            monitor
+                .command(Command::Wait(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Changes(b"one".to_vec())]
+        );
+        // Draining clears pending, so a later WAIT parks until the next event.
+        monitor
+            .command(Command::Changes(b"one".to_vec()))
+            .await
+            .unwrap();
+        assert!(
+            monitor
+                .command(Command::Wait(b"one".to_vec()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn events_after_a_drain_enter_the_replacement_pending_set() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        let root = start(&mut monitor, b"one").await;
+        monitor.event(BackendEvent::Changed(root.join("first")));
+        monitor
+            .command(Command::Changes(b"one".to_vec()))
+            .await
+            .unwrap();
+        monitor.event(BackendEvent::Changed(root.join("second")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"second".to_vec()), Response::Done]
+        );
+    }
+
+    #[tokio::test]
     async fn reset_is_idempotent_and_shared_watches_outlive_one_owner() {
         let mut monitor = Monitor::new(FakeBackend::default());
         start(&mut monitor, b"one").await;
