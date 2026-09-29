@@ -447,6 +447,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_after_a_drain_enter_the_replacement_pending_set() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        let root = start(&mut monitor, b"one").await;
+        monitor.event(BackendEvent::Changed(root.join("first")));
+        monitor
+            .command(Command::Changes(b"one".to_vec()))
+            .await
+            .unwrap();
+        monitor.event(BackendEvent::Changed(root.join("second")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"second".to_vec()), Response::Done]
+        );
+    }
+
+    #[tokio::test]
     async fn reset_is_idempotent_and_shared_watches_outlive_one_owner() {
         let mut monitor = Monitor::new(FakeBackend::default());
         start(&mut monitor, b"one").await;
