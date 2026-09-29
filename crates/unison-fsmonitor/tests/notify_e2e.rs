@@ -239,7 +239,28 @@ async fn native_backend_shares_one_watch_across_replicas_and_cleans_up_after_the
     let stdout = child.stdout.take().expect("child stdout");
     let mut stdout = BufReader::new(stdout).lines();
 
-    // Two replicas on the same root own one shared physical watch.
+    // DEBUG enables helper diagnostics on stderr; the backend logs every
+    // physical watch registration and teardown there, which is the observable
+    // native watch-lifecycle channel this test asserts against. Commands are
+    // handled in order, so the VERSION round-trip also guarantees DEBUG was
+    // applied before the watches register.
+    let stderr = child.stderr.take().expect("child stderr");
+    let stderr_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = std::sync::Arc::clone(&stderr_log);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            sink.lock().expect("stderr sink").push(line);
+        }
+    });
+    stdin
+        .write_all(b"DEBUG\nVERSION 1\n")
+        .await
+        .expect("enable helper diagnostics");
+    assert_eq!(next_line(&mut stdout).await, "VERSION 1");
+
+    // Two replicas on the same root own one shared physical watch: exactly
+    // one backend registration for both STARTs.
     stdin
         .write_all(
             format!(
@@ -253,34 +274,68 @@ async fn native_backend_shares_one_watch_across_replicas_and_cleans_up_after_the
         .expect("start shared-watch replicas");
     assert_eq!(next_line(&mut stdout).await, "OK");
     assert_eq!(next_line(&mut stdout).await, "OK");
+    assert_eq!(
+        settle_stderr_count(&stderr_log, "added native recursive watch").await,
+        1,
+        "two replicas on one root must share a single physical watch"
+    );
+    assert_eq!(
+        stderr_count(&stderr_log, "removed native recursive watch"),
+        0,
+        "no physical watch may be torn down while both owners are live"
+    );
 
     // One backend event reaches each owner's independent pending set.
     std::fs::write(root.join("shared.txt"), b"shared").expect("write shared change");
     wait_and_drain(&mut stdin, &mut stdout, "first", "shared.txt").await;
     wait_and_drain(&mut stdin, &mut stdout, "second", "shared.txt").await;
 
-    // Resetting one owner keeps the shared watch alive for the survivor.
+    // Resetting one owner keeps the shared watch alive for the survivor. The
+    // VERSION barrier proves RESET was processed before the survivor write,
+    // so the drained event is a live delivery, not a pre-reset pending one.
     stdin
-        .write_all(b"RESET first\n")
+        .write_all(b"RESET first\nVERSION 1\n")
         .await
         .expect("reset first owner");
+    assert_eq!(next_line(&mut stdout).await, "VERSION 1");
+    assert_eq!(
+        settle_stderr_count(&stderr_log, "removed native recursive watch").await,
+        0,
+        "resetting one owner must keep the shared physical watch"
+    );
     std::fs::write(root.join("after-reset.txt"), b"survived").expect("write survivor change");
     wait_and_drain(&mut stdin, &mut stdout, "second", "after-reset.txt").await;
 
     // Resetting the last owner tears the watch down; a fresh replica on the
-    // same root watches cleanly and sees only live changes.
+    // same root registers a brand-new physical watch.
     stdin
         .write_all(format!("RESET second\nSTART third {} .\n", root.display()).as_bytes())
         .await
         .expect("reset last owner and start replacement replica");
     assert_eq!(next_line(&mut stdout).await, "OK");
+    assert_eq!(
+        await_stderr_count(&stderr_log, "removed native recursive watch", 1).await,
+        1,
+        "resetting the last owner must remove the shared physical watch"
+    );
+    assert_eq!(
+        await_stderr_count(&stderr_log, "added native recursive watch", 2).await,
+        2,
+        "a replacement replica must register a fresh physical watch"
+    );
     std::fs::write(root.join("live.txt"), b"live").expect("write live change");
     wait_and_drain(&mut stdin, &mut stdout, "third", "live.txt").await;
 
     stdin
-        .write_all(b"RESET third\n")
+        .write_all(b"RESET third\nVERSION 1\n")
         .await
         .expect("reset replacement replica");
+    assert_eq!(next_line(&mut stdout).await, "VERSION 1");
+    assert_eq!(
+        await_stderr_count(&stderr_log, "removed native recursive watch", 2).await,
+        2,
+        "resetting the last replica must leave no physical watches"
+    );
     drop(stdin);
     let output = child.wait_with_output().await.expect("wait helper");
     assert!(
@@ -444,4 +499,35 @@ async fn next_line(
         .expect("helper response timeout")
         .expect("read helper stdout")
         .expect("helper stdout closed")
+}
+
+type SharedStderr = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+fn stderr_count(log: &SharedStderr, needle: &str) -> usize {
+    log.lock()
+        .expect("stderr log")
+        .iter()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+/// Poll the collected helper stderr until `expected` lines contain `needle`
+/// (generous deadline for loaded hosts) and return the final count.
+async fn await_stderr_count(log: &SharedStderr, needle: &str, expected: usize) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let count = stderr_count(log, needle);
+        if count >= expected || std::time::Instant::now() >= deadline {
+            return count;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Negative lifecycle assertions run after a protocol barrier, so the
+/// offending stderr line — if it existed — is already emitted; a short grace
+/// only covers the collector task's read lag.
+async fn settle_stderr_count(log: &SharedStderr, needle: &str) -> usize {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    stderr_count(log, needle)
 }
