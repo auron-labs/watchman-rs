@@ -7,6 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
+use unison_fsmonitor::watchman_backend::WatchmanBackend;
+use unison_fsmonitor::{Backend, BackendEvent, BackendLimits, WatchRequest};
+use watchman_client::Connector;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchman_backend_recovers_after_restart_and_reset_removes_the_subscription() {
@@ -131,6 +134,110 @@ async fn watchman_backend_reports_error_after_recovery_is_exhausted() {
     assert!(
         !output.status.success(),
         "helper unexpectedly succeeded after exhausted recovery"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchman_backend_injected_recovery_exhausts_quickly() {
+    let fixture = Fixture::new();
+    let mut daemon = start_daemon(&fixture).await;
+    let connector = Connector::new().unix_domain_socket(&fixture.socket);
+    let limits = BackendLimits {
+        recovery_delays: [Duration::ZERO; 3],
+        recovery_connect_timeout: Duration::from_millis(50),
+        ..BackendLimits::default()
+    };
+    let mut backend = WatchmanBackend::connect_with_limits(connector, limits)
+        .await
+        .expect("connect injected backend");
+    backend
+        .watch(WatchRequest {
+            logical_id: 1,
+            path: fixture.root.clone(),
+        })
+        .await
+        .expect("register watch");
+
+    stop(&mut daemon).await;
+    let _ignored = std::fs::remove_file(&fixture.socket);
+    let started = std::time::Instant::now();
+    let mut exhausted = false;
+    // Drain the initial subscription batch before the terminal failure.
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), backend.next_event()).await {
+            Ok(Some(BackendEvent::Failed)) => {
+                exhausted = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        exhausted,
+        "injected recovery did not exhaust to a fatal failure"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "recovery ignored the injected schedule"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchman_backend_injected_attempt_count_bounds_retries() {
+    assert_eq!(
+        BackendLimits::default().recovery_attempts,
+        3,
+        "the default recovery schedule still allows three attempts"
+    );
+    let fixture = Fixture::new();
+    let mut daemon = start_daemon(&fixture).await;
+    let connector = Connector::new().unix_domain_socket(&fixture.socket);
+    // A single allowed attempt skips the remaining schedule entirely; if the
+    // count were ignored the 60s entries would hold failure back for minutes.
+    let limits = BackendLimits {
+        recovery_delays: [
+            Duration::ZERO,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ],
+        recovery_attempts: 1,
+        recovery_connect_timeout: Duration::from_millis(50),
+        ..BackendLimits::default()
+    };
+    let mut backend = WatchmanBackend::connect_with_limits(connector, limits)
+        .await
+        .expect("connect injected backend");
+    backend
+        .watch(WatchRequest {
+            logical_id: 1,
+            path: fixture.root.clone(),
+        })
+        .await
+        .expect("register watch");
+
+    stop(&mut daemon).await;
+    let _ignored = std::fs::remove_file(&fixture.socket);
+    let started = std::time::Instant::now();
+    let mut exhausted = false;
+    // Drain the initial subscription batch before the terminal failure.
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), backend.next_event()).await {
+            Ok(Some(BackendEvent::Failed)) => {
+                exhausted = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        exhausted,
+        "injected recovery did not exhaust to a fatal failure"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "recovery ran more than the injected attempt count"
     );
 }
 
