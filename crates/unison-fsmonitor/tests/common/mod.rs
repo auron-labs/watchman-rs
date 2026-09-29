@@ -11,7 +11,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -25,12 +26,24 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type StdoutLines = Lines<BufReader<ChildStdout>>;
 
-fn unique_suffix() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time after epoch")
-        .as_nanos()
+/// Compact unique suffix: process id plus a per-process counter. A full
+/// nanosecond timestamp would add 39 digits to every fixture name, and
+/// fixture directories sit beneath the (already deep) workspace `target/`
+/// tree — the daemon's Unix socket must stay within the ~108-byte
+/// `sockaddr_un` budget on CI checkouts.
+fn unique_suffix() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
+
+/// `sockaddr_un.sun_path` is 108 bytes on Linux (104 on macOS), including
+/// the trailing NUL. Fixture construction — not daemon startup — is where a
+/// too-long socket path should fail.
+const SOCKET_PATH_BUDGET: usize = 100;
 
 /// Unique workspace-owned fixture directory. The daemon rejects socket
 /// directories owned by another user, so isolated runtime trees live beneath
@@ -43,8 +56,8 @@ pub fn workspace_base(case: &str) -> PathBuf {
         .canonicalize()
         .expect("canonicalize workspace root");
     workspace.join("target").join(format!(
-        "ufm-{case}-{}-{}",
-        std::process::id(),
+        "ufm-{}-{}",
+        &case[..case.len().min(12)],
         unique_suffix()
     ))
 }
@@ -54,8 +67,8 @@ pub fn workspace_base(case: &str) -> PathBuf {
 /// spelling (e.g. macOS /var -> /private/var).
 pub fn temporary_root(case: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
-        "unison-fsmonitor-{case}-{}-{}",
-        std::process::id(),
+        "unison-fsmonitor-{}-{}",
+        &case[..case.len().min(12)],
         unique_suffix()
     ));
     std::fs::create_dir_all(&root).expect("create temporary root");
@@ -314,10 +327,16 @@ impl DaemonFixture {
     pub fn new(case: &str) -> Self {
         let base = workspace_base(case);
         let root = marked_dir(&base.join("root"));
+        let socket = base.join("runtime").join("watchman.sock");
+        assert!(
+            socket.as_os_str().len() <= SOCKET_PATH_BUDGET,
+            "fixture socket path exceeds the AF_UNIX budget: {}",
+            socket.display()
+        );
         Self {
             // The daemon creates and marks this directory itself; precreating
             // it would deliberately be rejected by its runtime-dir guard.
-            socket: base.join("runtime").join("watchman.sock"),
+            socket,
             log: base.join("watchman.log"),
             pid: base.join("watchman.pid"),
             base,
