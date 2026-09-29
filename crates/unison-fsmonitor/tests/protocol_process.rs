@@ -1,8 +1,21 @@
 use std::process::Stdio;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdout, Command};
 use unison_fsmonitor::protocol::MAX_LINE_BYTES;
+
+async fn next_line(stdout: &mut BufReader<ChildStdout>) -> String {
+    let mut line = String::new();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stdout.read_line(&mut line),
+    )
+    .await
+    {
+        Ok(Ok(_)) if !line.is_empty() => line.trim_end().to_owned(),
+        other => panic!("helper stdout closed or stalled: {other:?}"),
+    }
+}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -310,6 +323,84 @@ async fn malformed_input_returns_protocol_error_and_fails() {
         String::from_utf8_lossy(&output.stdout),
         "ERROR invalid%20percent%20encoding\n"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn two_replicas_wait_cancellation_and_live_events_in_a_process() {
+    let base = std::env::temp_dir().join(format!(
+        "unison-fsmonitor-race-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos()
+    ));
+    let root_one = base.join("one");
+    let root_two = base.join("two");
+    std::fs::create_dir_all(&root_one).expect("create first root");
+    std::fs::create_dir_all(&root_two).expect("create second root");
+
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    stdin
+        .write_all(
+            format!(
+                "VERSION 1\nSTART one {} .\nSTART two {} .\nWAIT one\nRESET one\n",
+                root_one.display(),
+                root_two.display()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write session commands");
+    assert_eq!(next_line(&mut stdout).await, "VERSION 1");
+    assert_eq!(next_line(&mut stdout).await, "OK");
+    assert_eq!(next_line(&mut stdout).await, "OK");
+
+    // RESET cleared the pending WAIT for "one" and removed its watches, so
+    // this write must never produce a CHANGES line for "one".
+    std::fs::write(root_one.join("ignored"), b"1").expect("write ignored file");
+    stdin
+        .write_all(b"WAIT two\n")
+        .await
+        .expect("write wait command");
+    std::fs::write(root_two.join("my file"), b"2").expect("write changed file");
+    assert_eq!(next_line(&mut stdout).await, "CHANGES two");
+
+    stdin
+        .write_all(b"CHANGES two\nRESET two\n")
+        .await
+        .expect("write drain and reset commands");
+    drop(stdin);
+    let mut rest = String::new();
+    stdout
+        .read_to_string(&mut rest)
+        .await
+        .expect("read remaining stdout");
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<&str> = rest.lines().collect();
+    assert!(
+        lines.contains(&"RECURSIVE my%20file"),
+        "expected percent-encoded changed path, got: {lines:?}"
+    );
+    assert_eq!(lines.last(), Some(&"DONE"));
+    assert!(!rest.contains("one"), "cancelled replica leaked: {rest}");
+    std::fs::remove_dir_all(base).expect("remove fixture");
 }
 
 #[tokio::test]
