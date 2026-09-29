@@ -116,11 +116,12 @@ impl<B: Backend> Monitor<B> {
                 for replica in self.replicas.values_mut() {
                     for route in &replica.routes {
                         if let Ok(relative) = path.strip_prefix(&route.source) {
-                            queue_path(
-                                &mut replica.pending,
-                                route.report.join(relative),
-                                max_pending_paths,
-                            );
+                            let mapped = if relative.as_os_str().is_empty() {
+                                route.report.clone()
+                            } else {
+                                route.report.join(relative)
+                            };
+                            queue_path(&mut replica.pending, mapped, max_pending_paths);
                         } else if route.source != route.physical
                             && path.starts_with(&route.physical)
                         {
@@ -179,10 +180,9 @@ impl<B: Backend> Monitor<B> {
         let relative = relative_path(native_path(path)?)?;
         let scan_base = fspath.join(&relative);
         let physical = watch_ancestor(&scan_base)?;
-        let report = physical
-            .strip_prefix(&fspath)
-            .map_err(|_| ProtocolError::InvalidPath)?
-            .to_path_buf();
+        if physical.strip_prefix(&fspath).is_err() {
+            return Err(ProtocolError::InvalidPath);
+        }
         self.active_scan = Some(ScanContext {
             replica: replica.clone(),
         });
@@ -204,13 +204,13 @@ impl<B: Backend> Monitor<B> {
             replica,
             Replica {
                 fspath,
-                scan_base,
+                scan_base: scan_base.clone(),
                 scan_relative: relative.clone(),
                 logical_watches: vec![logical_id],
                 routes: vec![Route {
-                    source: physical.clone(),
+                    source: scan_base.clone(),
                     physical,
-                    report,
+                    report: relative,
                 }],
                 pending: BTreeSet::new(),
                 generation,
@@ -243,23 +243,10 @@ impl<B: Backend> Monitor<B> {
             requested
         };
         let physical = watch_ancestor(&resolved)?;
-        let (source, report) = if follow_link {
-            (resolved, logical)
-        } else {
-            (
-                physical.clone(),
-                physical
-                    .strip_prefix(
-                        &self
-                            .replicas
-                            .get(&replica_id)
-                            .expect("active scan has a replica")
-                            .fspath,
-                    )
-                    .map_err(|_| ProtocolError::InvalidPath)?
-                    .to_path_buf(),
-            )
-        };
+        // `source` is the requested (or link-resolved) path so events outside
+        // it are filtered, while `physical` retains the watched ancestor for
+        // conservative reports.
+        let (source, report) = (resolved, logical);
         let logical_id = self.allocate_logical_id();
         self.watches
             .add(&mut self.backend, logical_id, physical.clone())
@@ -622,6 +609,112 @@ mod tests {
                 .unwrap(),
             vec![Response::Recursive(Vec::new()), Response::Done]
         );
+    }
+
+    #[tokio::test]
+    async fn missing_start_paths_filter_events_to_the_requested_path() {
+        let base = std::env::temp_dir().join(format!(
+            "unison-fsmonitor-filter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create root");
+        let root = path_bytes(&base).expect("encode root");
+
+        let mut monitor = Monitor::new(FakeBackend::default());
+        monitor
+            .command(Command::Start {
+                replica: b"one".to_vec(),
+                fspath: root,
+                path: b"sub".to_vec(),
+            })
+            .await
+            .expect("start replica");
+
+        // Events inside the missing subtree map back into replica space.
+        monitor.event(BackendEvent::Changed(base.join("sub/deep")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"sub/deep".to_vec()), Response::Done]
+        );
+        // Events under the watched ancestor but outside the requested subtree
+        // conservatively rescan the requested item instead of reporting
+        // unrelated sibling paths.
+        monitor.event(BackendEvent::Changed(base.join("elsewhere")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"sub".to_vec()), Response::Done]
+        );
+        std::fs::remove_dir_all(base).expect("remove temporary root");
+    }
+
+    #[tokio::test]
+    async fn file_watches_report_ancestor_events_conservatively_and_dotdot_is_rejected() {
+        let base = std::env::temp_dir().join(format!(
+            "unison-fsmonitor-dotdot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create root");
+        std::fs::write(base.join("watched"), b"file").expect("create watched file");
+        let root = path_bytes(&base).expect("encode root");
+
+        let mut monitor = Monitor::new(FakeBackend::default());
+        monitor
+            .command(Command::Start {
+                replica: b"one".to_vec(),
+                fspath: root,
+                path: b"watched".to_vec(),
+            })
+            .await
+            .expect("start replica");
+        // The file's own event reports the file; a sibling event under the
+        // watched parent conservatively reports the file rather than the
+        // sibling.
+        monitor.event(BackendEvent::Changed(base.join("watched")));
+        monitor.event(BackendEvent::Changed(base.join("unrelated")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"watched".to_vec()), Response::Done]
+        );
+
+        for command in [
+            Command::Dir(b"../escape".to_vec()),
+            Command::Link(b"../escape".to_vec()),
+            Command::Dir(b"a/../../escape".to_vec()),
+        ] {
+            assert_eq!(
+                monitor.command(command).await,
+                Err(ProtocolError::InvalidPath)
+            );
+        }
+        let mut fresh = Monitor::new(FakeBackend::default());
+        assert_eq!(
+            fresh
+                .command(Command::Start {
+                    replica: b"one".to_vec(),
+                    fspath: path_bytes(&base).expect("encode root"),
+                    path: b"../escape".to_vec(),
+                })
+                .await,
+            Err(ProtocolError::InvalidPath)
+        );
+        std::fs::remove_dir_all(base).expect("remove temporary root");
     }
 
     #[tokio::test]
