@@ -1566,4 +1566,190 @@ mod tests {
             "idle EOF after the server closes a completed connection should be treated as clean",
         );
     }
+
+    #[tokio::test]
+    async fn terminal_failure_errors_queued_requests_and_cancels_subscriptions() {
+        let (stream, peer) = duplex(64);
+        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
+        let (reader, writer) = tokio::io::split(stream);
+        let (_request_tx, request_rx) = tokio::sync::mpsc::channel(1);
+        let mut task = ClientTask {
+            writer,
+            reader: FramedRead::new(reader, BserSplitter),
+            request_rx,
+            request_queue: VecDeque::new(),
+            waiting_response: false,
+            expecting_disconnect: false,
+            subscriptions: HashMap::new(),
+        };
+
+        let (notification_tx, mut notification_rx) =
+            tokio::sync::mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
+        task.register_subscription("sub".to_owned(), notification_tx)
+            .await;
+
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        let mut request = vec![];
+        serde_bser::ser::serialize(&mut request, ["version"]).expect("serialize version request");
+        task.queue_request(SendRequest {
+            buf: request,
+            expects_disconnect: false,
+            tx: response_tx,
+        })
+        .await
+        .expect("queue request");
+        assert!(task.waiting_response);
+
+        drop(peer);
+
+        let result = task.run().await;
+        assert!(matches!(result, Err(TaskError::Eof)));
+        assert!(task.request_queue.is_empty());
+        assert!(task.subscriptions.is_empty());
+        assert!(response_rx.await.expect("response delivered").is_err());
+        assert!(matches!(
+            notification_rx
+                .recv()
+                .await
+                .expect("terminal notification delivered"),
+            SubscriptionNotification::Canceled
+        ));
+    }
+
+    #[tokio::test]
+    async fn fifo_request_routing_with_interleaved_unilateral_notifications() {
+        let (stream, mut peer) = duplex(64);
+        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
+        let (reader, writer) = tokio::io::split(stream);
+        let (_request_tx, request_rx) = tokio::sync::mpsc::channel(1);
+        let mut task = ClientTask {
+            writer,
+            reader: FramedRead::new(reader, BserSplitter),
+            request_rx,
+            request_queue: VecDeque::new(),
+            waiting_response: false,
+            expecting_disconnect: false,
+            subscriptions: HashMap::new(),
+        };
+
+        let (notification_tx, mut notification_rx) =
+            tokio::sync::mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
+        task.register_subscription("sub".to_owned(), notification_tx)
+            .await;
+
+        let (version_tx, version_rx) = tokio::sync::oneshot::channel();
+        let mut version_request = vec![];
+        serde_bser::ser::serialize(&mut version_request, ["version"])
+            .expect("serialize version request");
+        task.queue_request(SendRequest {
+            buf: version_request,
+            expects_disconnect: false,
+            tx: version_tx,
+        })
+        .await
+        .expect("queue version request");
+
+        let (roots_tx, roots_rx) = tokio::sync::oneshot::channel();
+        let mut roots_request = vec![];
+        serde_bser::ser::serialize(&mut roots_request, ["watch-list"])
+            .expect("serialize watch-list request");
+        task.queue_request(SendRequest {
+            buf: roots_request,
+            expects_disconnect: false,
+            tx: roots_tx,
+        })
+        .await
+        .expect("queue watch-list request");
+        assert_eq!(task.request_queue.len(), 2);
+
+        let run_task = tokio::spawn(async move { task.run().await });
+
+        let unilateral = serde_bser::ser::serialize(
+            Vec::new(),
+            serde_json::json!({
+                "version": "0.1.0",
+                "subscription": "sub",
+                "unilateral": true,
+                "clock": "c:1:1",
+                "files": [],
+            }),
+        )
+        .expect("serialize unilateral notification");
+        let version_response =
+            serde_bser::ser::serialize(Vec::new(), serde_json::json!({"version": "1.2.3"}))
+                .expect("serialize version response");
+        let roots_response =
+            serde_bser::ser::serialize(Vec::new(), serde_json::json!({"roots": []}))
+                .expect("serialize watch-list response");
+
+        peer.write_all(&unilateral).await.expect("write unilateral");
+        peer.write_all(&version_response)
+            .await
+            .expect("write version response");
+        peer.write_all(&roots_response)
+            .await
+            .expect("write watch-list response");
+
+        match notification_rx.recv().await.expect("unilateral delivered") {
+            SubscriptionNotification::Pdu(pdu) => assert_eq!(pdu, unilateral),
+            _ => panic!("expected unilateral PDU"),
+        }
+
+        let version_data = version_rx
+            .await
+            .expect("version response delivered")
+            .expect("version request succeeded");
+        assert_eq!(version_data, version_response);
+
+        let roots_data = roots_rx
+            .await
+            .expect("watch-list response delivered")
+            .expect("watch-list request succeeded");
+        assert_eq!(roots_data, roots_response);
+
+        drop(peer);
+        run_task
+            .await
+            .expect("task joined")
+            .expect("clean shutdown after responses");
+    }
+
+    #[tokio::test]
+    async fn failed_subscribe_removes_subscription_routing_state() {
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
+        let client = Client {
+            inner: Arc::new(Mutex::new(ClientInner { request_tx })),
+        };
+
+        let driver = tokio::spawn(async move {
+            async fn recv(request_rx: &mut Receiver<TaskItem>) -> TaskItem {
+                tokio::time::timeout(std::time::Duration::from_secs(5), request_rx.recv())
+                    .await
+                    .expect("timed out waiting for client task message")
+                    .expect("request channel closed")
+            }
+            let TaskItem::RegisterSubscription(name, _tx) = recv(&mut request_rx).await else {
+                panic!("expected subscription registration");
+            };
+            let TaskItem::QueueRequest(request) = recv(&mut request_rx).await else {
+                panic!("expected subscribe request");
+            };
+            request.respond(Err("simulated subscribe failure".to_owned()));
+            let TaskItem::RemoveSubscription(removed) = recv(&mut request_rx).await else {
+                panic!("expected routing cleanup after failed subscribe");
+            };
+            assert_eq!(removed, name);
+        });
+
+        let root = ResolvedRoot {
+            root: PathBuf::from("/root"),
+            relative: None,
+            watcher: "test".to_owned(),
+        };
+        let result = client
+            .subscribe::<NameOnly>(&root, SubscribeRequest::default())
+            .await;
+        assert!(result.is_err());
+        driver.await.expect("driver completed");
+    }
 }
