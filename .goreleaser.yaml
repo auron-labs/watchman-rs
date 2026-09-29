@@ -10,6 +10,10 @@ builds:
     binary: watchman
     tool: cargo
     command: zigbuild
+    # Cargo resolves workspace members to the root target directory, but the
+    # rust builder copies from <dir>/target; keep each build's output local.
+    env:
+      - CARGO_TARGET_DIR=target
     flags:
       - --locked
       - --release
@@ -23,6 +27,8 @@ builds:
     binary: unison-fsmonitor
     tool: cargo
     command: zigbuild
+    env:
+      - CARGO_TARGET_DIR=target
     flags:
       - --locked
       - --release
@@ -38,11 +44,13 @@ archives:
       - unison-fsmonitor
     formats:
       - tar.gz
+    # The archive verifier and users expect one top-level directory.
+    wrap_in_directory: "true"
     name_template: >-
       {{ .ProjectName }}_
       {{- .Version }}_
       {{- if eq .Os "darwin" }}macos{{ else }}{{ .Os }}{{ end }}_
-      {{- .Arch }}
+      {{- if eq .Arch "amd64" }}x86_64{{ else }}{{ .Arch }}{{ end }}
     files:
       - LICENSE
 
