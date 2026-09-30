@@ -149,6 +149,7 @@ async fn watchman_backend_injected_recovery_exhausts_quickly() {
     backend
         .watch(WatchRequest {
             logical_id: 1,
+            generation: 1,
             path: fixture.root.clone(),
         })
         .await
@@ -161,7 +162,7 @@ async fn watchman_backend_injected_recovery_exhausts_quickly() {
     // Drain the initial subscription batch before the terminal failure.
     for _ in 0..8 {
         match timeout(Duration::from_secs(5), backend.next_event()).await {
-            Ok(Some(BackendEvent::Failed)) => {
+            Ok(Some(tagged)) if matches!(tagged.event, BackendEvent::Failed) => {
                 exhausted = true;
                 break;
             }
@@ -207,6 +208,7 @@ async fn watchman_backend_injected_attempt_count_bounds_retries() {
     backend
         .watch(WatchRequest {
             logical_id: 1,
+            generation: 1,
             path: fixture.root.clone(),
         })
         .await
@@ -219,7 +221,7 @@ async fn watchman_backend_injected_attempt_count_bounds_retries() {
     // Drain the initial subscription batch before the terminal failure.
     for _ in 0..8 {
         match timeout(Duration::from_secs(5), backend.next_event()).await {
-            Ok(Some(BackendEvent::Failed)) => {
+            Ok(Some(tagged)) if matches!(tagged.event, BackendEvent::Failed) => {
                 exhausted = true;
                 break;
             }
