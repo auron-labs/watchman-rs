@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{ErrorKind, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use std::sync::Mutex;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
@@ -15,6 +16,9 @@ pub struct NotifyBackend {
     events: Receiver<BackendEvent>,
     event_tx: Sender<BackendEvent>,
     overflowed: Arc<AtomicBool>,
+    /// A terminal failure that could not enter the bounded event channel;
+    /// the rescan flag must never swallow a watcher death.
+    failed: Arc<Mutex<Option<BackendEvent>>>,
     watches: HashMap<u64, RecommendedWatcher>,
     next: u64,
 }
@@ -30,12 +34,16 @@ impl NotifyBackend {
             events,
             event_tx: tx,
             overflowed: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(Mutex::new(None)),
             watches: HashMap::new(),
             next: 1,
         })
     }
 
     pub async fn next_event(&mut self) -> Option<BackendEvent> {
+        if let Some(event) = self.failed.lock().expect("failed slot").take() {
+            return Some(event);
+        }
         if self.overflowed.swap(false, Ordering::AcqRel) {
             tracing::warn!("native notification channel overflowed; scheduling full rescan");
             return Some(BackendEvent::RescanRequired(PathBuf::new()));
@@ -58,33 +66,29 @@ impl Backend for NotifyBackend {
         let path = existing_ancestor(&request.path).ok_or(ProtocolError::InvalidPath)?;
         let tx = self.event_tx.clone();
         let overflowed = Arc::clone(&self.overflowed);
+        let failed = Arc::clone(&self.failed);
         let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-            let normalized = match result {
-                Ok(event) if event.need_rescan() || event.paths.is_empty() => {
-                    BackendEvent::RescanRequired(PathBuf::new())
-                }
-                Ok(event) => {
-                    // A notification can carry both sides of a rename. Emit
-                    // each path so the common pending coalescer can retain a
-                    // safe ancestor if needed.
-                    for path in event.paths {
-                        if tx.try_send(BackendEvent::Changed(path)).is_err() {
-                            overflowed.store(true, Ordering::Release);
-                            return;
-                        }
+            for normalized in normalize(result) {
+                match tx.try_send(normalized) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(event))
+                        if matches!(event, BackendEvent::Failed) =>
+                    {
+                        // A terminal loss stays terminal even when the queue
+                        // is full: a rescan flag must not hide watcher death.
+                        *failed.lock().expect("failed slot") = Some(event);
+                        return;
                     }
-                    return;
+                    Err(mpsc::error::TrySendError::Full(_))
+                    | Err(mpsc::error::TrySendError::Closed(_)) => {
+                        // A dropped overflow/error notification is still
+                        // uncertain; ensure the process emits a whole-replica
+                        // rescan once it drains the queue rather than
+                        // silently losing that signal.
+                        overflowed.store(true, Ordering::Release);
+                        return;
+                    }
                 }
-                // Notify does not always distinguish an event-source error
-                // from an overflow. Both are uncertain, and a whole-replica
-                // rescan preserves the helper's no-false-negative contract.
-                Err(_) => BackendEvent::RescanRequired(PathBuf::new()),
-            };
-            if tx.try_send(normalized).is_err() {
-                // A dropped overflow/error notification is still uncertain;
-                // ensure the process emits a whole-replica rescan once it
-                // drains the queue rather than silently losing that signal.
-                overflowed.store(true, Ordering::Release);
             }
         })
         .map_err(|_| ProtocolError::Backend)?;
@@ -109,6 +113,40 @@ impl Backend for NotifyBackend {
     async fn shutdown(&mut self) -> Result<(), ProtocolError> {
         self.watches.clear();
         Ok(())
+    }
+}
+
+/// Normalize one native notification into backend events. Recoverable
+/// uncertainty — an explicit rescan flag, a pathless event, or an
+/// event-source error that may still be transient — becomes a whole-replica
+/// rescan. A runtime watcher failure is terminal and fatal: the platform
+/// can no longer deliver this watch's events, so continuing would silently
+/// miss changes and the helper must exit rather than hot-switch.
+fn normalize(result: notify::Result<Event>) -> Vec<BackendEvent> {
+    match result {
+        Ok(event) if event.need_rescan() || event.paths.is_empty() => {
+            vec![BackendEvent::RescanRequired(PathBuf::new())]
+        }
+        Ok(event) => {
+            // A notification can carry both sides of a rename. Emit each
+            // path so the common pending coalescer can retain a safe
+            // ancestor if needed.
+            event.paths.into_iter().map(BackendEvent::Changed).collect()
+        }
+        Err(error) => match error.kind {
+            // The watch is irrecoverably dead (or impossible to service):
+            // no further events will arrive for it, so no rescan can
+            // restore coverage.
+            ErrorKind::WatchNotFound | ErrorKind::MaxFilesWatch | ErrorKind::InvalidConfig(_) => {
+                vec![BackendEvent::Failed]
+            }
+            // Other event-source errors are uncertain but may still be
+            // transient; a whole-replica rescan preserves the
+            // no-false-negative contract without killing the helper.
+            ErrorKind::Generic(_) | ErrorKind::Io(_) | ErrorKind::PathNotFound => {
+                vec![BackendEvent::RescanRequired(PathBuf::new())]
+            }
+        },
     }
 }
 
@@ -141,6 +179,47 @@ mod tests {
             backend.next_event().await,
             Some(BackendEvent::RescanRequired(PathBuf::new()))
         );
+    }
+
+    #[test]
+    fn terminal_watcher_failure_is_not_a_recoverable_rescan() {
+        // Irrecoverable watch loss is fatal — the platform cannot deliver
+        // this watch's events again, so no rescan can restore coverage.
+        for error in [
+            notify::Error::watch_not_found(),
+            notify::Error::new(ErrorKind::MaxFilesWatch),
+        ] {
+            assert_eq!(
+                normalize(Err(error)),
+                vec![BackendEvent::Failed],
+                "terminal native failure must stay fatal, not rescan"
+            );
+        }
+        // Uncertain event-source errors stay recoverable: a rescan still
+        // preserves the no-false-negative contract.
+        for error in [
+            notify::Error::generic("transient"),
+            notify::Error::path_not_found(),
+            notify::Error::io(std::io::Error::other("read")),
+        ] {
+            assert_eq!(
+                normalize(Err(error)),
+                vec![BackendEvent::RescanRequired(PathBuf::new())]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_failure_survives_a_full_callback_channel() {
+        let mut backend = NotifyBackend::with_capacity(1).expect("create backend");
+        backend
+            .event_tx
+            .try_send(BackendEvent::Changed(PathBuf::from("queued")))
+            .expect("fill bounded channel");
+        // Simulate the callback's full-channel path for a terminal event.
+        *backend.failed.lock().expect("failed slot") = Some(BackendEvent::Failed);
+
+        assert_eq!(backend.next_event().await, Some(BackendEvent::Failed));
     }
 
     #[test]
