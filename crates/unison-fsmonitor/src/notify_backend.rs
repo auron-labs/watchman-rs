@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::backend::{
     Backend, BackendEvent, BackendLimits, BackendWatch, TaggedBackendEvent, WatchRequest,
+    queue_event,
 };
 use crate::protocol::ProtocolError;
 
@@ -17,6 +18,7 @@ pub struct NotifyBackend {
     events: Receiver<TaggedBackendEvent>,
     event_tx: Sender<TaggedBackendEvent>,
     overflowed: Arc<AtomicBool>,
+    failed: Arc<Mutex<HashMap<Option<BackendWatch>, TaggedBackendEvent>>>,
     generation: Arc<AtomicU64>,
     watches: HashMap<u64, RecommendedWatcher>,
     next: u64,
@@ -33,6 +35,7 @@ impl NotifyBackend {
             events,
             event_tx: tx,
             overflowed: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(Mutex::new(HashMap::new())),
             generation: Arc::new(AtomicU64::new(1)),
             watches: HashMap::new(),
             next: 1,
@@ -40,12 +43,22 @@ impl NotifyBackend {
     }
 
     pub async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
+        let failure = {
+            let mut failed = self.failed.lock().expect("failed slot");
+            let watch = failed.keys().next().copied();
+            watch.and_then(|watch| failed.remove(&watch))
+        };
+        if failure.is_some() {
+            return failure;
+        }
         if self.overflowed.swap(false, Ordering::AcqRel) {
             tracing::warn!("native notification channel overflowed; scheduling full rescan");
             return Some(self.rescan());
         }
         let event = self.events.recv().await?;
-        if self.overflowed.swap(false, Ordering::AcqRel) {
+        if !matches!(event.event, BackendEvent::Failed)
+            && self.overflowed.swap(false, Ordering::AcqRel)
+        {
             // A full bounded channel means one or more native events were
             // dropped. The remaining queued event wakes us, but cannot make
             // the loss precise, so report a conservative global rescan.
@@ -78,38 +91,12 @@ impl Backend for NotifyBackend {
         let tx = self.event_tx.clone();
         let overflowed = Arc::clone(&self.overflowed);
         let generation = Arc::clone(&self.generation);
-        let tag_event = move |event| TaggedBackendEvent {
-            watch: Some(tag),
-            generation: generation.fetch_add(1, Ordering::AcqRel),
-            event,
-        };
+        let failed = Arc::clone(&self.failed);
         let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-            let normalized = match result {
-                Ok(event) if event.need_rescan() || event.paths.is_empty() => {
-                    BackendEvent::RescanRequired(PathBuf::new())
-                }
-                Ok(event) => {
-                    // A notification can carry both sides of a rename. Emit
-                    // each path so the common pending coalescer can retain a
-                    // safe ancestor if needed.
-                    for path in event.paths {
-                        if tx.try_send(tag_event(BackendEvent::Changed(path))).is_err() {
-                            overflowed.store(true, Ordering::Release);
-                            return;
-                        }
-                    }
+            for event in normalize(result) {
+                if !queue_event(&tx, &overflowed, &failed, &generation, Some(tag), event) {
                     return;
                 }
-                // Notify does not always distinguish an event-source error
-                // from an overflow. Both are uncertain, and a whole-replica
-                // rescan preserves the helper's no-false-negative contract.
-                Err(_) => BackendEvent::RescanRequired(PathBuf::new()),
-            };
-            if tx.try_send(tag_event(normalized)).is_err() {
-                // A dropped overflow/error notification is still uncertain;
-                // ensure the process emits a whole-replica rescan once it
-                // drains the queue rather than silently losing that signal.
-                overflowed.store(true, Ordering::Release);
             }
         })
         .map_err(|_| ProtocolError::Backend)?;
@@ -132,6 +119,18 @@ impl Backend for NotifyBackend {
     async fn shutdown(&mut self) -> Result<(), ProtocolError> {
         self.watches.clear();
         Ok(())
+    }
+}
+
+/// Explicit overflow remains recoverable. A callback error cannot guarantee
+/// continued coverage, so it is fatal rather than an attempted rescan.
+fn normalize(result: notify::Result<Event>) -> Vec<BackendEvent> {
+    match result {
+        Ok(event) if event.need_rescan() || event.paths.is_empty() => {
+            vec![BackendEvent::RescanRequired(PathBuf::new())]
+        }
+        Ok(event) => event.paths.into_iter().map(BackendEvent::Changed).collect(),
+        Err(_) => vec![BackendEvent::Failed],
     }
 }
 
@@ -168,6 +167,72 @@ mod tests {
             backend.next_event().await.map(|tagged| tagged.event),
             Some(BackendEvent::RescanRequired(PathBuf::new()))
         );
+    }
+
+    #[test]
+    fn terminal_watcher_failure_is_not_a_recoverable_rescan() {
+        for error in [
+            notify::Error::watch_not_found(),
+            notify::Error::new(notify::ErrorKind::MaxFilesWatch),
+            notify::Error::generic("runtime error"),
+            notify::Error::path_not_found(),
+            notify::Error::io(std::io::Error::other("read")),
+        ] {
+            assert_eq!(normalize(Err(error)), vec![BackendEvent::Failed]);
+        }
+        assert_eq!(
+            normalize(Ok(Event::default())),
+            vec![BackendEvent::RescanRequired(PathBuf::new())]
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_failures_keep_each_watch_tag_when_the_callback_channel_is_full() {
+        let mut backend = NotifyBackend::with_capacity(1).expect("create backend");
+        for (watch, event) in [
+            (None, BackendEvent::Changed("queued".into())),
+            (Some(BackendWatch(1)), BackendEvent::Failed),
+            (Some(BackendWatch(2)), BackendEvent::Failed),
+        ] {
+            assert!(queue_event(
+                &backend.event_tx,
+                &backend.overflowed,
+                &backend.failed,
+                &backend.generation,
+                watch,
+                event,
+            ));
+        }
+        let first = backend.next_event().await.expect("first failure");
+        let second = backend.next_event().await.expect("second failure");
+        assert_eq!(first.event, BackendEvent::Failed);
+        assert_eq!(second.event, BackendEvent::Failed);
+        let watches = std::collections::HashSet::from([first.watch, second.watch]);
+        assert_eq!(
+            watches,
+            std::collections::HashSet::from([Some(BackendWatch(1)), Some(BackendWatch(2)),])
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_terminal_failure_survives_overflow_while_waiting_for_an_event() {
+        let mut backend = NotifyBackend::with_capacity(1).expect("create backend");
+        let tx = backend.event_tx.clone();
+        let overflowed = Arc::clone(&backend.overflowed);
+        tokio::spawn(async move {
+            // Let next_event begin waiting before producing the failure.
+            tokio::task::yield_now().await;
+            tx.try_send(TaggedBackendEvent {
+                watch: Some(BackendWatch(1)),
+                generation: 1,
+                event: BackendEvent::Failed,
+            })
+            .expect("queue failure");
+            overflowed.store(true, Ordering::Release);
+        });
+        let event = backend.next_event().await.expect("terminal failure");
+        assert_eq!(event.event, BackendEvent::Failed);
+        assert_eq!(event.watch, Some(BackendWatch(1)));
     }
 
     #[test]
