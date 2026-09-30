@@ -331,7 +331,7 @@ async fn two_replicas_wait_cancellation_and_live_events_in_a_process() {
     stdin
         .write_all(
             format!(
-                "VERSION 1\nSTART one {} .\nSTART two {} .\nWAIT one\nRESET one\n",
+                "VERSION 1\nSTART one {} .\nSTART two {} .\nWAIT one\nRESET one\nVERSION 1\n",
                 root_one.display(),
                 root_two.display()
             )
@@ -342,6 +342,9 @@ async fn two_replicas_wait_cancellation_and_live_events_in_a_process() {
     assert_eq!(next_line(&mut stdout).await, "VERSION 1");
     assert_eq!(next_line(&mut stdout).await, "OK");
     assert_eq!(next_line(&mut stdout).await, "OK");
+    // START acknowledgements precede RESET. This round-trip proves RESET
+    // was processed before the write to the removed replica.
+    assert_eq!(next_line(&mut stdout).await, "VERSION 1");
 
     // RESET cleared the pending WAIT for "one" and removed its watches, so
     // this write must never produce a CHANGES line for "one".

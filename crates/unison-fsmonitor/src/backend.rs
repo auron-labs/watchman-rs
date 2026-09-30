@@ -1,5 +1,9 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 use crate::protocol::ProtocolError;
 
@@ -86,5 +90,44 @@ impl Default for BackendLimits {
             recovery_attempts: 3,
             recovery_connect_timeout: Duration::from_secs(2),
         }
+    }
+}
+
+/// Deliver without back-pressuring a backend callback. A burst that
+/// exceeds the bounded queue is represented by a conservative whole-replica
+/// rescan; a terminal loss remains terminal even if the queue was already
+/// full.
+pub(crate) fn queue_event(
+    event_tx: &mpsc::Sender<TaggedBackendEvent>,
+    overflowed: &AtomicBool,
+    failed: &Mutex<HashMap<Option<BackendWatch>, TaggedBackendEvent>>,
+    generation: &AtomicU64,
+    watch: Option<BackendWatch>,
+    event: BackendEvent,
+) -> bool {
+    let tagged = TaggedBackendEvent {
+        watch,
+        generation: generation.fetch_add(1, Ordering::AcqRel),
+        event,
+    };
+    match event_tx.try_send(tagged) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(tagged))
+            if matches!(tagged.event, BackendEvent::Failed) =>
+        {
+            // A terminal loss remains terminal even if the queue was already
+            // full, and it keeps its ownership tag so a watch removed before
+            // consumption is dropped as a late event, not a global exit.
+            failed
+                .lock()
+                .expect("failed slot")
+                .insert(tagged.watch, tagged);
+            true
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            overflowed.store(true, Ordering::Release);
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
 }

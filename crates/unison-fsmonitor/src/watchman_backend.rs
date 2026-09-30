@@ -12,6 +12,7 @@ use watchman_client::{CanonicalPath, Client, Connector, SubscriptionData};
 
 use crate::backend::{
     Backend, BackendEvent, BackendLimits, BackendWatch, TaggedBackendEvent, WatchRequest,
+    queue_event,
 };
 use crate::protocol::ProtocolError;
 
@@ -324,45 +325,6 @@ async fn subscribe(
         }
     });
     Ok((cancel_tx, task))
-}
-
-/// Deliver without back-pressuring a Watchman subscription pump. A burst that
-/// exceeds the bounded queue is represented by a conservative whole-replica
-/// rescan; a terminal loss remains terminal even if the queue was already
-/// full.
-fn queue_event(
-    event_tx: &mpsc::Sender<TaggedBackendEvent>,
-    overflowed: &AtomicBool,
-    failed: &Mutex<HashMap<Option<BackendWatch>, TaggedBackendEvent>>,
-    generation: &AtomicU64,
-    watch: Option<BackendWatch>,
-    event: BackendEvent,
-) -> bool {
-    let tagged = TaggedBackendEvent {
-        watch,
-        generation: generation.fetch_add(1, Ordering::AcqRel),
-        event,
-    };
-    match event_tx.try_send(tagged) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(tagged))
-            if matches!(tagged.event, BackendEvent::Failed) =>
-        {
-            // A terminal loss remains terminal even if the queue was already
-            // full, and it keeps its ownership tag so a watch removed before
-            // consumption is dropped as a late event, not a global exit.
-            failed
-                .lock()
-                .expect("failed slot")
-                .insert(tagged.watch, tagged);
-            true
-        }
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            overflowed.store(true, Ordering::Release);
-            true
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
-    }
 }
 
 /// Whether an event is a terminal failure tagged with a watch the backend no
