@@ -77,7 +77,6 @@ fn split_bser_frames_rejects_malformed_corpus_boundaries() {
 }
 
 #[test]
-#[ignore = "scheduled bounded framing fuzz regression"]
 fn bounded_framing_fuzz_regression() {
     let mut state = 0xbb67_ae85_84ca_a73b_u64;
     for _ in 0..20_000 {
