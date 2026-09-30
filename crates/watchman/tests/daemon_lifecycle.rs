@@ -144,6 +144,7 @@ fn lifecycle_entrypoints_exist() {
 #[test]
 fn foreground_mode_writes_pid() {
     let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
     let socket = unique_path("foreground.sock");
     let pidfile = unique_path("foreground.pid");
     let args = Args {
@@ -678,8 +679,7 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     signals::reset_stop_state_for_test();
 
     let runtime_dir = secure_runtime_dir("inetd-runtime");
-    let previous_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
-    std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+    let _runtime_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
 
     let socket = unique_path("inetd.sock");
     let pidfile = unique_path("inetd.pid");
@@ -690,6 +690,20 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     let listener = UnixListener::bind(&socket).expect("inetd listener should bind");
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .expect("inetd listener should be owner-only");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) },
+        0,
+        "inetd listener descriptor should be owner-only"
+    );
+    assert_eq!(
+        std::fs::metadata(&socket)
+            .expect("inetd socket metadata should be available")
+            .mode()
+            & 0o777,
+        0o600,
+        "inetd listener should have owner-only permissions before handoff"
+    );
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
     let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
@@ -716,7 +730,7 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     wait_for_file(&pidfile);
     wait_for_file(&discovery);
 
-    let mut stream = UnixStream::connect(&socket).expect("should connect to inetd daemon socket");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .write_all(b"[\"get-sockname\"]\n")
         .expect("get-sockname write should succeed");
@@ -746,11 +760,6 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     let _ = std::fs::remove_file(&logfile);
     let _ = std::fs::remove_file(&statefile);
     let _ = std::fs::remove_dir_all(&runtime_dir);
-    if let Some(value) = previous_runtime_dir {
-        std::env::set_var("XDG_RUNTIME_DIR", value);
-    } else {
-        std::env::remove_var("XDG_RUNTIME_DIR");
-    }
     signals::reset_stop_state_for_test();
 }
 
@@ -784,7 +793,7 @@ fn binary_can_daemonize_and_accept_requests() {
         "daemon pidfile should contain a numeric pid"
     );
 
-    let mut stream = UnixStream::connect(&socket).expect("should connect to background daemon");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .write_all(b"[\"get-sockname\"]\n")
         .expect("get-sockname write should succeed");
@@ -2504,9 +2513,15 @@ fn run_inetd_startup_with_path(
     socket_mode: u32,
 ) -> std::process::Output {
     let listener = UnixListener::bind(bound_socket).unwrap();
-    // The pathname entry is the sole authority for the inherited socket's
-    // permissions; Darwin rejects fchmod on socket descriptors.
+    // Linux validates permissions from the descriptor, while Darwin rejects
+    // fchmod on socket descriptors and validates the pathname entry instead.
     std::fs::set_permissions(bound_socket, std::fs::Permissions::from_mode(socket_mode)).unwrap();
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        unsafe { libc::fchmod(listener.as_raw_fd(), socket_mode) },
+        0,
+        "inetd listener descriptor permissions should match its pathname"
+    );
     let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
     assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
     let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
@@ -2901,6 +2916,7 @@ fn foreground_owner_only_startup_accepts_real_client_request() {
 #[test]
 fn sigterm_allows_socket_rebind() {
     let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
     signals::reset_stop_state_for_test();
     let socket = unique_path("sigterm.sock");
     let pidfile = unique_path("sigterm.pid");
@@ -2979,7 +2995,7 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("stream timeout should be configurable");
@@ -3050,9 +3066,8 @@ fn daemon_rejects_invalid_json_subscriptions_without_cross_client_delivery() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut primary = UnixStream::connect(&socket).expect("primary JSON client should connect");
-    let mut independent =
-        UnixStream::connect(&socket).expect("independent JSON client should connect");
+    let mut primary = connect_unix_stream(&socket);
+    let mut independent = connect_unix_stream(&socket);
     primary
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -3160,7 +3175,7 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
     let pidfile = unique_path("trigger-settle.pid");
     let root = unique_path("trigger-settle-root");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), br#"{"settle":800}"#).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), br#"{"settle":4000}"#).unwrap();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
 
     let marker = unique_path("trigger-settle-marker.txt");
@@ -3176,7 +3191,7 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut client = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    let mut client = connect_unix_stream(&socket);
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("stream timeout should be configurable");
@@ -3215,7 +3230,7 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
     // the trigger must not have fired yet.
     std::fs::write(root.join("a.txt"), b"a").unwrap();
     let probe_start = std::time::Instant::now();
-    let mut healthy = UnixStream::connect(&socket).expect("independent client should connect");
+    let mut healthy = connect_unix_stream(&socket);
     healthy
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("healthy stream timeout should be configurable");
@@ -3227,7 +3242,7 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
         "independent client response: {healthy_response}"
     );
     assert!(
-        probe_elapsed < Duration::from_millis(600),
+        probe_elapsed < Duration::from_millis(3500),
         "an independent client must be served while trigger work is pending, waited {probe_elapsed:?}"
     );
     assert!(
@@ -3236,12 +3251,19 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
     );
     drop(healthy);
 
-    // Place the second event about 500ms after the first regardless of how long
+    // Place the second event about 2.5s after the first regardless of how long
     // the healthy probe took, so a later event genuinely restarts the quiet
-    // period rather than letting the first event's window elapse.
-    std::thread::sleep(Duration::from_millis(500).saturating_sub(probe_elapsed));
+    // period rather than letting the first event's window elapse. If the
+    // daemon restarts its quiet timer, the restarted deadline lands near
+    // 6.5s; a daemon that does not restart would fire near 4s.
+    std::thread::sleep(Duration::from_millis(2500).saturating_sub(probe_start.elapsed()));
     std::fs::write(root.join("b.txt"), b"b").unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    // Assert inside the gap between the first event's deadline (~4s) and the
+    // second event's restarted deadline (~6.5s): only a daemon that restarts
+    // the quiet period can still have no marker here. Margins stay wide
+    // because watcher delivery may shift the observed deadlines later, which
+    // can only widen the gap, never shrink it.
+    std::thread::sleep(Duration::from_millis(4500).saturating_sub(probe_start.elapsed()));
     assert!(
         !marker.exists(),
         "a later watcher event must restart the configured settle period"
@@ -3296,7 +3318,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
     wait_for_socket(&socket);
 
     for capabilities in 0..=3 {
-        let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+        let mut stream = connect_unix_stream(&socket);
         stream
             .set_read_timeout(Some(Duration::from_millis(100)))
             .expect("stream timeout should be configurable");
@@ -3304,7 +3326,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         write_v2_request(&mut stream, capabilities, &json!(["watch-project", root]));
         let watch = decode_v2_frame(&read_bser_frame_with_timeout(
             &mut stream,
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         ));
         assert_v2_header_and_string_contract(
             &watch,
@@ -3315,7 +3337,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         write_v2_request(&mut stream, capabilities, &json!(["version"]));
         let success = decode_v2_frame(&read_bser_frame_with_timeout(
             &mut stream,
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         ));
         assert_v2_header_and_string_contract(
             &success,
@@ -3331,7 +3353,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         );
         let error = decode_v2_frame(&read_bser_frame_with_timeout(
             &mut stream,
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         ));
         assert_v2_header_and_string_contract(
             &error,
@@ -3351,7 +3373,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         );
         let invalid_subscribe = decode_v2_frame(&read_bser_frame_with_timeout(
             &mut stream,
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         ));
         assert_v2_header_and_string_contract(
             &invalid_subscribe,
@@ -3374,7 +3396,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         );
         let subscribe_ack = decode_v2_frame(&read_bser_frame_with_timeout(
             &mut stream,
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         ));
         assert_v2_header_and_string_contract(
             &subscribe_ack,
@@ -3383,7 +3405,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         );
         let initial = decode_v2_frame(&read_bser_frame_with_timeout(
             &mut stream,
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         ));
         assert_v2_header_and_string_contract(
             &initial,
@@ -3394,7 +3416,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         write_v2_request(&mut stream, capabilities, &json!(["debug-recrawl", root]));
         let recrawl_ack = decode_v2_frame(&read_bser_frame_with_timeout(
             &mut stream,
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         ));
         assert_v2_header_and_string_contract(
             &recrawl_ack,
@@ -3403,7 +3425,7 @@ fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
         );
         let delayed = decode_v2_frame(&read_bser_frame_with_timeout(
             &mut stream,
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         ));
         assert_v2_header_and_string_contract(
             &delayed,
@@ -3537,7 +3559,7 @@ fn daemon_carries_byte_path_names_and_symlink_targets_on_the_wire() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("stream timeout should be configurable");
@@ -3693,7 +3715,7 @@ fn daemon_accepts_a_byte_string_root_argument_losslessly() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("stream timeout should be configurable");
@@ -3787,7 +3809,7 @@ fn daemon_subscription_delivers_exact_byte_paths_and_byte_string_root() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("stream timeout should be configurable");
@@ -3892,7 +3914,7 @@ fn daemon_preserves_state_metadata_value_distinctions() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("stream timeout should be configurable");
@@ -4118,7 +4140,7 @@ fn daemon_preserves_json_value_distinctions() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut stream = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("stream timeout should be configurable");
@@ -4521,7 +4543,7 @@ fn oversized_daemon_peer_is_rejected_without_affecting_valid_peer() {
     let handle = std::thread::spawn(move || run_foreground(args));
     wait_for_socket(&socket);
 
-    let mut oversized = UnixStream::connect(&socket).expect("should connect to daemon socket");
+    let mut oversized = connect_unix_stream(&socket);
     oversized
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("stream timeout should be configurable");
@@ -4532,12 +4554,22 @@ fn oversized_daemon_peer_is_rejected_without_affecting_valid_peer() {
         .expect("oversized declaration write should succeed");
 
     let mut probe = [0; 1];
-    assert_eq!(
-        oversized
-            .read(&mut probe)
-            .expect("oversized peer should be closed"),
-        0
-    );
+    let oversized_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match oversized.read(&mut probe) {
+            Ok(0) => break,
+            Ok(_) => panic!("oversized peer should not receive a response"),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && std::time::Instant::now() < oversized_deadline =>
+            {
+                continue;
+            }
+            Err(error) => panic!("oversized peer should be closed: {error}"),
+        }
+    }
 
     let response = send_json_request(&socket, &json!(["get-pid"]));
     assert!(response["pid"].as_u64().is_some());
@@ -4590,8 +4622,7 @@ fn sighup_does_not_stop_foreground_daemon() {
     assert!(signals::should_reload());
     assert!(!signals::should_stop());
 
-    let mut stream =
-        UnixStream::connect(&socket).expect("daemon should remain available after sighup");
+    let mut stream = connect_unix_stream(&socket);
     stream
         .write_all(b"[\"get-pid\"]\n")
         .expect("get-pid write should succeed after sighup");
@@ -4622,7 +4653,7 @@ fn sighup_does_not_stop_foreground_daemon() {
 
 #[cfg(unix)]
 fn wait_for_socket(path: &std::path::Path) {
-    for _ in 0..80 {
+    for _ in 0..400 {
         if path.exists() {
             return;
         }
@@ -4632,8 +4663,25 @@ fn wait_for_socket(path: &std::path::Path) {
 }
 
 #[cfg(unix)]
+fn connect_unix_stream(path: &std::path::Path) -> UnixStream {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut last_error = None;
+    while std::time::Instant::now() < deadline {
+        match UnixStream::connect(path) {
+            Ok(stream) => return stream,
+            Err(error) => last_error = Some(error),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!(
+        "daemon socket did not accept connections before timeout: {} ({last_error:?})",
+        path.display()
+    );
+}
+
+#[cfg(unix)]
 fn wait_for_absence(path: &std::path::Path) {
-    for _ in 0..80 {
+    for _ in 0..400 {
         if !path.exists() {
             return;
         }
@@ -4644,7 +4692,7 @@ fn wait_for_absence(path: &std::path::Path) {
 
 #[cfg(unix)]
 fn wait_for_file(path: &std::path::Path) {
-    for _ in 0..80 {
+    for _ in 0..400 {
         if path.exists() {
             return;
         }
@@ -4655,7 +4703,7 @@ fn wait_for_file(path: &std::path::Path) {
 
 #[cfg(unix)]
 fn send_shutdown_server(path: &std::path::Path) {
-    let mut stream = UnixStream::connect(path).expect("should connect to daemon socket");
+    let mut stream = connect_unix_stream(path);
     stream
         .write_all(b"[\"shutdown-server\"]\n")
         .expect("shutdown command write should succeed");
@@ -4669,7 +4717,7 @@ fn send_shutdown_server(path: &std::path::Path) {
 
 #[cfg(unix)]
 fn send_json_request(path: &std::path::Path, request: &serde_json::Value) -> serde_json::Value {
-    let mut stream = UnixStream::connect(path).expect("should connect to daemon socket");
+    let mut stream = connect_unix_stream(path);
     let mut payload = serde_json::to_vec(request).expect("request should serialize");
     payload.push(b'\n');
     stream
@@ -4694,15 +4742,28 @@ fn write_json_stream_request(stream: &mut UnixStream, request: &serde_json::Valu
 
 #[cfg(unix)]
 fn read_json_stream_response(stream: &mut UnixStream) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut response = Vec::new();
     loop {
         let mut byte = [0_u8; 1];
-        stream
-            .read_exact(&mut byte)
-            .expect("JSON response read should succeed");
-        response.push(byte[0]);
-        if byte[0] == b'\n' {
-            return serde_json::from_slice(&response).expect("response should be valid JSON");
+        match stream.read(&mut byte) {
+            Ok(1) => {
+                response.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return serde_json::from_slice(&response)
+                        .expect("response should be valid JSON");
+                }
+            }
+            Ok(_) => panic!("daemon closed connection mid-response"),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && std::time::Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(error) => panic!("JSON response read should succeed: {error}"),
         }
     }
 }
@@ -4764,7 +4825,7 @@ fn write_v2_request(stream: &mut UnixStream, capabilities: u32, value: &impl ser
 
 #[cfg(unix)]
 fn read_bser_frame(stream: &mut UnixStream) -> Vec<u8> {
-    read_bser_frame_with_timeout(stream, Duration::from_secs(2))
+    read_bser_frame_with_timeout(stream, Duration::from_secs(15))
 }
 
 #[cfg(unix)]

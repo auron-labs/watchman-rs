@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::backend::{Backend, BackendEvent, BackendWatch, WatchRequest};
+use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
 use crate::config::{BackendMode, Config};
 use crate::notify_backend::NotifyBackend;
 use crate::protocol::ProtocolError;
@@ -12,6 +12,7 @@ use crate::watchman_backend::WatchmanBackend;
 pub struct RuntimeBackend {
     config: Config,
     selected: Option<SelectedBackend>,
+    limits: BackendLimits,
 }
 
 enum SelectedBackend {
@@ -21,9 +22,14 @@ enum SelectedBackend {
 
 impl RuntimeBackend {
     pub fn new(config: Config) -> Self {
+        Self::with_limits(config, BackendLimits::default())
+    }
+
+    pub fn with_limits(config: Config, limits: BackendLimits) -> Self {
         Self {
             config,
             selected: None,
+            limits,
         }
     }
 
@@ -37,18 +43,20 @@ impl RuntimeBackend {
         }
     }
 
-    fn select(&mut self) -> Result<&mut SelectedBackend, ProtocolError> {
+    async fn select(&mut self) -> Result<&mut SelectedBackend, ProtocolError> {
         if self.selected.is_none() {
             self.selected = Some(match self.config.backend {
                 BackendMode::Notify => {
                     tracing::debug!("selected forced native backend");
-                    SelectedBackend::Notify(NotifyBackend::new()?)
+                    SelectedBackend::Notify(NotifyBackend::with_capacity(
+                        self.limits.callback_channel_capacity,
+                    )?)
                 }
                 BackendMode::Watchman => {
                     tracing::debug!("selected forced Watchman backend");
-                    SelectedBackend::Watchman(connect_watchman(&self.config)?)
+                    SelectedBackend::Watchman(connect_watchman(&self.config, self.limits).await?)
                 }
-                BackendMode::Auto => match try_connect_watchman(&self.config) {
+                BackendMode::Auto => match try_connect_watchman(&self.config, self.limits).await {
                     Ok(backend) => {
                         tracing::debug!("selected Watchman backend");
                         SelectedBackend::Watchman(backend)
@@ -57,7 +65,9 @@ impl RuntimeBackend {
                         tracing::debug!(
                             "Watchman unavailable before activation; selected native backend"
                         );
-                        SelectedBackend::Notify(NotifyBackend::new()?)
+                        SelectedBackend::Notify(NotifyBackend::with_capacity(
+                            self.limits.callback_channel_capacity,
+                        )?)
                     }
                 },
             });
@@ -67,35 +77,43 @@ impl RuntimeBackend {
 }
 
 impl Backend for RuntimeBackend {
-    fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
-        match self.select()? {
-            SelectedBackend::Notify(backend) => backend.watch(request),
-            SelectedBackend::Watchman(backend) => backend.watch(request),
+    async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
+        match self.select().await? {
+            SelectedBackend::Notify(backend) => backend.watch(request).await,
+            SelectedBackend::Watchman(backend) => backend.watch(request).await,
         }
     }
 
-    fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
+    async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
         match self.selected.as_mut() {
-            Some(SelectedBackend::Notify(backend)) => backend.unwatch(watch),
-            Some(SelectedBackend::Watchman(backend)) => backend.unwatch(watch),
+            Some(SelectedBackend::Notify(backend)) => backend.unwatch(watch).await,
+            Some(SelectedBackend::Watchman(backend)) => backend.unwatch(watch).await,
             None => Ok(()),
         }
     }
 
-    fn shutdown(&mut self) -> Result<(), ProtocolError> {
+    async fn shutdown(&mut self) -> Result<(), ProtocolError> {
         match self.selected.as_mut() {
-            Some(SelectedBackend::Notify(backend)) => backend.shutdown(),
-            Some(SelectedBackend::Watchman(backend)) => backend.shutdown(),
+            Some(SelectedBackend::Notify(backend)) => backend.shutdown().await,
+            Some(SelectedBackend::Watchman(backend)) => backend.shutdown().await,
             None => Ok(()),
         }
     }
 }
 
-fn connect_watchman(config: &Config) -> Result<WatchmanBackend, ProtocolError> {
-    try_connect_watchman(config).map_err(|()| ProtocolError::Backend)
+async fn connect_watchman(
+    config: &Config,
+    limits: BackendLimits,
+) -> Result<WatchmanBackend, ProtocolError> {
+    try_connect_watchman(config, limits)
+        .await
+        .map_err(|()| ProtocolError::Backend)
 }
 
-fn try_connect_watchman(config: &Config) -> Result<WatchmanBackend, ()> {
+async fn try_connect_watchman(
+    config: &Config,
+    limits: BackendLimits,
+) -> Result<WatchmanBackend, ()> {
     let connector = if let Some(path) = &config.watchman {
         watchman_client::Connector::new().watchman_cli_path(path)
     } else if let Some(sibling) = sibling_watchman() {
@@ -103,11 +121,9 @@ fn try_connect_watchman(config: &Config) -> Result<WatchmanBackend, ()> {
     } else {
         watchman_client::Connector::new()
     };
-    tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current()
-            .block_on(WatchmanBackend::connect(connector))
-            .map_err(|_| ())
-    })
+    WatchmanBackend::connect_with_limits(connector, limits)
+        .await
+        .map_err(|_| ())
 }
 
 fn sibling_watchman() -> Option<PathBuf> {
