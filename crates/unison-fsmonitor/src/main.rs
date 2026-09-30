@@ -102,11 +102,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             event = monitor.backend_mut().next_event() => {
                 match event {
-                    Some(BackendEvent::Failed) => {
+                    Some(tagged) if matches!(tagged.event, BackendEvent::Failed) => {
+                        // A terminal signal from a removed watch is a late
+                        // event; drop it instead of killing the helper.
+                        if monitor.is_stale(tagged.watch) {
+                            continue;
+                        }
                         write_responses(&mut stdout, [Response::Error("backend error".to_owned())]).await?;
                         return Err("runtime backend failure".into());
                     }
-                    Some(event) => write_responses(&mut stdout, monitor.event(event)).await?,
+                    Some(tagged) => write_responses(&mut stdout, monitor.event_tagged(tagged)).await?,
                     None => return Err("native notification backend stopped".into()),
                 }
             }
