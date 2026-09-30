@@ -1,14 +1,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use crate::backend::{Backend, BackendEvent};
+use crate::backend::{Backend, BackendEvent, BackendLimits};
 use crate::path_codec::path_from_bytes;
 use crate::protocol::{Command, ProtocolError, Response};
 use crate::registry::WatchRegistry;
-
-/// A pathological burst must degrade to one conservative rescan rather than
-/// growing protocol state without bound.
-const MAX_PENDING_PATHS: usize = 4_096;
 
 #[derive(Debug)]
 struct Replica {
@@ -46,10 +42,15 @@ pub struct Monitor<B> {
     waiting: HashSet<Vec<u8>>,
     watches: WatchRegistry,
     next_logical_id: u64,
+    limits: BackendLimits,
 }
 
 impl<B: Backend> Monitor<B> {
     pub fn new(backend: B) -> Self {
+        Self::with_limits(backend, BackendLimits::default())
+    }
+
+    pub fn with_limits(backend: B, limits: BackendLimits) -> Self {
         Self {
             backend,
             replicas: HashMap::new(),
@@ -57,12 +58,13 @@ impl<B: Backend> Monitor<B> {
             waiting: HashSet::new(),
             watches: WatchRegistry::default(),
             next_logical_id: 1,
+            limits,
         }
     }
 
     /// Handle one command. All non-WAIT commands cancel registered waiters
     /// before changing state, as required by Unison's protocol.
-    pub fn command(&mut self, command: Command) -> Result<Vec<Response>, ProtocolError> {
+    pub async fn command(&mut self, command: Command) -> Result<Vec<Response>, ProtocolError> {
         if !matches!(command, Command::Wait(_)) {
             self.waiting.clear();
         }
@@ -78,9 +80,9 @@ impl<B: Backend> Monitor<B> {
                 replica,
                 fspath,
                 path,
-            } => self.start(replica, fspath, path),
-            Command::Dir(path) => self.add_path(path, false),
-            Command::Link(path) => self.add_path(path, true),
+            } => self.start(replica, fspath, path).await,
+            Command::Dir(path) => self.add_path(path, false).await,
+            Command::Link(path) => self.add_path(path, true).await,
             Command::Done => {
                 self.active_scan = None;
                 Ok(Vec::new())
@@ -99,7 +101,7 @@ impl<B: Backend> Monitor<B> {
             }
             Command::Changes(replica) => self.drain(&replica),
             Command::Reset(replica) => {
-                self.reset(&replica)?;
+                self.reset(&replica).await?;
                 Ok(Vec::new())
             }
         }
@@ -108,12 +110,18 @@ impl<B: Backend> Monitor<B> {
     /// Route a normalized backend event. Uncertain events conservatively
     /// schedule a whole-replica rescan.
     pub fn event(&mut self, event: BackendEvent) -> Vec<Response> {
+        let max_pending_paths = self.limits.max_pending_paths;
         match event {
             BackendEvent::Changed(path) => {
                 for replica in self.replicas.values_mut() {
                     for route in &replica.routes {
                         if let Ok(relative) = path.strip_prefix(&route.source) {
-                            queue_path(&mut replica.pending, route.report.join(relative));
+                            let mapped = if relative.as_os_str().is_empty() {
+                                route.report.clone()
+                            } else {
+                                route.report.join(relative)
+                            };
+                            queue_path(&mut replica.pending, mapped, max_pending_paths);
                         } else if route.source != route.physical
                             && path.starts_with(&route.physical)
                         {
@@ -121,7 +129,11 @@ impl<B: Backend> Monitor<B> {
                             // watch is its parent. Events for that parent are
                             // conservatively attributed to the link instead
                             // of escaping its logical replica namespace.
-                            queue_path(&mut replica.pending, route.report.clone());
+                            queue_path(
+                                &mut replica.pending,
+                                route.report.clone(),
+                                max_pending_paths,
+                            );
                         }
                     }
                 }
@@ -132,21 +144,21 @@ impl<B: Backend> Monitor<B> {
                         || path.starts_with(&replica.fspath)
                         || replica.fspath.starts_with(&path)
                     {
-                        queue_path(&mut replica.pending, PathBuf::new());
+                        queue_path(&mut replica.pending, PathBuf::new(), max_pending_paths);
                     }
                 }
             }
             BackendEvent::Failed => {
                 for replica in self.replicas.values_mut() {
-                    queue_path(&mut replica.pending, PathBuf::new());
+                    queue_path(&mut replica.pending, PathBuf::new(), max_pending_paths);
                 }
             }
         }
         self.notify_waiters()
     }
 
-    pub fn shutdown(&mut self) -> Result<(), ProtocolError> {
-        self.backend.shutdown()
+    pub async fn shutdown(&mut self) -> Result<(), ProtocolError> {
+        self.backend.shutdown().await
     }
 
     /// Access the event source owned by the selected backend. The executable
@@ -155,7 +167,7 @@ impl<B: Backend> Monitor<B> {
         &mut self.backend
     }
 
-    fn start(
+    async fn start(
         &mut self,
         replica: Vec<u8>,
         fspath: Vec<u8>,
@@ -168,10 +180,9 @@ impl<B: Backend> Monitor<B> {
         let relative = relative_path(native_path(path)?)?;
         let scan_base = fspath.join(&relative);
         let physical = watch_ancestor(&scan_base)?;
-        let report = physical
-            .strip_prefix(&fspath)
-            .map_err(|_| ProtocolError::InvalidPath)?
-            .to_path_buf();
+        if physical.strip_prefix(&fspath).is_err() {
+            return Err(ProtocolError::InvalidPath);
+        }
         self.active_scan = Some(ScanContext {
             replica: replica.clone(),
         });
@@ -181,23 +192,25 @@ impl<B: Backend> Monitor<B> {
             .map_or(1, |existing| existing.generation.saturating_add(1));
         if let Some(stale) = self.replicas.remove(&replica) {
             self.watches
-                .remove_many(&mut self.backend, stale.logical_watches)?;
+                .remove_many(&mut self.backend, stale.logical_watches)
+                .await?;
         }
         let logical_id = self.allocate_logical_id();
         self.watches
-            .add(&mut self.backend, logical_id, physical.clone())?;
+            .add(&mut self.backend, logical_id, physical.clone())
+            .await?;
         tracing::debug!(replica = ?replica, watch = %physical.display(), "added replica watch");
         self.replicas.insert(
             replica,
             Replica {
                 fspath,
-                scan_base,
+                scan_base: scan_base.clone(),
                 scan_relative: relative.clone(),
                 logical_watches: vec![logical_id],
                 routes: vec![Route {
-                    source: physical.clone(),
+                    source: scan_base.clone(),
                     physical,
-                    report,
+                    report: relative,
                 }],
                 pending: BTreeSet::new(),
                 generation,
@@ -206,7 +219,7 @@ impl<B: Backend> Monitor<B> {
         Ok(vec![Response::Ok])
     }
 
-    fn add_path(
+    async fn add_path(
         &mut self,
         path: Vec<u8>,
         follow_link: bool,
@@ -230,26 +243,14 @@ impl<B: Backend> Monitor<B> {
             requested
         };
         let physical = watch_ancestor(&resolved)?;
-        let (source, report) = if follow_link {
-            (resolved, logical)
-        } else {
-            (
-                physical.clone(),
-                physical
-                    .strip_prefix(
-                        &self
-                            .replicas
-                            .get(&replica_id)
-                            .expect("active scan has a replica")
-                            .fspath,
-                    )
-                    .map_err(|_| ProtocolError::InvalidPath)?
-                    .to_path_buf(),
-            )
-        };
+        // `source` is the requested (or link-resolved) path so events outside
+        // it are filtered, while `physical` retains the watched ancestor for
+        // conservative reports.
+        let (source, report) = (resolved, logical);
         let logical_id = self.allocate_logical_id();
         self.watches
-            .add(&mut self.backend, logical_id, physical.clone())?;
+            .add(&mut self.backend, logical_id, physical.clone())
+            .await?;
         self.replicas
             .get_mut(&replica_id)
             .expect("active scan has a replica")
@@ -281,7 +282,7 @@ impl<B: Backend> Monitor<B> {
         Ok(responses)
     }
 
-    fn reset(&mut self, replica: &[u8]) -> Result<(), ProtocolError> {
+    async fn reset(&mut self, replica: &[u8]) -> Result<(), ProtocolError> {
         self.waiting.remove(replica);
         self.active_scan = self
             .active_scan
@@ -289,7 +290,8 @@ impl<B: Backend> Monitor<B> {
             .filter(|context| context.replica.as_slice() != replica);
         if let Some(state) = self.replicas.remove(replica) {
             self.watches
-                .remove_many(&mut self.backend, state.logical_watches)?;
+                .remove_many(&mut self.backend, state.logical_watches)
+                .await?;
             tracing::debug!(replica = ?replica, "removed replica watches");
         }
         Ok(())
@@ -372,12 +374,12 @@ fn path_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
         .ok_or(ProtocolError::InvalidPath)
 }
 
-fn queue_path(pending: &mut BTreeSet<PathBuf>, path: PathBuf) {
+fn queue_path(pending: &mut BTreeSet<PathBuf>, path: PathBuf, max_pending_paths: usize) {
     if pending.iter().any(|ancestor| path.starts_with(ancestor)) {
         return;
     }
     pending.retain(|descendant| !descendant.starts_with(&path));
-    if pending.len() >= MAX_PENDING_PATHS {
+    if pending.len() >= max_pending_paths {
         pending.clear();
         pending.insert(PathBuf::new());
         return;
@@ -387,32 +389,10 @@ fn queue_path(pending: &mut BTreeSet<PathBuf>, path: PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
-    use crate::backend::{BackendWatch, WatchRequest};
+    use crate::fake_backend::FakeBackend;
 
-    #[derive(Default, Debug)]
-    struct FakeBackend {
-        watched: HashSet<PathBuf>,
-        next: u64,
-    }
-
-    impl Backend for FakeBackend {
-        fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
-            self.watched.insert(request.path);
-            self.next += 1;
-            Ok(BackendWatch(self.next))
-        }
-        fn unwatch(&mut self, _watch: BackendWatch) -> Result<(), ProtocolError> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> Result<(), ProtocolError> {
-            Ok(())
-        }
-    }
-
-    fn start(monitor: &mut Monitor<FakeBackend>, replica: &[u8]) -> PathBuf {
+    async fn start(monitor: &mut Monitor<FakeBackend>, replica: &[u8]) -> PathBuf {
         let root = std::env::current_dir().expect("current directory");
         assert_eq!(
             monitor
@@ -421,19 +401,21 @@ mod tests {
                     fspath: path_bytes(&root).expect("encode root"),
                     path: Vec::new(),
                 })
+                .await
                 .unwrap(),
             vec![Response::Ok]
         );
         root
     }
 
-    #[test]
-    fn wait_and_drain_are_atomic_and_coalesce_paths() {
+    #[tokio::test]
+    async fn wait_and_drain_are_atomic_and_coalesce_paths() {
         let mut monitor = Monitor::new(FakeBackend::default());
-        let root = start(&mut monitor, b"one");
+        let root = start(&mut monitor, b"one").await;
         assert!(
             monitor
                 .command(Command::Wait(b"one".to_vec()))
+                .await
                 .unwrap()
                 .is_empty()
         );
@@ -443,44 +425,148 @@ mod tests {
         );
         monitor.event(BackendEvent::Changed(root.join("a")));
         assert_eq!(
-            monitor.command(Command::Changes(b"one".to_vec())).unwrap(),
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
             vec![Response::Recursive(b"a".to_vec()), Response::Done]
         );
     }
 
-    #[test]
-    fn reset_is_idempotent_and_shared_watches_outlive_one_owner() {
+    #[tokio::test]
+    async fn scan_context_switches_to_latest_start_and_done_is_idempotent() {
         let mut monitor = Monitor::new(FakeBackend::default());
-        start(&mut monitor, b"one");
-        start(&mut monitor, b"two");
-        assert_eq!(monitor.watches.physical_count(), 1);
-        monitor.command(Command::Reset(b"one".to_vec())).unwrap();
-        assert_eq!(monitor.watches.physical_count(), 1);
-        monitor.command(Command::Reset(b"one".to_vec())).unwrap();
-        monitor.command(Command::Reset(b"two".to_vec())).unwrap();
-        assert_eq!(monitor.watches.physical_count(), 0);
+        start(&mut monitor, b"one").await;
+        monitor.command(Command::Done).await.unwrap();
+        // DONE without an active scan is harmless.
+        monitor.command(Command::Done).await.unwrap();
+        assert_eq!(
+            monitor.command(Command::Dir(b"x".to_vec())).await,
+            Err(ProtocolError::InvalidState)
+        );
+        // A new START replaces the stale scan context: this DIR charges
+        // replica "two", not "one".
+        start(&mut monitor, b"two").await;
+        assert_eq!(
+            monitor.command(Command::Dir(b"x".to_vec())).await.unwrap(),
+            vec![Response::Ok]
+        );
+        assert_eq!(monitor.replicas[b"two".as_slice()].logical_watches.len(), 2);
+        assert_eq!(monitor.replicas[b"one".as_slice()].logical_watches.len(), 1);
     }
 
-    #[test]
-    fn non_wait_commands_cancel_waiters_and_rescan_is_conservative() {
+    #[tokio::test]
+    async fn wait_on_a_dirty_replica_notifies_immediately() {
         let mut monitor = Monitor::new(FakeBackend::default());
-        start(&mut monitor, b"one");
-        monitor.command(Command::Wait(b"one".to_vec())).unwrap();
-        monitor.command(Command::Done).unwrap();
+        let root = start(&mut monitor, b"one").await;
+        monitor.event(BackendEvent::Changed(root.join("dirty")));
+        assert_eq!(
+            monitor
+                .command(Command::Wait(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Changes(b"one".to_vec())]
+        );
+        // Draining clears pending, so a later WAIT parks until the next event.
+        monitor
+            .command(Command::Changes(b"one".to_vec()))
+            .await
+            .unwrap();
+        assert!(
+            monitor
+                .command(Command::Wait(b"one".to_vec()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn events_after_a_drain_enter_the_replacement_pending_set() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        let root = start(&mut monitor, b"one").await;
+        monitor.event(BackendEvent::Changed(root.join("first")));
+        monitor
+            .command(Command::Changes(b"one".to_vec()))
+            .await
+            .unwrap();
+        monitor.event(BackendEvent::Changed(root.join("second")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"second".to_vec()), Response::Done]
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_is_idempotent_and_shared_watches_outlive_one_owner() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        start(&mut monitor, b"one").await;
+        start(&mut monitor, b"two").await;
+        assert_eq!(monitor.watches.physical_count(), 1);
+        monitor
+            .command(Command::Reset(b"one".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(monitor.watches.physical_count(), 1);
+        monitor
+            .command(Command::Reset(b"one".to_vec()))
+            .await
+            .unwrap();
+        monitor
+            .command(Command::Reset(b"two".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(monitor.watches.physical_count(), 0);
+        assert_eq!(
+            monitor.backend_mut().operations(),
+            &[
+                crate::fake_backend::Operation::Watch(
+                    crate::backend::WatchRequest {
+                        logical_id: 1,
+                        path: std::env::current_dir().expect("current directory"),
+                    },
+                    crate::backend::BackendWatch(1),
+                ),
+                crate::fake_backend::Operation::Unwatch(crate::backend::BackendWatch(1))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn non_wait_commands_cancel_waiters_and_rescan_is_conservative() {
+        let mut monitor = Monitor::new(FakeBackend::default());
+        start(&mut monitor, b"one").await;
+        monitor
+            .command(Command::Wait(b"one".to_vec()))
+            .await
+            .unwrap();
+        monitor.command(Command::Done).await.unwrap();
         assert!(monitor.event(BackendEvent::Failed).is_empty());
         assert_eq!(
-            monitor.command(Command::Changes(b"one".to_vec())).unwrap(),
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
             vec![Response::Recursive(Vec::new()), Response::Done]
         );
     }
 
-    #[test]
-    fn global_rescan_notifies_every_waiting_replica() {
+    #[tokio::test]
+    async fn global_rescan_notifies_every_waiting_replica() {
         let mut monitor = Monitor::new(FakeBackend::default());
-        start(&mut monitor, b"one");
-        start(&mut monitor, b"two");
-        monitor.command(Command::Wait(b"one".to_vec())).unwrap();
-        monitor.command(Command::Wait(b"two".to_vec())).unwrap();
+        start(&mut monitor, b"one").await;
+        start(&mut monitor, b"two").await;
+        monitor
+            .command(Command::Wait(b"one".to_vec()))
+            .await
+            .unwrap();
+        monitor
+            .command(Command::Wait(b"two".to_vec()))
+            .await
+            .unwrap();
         let mut notifications = monitor.event(BackendEvent::RescanRequired(PathBuf::new()));
         notifications.sort_by_key(|response| response.encode());
         assert_eq!(
@@ -495,14 +581,144 @@ mod tests {
     #[test]
     fn too_many_pending_paths_collapse_to_one_conservative_rescan() {
         let mut pending = BTreeSet::new();
-        for number in 0..=MAX_PENDING_PATHS {
-            queue_path(&mut pending, PathBuf::from(format!("path-{number}")));
+        for number in 0..=BackendLimits::default().max_pending_paths {
+            queue_path(
+                &mut pending,
+                PathBuf::from(format!("path-{number}")),
+                BackendLimits::default().max_pending_paths,
+            );
         }
         assert_eq!(pending, BTreeSet::from([PathBuf::new()]));
     }
 
-    #[test]
-    fn file_and_missing_start_paths_report_once_from_the_replica_root() {
+    #[tokio::test]
+    async fn injected_pending_path_limit_collapses_changes_to_root() {
+        let limits = BackendLimits {
+            max_pending_paths: 2,
+            ..BackendLimits::default()
+        };
+        let mut monitor = Monitor::with_limits(FakeBackend::default(), limits);
+        let root = start(&mut monitor, b"one").await;
+        monitor.event(BackendEvent::Changed(root.join("a")));
+        monitor.event(BackendEvent::Changed(root.join("b")));
+        monitor.event(BackendEvent::Changed(root.join("c")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(Vec::new()), Response::Done]
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_start_paths_filter_events_to_the_requested_path() {
+        let base = std::env::temp_dir().join(format!(
+            "unison-fsmonitor-filter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create root");
+        let root = path_bytes(&base).expect("encode root");
+
+        let mut monitor = Monitor::new(FakeBackend::default());
+        monitor
+            .command(Command::Start {
+                replica: b"one".to_vec(),
+                fspath: root,
+                path: b"sub".to_vec(),
+            })
+            .await
+            .expect("start replica");
+
+        // Events inside the missing subtree map back into replica space.
+        monitor.event(BackendEvent::Changed(base.join("sub/deep")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"sub/deep".to_vec()), Response::Done]
+        );
+        // Events under the watched ancestor but outside the requested subtree
+        // conservatively rescan the requested item instead of reporting
+        // unrelated sibling paths.
+        monitor.event(BackendEvent::Changed(base.join("elsewhere")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"sub".to_vec()), Response::Done]
+        );
+        std::fs::remove_dir_all(base).expect("remove temporary root");
+    }
+
+    #[tokio::test]
+    async fn file_watches_report_ancestor_events_conservatively_and_dotdot_is_rejected() {
+        let base = std::env::temp_dir().join(format!(
+            "unison-fsmonitor-dotdot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create root");
+        std::fs::write(base.join("watched"), b"file").expect("create watched file");
+        let root = path_bytes(&base).expect("encode root");
+
+        let mut monitor = Monitor::new(FakeBackend::default());
+        monitor
+            .command(Command::Start {
+                replica: b"one".to_vec(),
+                fspath: root,
+                path: b"watched".to_vec(),
+            })
+            .await
+            .expect("start replica");
+        // The file's own event reports the file; a sibling event under the
+        // watched parent conservatively reports the file rather than the
+        // sibling.
+        monitor.event(BackendEvent::Changed(base.join("watched")));
+        monitor.event(BackendEvent::Changed(base.join("unrelated")));
+        assert_eq!(
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
+            vec![Response::Recursive(b"watched".to_vec()), Response::Done]
+        );
+
+        for command in [
+            Command::Dir(b"../escape".to_vec()),
+            Command::Link(b"../escape".to_vec()),
+            Command::Dir(b"a/../../escape".to_vec()),
+        ] {
+            assert_eq!(
+                monitor.command(command).await,
+                Err(ProtocolError::InvalidPath)
+            );
+        }
+        let mut fresh = Monitor::new(FakeBackend::default());
+        assert_eq!(
+            fresh
+                .command(Command::Start {
+                    replica: b"one".to_vec(),
+                    fspath: path_bytes(&base).expect("encode root"),
+                    path: b"../escape".to_vec(),
+                })
+                .await,
+            Err(ProtocolError::InvalidPath)
+        );
+        std::fs::remove_dir_all(base).expect("remove temporary root");
+    }
+
+    #[tokio::test]
+    async fn file_and_missing_start_paths_report_once_from_the_replica_root() {
         let base = std::env::temp_dir().join(format!(
             "unison-fsmonitor-route-{}-{}",
             std::process::id(),
@@ -522,10 +738,14 @@ mod tests {
                 fspath: root.clone(),
                 path: b"file".to_vec(),
             })
+            .await
             .expect("start file path");
         monitor.event(BackendEvent::Changed(base.join("file")));
         assert_eq!(
-            monitor.command(Command::Changes(b"file".to_vec())).unwrap(),
+            monitor
+                .command(Command::Changes(b"file".to_vec()))
+                .await
+                .unwrap(),
             vec![Response::Recursive(b"file".to_vec()), Response::Done]
         );
 
@@ -535,11 +755,13 @@ mod tests {
                 fspath: root,
                 path: b"nested/missing".to_vec(),
             })
+            .await
             .expect("start missing path");
         monitor.event(BackendEvent::Changed(base.join("nested/missing")));
         assert_eq!(
             monitor
                 .command(Command::Changes(b"missing".to_vec()))
+                .await
                 .unwrap(),
             vec![
                 Response::Recursive(b"nested/missing".to_vec()),
@@ -550,8 +772,79 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn followed_link_events_are_reported_through_the_link_path() {
+    #[tokio::test]
+    async fn shared_link_target_routes_per_owner_and_outlives_one_owner() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let base = std::env::temp_dir().join(format!(
+            "unison-fsmonitor-shared-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        let target = base.join("target");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::create_dir_all(&target).expect("create target");
+        symlink(&target, root.join("one")).expect("create first link");
+        symlink(&target, root.join("two")).expect("create second link");
+        let canonical = std::fs::canonicalize(&target).expect("resolve target");
+        let root_bytes = path_bytes(&root).expect("encode root");
+
+        let mut monitor = Monitor::new(FakeBackend::default());
+        for (replica, link) in [(b"one", "one"), (b"two", "two")] {
+            monitor
+                .command(Command::Start {
+                    replica: replica.to_vec(),
+                    fspath: root_bytes.clone(),
+                    path: Vec::new(),
+                })
+                .await
+                .expect("start replica");
+            assert_eq!(
+                monitor
+                    .command(Command::Link(link.as_bytes().to_vec()))
+                    .await
+                    .unwrap(),
+                vec![Response::Ok]
+            );
+        }
+        // Root plus one shared followed-link target.
+        assert_eq!(monitor.watches.physical_count(), 2);
+
+        monitor.event(BackendEvent::Changed(canonical.join("changed")));
+        for (replica, link) in [(b"one", "one"), (b"two", "two")] {
+            assert_eq!(
+                monitor
+                    .command(Command::Changes(replica.to_vec()))
+                    .await
+                    .unwrap(),
+                vec![
+                    Response::Recursive(format!("{link}/changed").into_bytes()),
+                    Response::Done
+                ]
+            );
+        }
+
+        monitor
+            .command(Command::Reset(b"one".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(monitor.watches.physical_count(), 2);
+        monitor
+            .command(Command::Reset(b"two".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(monitor.watches.physical_count(), 0);
+        std::fs::remove_dir_all(base).expect("remove temporary root");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn followed_link_events_are_reported_through_the_link_path() {
         use std::os::unix::fs::symlink;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -581,14 +874,21 @@ mod tests {
                 fspath: path_bytes(&root).expect("encode root"),
                 path: Vec::new(),
             })
+            .await
             .expect("start replica");
         assert_eq!(
-            monitor.command(Command::Link(b"linked".to_vec())).unwrap(),
+            monitor
+                .command(Command::Link(b"linked".to_vec()))
+                .await
+                .unwrap(),
             vec![Response::Ok]
         );
         monitor.event(BackendEvent::Changed(canonical_target.join("changed.txt")));
         assert_eq!(
-            monitor.command(Command::Changes(b"one".to_vec())).unwrap(),
+            monitor
+                .command(Command::Changes(b"one".to_vec()))
+                .await
+                .unwrap(),
             vec![
                 Response::Recursive(b"linked/changed.txt".to_vec()),
                 Response::Done

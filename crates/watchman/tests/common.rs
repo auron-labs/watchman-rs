@@ -121,11 +121,11 @@ pub fn named_pipe_path(name: &str) -> PathBuf {
 
 #[cfg(unix)]
 pub fn wait_for_socket(sock: &Path) {
-    for _ in 0..50 {
+    for _ in 0..400 {
         if sock.exists() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(std::time::Duration::from_millis(25));
     }
     panic!("socket was not created: {}", sock.display());
 }

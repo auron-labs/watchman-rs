@@ -10,7 +10,7 @@ use watchman_client::fields::NameOnly;
 use watchman_client::pdu::{SubscribeRequest, SyncTimeout};
 use watchman_client::{CanonicalPath, Client, Connector, SubscriptionData};
 
-use crate::backend::{Backend, BackendEvent, BackendWatch, WatchRequest};
+use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
 use crate::protocol::ProtocolError;
 
 /// Watchman subscription backend. Each physical watch owns a pump task which
@@ -24,6 +24,9 @@ pub struct WatchmanBackend {
     failed: Arc<AtomicBool>,
     watches: HashMap<u64, WatchSlot>,
     next: u64,
+    recovery_delays: [Duration; 3],
+    recovery_attempts: usize,
+    recovery_connect_timeout: Duration,
 }
 
 struct WatchSlot {
@@ -34,13 +37,20 @@ struct WatchSlot {
 
 impl WatchmanBackend {
     pub async fn connect(connector: Connector) -> Result<Self, ProtocolError> {
+        Self::connect_with_limits(connector, BackendLimits::default()).await
+    }
+
+    pub async fn connect_with_limits(
+        connector: Connector,
+        limits: BackendLimits,
+    ) -> Result<Self, ProtocolError> {
         let client = connector
             .clone()
             .connect()
             .await
             .map_err(|_| ProtocolError::Backend)?;
         client.version().await.map_err(|_| ProtocolError::Backend)?;
-        let (event_tx, events) = mpsc::channel(256);
+        let (event_tx, events) = mpsc::channel(limits.callback_channel_capacity.max(1));
         Ok(Self {
             client,
             connector,
@@ -50,6 +60,9 @@ impl WatchmanBackend {
             failed: Arc::new(AtomicBool::new(false)),
             watches: HashMap::new(),
             next: 1,
+            recovery_delays: limits.recovery_delays,
+            recovery_attempts: limits.recovery_attempts.min(limits.recovery_delays.len()),
+            recovery_connect_timeout: limits.recovery_connect_timeout,
         })
     }
 
@@ -109,26 +122,24 @@ impl WatchmanBackend {
             .map(|(&id, slot)| (id, slot.request.clone()))
             .collect();
         self.cancel_all().await;
-        for delay in [
-            Duration::from_millis(100),
-            Duration::from_millis(500),
-            Duration::from_secs(2),
-        ]
-        .into_iter()
+        for delay in self
+            .recovery_delays
+            .into_iter()
+            .take(self.recovery_attempts)
         {
             sleep(delay).await;
             tracing::debug!(
                 backoff_ms = delay.as_millis(),
                 "retrying Watchman connection"
             );
-            let client =
-                match timeout(Duration::from_secs(2), self.connector.clone().connect()).await {
-                    Ok(Ok(client)) => client,
-                    Ok(Err(_)) | Err(_) => {
-                        continue;
-                    }
-                };
-            let Ok(Ok(_)) = timeout(Duration::from_secs(2), client.version()).await else {
+            let connect_timeout = self.recovery_connect_timeout;
+            let client = match timeout(connect_timeout, self.connector.clone().connect()).await {
+                Ok(Ok(client)) => client,
+                Ok(Err(_)) | Err(_) => {
+                    continue;
+                }
+            };
+            let Ok(Ok(_)) = timeout(connect_timeout, client.version()).await else {
                 continue;
             };
             let mut replacement = HashMap::new();
@@ -250,7 +261,12 @@ async fn subscribe(
                             }
                         }
                     }
-                    Ok(SubscriptionData::StateEnter { .. } | SubscriptionData::StateLeave { .. }) => {}
+                    Ok(SubscriptionData::StateEnter { state_name, .. }) => {
+                        tracing::debug!(state = %state_name, "Watchman state enter");
+                    }
+                    Ok(SubscriptionData::StateLeave { state_name, .. }) => {
+                        tracing::debug!(state = %state_name, "Watchman state leave");
+                    }
                     Ok(SubscriptionData::Canceled) | Err(_) => {
                         let _ignored = queue_event(
                             &event_tx,
@@ -304,23 +320,19 @@ async fn cancel_slots(slots: HashMap<u64, WatchSlot>) {
 }
 
 impl Backend for WatchmanBackend {
-    fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.watch_async(request))
-        })
+    async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
+        self.watch_async(request).await
     }
 
-    fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.unwatch_async(watch))
-        });
+    async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
+        self.unwatch_async(watch).await;
         Ok(())
     }
 
-    fn shutdown(&mut self) -> Result<(), ProtocolError> {
+    async fn shutdown(&mut self) -> Result<(), ProtocolError> {
         let watches: Vec<_> = self.watches.keys().copied().map(BackendWatch).collect();
         for watch in watches {
-            self.unwatch(watch)?;
+            self.unwatch(watch).await?;
         }
         Ok(())
     }
