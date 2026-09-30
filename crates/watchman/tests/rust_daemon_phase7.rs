@@ -113,6 +113,7 @@ async fn rust_daemon_phase7_recrawl_sets_fresh_instance_in_public_query_surface(
 async fn rust_daemon_phase7_stale_clock_recrawl_query_rebuilds_from_disk() {
     let root = temp_path("recrawl-rebuild-root");
     fs::create_dir_all(&root).unwrap();
+    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     fs::write(root.join("before.txt"), b"before").unwrap();
 
     let sock = temp_path("recrawl-rebuild-sock");
@@ -130,6 +131,9 @@ async fn rust_daemon_phase7_stale_clock_recrawl_query_rebuilds_from_disk() {
         .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
         .await
         .unwrap();
+    // Keep project discovery inside the fixture, then remove the marker so
+    // the recrawl assertion still concerns only the tracked text files.
+    fs::remove_file(root.join(".watchmanconfig")).unwrap();
     let initial = client
         .query::<NameOnly>(
             &resolved,

@@ -59,10 +59,16 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
     );
     assert!(!stdout.contains(&sock.display().to_string()), "{stdout}");
     assert!(!stdout.contains(&cli.display().to_string()), "{stdout}");
-    assert!(stdout.contains("cli version: 0.1.0"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("cli version: {}", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
     assert!(stdout.contains("## system"), "{stdout}");
     assert!(stdout.contains("platform: "), "{stdout}");
-    assert!(stdout.contains("package version: 0.1.0"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("package version: {}", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
     assert!(stdout.contains("## watch-list"), "{stdout}");
     assert!(stdout.contains("## debug-status"), "{stdout}");
     assert!(stdout.contains("status: failed"), "{stdout}");
@@ -137,7 +143,10 @@ fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
     );
     assert!(!stdout.contains(&sock.display().to_string()), "{stdout}");
     assert!(!stdout.contains(&cli.display().to_string()), "{stdout}");
-    assert!(stdout.contains("cli version: 0.1.0"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("cli version: {}", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
     assert!(stdout.contains("## system"), "{stdout}");
     assert!(stdout.contains("## debug-status"), "{stdout}");
     assert!(stdout.contains("status: ok"), "{stdout}");
