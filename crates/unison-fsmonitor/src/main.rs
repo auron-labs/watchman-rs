@@ -92,7 +92,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         return Err(Box::new(error));
                     }
                 };
-                match monitor.command(command) {
+                match monitor.command(command).await {
                     Ok(responses) => write_responses(&mut stdout, responses).await?,
                     Err(error) => {
                         write_responses(&mut stdout, [Response::Error(error.to_string())]).await?;
@@ -112,7 +112,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    monitor.shutdown()?;
+    monitor.shutdown().await?;
     Ok(())
 }
 

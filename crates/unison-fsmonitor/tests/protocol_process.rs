@@ -1,38 +1,51 @@
 use std::process::Stdio;
 
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::process::ChildStdout;
 use tokio::process::Command;
 use unison_fsmonitor::protocol::MAX_LINE_BYTES;
+
+mod common;
+
+use common::helper_command;
+#[cfg(unix)]
+use common::temporary_root;
+
+#[cfg(unix)]
+async fn next_line(stdout: &mut BufReader<ChildStdout>) -> String {
+    let mut line = String::new();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stdout.read_line(&mut line),
+    )
+    .await
+    {
+        Ok(Ok(_)) if !line.is_empty() => line.trim_end().to_owned(),
+        other => panic!("helper stdout closed or stalled: {other:?}"),
+    }
+}
 
 #[cfg(unix)]
 #[tokio::test]
 async fn every_v1_command_succeeds_in_a_helper_process() {
     use std::os::unix::fs::symlink;
 
-    let base = std::env::temp_dir().join(format!(
-        "unison-fsmonitor-protocol-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system time after epoch")
-            .as_nanos()
-    ));
+    let base = temporary_root("protocol");
     let root = base.join("root");
     let target = base.join("target");
     std::fs::create_dir_all(&root).expect("create replica root");
     std::fs::create_dir_all(&target).expect("create link target");
     symlink(&target, root.join("linked")).expect("create followed link");
 
-    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     let input = format!(
         "VERSION 1\nSTART replica {} .\nDEBUG\nDIR .\nLINK linked\nDONE\nWAIT replica\nCHANGES replica\nRESET replica\n",
         root.display()
     );
-    let mut child = Command::new(executable)
+    let mut child = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("start helper");
     child
@@ -67,11 +80,8 @@ async fn every_v1_command_succeeds_in_a_helper_process() {
 
 #[tokio::test]
 async fn invalid_state_returns_a_protocol_error() {
-    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let mut child = Command::new(executable)
+    let mut child = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .spawn()
         .expect("start helper");
     child
@@ -92,7 +102,6 @@ async fn invalid_state_returns_a_protocol_error() {
 
 #[tokio::test]
 async fn every_v1_wrong_arity_is_a_protocol_error_in_a_process() {
-    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     for input in [
         b"VERSION\n".as_slice(),
         b"DEBUG extra\n".as_slice(),
@@ -104,10 +113,8 @@ async fn every_v1_wrong_arity_is_a_protocol_error_in_a_process() {
         b"CHANGES\n".as_slice(),
         b"RESET\n".as_slice(),
     ] {
-        let mut child = Command::new(executable)
+        let mut child = helper_command()
             .env("UNISON_FSMONITOR_BACKEND", "notify")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
             .spawn()
             .expect("start helper");
         child
@@ -130,7 +137,6 @@ async fn every_v1_wrong_arity_is_a_protocol_error_in_a_process() {
 
 #[tokio::test]
 async fn unsupported_version_and_unknown_command_are_protocol_errors_in_a_process() {
-    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     for (input, expected) in [
         (
             b"VERSION 2\n".as_slice(),
@@ -138,10 +144,8 @@ async fn unsupported_version_and_unknown_command_are_protocol_errors_in_a_proces
         ),
         (b"BOGUS\n".as_slice(), "unknown%20command"),
     ] {
-        let mut child = Command::new(executable)
+        let mut child = helper_command()
             .env("UNISON_FSMONITOR_BACKEND", "notify")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
             .spawn()
             .expect("start helper");
         child
@@ -164,17 +168,14 @@ async fn unsupported_version_and_unknown_command_are_protocol_errors_in_a_proces
 
 #[tokio::test]
 async fn oversized_protocol_lines_and_arguments_are_rejected_in_a_process() {
-    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     let oversized_line = format!("DEBUG {}\n", "x".repeat(64 * 1024));
     let oversized_argument = format!("DIR {}\n", "x".repeat(16 * 1024 + 1));
     for (input, expected) in [
         (oversized_line, "line%20exceeds%20maximum%20length"),
         (oversized_argument, "argument%20exceeds%20maximum%20length"),
     ] {
-        let mut child = Command::new(executable)
+        let mut child = helper_command()
             .env("UNISON_FSMONITOR_BACKEND", "notify")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
             .spawn()
             .expect("start helper");
         child
@@ -196,12 +197,8 @@ async fn oversized_protocol_lines_and_arguments_are_rejected_in_a_process() {
 
 #[tokio::test]
 async fn overlong_unterminated_line_is_rejected_before_stdin_closes() {
-    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let mut child = Command::new(executable)
+    let mut child = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("start helper");
     let mut stdin = child.stdin.take().expect("child stdin");
@@ -234,12 +231,8 @@ async fn overlong_unterminated_line_is_rejected_before_stdin_closes() {
 
 #[tokio::test]
 async fn version_start_changes_and_reset_keep_stdout_protocol_only() {
-    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let mut child = Command::new(executable)
+    let mut child = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("start helper");
     let mut stdin = child.stdin.take().expect("child stdin");
@@ -281,19 +274,15 @@ async fn version_start_changes_and_reset_keep_stdout_protocol_only() {
 
 #[tokio::test]
 async fn malformed_input_returns_protocol_error_and_fails() {
-    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let output = Command::new(executable)
+    let output = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .stdin(Stdio::piped())
         .output()
         .await
         .expect("start helper without input");
     assert!(output.status.success());
 
-    let mut child = Command::new(executable)
+    let mut child = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .spawn()
         .expect("start helper");
     child
@@ -312,17 +301,155 @@ async fn malformed_input_returns_protocol_error_and_fails() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn forced_watchman_does_not_fall_back_after_start() {
+async fn two_replicas_wait_cancellation_and_live_events_in_a_process() {
+    let base = std::env::temp_dir().join(format!(
+        "unison-fsmonitor-race-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos()
+    ));
+    let root_one = base.join("one");
+    let root_two = base.join("two");
+    std::fs::create_dir_all(&root_one).expect("create first root");
+    std::fs::create_dir_all(&root_two).expect("create second root");
+
     let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let root = std::env::current_dir().expect("current directory");
-    let input = format!("START replica {} .\n", root.display());
-    let output = Command::new(executable)
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    stdin
+        .write_all(
+            format!(
+                "VERSION 1\nSTART one {} .\nSTART two {} .\nWAIT one\nRESET one\n",
+                root_one.display(),
+                root_two.display()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write session commands");
+    assert_eq!(next_line(&mut stdout).await, "VERSION 1");
+    assert_eq!(next_line(&mut stdout).await, "OK");
+    assert_eq!(next_line(&mut stdout).await, "OK");
+
+    // RESET cleared the pending WAIT for "one" and removed its watches, so
+    // this write must never produce a CHANGES line for "one".
+    std::fs::write(root_one.join("ignored"), b"1").expect("write ignored file");
+    stdin
+        .write_all(b"WAIT two\n")
+        .await
+        .expect("write wait command");
+    std::fs::write(root_two.join("my file"), b"2").expect("write changed file");
+    assert_eq!(next_line(&mut stdout).await, "CHANGES two");
+
+    stdin
+        .write_all(b"CHANGES two\nRESET two\n")
+        .await
+        .expect("write drain and reset commands");
+    drop(stdin);
+    let mut rest = String::new();
+    stdout
+        .read_to_string(&mut rest)
+        .await
+        .expect("read remaining stdout");
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<&str> = rest.lines().collect();
+    assert!(
+        lines.contains(&"RECURSIVE my%20file"),
+        "expected percent-encoded changed path, got: {lines:?}"
+    );
+    assert_eq!(lines.last(), Some(&"DONE"));
+    assert!(!rest.contains("one"), "cancelled replica leaked: {rest}");
+    std::fs::remove_dir_all(base).expect("remove fixture");
+}
+
+#[tokio::test]
+async fn version_and_debug_do_not_initialize_a_backend() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
         .env("UNISON_FSMONITOR_BACKEND", "watchman")
         .env("UNISON_FSMONITOR_WATCHMAN", "/definitely/no/watchman")
         .env("WATCHMAN_SOCK", "/definitely/no/watchman.sock")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(b"VERSION 1\nDEBUG\n")
+        .await
+        .expect("write version and debug commands");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Backend selection is lazy, so VERSION and DEBUG answer without ever
+    // touching the unavailable forced backend.
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "VERSION 1\n");
+}
+
+#[tokio::test]
+async fn auto_without_watchman_falls_back_to_native_notifications() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let root = std::env::current_dir().expect("current directory");
+    let input = format!("START replica {} .\n", root.display());
+    let output = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "auto")
+        .env("UNISON_FSMONITOR_WATCHMAN", "/definitely/no/watchman")
+        .env("WATCHMAN_SOCK", "/definitely/no/watchman.sock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    let mut child = output;
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(input.as_bytes())
+        .await
+        .expect("write start command");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "OK\n");
+}
+
+#[tokio::test]
+async fn forced_watchman_does_not_fall_back_after_start() {
+    let root = std::env::current_dir().expect("current directory");
+    let input = format!("START replica {} .\n", root.display());
+    let output = helper_command()
+        .env("UNISON_FSMONITOR_BACKEND", "watchman")
+        .env("UNISON_FSMONITOR_WATCHMAN", "/definitely/no/watchman")
+        .env("WATCHMAN_SOCK", "/definitely/no/watchman.sock")
         .spawn()
         .expect("start helper");
     let mut child = output;

@@ -19,7 +19,7 @@ pub struct WatchRegistry {
 }
 
 impl WatchRegistry {
-    pub fn add<B: Backend>(
+    pub async fn add<B: Backend>(
         &mut self,
         backend: &mut B,
         logical_id: u64,
@@ -29,15 +29,17 @@ impl WatchRegistry {
             if existing == &path {
                 return Ok(());
             }
-            self.remove(backend, logical_id)?;
+            self.remove(backend, logical_id).await?;
         }
         if let Some(watch) = self.physical.get_mut(&path) {
             watch.owners.insert(logical_id);
         } else {
-            let handle = backend.watch(WatchRequest {
-                logical_id,
-                path: path.clone(),
-            })?;
+            let handle = backend
+                .watch(WatchRequest {
+                    logical_id,
+                    path: path.clone(),
+                })
+                .await?;
             self.physical.insert(
                 path.clone(),
                 PhysicalWatch {
@@ -50,7 +52,7 @@ impl WatchRegistry {
         Ok(())
     }
 
-    pub fn remove<B: Backend>(
+    pub async fn remove<B: Backend>(
         &mut self,
         backend: &mut B,
         logical_id: u64,
@@ -71,18 +73,18 @@ impl WatchRegistry {
                 .physical
                 .remove(&path)
                 .expect("physical watch exists until its final owner is removed");
-            backend.unwatch(physical.handle)?;
+            backend.unwatch(physical.handle).await?;
         }
         Ok(())
     }
 
-    pub fn remove_many<B: Backend>(
+    pub async fn remove_many<B: Backend>(
         &mut self,
         backend: &mut B,
         logical_ids: impl IntoIterator<Item = u64>,
     ) -> Result<(), ProtocolError> {
         for logical_id in logical_ids {
-            self.remove(backend, logical_id)?;
+            self.remove(backend, logical_id).await?;
         }
         Ok(())
     }

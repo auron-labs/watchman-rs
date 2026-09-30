@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
-use crate::backend::{Backend, BackendEvent, BackendWatch, WatchRequest};
+use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
 use crate::protocol::ProtocolError;
 
 /// Recursive native-notification backend. The watcher callback never touches
@@ -21,7 +21,11 @@ pub struct NotifyBackend {
 
 impl NotifyBackend {
     pub fn new() -> Result<Self, ProtocolError> {
-        let (tx, events) = mpsc::channel(256);
+        Self::with_capacity(BackendLimits::default().callback_channel_capacity)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Result<Self, ProtocolError> {
+        let (tx, events) = mpsc::channel(capacity.max(1));
         Ok(Self {
             events,
             event_tx: tx,
@@ -50,7 +54,7 @@ impl NotifyBackend {
 }
 
 impl Backend for NotifyBackend {
-    fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
+    async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
         let path = existing_ancestor(&request.path).ok_or(ProtocolError::InvalidPath)?;
         let tx = self.event_tx.clone();
         let overflowed = Arc::clone(&self.overflowed);
@@ -96,13 +100,13 @@ impl Backend for NotifyBackend {
         Ok(BackendWatch(id))
     }
 
-    fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
+    async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
         self.watches.remove(&watch.0);
         tracing::debug!(watch = watch.0, "removed native recursive watch");
         Ok(())
     }
 
-    fn shutdown(&mut self) -> Result<(), ProtocolError> {
+    async fn shutdown(&mut self) -> Result<(), ProtocolError> {
         self.watches.clear();
         Ok(())
     }
