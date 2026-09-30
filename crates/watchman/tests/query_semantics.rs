@@ -2915,7 +2915,11 @@ fn expected_root_case_sensitivity(root: &std::path::Path) -> bool {
 fn sha1_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha1::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
 }
 
 #[cfg(unix)]
