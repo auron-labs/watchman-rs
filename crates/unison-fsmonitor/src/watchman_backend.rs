@@ -39,6 +39,7 @@ pub struct WatchmanBackend {
 
 struct WatchSlot {
     request: WatchRequest,
+    joined_after: u64,
     cancel: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -129,6 +130,7 @@ impl WatchmanBackend {
     async fn watch_async(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
         let id = self.next;
         self.next = self.next.saturating_add(1);
+        let joined_after = self.event_generation();
         let (cancel, task) = subscribe(
             self.client.clone(),
             self.event_tx.clone(),
@@ -143,6 +145,7 @@ impl WatchmanBackend {
             id,
             WatchSlot {
                 request,
+                joined_after,
                 cancel,
                 task,
             },
@@ -180,6 +183,7 @@ impl WatchmanBackend {
             let mut replacement = HashMap::new();
             let mut failed = false;
             for (id, request) in requests.iter().cloned() {
+                let joined_after = self.event_generation();
                 match subscribe(
                     client.clone(),
                     self.event_tx.clone(),
@@ -196,6 +200,7 @@ impl WatchmanBackend {
                             id,
                             WatchSlot {
                                 request,
+                                joined_after,
                                 cancel,
                                 task,
                             },
@@ -213,13 +218,6 @@ impl WatchmanBackend {
             }
             self.client = client;
             self.watches = replacement;
-            self.next = self
-                .watches
-                .keys()
-                .max()
-                .copied()
-                .unwrap_or_default()
-                .saturating_add(1);
             tracing::warn!("Watchman recovery succeeded; scheduling conservative rescan");
             return Ok(());
         }
@@ -368,13 +366,15 @@ fn queue_event(
 }
 
 /// Whether an event is a terminal failure tagged with a watch the backend no
-/// longer owns. Such an event was queued before `unwatch` removed the watch's
-/// slot; it must be dropped rather than trigger recovery or surface globally.
+/// longer owns, or before its subscription was replaced during recovery.
+/// It must be dropped rather than trigger recovery or surface globally.
 fn is_dead_watch_failure(watches: &HashMap<u64, WatchSlot>, event: &TaggedBackendEvent) -> bool {
     matches!(event.event, BackendEvent::Failed)
-        && event
-            .watch
-            .is_some_and(|watch| !watches.contains_key(&watch.0))
+        && event.watch.is_some_and(|watch| {
+            watches
+                .get(&watch.0)
+                .is_none_or(|slot| event.generation < slot.joined_after)
+        })
 }
 
 /// Collect every overflowed terminal failure, dropping ones whose watch was
@@ -400,9 +400,15 @@ fn take_overflowed_failure(
     live
 }
 
-async fn cancel_slot(slot: WatchSlot) {
+async fn cancel_slot(mut slot: WatchSlot) {
     let _ignored = slot.cancel.send(());
-    let _ignored = timeout(Duration::from_secs(2), slot.task).await;
+    if timeout(Duration::from_secs(2), &mut slot.task)
+        .await
+        .is_err()
+    {
+        slot.task.abort();
+        let _ignored = slot.task.await;
+    }
     tracing::debug!("canceled Watchman subscription");
 }
 
@@ -546,6 +552,7 @@ mod tests {
                     generation: 1,
                     path: PathBuf::from("/watched"),
                 },
+                joined_after: 1,
                 cancel,
                 task: tokio::spawn(async {}),
             },
@@ -598,6 +605,7 @@ mod tests {
                     generation: 1,
                     path: PathBuf::from("/watched"),
                 },
+                joined_after: 1,
                 cancel,
                 task: tokio::spawn(async {}),
             },
@@ -606,6 +614,40 @@ mod tests {
             .expect("live watch failure survives the dead one");
         assert_eq!(live.watch, Some(BackendWatch(7)));
         assert!(failed.lock().expect("failed slot").is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacement_subscription_rejects_old_failures_but_accepts_new_ones() {
+        let mut watches = HashMap::new();
+        let (cancel, _) = oneshot::channel();
+        watches.insert(
+            7,
+            WatchSlot {
+                request: WatchRequest {
+                    logical_id: 1,
+                    generation: 1,
+                    path: PathBuf::from("/watched"),
+                },
+                joined_after: 2,
+                cancel,
+                task: tokio::spawn(async {}),
+            },
+        );
+        let old = queued(Some(BackendWatch(7)), BackendEvent::Failed);
+        assert!(is_dead_watch_failure(&watches, &old));
+        let failed = Mutex::new(HashMap::from([(old.watch, old)]));
+        assert!(take_overflowed_failure(&failed, &watches).is_none());
+        let live = TaggedBackendEvent {
+            watch: Some(BackendWatch(7)),
+            generation: 2,
+            event: BackendEvent::Failed,
+        };
+        assert!(!is_dead_watch_failure(&watches, &live));
+        failed
+            .lock()
+            .expect("failed slot")
+            .insert(live.watch, live.clone());
+        assert_eq!(take_overflowed_failure(&failed, &watches), Some(live));
     }
 
     #[tokio::test]
@@ -623,6 +665,7 @@ mod tests {
                     generation: 1,
                     path: PathBuf::from("/watched"),
                 },
+                joined_after: 1,
                 cancel,
                 task: tokio::spawn(async {}),
             },
