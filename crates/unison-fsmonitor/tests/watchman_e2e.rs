@@ -1,24 +1,27 @@
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
 use tokio::time::timeout;
+
+mod common;
+
+use common::{
+    DaemonFixture, drain, drain_until_marker, drain_until_marker_and_path, helper_command,
+    next_line, reports_path_or_ancestor, stop, wait_and_drain,
+};
+use unison_fsmonitor::watchman_backend::WatchmanBackend;
+use unison_fsmonitor::{Backend, BackendEvent, BackendLimits, WatchRequest};
+use watchman_client::Connector;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchman_backend_recovers_after_restart_and_reset_removes_the_subscription() {
-    let fixture = Fixture::new();
-    let mut daemon = start_daemon(&fixture).await;
-    let helper_bin = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let mut helper = Command::new(helper_bin)
+    let fixture = DaemonFixture::new("restart");
+    let mut daemon = fixture.start_daemon().await;
+    let mut helper = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "watchman")
         .env("WATCHMAN_SOCK", &fixture.socket)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("start helper");
     let mut stdin = helper.stdin.take().expect("helper stdin");
@@ -60,7 +63,7 @@ async fn watchman_backend_recovers_after_restart_and_reset_removes_the_subscript
     );
     stop(&mut daemon).await;
     let _ignored = std::fs::remove_file(&fixture.socket);
-    daemon = start_daemon(&fixture).await;
+    daemon = fixture.start_daemon().await;
     stdin
         .write_all(b"WAIT replica\n")
         .await
@@ -93,15 +96,11 @@ async fn watchman_backend_recovers_after_restart_and_reset_removes_the_subscript
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchman_backend_reports_error_after_recovery_is_exhausted() {
-    let fixture = Fixture::new();
-    let mut daemon = start_daemon(&fixture).await;
-    let helper_bin = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let mut helper = Command::new(helper_bin)
+    let fixture = DaemonFixture::new("exhausted");
+    let mut daemon = fixture.start_daemon().await;
+    let mut helper = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "watchman")
         .env("WATCHMAN_SOCK", &fixture.socket)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("start helper");
     let mut stdin = helper.stdin.take().expect("helper stdin");
@@ -134,20 +133,122 @@ async fn watchman_backend_reports_error_after_recovery_is_exhausted() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchman_backend_injected_recovery_exhausts_quickly() {
+    let fixture = DaemonFixture::new("inject");
+    let mut daemon = fixture.start_daemon().await;
+    let connector = Connector::new().unix_domain_socket(&fixture.socket);
+    let limits = BackendLimits {
+        recovery_delays: [Duration::ZERO; 3],
+        recovery_connect_timeout: Duration::from_millis(50),
+        ..BackendLimits::default()
+    };
+    let mut backend = WatchmanBackend::connect_with_limits(connector, limits)
+        .await
+        .expect("connect injected backend");
+    backend
+        .watch(WatchRequest {
+            logical_id: 1,
+            generation: 1,
+            path: fixture.root.clone(),
+        })
+        .await
+        .expect("register watch");
+
+    stop(&mut daemon).await;
+    let _ignored = std::fs::remove_file(&fixture.socket);
+    let started = std::time::Instant::now();
+    let mut exhausted = false;
+    // Drain the initial subscription batch before the terminal failure.
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), backend.next_event()).await {
+            Ok(Some(tagged)) if matches!(tagged.event, BackendEvent::Failed) => {
+                exhausted = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        exhausted,
+        "injected recovery did not exhaust to a fatal failure"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "recovery ignored the injected schedule"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchman_backend_injected_attempt_count_bounds_retries() {
+    assert_eq!(
+        BackendLimits::default().recovery_attempts,
+        3,
+        "the default recovery schedule still allows three attempts"
+    );
+    let fixture = DaemonFixture::new("attempts");
+    let mut daemon = fixture.start_daemon().await;
+    let connector = Connector::new().unix_domain_socket(&fixture.socket);
+    // A single allowed attempt skips the remaining schedule entirely; if the
+    // count were ignored the 60s entries would hold failure back for minutes.
+    let limits = BackendLimits {
+        recovery_delays: [
+            Duration::ZERO,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ],
+        recovery_attempts: 1,
+        recovery_connect_timeout: Duration::from_millis(50),
+        ..BackendLimits::default()
+    };
+    let mut backend = WatchmanBackend::connect_with_limits(connector, limits)
+        .await
+        .expect("connect injected backend");
+    backend
+        .watch(WatchRequest {
+            logical_id: 1,
+            generation: 1,
+            path: fixture.root.clone(),
+        })
+        .await
+        .expect("register watch");
+
+    stop(&mut daemon).await;
+    let _ignored = std::fs::remove_file(&fixture.socket);
+    let started = std::time::Instant::now();
+    let mut exhausted = false;
+    // Drain the initial subscription batch before the terminal failure.
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), backend.next_event()).await {
+            Ok(Some(tagged)) if matches!(tagged.event, BackendEvent::Failed) => {
+                exhausted = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        exhausted,
+        "injected recovery did not exhaust to a fatal failure"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "recovery ran more than the injected attempt count"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_changes() {
     use std::os::unix::fs::PermissionsExt;
 
-    let fixture = Fixture::new();
-    let mut daemon = start_daemon(&fixture).await;
-    let helper_bin = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let mut helper = Command::new(helper_bin)
+    let fixture = DaemonFixture::new("events");
+    let mut daemon = fixture.start_daemon().await;
+    let mut helper = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "watchman")
         .env("WATCHMAN_SOCK", &fixture.socket)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("start helper");
     let mut stdin = helper.stdin.take().expect("helper stdin");
@@ -259,7 +360,7 @@ async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_ch
 async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
     use std::os::unix::fs::symlink;
 
-    let fixture = Fixture::new();
+    let fixture = DaemonFixture::new("routes");
     let target = fixture.base.join("target");
     std::fs::create_dir_all(&target).expect("create link target");
     std::fs::write(target.join(".watchmanconfig"), "{}\n").expect("write target marker");
@@ -267,14 +368,10 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
     let watched = fixture.root.join("watched.txt");
     std::fs::write(&watched, b"before").expect("create file-root target");
 
-    let mut daemon = start_daemon(&fixture).await;
-    let helper_bin = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let mut helper = Command::new(helper_bin)
+    let mut daemon = fixture.start_daemon().await;
+    let mut helper = helper_command()
         .env("UNISON_FSMONITOR_BACKEND", "watchman")
         .env("WATCHMAN_SOCK", &fixture.socket)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("start helper");
     let mut stdin = helper.stdin.take().expect("helper stdin");
@@ -345,11 +442,10 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
     // test is made.
     std::fs::write(target.join("initial-marker.txt"), b"marker")
         .expect("write initial followed-link marker");
-    drain_until_marker_and_path(
+    drain_until_marker(
         &mut stdin,
         &mut stdout,
         "link",
-        "linked/initial-marker.txt",
         "linked/initial-marker.txt",
         "initial followed-link drain",
     )
@@ -385,227 +481,4 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
         String::from_utf8_lossy(&output.stderr)
     );
     stop(&mut daemon).await;
-}
-
-async fn drain(
-    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    operation: &str,
-) {
-    let _drained = drain_events(stdout, operation).await;
-}
-
-async fn drain_events(
-    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    operation: &str,
-) -> Vec<String> {
-    let mut drained = Vec::new();
-    loop {
-        let line = next_line(stdout, operation).await;
-        if line == "DONE" {
-            return drained;
-        }
-        drained.push(line);
-    }
-}
-
-async fn wait_and_drain(
-    stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    replica: &str,
-    expected: &str,
-    operation: &str,
-) {
-    loop {
-        stdin
-            .write_all(format!("WAIT {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("wait for {operation}: {error}"));
-        assert_eq!(
-            next_line(stdout, operation).await,
-            format!("CHANGES {replica}"),
-            "expected change notification for {operation}"
-        );
-        stdin
-            .write_all(format!("CHANGES {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("drain {operation}: {error}"));
-        let drained = drain_events(stdout, operation).await;
-        if drained
-            .iter()
-            .any(|line| reports_path_or_ancestor(line, expected))
-        {
-            return;
-        }
-    }
-}
-
-async fn drain_until_marker_and_path(
-    stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    replica: &str,
-    marker: &str,
-    expected: &str,
-    operation: &str,
-) -> Vec<String> {
-    let mut drained = Vec::new();
-    let mut saw_marker = false;
-    let mut saw_expected = false;
-    loop {
-        stdin
-            .write_all(format!("WAIT {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("wait for {operation} marker: {error}"));
-        assert_eq!(
-            next_line(stdout, operation).await,
-            format!("CHANGES {replica}"),
-            "expected change notification for {operation} marker"
-        );
-        stdin
-            .write_all(format!("CHANGES {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("drain {operation} marker: {error}"));
-        loop {
-            let line = next_line(stdout, operation).await;
-            if line == "DONE" {
-                break;
-            }
-            saw_marker |= reports_path_or_ancestor(&line, marker);
-            saw_expected |= reports_path_or_ancestor(&line, expected);
-            drained.push(line);
-        }
-        if saw_marker && saw_expected {
-            return drained;
-        }
-    }
-}
-
-async fn next_line(
-    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    operation: &str,
-) -> String {
-    timeout(Duration::from_secs(20), stdout.next_line())
-        .await
-        .unwrap_or_else(|_| panic!("helper response timeout while waiting for {operation}"))
-        .expect("read helper stdout")
-        .expect("helper stdout closed")
-}
-
-fn reports_path_or_ancestor(line: &str, expected: &str) -> bool {
-    line.strip_prefix("RECURSIVE ").is_some_and(|value| {
-        let value = Path::new(value);
-        value.as_os_str().is_empty() || Path::new(expected).starts_with(value)
-    })
-}
-
-async fn start_daemon(fixture: &Fixture) -> Child {
-    let mut child = Command::new(watchman_binary())
-        .args([
-            "--foreground",
-            "--no-save-state",
-            "--unix-listener-path",
-            fixture.socket.to_str().expect("UTF-8 socket path"),
-            "--logfile",
-            fixture.log.to_str().expect("UTF-8 log path"),
-            "--pidfile",
-            fixture.pid.to_str().expect("UTF-8 pid path"),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start daemon");
-    for _ in 0..100 {
-        if tokio::net::UnixStream::connect(&fixture.socket)
-            .await
-            .is_ok()
-        {
-            return child;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    stop(&mut child).await;
-    panic!(
-        "daemon did not accept connections; log: {}",
-        read(&fixture.log)
-    );
-}
-
-fn watchman_binary() -> PathBuf {
-    let test_exe = std::env::current_exe().expect("current test executable");
-    let binary = test_exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target debug directory")
-        .join("watchman");
-    if binary.is_file() {
-        return binary;
-    }
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "-p", "watchman"])
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .status()
-        .expect("build daemon for integration test");
-    assert!(status.success(), "build daemon for integration test");
-    binary
-}
-
-async fn stop(child: &mut Child) {
-    let _ignored = child.kill().await;
-    let _ignored = child.wait().await;
-}
-
-fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
-}
-
-struct Fixture {
-    base: PathBuf,
-    root: PathBuf,
-    socket: PathBuf,
-    log: PathBuf,
-    pid: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        // The daemon rejects socket directories owned by another user. Keep
-        // its isolated runtime tree beneath the workspace rather than under
-        // a sandbox-provided /tmp whose ownership may be remapped.
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .expect("canonicalize workspace root");
-        let base = workspace.join("target").join(format!(
-            // Keep the absolute Unix-domain socket path below its platform
-            // length limit; the runtime directory and socket suffix add 22
-            // bytes after this unique fixture name.
-            "ufm-wm-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system time after epoch")
-                .as_nanos()
-        ));
-        let root = base.join("root");
-        std::fs::create_dir_all(&root).expect("create fixture root");
-        std::fs::write(root.join(".watchmanconfig"), "{}\n").expect("write root marker");
-        // Cargo may place `target` behind a symlink. Watchman canonicalizes
-        // roots, so keep the helper's routing paths in that same namespace.
-        // Keep the runtime socket below the shorter logical target path.
-        let root = root.canonicalize().expect("canonicalize fixture root");
-        Self {
-            // The daemon creates and marks this directory itself; precreating
-            // it would deliberately be rejected by its runtime-dir guard.
-            socket: base.join("runtime").join("watchman.sock"),
-            log: base.join("watchman.log"),
-            pid: base.join("watchman.pid"),
-            base,
-            root,
-        }
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ignored = std::fs::remove_dir_all(&self.base);
-    }
 }
