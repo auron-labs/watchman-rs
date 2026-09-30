@@ -22,7 +22,9 @@ pub mod registry;
 pub mod runtime_backend;
 pub mod watchman_backend;
 
-pub use backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
+pub use backend::{
+    Backend, BackendEvent, BackendLimits, BackendWatch, TaggedBackendEvent, WatchRequest,
+};
 pub use config::{BackendMode, Config};
 pub use monitor::Monitor;
 pub use protocol::{Command, ProtocolError, Response};

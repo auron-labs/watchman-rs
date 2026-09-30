@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::backend::{Backend, BackendEvent, BackendLimits, BackendWatch, WatchRequest};
+use crate::backend::{Backend, BackendLimits, BackendWatch, TaggedBackendEvent, WatchRequest};
 use crate::config::{BackendMode, Config};
 use crate::notify_backend::NotifyBackend;
 use crate::protocol::ProtocolError;
@@ -33,7 +33,7 @@ impl RuntimeBackend {
         }
     }
 
-    pub async fn next_event(&mut self) -> Option<BackendEvent> {
+    pub async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
         match self.selected.as_mut() {
             Some(SelectedBackend::Notify(backend)) => backend.next_event().await,
             Some(SelectedBackend::Watchman(backend)) => backend.next_event().await,
@@ -54,29 +54,22 @@ impl RuntimeBackend {
                 }
                 BackendMode::Watchman => {
                     tracing::debug!("selected forced Watchman backend");
-                    SelectedBackend::Watchman(
-                        connect_watchman(&self.config, self.limits.callback_channel_capacity)
-                            .await?,
-                    )
+                    SelectedBackend::Watchman(connect_watchman(&self.config, self.limits).await?)
                 }
-                BackendMode::Auto => {
-                    match try_connect_watchman(&self.config, self.limits.callback_channel_capacity)
-                        .await
-                    {
-                        Ok(backend) => {
-                            tracing::debug!("selected Watchman backend");
-                            SelectedBackend::Watchman(backend)
-                        }
-                        Err(()) => {
-                            tracing::debug!(
-                                "Watchman unavailable before activation; selected native backend"
-                            );
-                            SelectedBackend::Notify(NotifyBackend::with_capacity(
-                                self.limits.callback_channel_capacity,
-                            )?)
-                        }
+                BackendMode::Auto => match try_connect_watchman(&self.config, self.limits).await {
+                    Ok(backend) => {
+                        tracing::debug!("selected Watchman backend");
+                        SelectedBackend::Watchman(backend)
                     }
-                }
+                    Err(()) => {
+                        tracing::debug!(
+                            "Watchman unavailable before activation; selected native backend"
+                        );
+                        SelectedBackend::Notify(NotifyBackend::with_capacity(
+                            self.limits.callback_channel_capacity,
+                        )?)
+                    }
+                },
             });
         }
         Ok(self.selected.as_mut().expect("selected above"))
@@ -84,6 +77,14 @@ impl RuntimeBackend {
 }
 
 impl Backend for RuntimeBackend {
+    fn event_generation(&self) -> u64 {
+        match self.selected.as_ref() {
+            Some(SelectedBackend::Notify(backend)) => backend.event_generation(),
+            Some(SelectedBackend::Watchman(backend)) => backend.event_generation(),
+            None => 0,
+        }
+    }
+
     async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
         match self.select().await? {
             SelectedBackend::Notify(backend) => backend.watch(request).await,
@@ -110,14 +111,17 @@ impl Backend for RuntimeBackend {
 
 async fn connect_watchman(
     config: &Config,
-    capacity: usize,
+    limits: BackendLimits,
 ) -> Result<WatchmanBackend, ProtocolError> {
-    try_connect_watchman(config, capacity)
+    try_connect_watchman(config, limits)
         .await
         .map_err(|()| ProtocolError::Backend)
 }
 
-async fn try_connect_watchman(config: &Config, capacity: usize) -> Result<WatchmanBackend, ()> {
+async fn try_connect_watchman(
+    config: &Config,
+    limits: BackendLimits,
+) -> Result<WatchmanBackend, ()> {
     let connector = if let Some(path) = &config.watchman {
         watchman_client::Connector::new().watchman_cli_path(path)
     } else if let Some(sibling) = sibling_watchman() {
@@ -125,7 +129,7 @@ async fn try_connect_watchman(config: &Config, capacity: usize) -> Result<Watchm
     } else {
         watchman_client::Connector::new()
     };
-    WatchmanBackend::connect_with_capacity(connector, capacity)
+    WatchmanBackend::connect_with_limits(connector, limits)
         .await
         .map_err(|_| ())
 }

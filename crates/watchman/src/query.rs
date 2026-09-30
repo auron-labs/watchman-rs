@@ -1749,7 +1749,13 @@ impl<'a> QueryRuntime<'a> {
                     Ok(contents) => {
                         let mut hasher = Sha1::new();
                         hasher.update(contents);
-                        json!(format!("{:x}", hasher.finalize()))
+                        json!(
+                            hasher
+                                .finalize()
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>()
+                        )
                     }
                     Err(err)
                         if err.kind() == std::io::ErrorKind::NotFound
@@ -2018,7 +2024,11 @@ mod tests {
     fn sha1hex(contents: &str) -> String {
         let mut hasher = Sha1::new();
         hasher.update(contents.as_bytes());
-        format!("{:x}", hasher.finalize())
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     }
 
     fn query_field_value(response: &Value, field: &str) -> Value {
@@ -2060,7 +2070,7 @@ mod tests {
         let first = execute_query(Arc::clone(&view), &query, None, &[], None, false);
         assert_eq!(
             query_field_value(&first, "content.sha1hex"),
-            json!(sha1hex("one"))
+            json!("fe05bcdcdc4928012781a5f1a2a77cbb5398e106")
         );
 
         let caches = view.expensive_field_caches();
