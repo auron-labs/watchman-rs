@@ -1,10 +1,14 @@
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use tokio::process::{Child, Command};
+use tokio::process::Command;
+
+mod common;
+
+use common::{prepend_path, start_daemon, stop, watchman_binary, workspace_base};
 
 /// A real Unison acceptance test. It is ignored by default because CI must
 /// deliberately provide a compatible Unison binary through `UNISON_BIN`.
@@ -20,7 +24,14 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
         "real acceptance requires a forced notify or watchman backend"
     );
     let mut daemon = if backend == "watchman" {
-        Some(start_watchman(&fixture).await)
+        Some(
+            start_daemon(
+                fixture.socket.as_ref().expect("Watchman fixture socket"),
+                &fixture.log,
+                &fixture.pid,
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -104,66 +115,6 @@ async fn assert_watchman_backend_selected(fixture: &Fixture) {
     );
 }
 
-async fn start_watchman(fixture: &Fixture) -> Child {
-    let socket = fixture.socket.as_ref().expect("Watchman fixture socket");
-    let mut child = Command::new(watchman_binary())
-        .args([
-            "--foreground",
-            "--no-save-state",
-            "--unix-listener-path",
-            socket.to_str().expect("UTF-8 socket path"),
-            "--logfile",
-            fixture.log.to_str().expect("UTF-8 log path"),
-            "--pidfile",
-            fixture.pid.to_str().expect("UTF-8 pid path"),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start Watchman daemon");
-    for _ in 0..100 {
-        if tokio::net::UnixStream::connect(socket).await.is_ok() {
-            return child;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    stop(&mut child).await;
-    panic!("Watchman daemon did not accept connections");
-}
-
-fn watchman_binary() -> PathBuf {
-    let test_exe = std::env::current_exe().expect("current test executable");
-    let binary = test_exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target debug directory")
-        .join("watchman");
-    if binary.is_file() {
-        return binary;
-    }
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "-p", "watchman"])
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .status()
-        .expect("build daemon for Unison acceptance");
-    assert!(status.success(), "build daemon for Unison acceptance");
-    binary
-}
-
-fn prepend_path(directory: &Path) -> std::ffi::OsString {
-    let mut paths = vec![directory.to_path_buf()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    std::env::join_paths(paths).expect("valid PATH entries")
-}
-
-async fn stop(child: &mut Child) {
-    let _ignored = child.kill().await;
-    let _ignored = child.wait().await;
-}
-
 struct Fixture {
     base: PathBuf,
     bin: PathBuf,
@@ -177,18 +128,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .expect("canonicalize workspace root");
-        let base = workspace.join("target").join(format!(
-            "ufm-unison-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system time after epoch")
-                .as_nanos()
-        ));
+        let base = workspace_base("unison");
         let bin = base.join("bin");
         let home = base.join("home");
         let left = base.join("left");
