@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::protocol::ProtocolError;
 
@@ -62,6 +63,14 @@ pub trait Backend: Send {
 pub struct BackendLimits {
     pub callback_channel_capacity: usize,
     pub max_pending_paths: usize,
+    /// Reconnect back-off schedule exhausted before a backend reports
+    /// terminal failure.
+    pub recovery_delays: [Duration; 3],
+    /// Bounded number of reconnect attempts, capped at the length of
+    /// `recovery_delays`.
+    pub recovery_attempts: usize,
+    /// Bound on each reconnect's connect-plus-version probe.
+    pub recovery_connect_timeout: Duration,
 }
 
 impl Default for BackendLimits {
@@ -69,6 +78,13 @@ impl Default for BackendLimits {
         Self {
             callback_channel_capacity: 256,
             max_pending_paths: 4_096,
+            recovery_delays: [
+                Duration::from_millis(100),
+                Duration::from_millis(500),
+                Duration::from_secs(2),
+            ],
+            recovery_attempts: 3,
+            recovery_connect_timeout: Duration::from_secs(2),
         }
     }
 }
