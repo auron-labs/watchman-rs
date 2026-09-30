@@ -411,6 +411,30 @@ async fn version_and_debug_do_not_initialize_a_backend() {
 }
 
 #[tokio::test]
+async fn broken_stdout_terminates_the_helper() {
+    let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
+    let mut child = Command::new(executable)
+        .env("UNISON_FSMONITOR_BACKEND", "notify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start helper");
+    // Close the read end: the next response write hits EPIPE and the checked
+    // writer must terminate the process rather than log and continue.
+    drop(child.stdout.take());
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(b"VERSION 1\n")
+        .await
+        .expect("write version command");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().await.expect("wait helper");
+    assert!(!output.status.success());
+}
+
+#[tokio::test]
 async fn auto_without_watchman_falls_back_to_native_notifications() {
     let executable = env!("CARGO_BIN_EXE_unison-fsmonitor");
     let root = std::env::current_dir().expect("current directory");
