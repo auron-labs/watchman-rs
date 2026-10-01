@@ -51,6 +51,11 @@ From the source tree, tests are concentrated around:
 
 ## Practical tips
 
+Run real Git, Jest, Django, Metro, and Mercurial checks against both daemons with
+`python3 scripts/run-downstream-boat.py`. See the
+[downstream sandbox guide](downstream-sandbox-plan.md) for Boat setup, selecting
+projects, output, and the remaining qualification scenarios.
+
 - Many tests mutate environment variables such as `WATCHMAN_SOCK` and `WATCHMAN_RUST_EXIT_AFTER_BIND`, so follow the existing locking patterns in test helpers when adding new env-sensitive tests.
 - If a test depends on root discovery, create a `.watchmanconfig` file in the temp root.
 - Helper protocol and native-notification coverage lives in

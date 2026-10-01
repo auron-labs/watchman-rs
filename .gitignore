@@ -236,3 +236,6 @@ rustc-ice-*.txt
 /parity.log
 __pycache__/
 *.py[cod]
+/litho.toml
+/.litho/
+/litho.docs/

@@ -116,11 +116,11 @@ async fn foreground_named_pipe_handles_framing_concurrent_clients_and_shutdown()
         .version()
         .await
         .expect("client should receive a version response over the named pipe");
-    assert_eq!(client_version.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(client_version.version, watchman::PROTOCOL_VERSION);
     drop(client);
 
     let version = request_json(&pipe, serde_json::json!(["version"])).await;
-    assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(version["version"], watchman::PROTOCOL_VERSION);
 
     let sockname = request_json(&pipe, serde_json::json!(["get-sockname"])).await;
     assert_eq!(sockname["sockname"], pipe.display().to_string());
@@ -164,7 +164,7 @@ async fn foreground_named_pipe_handles_framing_concurrent_clients_and_shutdown()
     );
     let bser_response: serde_json::Value = serde_json::from_slice(&bser_client.stdout)
         .expect("BSER response should be rendered as JSON");
-    assert_eq!(bser_response["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(bser_response["version"], watchman::PROTOCOL_VERSION);
 
     let shutdown = request_json(&pipe, serde_json::json!(["shutdown-server"])).await;
     assert_eq!(shutdown["shutdown-server"], true);

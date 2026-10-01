@@ -70,6 +70,12 @@ Rust query engine's internal cookie-debug object. The `BUILDINFO` value remains
 available to standalone Rust diagnostics, and the client keeps optional
 response fields tolerant for other Watchman servers.
 
+The current source reports `4.9.0` in protocol `version` fields so clients with
+legacy minimum-version checks, including Django, can select Watchman. This is
+separate from the Rust crate version reported by `watchman --version` and
+diagnostics. Capability negotiation and the qualification scope below still
+determine which features are supported.
+
 The relevant defaults are root markers `.watchmanconfig`, `.hg`, `.git`, and
 `.svn`; the owner socket is `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock`
 or `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sock` when the runtime directory is

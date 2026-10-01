@@ -344,7 +344,11 @@ fn subscribe_fixtures_match_live_protocol_state_envelopes() {
             sockname,
         )
         .envelopes();
-    assert_eq!(duplicate.len(), 1, "duplicate subscribe should warn once");
+    assert_eq!(
+        duplicate.len(),
+        2,
+        "duplicate subscribe should warn and replay results"
+    );
 
     let expected = [
         ("subscribe-initial-response", &subscribe[0]),

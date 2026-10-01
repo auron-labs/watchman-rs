@@ -54,6 +54,9 @@ pub mod watcher_fsevents;
 pub mod watcher_linux;
 
 pub(crate) const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Watchman compatibility version reported on the wire for legacy client gates.
+/// The CLI's `--version` and diagnostics report the Rust package version.
+pub const PROTOCOL_VERSION: &str = "4.9.0";
 pub const BUILDINFO: &str = match option_env!("WATCHMAN_BUILDINFO") {
     Some(buildinfo) => buildinfo,
     None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),

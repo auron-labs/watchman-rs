@@ -368,7 +368,7 @@ fn duplicate_subscription_names_must_be_unique_and_unsubscribe_cleanup_do_not_le
 }
 
 #[test]
-fn duplicate_subscribe_warns_by_default_and_preserves_original_subscription() {
+fn duplicate_subscribe_warns_and_replaces_the_query_with_initial_results() {
     let root = configured_temp_root(
         "duplicate-warning-default",
         br#"{"enforce_unique_subscription_names":false}
@@ -376,13 +376,15 @@ fn duplicate_subscribe_warns_by_default_and_preserves_original_subscription() {
     );
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
+    std::fs::write(root.join("lemon"), b"original").unwrap();
+    std::fs::write(root.join("banana"), b"replacement").unwrap();
 
     let _ = state.handle_request_for_session(
         &mut session,
         &[json!("watch-project"), json!(root.clone())],
         "/tmp/sock",
     );
-    let original = subscribe_with_query(
+    let _ = subscribe_with_query(
         &mut state,
         &mut session,
         &root,
@@ -401,8 +403,8 @@ fn duplicate_subscribe_warns_by_default_and_preserves_original_subscription() {
         )
         .envelopes();
 
-    assert_eq!(duplicate.len(), 1);
-    assert_eq!(duplicate[0]["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(duplicate.len(), 2);
+    assert_eq!(duplicate[0]["version"], json!(watchman::PROTOCOL_VERSION));
     assert_eq!(duplicate[0]["subscribe"], json!("sub"));
     assert!(duplicate[0].get("clock").is_some());
     assert_eq!(duplicate[0]["asserted-states"], json!([]));
@@ -413,7 +415,13 @@ fn duplicate_subscribe_warns_by_default_and_preserves_original_subscription() {
     assert!(duplicate[0].get("error").is_none());
     assert!(duplicate[0].get("unilateral").is_none());
 
-    assert_subscription_preserved(&session, &original);
+    assert_eq!(duplicate[1]["subscription"], "sub");
+    assert_eq!(duplicate[1]["files"], json!(["banana"]));
+    assert_eq!(session.subscriptions().subscriptions.len(), 1);
+    assert_eq!(
+        session.subscriptions().subscriptions["sub"].query["expression"],
+        json!(["name", "banana"]),
+    );
 }
 
 #[test]
@@ -551,7 +559,7 @@ fn duplicate_subscribe_with_enforcement_returns_error_and_preserves_original_sub
         .envelopes();
 
     assert_eq!(duplicate.len(), 1);
-    assert_eq!(duplicate[0]["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(duplicate[0]["version"], json!(watchman::PROTOCOL_VERSION));
     assert_eq!(
         duplicate[0]["error"],
         json!("subscription name 'sub' is not unique")
@@ -598,7 +606,7 @@ fn duplicate_subscribe_with_wrong_type_config_returns_error_and_preserves_origin
         .envelopes();
 
     assert_eq!(duplicate.len(), 1);
-    assert_eq!(duplicate[0]["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(duplicate[0]["version"], json!(watchman::PROTOCOL_VERSION));
     assert_eq!(
         duplicate[0]["error"],
         json!(

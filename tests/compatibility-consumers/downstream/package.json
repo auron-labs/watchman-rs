@@ -1,0 +1,11 @@
+{
+  "name": "watchman-downstream-smoke-tests",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "fb-watchman": "2.0.2",
+    "jest": "30.2.0",
+    "metro": "0.87.0",
+    "metro-config": "0.87.0"
+  }
+}

@@ -49,7 +49,7 @@ pub fn cache_stats_response(root: &WatchedRoot, command: &str) -> serde_json::Va
     };
 
     let mut response = json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
     });
 
     response
@@ -87,7 +87,7 @@ pub fn root_status(root: &WatchedRoot) -> serde_json::Value {
 
 pub fn debug_status(roots: &RootRegistry, session: &ClientSession) -> serde_json::Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "roots": roots
             .active_roots()
             .into_iter()
@@ -99,7 +99,7 @@ pub fn debug_status(roots: &RootRegistry, session: &ClientSession) -> serde_json
 
 pub fn watcher_info(root: &WatchedRoot) -> serde_json::Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "watcher-debug-info": {
             "root": root.canonical_path(),
             "watcher": root.backend_name().unwrap_or_else(|| root.watcher().to_string()),

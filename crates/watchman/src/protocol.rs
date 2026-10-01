@@ -364,7 +364,7 @@ impl ProtocolState {
         }
         if cmd == COMMAND_GET_PID {
             return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION, "pid": std::process::id()}),
+                json!({"version":crate::PROTOCOL_VERSION, "pid": std::process::id()}),
             ]);
         }
         if cmd == COMMAND_GET_LOG {
@@ -372,7 +372,7 @@ impl ProtocolState {
         }
         if cmd == COMMAND_LIST_CAPABILITIES {
             return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION, "capabilities": capability_list()}),
+                json!({"version":crate::PROTOCOL_VERSION, "capabilities": capability_list()}),
             ]);
         }
         if cmd == COMMAND_VERSION {
@@ -386,7 +386,7 @@ impl ProtocolState {
             }
             signals::request_shutdown();
             return SessionResponse::immediate(vec![json!({
-                "version":crate::PACKAGE_VERSION,
+                "version":crate::PROTOCOL_VERSION,
                 "shutdown-server": true
             })]);
         }
@@ -404,7 +404,7 @@ impl ProtocolState {
                 .map(|root| crate::protocol_value::path_value(root))
                 .collect();
             return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION, "roots": roots}),
+                json!({"version":crate::PROTOCOL_VERSION, "roots": roots}),
             ]);
         }
         if cmd == COMMAND_CLOCK {
@@ -454,7 +454,7 @@ impl ProtocolState {
                 .map(|root| crate::protocol_value::path_value(root))
                 .collect();
             return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION, "roots": roots}),
+                json!({"version":crate::PROTOCOL_VERSION, "roots": roots}),
             ]);
         }
         if cmd == COMMAND_SUBSCRIBE {
@@ -493,15 +493,24 @@ impl ProtocolState {
             if initial.get("error").is_some() {
                 return SessionResponse::immediate(vec![initial]);
             }
-            if session.has_seen_subscription(sub) {
-                return SessionResponse::immediate(vec![duplicate_subscription_response(
+            let duplicate_response = if session.has_seen_subscription(sub) {
+                let response = duplicate_subscription_response(
                     &root.root,
                     sub,
                     json!(root.root.current_clock_string()),
                     root.root.asserted_states().into_iter().collect(),
                     true,
-                )]);
-            }
+                );
+                if response.get("error").is_some() {
+                    return SessionResponse::immediate(vec![response]);
+                }
+                // A warning still accepts the new query and replays its since
+                // range. Django uses this to refresh watches after requests.
+                session.subscriptions_mut().unsubscribe(sub);
+                Some(response)
+            } else {
+                None
+            };
             if let Err(err) = session.subscriptions_mut().register(
                 sub,
                 root.root.canonical_path().to_path_buf(),
@@ -517,12 +526,14 @@ impl ProtocolState {
             }
             session.remember_subscription(sub);
             let immediate = vec![
-                subscribe_response(
-                    sub,
-                    json!(root.root.current_clock_string()),
-                    root.root.asserted_states().into_iter().collect(),
-                    None,
-                ),
+                duplicate_response.unwrap_or_else(|| {
+                    subscribe_response(
+                        sub,
+                        json!(root.root.current_clock_string()),
+                        root.root.asserted_states().into_iter().collect(),
+                        None,
+                    )
+                }),
                 unilateral_response(
                     sub,
                     root.root.canonical_path(),
@@ -540,7 +551,7 @@ impl ProtocolState {
             session.subscriptions_mut().unsubscribe(sub);
             session.forget_subscription(sub);
             return SessionResponse::immediate(vec![
-                json!({"version":crate::PACKAGE_VERSION,"unsubscribe":sub}),
+                json!({"version":crate::PROTOCOL_VERSION,"unsubscribe":sub}),
             ]);
         }
         if cmd == COMMAND_FLUSH_SUBSCRIPTIONS {
@@ -795,7 +806,7 @@ impl ProtocolState {
                     return command_error(&format!("failed to sync delegated C++ daemon: {err}"));
                 }
                 let mut response = json!({
-                    "version": crate::PACKAGE_VERSION,
+                    "version": crate::PROTOCOL_VERSION,
                     "watch": crate::protocol_value::path_value(root.canonical_path()),
                     "watcher": root.watcher(),
                 });
@@ -832,7 +843,7 @@ impl ProtocolState {
                     return command_error(&format!("failed to sync delegated C++ daemon: {err}"));
                 }
                 let mut response = serde_json::Map::new();
-                response.insert("version".to_string(), json!(crate::PACKAGE_VERSION));
+                response.insert("version".to_string(), json!(crate::PROTOCOL_VERSION));
                 response.insert(
                     "watch".to_string(),
                     crate::protocol_value::path_value(resolution.root.canonical_path()),
@@ -885,7 +896,7 @@ impl ProtocolState {
             root.root.current_clock_string()
         };
 
-        json!({"version":crate::PACKAGE_VERSION, "clock": clock})
+        json!({"version":crate::PROTOCOL_VERSION, "clock": clock})
     }
 
     fn handle_find(
@@ -935,7 +946,7 @@ impl ProtocolState {
         remove_query_debug(&mut response);
         attach_root_warning(&mut response, root.root.warning());
         let mut response = json!({
-            "version": crate::PACKAGE_VERSION,
+            "version": crate::PROTOCOL_VERSION,
             "clock": response["clock"].clone(),
             "files": response["files"].clone(),
         });
@@ -972,7 +983,7 @@ impl ProtocolState {
                         ));
                     }
                     json!({
-                        "version": crate::PACKAGE_VERSION,
+                        "version": crate::PROTOCOL_VERSION,
                         "watch-del": true,
                         "root": crate::protocol_value::path_value(root.canonical_path()),
                     })
@@ -1143,7 +1154,7 @@ impl ProtocolState {
             Err(err) => return command_error(&format!("failed to load config: {err}")),
         };
         json!({
-            "version": crate::PACKAGE_VERSION,
+            "version": crate::PROTOCOL_VERSION,
             "config": config,
         })
     }
@@ -1212,7 +1223,7 @@ impl ProtocolState {
         }
 
         envelopes.push(json!({
-            "version": crate::PACKAGE_VERSION,
+            "version": crate::PROTOCOL_VERSION,
             "clock": root.root.current_clock_string(),
             "synced": synced,
             "no_sync_needed": no_sync_needed,
@@ -1231,9 +1242,9 @@ impl ProtocolState {
         entering: bool,
     ) -> Vec<serde_json::Value> {
         let mut response = if entering {
-            vec![json!({"version":crate::PACKAGE_VERSION,"state-enter":name})]
+            vec![json!({"version":crate::PROTOCOL_VERSION,"state-enter":name})]
         } else {
-            vec![json!({"version":crate::PACKAGE_VERSION,"state-leave":name})]
+            vec![json!({"version":crate::PROTOCOL_VERSION,"state-leave":name})]
         };
 
         for (sub_name, entry) in &session.subscriptions().subscriptions {
@@ -1243,7 +1254,7 @@ impl ProtocolState {
                 continue;
             }
             let mut pdu = json!({
-                "version": crate::PACKAGE_VERSION,
+                "version": crate::PROTOCOL_VERSION,
                 "subscription": sub_name,
                 "root": crate::protocol_value::path_value(root),
                 "clock": clock,
@@ -1281,7 +1292,7 @@ impl ProtocolState {
                 })
                 .map(|(sub_name, _)| {
                     let mut pdu = json!({
-                        "version": crate::PACKAGE_VERSION,
+                        "version": crate::PROTOCOL_VERSION,
                         "subscription": sub_name,
                         "root": crate::protocol_value::path_value(transition.root),
                         "clock": transition.clock,
@@ -1371,16 +1382,6 @@ impl ProtocolState {
             Err(err) => return SessionResponse::immediate(vec![query_error(&err)]),
         };
 
-        if session.has_seen_subscription(sub) {
-            return SessionResponse::immediate(vec![duplicate_subscription_response(
-                &root.root,
-                sub,
-                scm.clock.clone(),
-                root.root.asserted_states().into_iter().collect(),
-                true,
-            )]);
-        }
-
         let initial = crate::query::execute_query(
             root.root.view(),
             &query,
@@ -1391,6 +1392,26 @@ impl ProtocolState {
         );
         if initial.get("error").is_some() {
             return SessionResponse::immediate(vec![initial]);
+        }
+        let mut response = subscribe_response(
+            sub,
+            scm.clock.clone(),
+            root.root.asserted_states().into_iter().collect(),
+            scm.saved_state_info.clone(),
+        );
+        if session.has_seen_subscription(sub) {
+            let duplicate = duplicate_subscription_response(
+                &root.root,
+                sub,
+                scm.clock.clone(),
+                root.root.asserted_states().into_iter().collect(),
+                true,
+            );
+            if duplicate.get("error").is_some() {
+                return SessionResponse::immediate(vec![duplicate]);
+            }
+            response["warning"] = duplicate["warning"].clone();
+            session.subscriptions_mut().unsubscribe(sub);
         }
         if let Err(err) = session.subscriptions_mut().register(
             sub,
@@ -1410,12 +1431,7 @@ impl ProtocolState {
         let initial_since = scm_initial_since(&scm.clock);
 
         SessionResponse::immediate(vec![
-            subscribe_response(
-                sub,
-                scm.clock.clone(),
-                root.root.asserted_states().into_iter().collect(),
-                scm.saved_state_info.clone(),
-            ),
+            response,
             unilateral_response(
                 sub,
                 root.root.canonical_path(),
@@ -1463,7 +1479,7 @@ impl ProtocolState {
                     return command_error(&format!("failed to sync delegated C++ daemon: {err}"));
                 }
                 json!({
-                    "version": crate::PACKAGE_VERSION,
+                    "version": crate::PROTOCOL_VERSION,
                     "triggerid": name,
                     "disposition": disposition.as_str(),
                 })
@@ -1488,7 +1504,7 @@ impl ProtocolState {
                 return command_error(&format!("failed to sync delegated C++ daemon: {err}"));
             }
         }
-        json!({"version":crate::PACKAGE_VERSION, "deleted": deleted, "trigger": name})
+        json!({"version":crate::PROTOCOL_VERSION, "deleted": deleted, "trigger": name})
     }
 
     fn handle_trigger_list(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -1505,7 +1521,7 @@ impl ProtocolState {
             }
         };
         json!({
-            "version": crate::PACKAGE_VERSION,
+            "version": crate::PROTOCOL_VERSION,
             "triggers": self.triggers.list(root.root.canonical_path()),
         })
     }
@@ -1537,7 +1553,7 @@ impl ProtocolState {
             .unwrap_or_else(|| std::io::Error::other("Cannot allocate memory"));
         poison::set_poison_state(path, std::time::SystemTime::now(), syscall, &err);
         json!({
-            "version": crate::PACKAGE_VERSION,
+            "version": crate::PROTOCOL_VERSION,
             "poison": poison::poisoned_reason().unwrap_or_default(),
         })
     }
@@ -1575,7 +1591,7 @@ impl ProtocolState {
         });
 
         json!({
-            "version": crate::PACKAGE_VERSION,
+            "version": crate::PROTOCOL_VERSION,
             "root": crate::protocol_value::path_value(root.root.canonical_path()),
             "root_status": debug_cmds::root_status(&root.root),
             "warning": root.root.warning(),
@@ -1595,7 +1611,7 @@ impl ProtocolState {
         root.root.mark_debug_recrawl();
         self.pending_subscription_roots
             .insert(root.root.canonical_path().to_path_buf());
-        json!({"version":crate::PACKAGE_VERSION, "recrawl": true})
+        json!({"version":crate::PROTOCOL_VERSION, "recrawl": true})
     }
 
     fn handle_debug_show_cursors(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -1605,7 +1621,7 @@ impl ProtocolState {
         let Some(root) = self.resolve_root(request) else {
             return command_error(&watched_root_resolution_error(request));
         };
-        json!({"version":crate::PACKAGE_VERSION, "cursors": root.root.view().named_cursors()})
+        json!({"version":crate::PROTOCOL_VERSION, "cursors": root.root.view().named_cursors()})
     }
 
     fn handle_debug_ageout(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -1619,7 +1635,7 @@ impl ProtocolState {
             return command_error("third argument to 'debug-ageout' must be an integer");
         };
         root.root.view().perform_age_out(min_age);
-        json!({"version":crate::PACKAGE_VERSION, "ageout": true})
+        json!({"version":crate::PROTOCOL_VERSION, "ageout": true})
     }
 
     fn handle_debug_drop_privs(
@@ -1633,7 +1649,7 @@ impl ProtocolState {
         if !session.is_owner() {
             return command_error("you must be the process owner to execute 'debug-drop-privs'");
         }
-        json!({"version":crate::PACKAGE_VERSION, "owner": session.drop_privileges()})
+        json!({"version":crate::PROTOCOL_VERSION, "owner": session.drop_privileges()})
     }
 
     fn handle_debug_set_parallel_crawl(
@@ -1650,7 +1666,7 @@ impl ProtocolState {
             return command_error("third argument to 'debug-set-parallel-crawl' must be a boolean");
         };
         root.root.set_parallel_crawl(enabled);
-        json!({"version":crate::PACKAGE_VERSION, "enable_parallel_crawl": root.root.parallel_crawl_enabled()})
+        json!({"version":crate::PROTOCOL_VERSION, "enable_parallel_crawl": root.root.parallel_crawl_enabled()})
     }
 
     fn handle_debug_set_subscriptions_paused(
@@ -1667,7 +1683,7 @@ impl ProtocolState {
             );
         };
         match session.subscriptions_mut().debug_set_paused(paused) {
-            Ok(paused) => json!({"version":crate::PACKAGE_VERSION, "paused": paused}),
+            Ok(paused) => json!({"version":crate::PROTOCOL_VERSION, "paused": paused}),
             Err(err) => command_error(&err),
         }
     }
@@ -1681,7 +1697,7 @@ impl ProtocolState {
             return command_error(&watched_root_resolution_error(request));
         };
         json!({
-            "version":crate::PACKAGE_VERSION,
+            "version":crate::PROTOCOL_VERSION,
             "root": crate::protocol_value::path_value(root.root.canonical_path()),
             "subscriptions": session.subscriptions().debug_subscriptions_for_root(root.root.canonical_path()),
             "unilateral_info": {"queued": 0},
@@ -1703,7 +1719,7 @@ impl ProtocolState {
             }
         }
         json!({
-            "version":crate::PACKAGE_VERSION,
+            "version":crate::PROTOCOL_VERSION,
             "root": crate::protocol_value::path_value(root.root.canonical_path()),
             "states": states,
         })
@@ -1735,7 +1751,7 @@ impl ProtocolState {
             return command_error(&watched_root_resolution_error(request));
         };
         root.root.view().clear_watcher_debug_info();
-        json!({"version":crate::PACKAGE_VERSION})
+        json!({"version":crate::PROTOCOL_VERSION})
     }
 
     fn handle_debug_cache_stats(
@@ -1763,7 +1779,7 @@ impl ProtocolState {
             return command_error(&format!("invalid log level for '{command}'"));
         };
         logging::set_log_level(level);
-        json!({"version":crate::PACKAGE_VERSION, "log_level": level.as_str()})
+        json!({"version":crate::PROTOCOL_VERSION, "log_level": level.as_str()})
     }
 
     fn handle_log(&self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -1782,7 +1798,7 @@ impl ProtocolState {
         if let Err(err) = logging::write_log(level, text) {
             return command_error(&format!("failed to write log: {err}"));
         }
-        json!({"version":crate::PACKAGE_VERSION, "logged": true})
+        json!({"version":crate::PROTOCOL_VERSION, "logged": true})
     }
 
     fn handle_get_log(&self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -1790,7 +1806,7 @@ impl ProtocolState {
             return command_error("wrong number of arguments to 'get-log'");
         }
         json!({
-            "version": crate::PACKAGE_VERSION,
+            "version": crate::PROTOCOL_VERSION,
             "log": logging::log_path()
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
@@ -2267,7 +2283,7 @@ impl ProtocolState {
                 session_id,
                 removed.iter().map(|name| {
                     json!({
-                        "version": crate::PACKAGE_VERSION,
+                        "version": crate::PROTOCOL_VERSION,
                         "subscription": name,
                         "unilateral": true,
                         "canceled": true,
@@ -2557,7 +2573,7 @@ pub fn handle_client_mode_request(
     match cmd {
         COMMAND_VERSION => Some(vec![version_response(request)]),
         COMMAND_LIST_CAPABILITIES => Some(vec![json!({
-            "version": crate::PACKAGE_VERSION,
+            "version": crate::PROTOCOL_VERSION,
             "capabilities": capability_list(),
         })]),
         COMMAND_GET_SOCKNAME => Some(vec![get_sockname_response(sockname)]),
@@ -2571,14 +2587,14 @@ pub fn handle_client_mode_request(
 
 fn get_sockname_response(sockname: &str) -> serde_json::Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "sockname": sockname,
     })
 }
 
 fn unknown_command(cmd: &str) -> serde_json::Value {
     json!({
-        "version":crate::PACKAGE_VERSION,
+        "version":crate::PROTOCOL_VERSION,
         "error": format!("watchman::CommandValidationError: failed to validate command: unknown command {}", cmd)
     })
 }
@@ -2613,7 +2629,7 @@ fn validate_request_slice(request: &[serde_json::Value]) -> Result<&str, serde_j
 
 fn command_validation_error(message: &str) -> serde_json::Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "error": format!("watchman::CommandValidationError: failed to validate command: {message}")
     })
 }
@@ -2634,7 +2650,7 @@ fn handle_client_mode_find(request: &[serde_json::Value]) -> serde_json::Value {
 
     let response = crate::query::execute_query(root.root.view(), &query, None, &[], None, false);
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "clock": response["clock"].clone(),
         "files": response["files"].clone(),
     })
@@ -2694,7 +2710,7 @@ fn inject_relative_root(
 }
 
 fn command_error(message: &str) -> serde_json::Value {
-    json!({"version":crate::PACKAGE_VERSION, "error": message})
+    json!({"version":crate::PROTOCOL_VERSION, "error": message})
 }
 
 fn remove_query_debug(response: &mut serde_json::Value) {
@@ -2714,7 +2730,7 @@ fn attach_root_warning(response: &mut serde_json::Value, warning: Option<String>
 
 fn query_parse_error(message: &str) -> serde_json::Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "error": format!("watchman::QueryParseError: failed to parse query: {message}")
     })
 }
@@ -3089,7 +3105,7 @@ fn subscribe_response(
     saved_state_info: Option<Value>,
 ) -> Value {
     let mut response = json!({
-        "version":crate::PACKAGE_VERSION,
+        "version":crate::PROTOCOL_VERSION,
         "subscribe":name,
         "clock":clock,
         "asserted-states":asserted_states,
@@ -3136,7 +3152,7 @@ fn unilateral_response(
     files: Value,
 ) -> Value {
     let mut response = json!({
-        "version":crate::PACKAGE_VERSION,
+        "version":crate::PROTOCOL_VERSION,
         "subscription":name,
         "root":crate::protocol_value::path_value(root),
         "unilateral":true,
@@ -3195,7 +3211,7 @@ fn version_response(request: &[serde_json::Value]) -> serde_json::Value {
     let mut response = serde_json::Map::new();
     response.insert(
         "version".to_string(),
-        serde_json::Value::String(crate::PACKAGE_VERSION.to_string()),
+        serde_json::Value::String(crate::PROTOCOL_VERSION.to_string()),
     );
     if requested_capabilities {
         response.insert(
@@ -3485,7 +3501,7 @@ mod tests {
             handle_client_mode_request(&[json!("get-sockname")], "/tmp/watchman.sock").unwrap();
 
         let response = responses.into_iter().next().unwrap();
-        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert_eq!(response["version"], crate::PROTOCOL_VERSION);
         assert_eq!(response["sockname"], "/tmp/watchman.sock");
         assert!(response.get("unix_domain").is_none());
     }

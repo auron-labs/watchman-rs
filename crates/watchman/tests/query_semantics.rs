@@ -404,6 +404,94 @@ fn query_since_tick_returns_changed_files_and_requested_metadata() {
 }
 
 #[test]
+fn query_deleted_files_retain_metadata_for_downstream_consumers() {
+    let root = temp_root("query-deleted-metadata");
+    std::fs::write(root.join("one.test.js"), b"initial").unwrap();
+    std::fs::write(root.join("cold.test.js"), b"initial crawl only").unwrap();
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+
+    // Cover both initial crawl metadata and metadata refreshed by notifications.
+    std::fs::write(root.join("one.test.js"), b"modified contents").unwrap();
+    std::fs::write(root.join("two.test.js"), b"created").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![
+            FileChange {
+                path: root.join("one.test.js"),
+                kind: FileChangeKind::Modify
+            },
+            FileChange {
+                path: root.join("two.test.js"),
+                kind: FileChangeKind::Create
+            },
+        ]),
+    ));
+    let fields = json!([
+        "name", "exists", "type", "mode", "mtime", "mtime_ms", "size"
+    ]);
+    let before = state.handle_request(
+        &[
+            json!("query"),
+            json!(root.clone()),
+            json!({"fields": fields, "sync_timeout": 0}),
+        ],
+        "/tmp/sock",
+    );
+    std::fs::rename(root.join("one.test.js"), root.join("renamed.test.js")).unwrap();
+    std::fs::remove_file(root.join("two.test.js")).unwrap();
+    std::fs::remove_file(root.join("cold.test.js")).unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        &root,
+        WatcherOutcome::ApplyEvents(vec![
+            FileChange {
+                path: root.join("one.test.js"),
+                kind: FileChangeKind::Delete
+            },
+            FileChange {
+                path: root.join("renamed.test.js"),
+                kind: FileChangeKind::Create
+            },
+            FileChange {
+                path: root.join("two.test.js"),
+                kind: FileChangeKind::Delete
+            },
+            FileChange {
+                path: root.join("cold.test.js"),
+                kind: FileChangeKind::Delete
+            },
+        ]),
+    ));
+    for expression in [
+        json!("true"),
+        json!(["allof", ["type", "f"], ["suffix", ["js"]]]),
+    ] {
+        let after = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({
+                    "fields": fields, "since": before[0]["clock"],
+                    "expression": expression, "sync_timeout": 0,
+                }),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(after[0]["is_fresh_instance"], false);
+        let files = after[0]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 4, "{after:?}");
+        for original in before[0]["files"].as_array().unwrap() {
+            let mut expected = original.clone();
+            expected["exists"] = json!(false);
+            assert!(
+                files.contains(&expected),
+                "missing deletion {expected}: {files:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn query_since_timestamp_is_inclusive_and_not_fresh() {
     let root = temp_root("query-since-timestamp");
     std::fs::write(root.join("tracked.txt"), b"before").unwrap();

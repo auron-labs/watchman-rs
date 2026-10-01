@@ -27,7 +27,7 @@ pub trait QueryableView: Send + Sync {
     fn recrawl_info(&self) -> Option<RecrawlInfo>;
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct FileRecord {
     pub path: PathBuf,
     pub exists: bool,
@@ -35,6 +35,16 @@ pub struct FileRecord {
     pub observed_tick: u64,
     pub created_timestamp: i64,
     pub observed_timestamp: i64,
+    // Preserve the last successful lstat for incremental deletion results.
+    pub metadata: Option<std::fs::Metadata>,
+}
+
+impl FileRecord {
+    fn refresh_metadata(&mut self, root: &Path) {
+        if let Ok(metadata) = std::fs::symlink_metadata(root.join(&self.path)) {
+            self.metadata = Some(metadata);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -431,6 +441,7 @@ impl InMemoryView {
                 observed_tick: tick,
                 created_timestamp: timestamp,
                 observed_timestamp: timestamp,
+                metadata: None,
             });
             if !entry.exists {
                 entry.created_tick = tick;
@@ -439,6 +450,7 @@ impl InMemoryView {
             entry.exists = true;
             entry.observed_tick = tick;
             entry.observed_timestamp = timestamp;
+            entry.refresh_metadata(&self.root_path);
         }
         state.files.retain(|_, entry| entry.exists);
         state.pending.clear();
@@ -632,6 +644,7 @@ impl InMemoryView {
                 observed_tick: tick,
                 created_timestamp: timestamp,
                 observed_timestamp: timestamp,
+                metadata: None,
             });
 
             if !entry.exists {
@@ -652,6 +665,7 @@ impl InMemoryView {
                 entry.observed_timestamp = timestamp;
             }
             entry.exists = true;
+            entry.refresh_metadata(&self.root_path);
         }
 
         let existing_paths = state
@@ -701,14 +715,16 @@ impl InMemoryView {
         let mut state = self.state.lock().expect("state lock poisoned");
         for path in discovered.into_keys() {
             let absolute_path = self.root_path.join(&path);
-            state.files.entry(path.clone()).or_insert(FileRecord {
+            let entry = state.files.entry(path.clone()).or_insert(FileRecord {
                 path,
                 exists: true,
                 created_tick: 0,
                 observed_tick: 0,
                 created_timestamp: timestamp_for_path(&absolute_path),
                 observed_timestamp: timestamp_for_path(&absolute_path),
+                metadata: None,
             });
+            entry.refresh_metadata(&self.root_path);
         }
     }
 
@@ -772,6 +788,7 @@ impl InMemoryView {
                     observed_tick: tick,
                     created_timestamp: observed_timestamp,
                     observed_timestamp,
+                    metadata: None,
                 });
 
                 entry.observed_tick = tick;
@@ -783,6 +800,7 @@ impl InMemoryView {
                             entry.created_timestamp = entry.observed_timestamp;
                         }
                         entry.exists = true;
+                        entry.refresh_metadata(&self.root_path);
                         true
                     }
                     FileChangeKind::Delete => {
@@ -863,10 +881,12 @@ fn touch_parent_directory(
         observed_tick: tick,
         created_timestamp: observed_timestamp,
         observed_timestamp,
+        metadata: None,
     });
     entry.exists = true;
     entry.observed_tick = tick;
     entry.observed_timestamp = observed_timestamp;
+    entry.refresh_metadata(root_path);
 }
 
 fn materialize_directory_descendants(
@@ -895,6 +915,7 @@ fn materialize_directory_descendants(
             observed_tick: tick,
             created_timestamp: observed_timestamp,
             observed_timestamp,
+            metadata: None,
         });
         if !entry.exists {
             entry.created_tick = tick;
@@ -903,6 +924,7 @@ fn materialize_directory_descendants(
             entry.observed_timestamp = observed_timestamp;
         }
         entry.exists = true;
+        entry.refresh_metadata(root_path);
     }
 }
 

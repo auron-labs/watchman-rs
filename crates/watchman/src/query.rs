@@ -195,7 +195,7 @@ pub fn execute_query(
         .map(|path| crate::protocol_value::path_value(path))
         .collect();
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "is_fresh_instance": snapshot.is_fresh_instance,
         "clock": snapshot.current_clock,
         "files": files,
@@ -930,6 +930,7 @@ fn render_files(
                     .unwrap_or(0),
                 created_timestamp: 0,
                 observed_timestamp: 0,
+                metadata: None,
             };
             let name = render_name_path(&file, relative_root);
             if name.as_os_str().is_empty()
@@ -1654,19 +1655,23 @@ impl<'a> QueryRuntime<'a> {
     }
 
     fn metadata_for(&mut self, file: &FileRecord) -> Option<&std::fs::Metadata> {
-        if !file.exists {
-            return None;
-        }
         let key = file.path.clone();
         self.metadata_cache
             .entry(key)
             .or_insert_with(|| {
-                std::fs::symlink_metadata(self.snapshot.root_path.join(&file.path)).ok()
+                if file.exists {
+                    std::fs::symlink_metadata(self.snapshot.root_path.join(&file.path)).ok()
+                } else {
+                    file.metadata.clone()
+                }
             })
             .as_ref()
     }
 
     fn symlink_target_for(&mut self, file: &FileRecord) -> LazyField {
+        if !file.exists {
+            return LazyField::Ready(Value::Null);
+        }
         if let Some(value) = self.resolved_symlink_target.get(&file.path) {
             return LazyField::Ready(value.clone());
         }
@@ -1688,6 +1693,9 @@ impl<'a> QueryRuntime<'a> {
     }
 
     fn sha1hex_for(&mut self, file: &FileRecord) -> LazyField {
+        if !file.exists {
+            return LazyField::Ready(Value::Null);
+        }
         if let Some(value) = self.resolved_sha1hex.get(&file.path) {
             return LazyField::Ready(value.clone());
         }
@@ -1985,14 +1993,14 @@ fn file_type_matches(file_type: std::fs::FileType, expected: FileTypeTerm) -> bo
 
 fn query_parse_error(message: &str) -> Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "error": format!("watchman::QueryParseError: failed to parse query: {}", message),
     })
 }
 
 fn query_exec_error(message: &str) -> Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "error": format!("watchman::QueryExecError: query failed: {}", message),
     })
 }

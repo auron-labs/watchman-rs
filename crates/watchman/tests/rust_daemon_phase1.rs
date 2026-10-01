@@ -25,7 +25,7 @@ use watchman::{CanonicalPath, Connector};
 #[test]
 fn linux_phase1_typed_watch_scenario_clock_parses() {
     let parsed: ClockResponse = serde_json::from_value(serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": watchman::PROTOCOL_VERSION,
         "clock": "c:1:2"
     }))
     .expect("typed clock response should parse");
@@ -35,7 +35,7 @@ fn linux_phase1_typed_watch_scenario_clock_parses() {
 #[test]
 fn linux_phase1_watch_payload_shape_is_stable_for_clients() {
     let payload = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": watchman::PROTOCOL_VERSION,
         "watch": "/tmp/root",
         "watcher": "inotify"
     });
@@ -49,7 +49,7 @@ fn linux_phase1_watch_payload_shape_is_stable_for_clients() {
 #[test]
 fn macos_phase1_watch_payload_shape_is_stable_for_clients() {
     let payload = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": watchman::PROTOCOL_VERSION,
         "watch": "/tmp/root",
         "watcher": "fsevents"
     });

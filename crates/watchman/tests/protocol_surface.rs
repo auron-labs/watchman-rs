@@ -175,7 +175,7 @@ fn subscribe_initial_and_unilateral_surface() {
             "/tmp/sock",
         )
         .envelopes();
-    assert_eq!(duplicate.len(), 1);
+    assert_eq!(duplicate.len(), 2);
     assert_eq!(
         duplicate[0]["warning"],
         "subscription name 'my_sub' is not unique"
@@ -198,7 +198,8 @@ fn version_with_capability_negotiation_surface() {
     );
 
     assert_eq!(responses.len(), 1);
-    assert_eq!(responses[0]["version"], env!("CARGO_PKG_VERSION"));
+    // Legacy consumers such as Django gate Watchman support on >= 4.9.
+    assert_eq!(responses[0]["version"], "4.9.0");
     assert!(responses[0].get("buildinfo").is_none());
     assert_eq!(responses[0]["capabilities"]["cmd-get-pid"], true);
     assert_eq!(
@@ -581,7 +582,7 @@ fn version_without_capability_queries_omit_capabilities_and_buildinfo() {
     let responses = state.handle_request(&[json!("version")], "/tmp/sock");
 
     assert_eq!(responses.len(), 1);
-    assert_eq!(responses[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(responses[0]["version"], watchman::PROTOCOL_VERSION);
     assert!(responses[0].get("buildinfo").is_none());
     assert!(responses[0].get("capabilities").is_none());
 }
@@ -1890,7 +1891,7 @@ fn phase11_debug_commands_report_and_mutate_root_state() {
         &[json!("debug-watcher-info-clear"), json!(root)],
         "/tmp/sock",
     );
-    assert_eq!(clear[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(clear[0]["version"], watchman::PROTOCOL_VERSION);
 
     let contenthash = state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
     assert_eq!(contenthash[0]["cacheHit"], 0);

@@ -466,7 +466,7 @@ fn uses_cli_root_validator(command: &str) -> bool {
 #[cfg(any(unix, windows))]
 fn cli_validation_error(message: &str) -> serde_json::Value {
     serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": watchman::PROTOCOL_VERSION,
         "error": format!("failed to validate command: {message}"),
         "cli_validated": true,
     })
@@ -913,7 +913,7 @@ mod tests {
     #[test]
     fn cli_validation_errors_include_cli_validated_marker() {
         let error = cli_validation_error("wrong number of arguments");
-        assert_eq!(error["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(error["version"], watchman::PROTOCOL_VERSION);
         assert_eq!(
             error["error"],
             "failed to validate command: wrong number of arguments"

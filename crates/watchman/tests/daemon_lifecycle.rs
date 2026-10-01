@@ -1565,7 +1565,7 @@ fn binary_cli_request_mode_reports_cli_validated_errors_before_connecting() {
         "failed to validate command: wrong number of arguments"
     );
     assert_eq!(response["cli_validated"], true);
-    assert_eq!(response["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(response["version"], watchman::PROTOCOL_VERSION);
     assert!(
         String::from_utf8_lossy(&output.stderr).trim().is_empty(),
         "unexpected stderr: {:?}",

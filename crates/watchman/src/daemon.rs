@@ -582,6 +582,7 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
                 for error in state.poll_runtime_activity() {
                     eprintln!("{error}");
                 }
+                drop(state);
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 continue;
             }
@@ -1344,7 +1345,7 @@ fn malformed_request_decode_error(data: &[u8], err: &anyhow::Error) -> serde_jso
         } => malformed_bser_error_message(err),
     };
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "error": message,
     })
 }
@@ -1641,7 +1642,7 @@ fn bser_response_with_byte_sockname(envelope: &serde_json::Value) -> serde_json:
 
 fn command_error_response(message: &str) -> serde_json::Value {
     json!({
-        "version": crate::PACKAGE_VERSION,
+        "version": crate::PROTOCOL_VERSION,
         "error": format!("watchman::CommandValidationError: failed to validate command: {message}")
     })
 }
@@ -2115,7 +2116,7 @@ mod tests {
     #[test]
     fn writes_bser_v1_responses_with_v1_header() {
         let mut output = Vec::new();
-        let expected = json!({"version": crate::PACKAGE_VERSION, "pid": 1});
+        let expected = json!({"version": crate::PROTOCOL_VERSION, "pid": 1});
         write_envelope(&mut output, Encoding::BserV1, &expected).unwrap();
         assert_eq!(&output[..3], &[0, 1, super::BSER_INT32]);
 
@@ -2124,7 +2125,7 @@ mod tests {
         assert_eq!(decoded["pid"], json!(1));
         assert_eq!(
             crate::protocol_value::as_byte_string(&decoded["version"]),
-            Some(crate::PACKAGE_VERSION.as_bytes().to_vec()),
+            Some(crate::PROTOCOL_VERSION.as_bytes().to_vec()),
             "BSER v1 must write strings as byte strings: {decoded:?}"
         );
     }
@@ -2133,7 +2134,7 @@ mod tests {
     fn writes_bser_v2_responses_with_text_for_valid_utf8_values() {
         let mut output = Vec::new();
         let expected =
-            json!({"version": crate::PACKAGE_VERSION, "config": {"ignore_dirs": ["build"]}});
+            json!({"version": crate::PROTOCOL_VERSION, "config": {"ignore_dirs": ["build"]}});
         write_envelope(&mut output, Encoding::BserV2, &expected).unwrap();
 
         let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
@@ -2566,7 +2567,7 @@ mod tests {
     fn malformed_request_error_uses_structured_json_shape() {
         let err = decode_request(br#"{"#).unwrap_err();
         let response = malformed_request_error(br#"{"#, &err);
-        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert_eq!(response["version"], crate::PROTOCOL_VERSION);
         assert_eq!(
             response["error"],
             "invalid json at position 1: EOF while parsing an object"
@@ -2577,7 +2578,7 @@ mod tests {
     fn decode_and_validate_request_returns_error_envelope_for_malformed_json() {
         let (encoding, response) = decode_and_validate_request(br#"{"#).unwrap_err();
         assert!(matches!(encoding.format, Encoding::Json));
-        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert_eq!(response["version"], crate::PROTOCOL_VERSION);
         assert_eq!(
             response["error"],
             "invalid json at position 1: EOF while parsing an object"
@@ -2589,7 +2590,7 @@ mod tests {
         let bad_bser = [0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff];
         let (encoding, response) = decode_and_validate_request(&bad_bser).unwrap_err();
         assert!(matches!(encoding.format, Encoding::BserV2));
-        assert_eq!(response["version"], crate::PACKAGE_VERSION);
+        assert_eq!(response["version"], crate::PROTOCOL_VERSION);
         assert_eq!(
             response["error"],
             "invalid json at position 0: invalid bser encoding type: ff"
