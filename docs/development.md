@@ -2,30 +2,17 @@
 
 ## Local workflow
 
-The workspace is pinned to stable Rust in `mise.toml`:
-
-```toml
-[tools]
-rust = "stable"
-```
-
-Recommended build loop:
+Use stable Rust, as selected by [`mise.toml`](../mise.toml).
+Build from the repository root:
 
 ```sh
-mise exec -- cargo build --workspace
-mise exec -- cargo test --workspace
-mise exec -- cargo fmt --check
-mise exec -- cargo clippy --workspace --all-targets -- -D warnings
+mise exec -- cargo build --locked --workspace
 ```
 
-Without `mise`, run the same `cargo` commands directly.
-
-## Repository layout
-
-- `crates/watchman/` — daemon implementation and diagnostics CLI
-- `crates/watchman-client/` — standalone Rust client API
-- `crates/unison-fsmonitor/` — Unison V1 helper with Watchman and native backends
-- `crates/serde_bser/` — BSER codec
+Without `mise`, run the same `cargo` command directly.
+Use the [testing guide](testing.md#clean-checkout-gate) for formatting, lint,
+tests, and acceptance gates. See [Architecture](architecture.md) for crate
+boundaries and [Contributing](../CONTRIBUTING.md) for pull-request expectations.
 
 ## Release workflow
 
@@ -57,12 +44,3 @@ separate:
 Windows remains an explicitly non-release platform until helper Watchman and
 real-Unison acceptance run there. No Windows archive is published in the
 meantime.
-
-## What is and is not documented
-
-- The repository documents build, test, formatting, lint, and parity-check commands.
-- The Rust-vs-upstream parity suite is intentionally isolated behind
-  `--ignored`; use `scripts/run-compatibility-parity.sh` so the pinned oracle,
-  one-attempt semantic policy, and required-scenario gate are applied. See
-  [`compatibility.md`](compatibility.md) for the bounded claim.
-- If you add a new developer workflow, update this folder and the relevant crate source so the docs stay grounded.

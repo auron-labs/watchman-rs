@@ -17,7 +17,7 @@ This repo is useful if you want to:
 - embed Watchman client support in a Rust application, or
 - read and write BSER data in Rust.
 
-The workspace has three crates:
+The workspace has four crates:
 
 - `crates/watchman`: the `watchman` daemon binary and diagnostics CLI
 - `crates/watchman-client`: the standalone `watchman_client` Rust client API
@@ -179,39 +179,16 @@ More detailed failure modes live in [`docs/troubleshooting.md`](docs/troubleshoo
 
 ## Development
 
-Local setup and release notes live in [`docs/development.md`](docs/development.md).
-
-The CI-backed workspace commands are:
-
-```sh
-mise exec -- cargo build --locked --workspace
-mise exec -- cargo fmt --check
-mise exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
-mise exec -- cargo test --locked --workspace --doc
-mise exec -- cargo test --locked --workspace --tests -- --test-threads=1
-```
-
-Without `mise`, run the same `cargo` commands directly.
-
-For upstream Watchman parity, there is also a dedicated smoke test:
-
-```sh
-WATCHMAN_CPP_BIN=/absolute/path/to/pinned/watchman \
-  mise exec -- bash scripts/run-compatibility-parity.sh
-```
-
-The pinned oracle, supported boundary, and evidence rules are documented in
-[`docs/compatibility.md`](docs/compatibility.md). Capability negotiation is
-limited to executable paths in that profile; unsupported optional capabilities
-are documented there.
-
-The required parity job also installs the pinned Python, Node, and Rust
-Watchman client fixtures under `tests/compatibility-consumers/`; they are
-process-level evidence against both isolated daemons, not runtime dependencies.
+See [Contributing](CONTRIBUTING.md) for pull-request expectations and
+[Development](docs/development.md) for local setup and release packaging.
+The [testing guide](docs/testing.md) contains the CI checks, pinned upstream
+parity setup, and real-Unison acceptance commands. The
+[compatibility profile](docs/compatibility.md) defines the supported boundary
+and required evidence.
 
 ## Documentation
 
-Start here if you want more detail:
+Use the [documentation index](docs/index.md) to find a guide by task:
 
 - [`docs/getting-started.md`](docs/getting-started.md)
 - [`docs/configuration.md`](docs/configuration.md)

@@ -1,5 +1,23 @@
 [tools]
-rust = "stable"
+"aqua:anordal/shellharden" = "4.3.2"
+betterleaks = "1.9.0"
+"cargo:cargo-deny" = "0.20.2"
+hk = "2.4.0"
+mr-boxington = "1.21.0"
+"npm:ls-lint" = "0.1.2"
+pinact = "5.0.0"
+pkl = "0.32.1"
+ruff = "0.16.9"
+rust = "1.98.1"
+shellcheck = "0.11.0"
+shfmt = "3.14.1"
+tombi = "1.6.1"
+ty = "0.0.84"
+zizmor = "1.30.1"
 
 [tasks.parity]
-run = 'bash scripts/run-compatibility-parity.sh'
+run = "bash scripts/run-compatibility-parity.sh"
+
+[tasks.build-local]
+description = "Build watchman and fsmonitor, and install to the current user"
+run = "mbx build --release && cp target/release/watchman target/release/unison-fsmonitor ~/.local/bin/"

@@ -2,25 +2,15 @@
 
 ## Development Setup
 
-This repository uses stable Rust and includes a `mise.toml` file:
-
-```sh
-mise exec -- cargo build --workspace
-mise exec -- cargo test --workspace
-```
-
-If you do not use `mise`, install stable Rust and run the same `cargo` commands directly.
+Use stable Rust, optionally through `mise`. See
+[Development](docs/development.md#local-workflow) for the build workflow.
 
 ## Before Opening a Pull Request
 
-Run the checks that match CI:
-
-```sh
-mise exec -- cargo build --workspace
-mise exec -- cargo test --workspace
-mise exec -- cargo fmt --check
-mise exec -- cargo clippy --workspace --all-targets -- -D warnings
-```
+For Rust changes, run the [clean-checkout gate](docs/testing.md#clean-checkout-gate).
+That page also covers parity, native watcher tests, and real-Unison acceptance.
+For documentation-only changes, check affected links, examples, and
+`git diff --check`.
 
 ## Pull Requests
 

@@ -22,7 +22,8 @@ The daemon:
 
 - binds the resolved Unix socket path on Unix, defaulting to the runtime socket path when `--unix-listener-path` is omitted, or a named pipe on Windows;
 - optionally writes logs, state, and PID files;
-- restores persisted protocol state if a state file was supplied;
+- restores watched roots and trigger registrations from the selected statefile,
+  unless `--no-save-state` is used;
 - serves client requests over the socket.
 
 ### Client
@@ -33,14 +34,22 @@ The `watchman-client` crate wraps the Watchman protocol in an async API:
 - `Client` sends requests and receives responses.
 - `query_result_type!` and `fields::*` give typed query results.
 
-### Diagnostics
-
-`watchman` also includes diagnostic subcommands over the shared client and filesystem flows:
+### Unison helper
 
 `unison-fsmonitor` remains a separate process because Unison discovers it by
 executable name. It owns the V1 protocol state and stdout in one task, sharing
 physical watches through logical-owner reference counts. It uses Watchman
 subscriptions when selected, otherwise recursive native notifications.
+
+Watch activation completes before an `OK` response. Pending changes are drained
+atomically, and overflow or uncertain recovery requests a whole-replica rescan.
+The selected backend stays fixed for the process lifetime; fallback happens
+only during startup. See [helper configuration](configuration.md#unison-fsmonitor)
+for discovery, limits, and recovery behavior.
+
+### Diagnostics
+
+`watchman` includes diagnostic subcommands over the shared client and filesystem flows:
 
 - `audit` compares Watchman output with the filesystem.
 - `diag` collects shareable health and failure summaries from a running Watchman

@@ -116,17 +116,9 @@ confirm it synchronizes without restarting Unison.
 
 ## Verify the setup
 
-Run the workspace checks used by CI:
-
-```sh
-mise exec -- cargo test --workspace
-```
-
-If you are not using `mise`:
-
-```sh
-cargo test --workspace
-```
+For a source checkout, run the
+[clean-checkout gate](testing.md#clean-checkout-gate). It includes the build,
+formatting, lint, doctests, and serialized workspace tests used by CI.
 
 ## Common next steps
 
