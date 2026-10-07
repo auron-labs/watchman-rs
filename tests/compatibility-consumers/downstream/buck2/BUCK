@@ -1,0 +1,6 @@
+load(":concat.bzl", "concat")
+
+concat(
+    name = "combined",
+    srcs = sorted(glob(["inputs/**/*.txt"])),
+)

@@ -23,6 +23,7 @@ def clean(value):
 
 
 def record(value):
+    value["client_pid"] = os.getpid()
     with open(os.environ["WM_TRACE"], "a") as log:
         log.write(json.dumps(clean(value), default=repr) + "\n")
 
@@ -48,6 +49,24 @@ def observe(module):
         return response
 
     module.client.receive = received
+
+
+def observe_django():
+    from django.core.signals import request_finished
+    from django.utils.autoreload import WatchmanReloader
+
+    original = WatchmanReloader.update_watches
+
+    def update_watches(self):
+        result = original(self)
+        record({"django_watches_ready": True})
+        return result
+
+    def finished(**kwargs):
+        record({"django_request_finished": True})
+
+    WatchmanReloader.update_watches = update_watches
+    request_finished.connect(finished, weak=False)
 
 
 def uisetup(ui):

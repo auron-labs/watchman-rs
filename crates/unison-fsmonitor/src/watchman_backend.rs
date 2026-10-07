@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -132,7 +132,7 @@ impl WatchmanBackend {
         let id = self.next;
         self.next = self.next.saturating_add(1);
         let joined_after = self.event_generation();
-        let (cancel, task) = subscribe(
+        let (canonical_path, cancel, task) = subscribe(
             self.client.clone(),
             self.event_tx.clone(),
             Arc::clone(&self.overflowed),
@@ -142,6 +142,8 @@ impl WatchmanBackend {
             request.clone(),
         )
         .await?;
+        let mut request = request;
+        request.path = canonical_path;
         self.watches.insert(
             id,
             WatchSlot {
@@ -184,6 +186,20 @@ impl WatchmanBackend {
             let mut replacement = HashMap::new();
             let mut failed = false;
             for (id, request) in requests.iter().cloned() {
+                let recovery_path = match nearest_existing_directory(&request.path) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                };
+                // Fall back only for this subscription attempt. Keep the
+                // original target in the replacement slot so later recovery
+                // retries also monitor its eventual recreation.
+                let subscription_request = WatchRequest {
+                    path: recovery_path,
+                    ..request.clone()
+                };
                 let joined_after = self.event_generation();
                 match subscribe(
                     client.clone(),
@@ -192,11 +208,11 @@ impl WatchmanBackend {
                     Arc::clone(&self.failed),
                     Arc::clone(&self.generation),
                     BackendWatch(id),
-                    request.clone(),
+                    subscription_request,
                 )
                 .await
                 {
-                    Ok((cancel, task)) => {
+                    Ok((_, cancel, task)) => {
                         replacement.insert(
                             id,
                             WatchSlot {
@@ -245,9 +261,10 @@ async fn subscribe(
     generation: Arc<AtomicU64>,
     watch: BackendWatch,
     request: WatchRequest,
-) -> Result<(oneshot::Sender<()>, JoinHandle<()>), ProtocolError> {
+) -> Result<(PathBuf, oneshot::Sender<()>, JoinHandle<()>), ProtocolError> {
     let canonical =
         CanonicalPath::canonicalize(&request.path).map_err(|_| ProtocolError::InvalidPath)?;
+    let canonical_path = canonical.clone().into_path_buf();
     let root = client
         .resolve_root(canonical)
         .await
@@ -324,7 +341,19 @@ async fn subscribe(
             }
         }
     });
-    Ok((cancel_tx, task))
+    Ok((canonical_path, cancel_tx, task))
+}
+
+/// Preserve the original canonical watch target while allowing recovery to
+/// subscribe from a surviving directory if deletion removed that target.
+fn nearest_existing_directory(path: &Path) -> Result<PathBuf, ProtocolError> {
+    let mut candidate = path;
+    loop {
+        if candidate.is_dir() {
+            return std::fs::canonicalize(candidate).map_err(|_| ProtocolError::InvalidPath);
+        }
+        candidate = candidate.parent().ok_or(ProtocolError::InvalidPath)?;
+    }
 }
 
 /// Whether an event is a terminal failure tagged with a watch the backend no

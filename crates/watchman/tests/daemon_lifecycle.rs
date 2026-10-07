@@ -1860,6 +1860,94 @@ fn binary_cli_request_mode_persistent_waits_for_server_close() {
 
 #[cfg(unix)]
 #[test]
+fn binary_cli_request_mode_returns_after_complete_response_while_socket_stays_open() {
+    let _guard = lifecycle_test_lock();
+
+    let cases = [("json", "json"), ("bser", "bser"), ("bser-v2", "bser-v2")];
+    let mut servers = Vec::new();
+    for (name, encoding) in cases {
+        let socket = unique_path(&format!("cli-response-complete-{name}.sock"));
+        let listener = UnixListener::bind(&socket).expect("fake server should bind");
+        let response = match encoding {
+            "json" => [
+                serde_json::to_vec(&json!({"complete": true})).unwrap(),
+                vec![b'\n'],
+            ]
+            .concat(),
+            "bser" => serde_bser::serialize_v1(Vec::new(), json!({"complete": true}))
+                .expect("v1 response should serialize"),
+            "bser-v2" => serde_bser::ser::serialize(Vec::new(), json!({"complete": true}))
+                .expect("v2 response should serialize"),
+            _ => unreachable!(),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("CLI should connect");
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).expect("request should arrive") > 0);
+            let split = response.len() / 2;
+            stream
+                .write_all(&response[..split])
+                .expect("first response fragment should write");
+            stream
+                .flush()
+                .expect("first response fragment should flush");
+            std::thread::sleep(Duration::from_millis(20));
+            stream
+                .write_all(&response[split..])
+                .expect("second response fragment should write");
+            stream
+                .flush()
+                .expect("second response fragment should flush");
+            // Hold the connection open past the old two-second read timeout.
+            std::thread::sleep(Duration::from_millis(2_200));
+        });
+        servers.push((socket, encoding, server));
+    }
+
+    let clients = servers
+        .iter()
+        .map(|(socket, encoding, _)| {
+            let socket = socket.clone();
+            let encoding = *encoding;
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+                    .args(["--no-spawn", "--sockname"])
+                    .arg(&socket)
+                    .args(["--server-encoding", encoding, "version"])
+                    .output()
+                    .expect("CLI request should run");
+                (encoding, started.elapsed(), output)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let outputs = clients
+        .into_iter()
+        .map(|client| client.join().expect("CLI thread should finish"))
+        .collect::<Vec<_>>();
+    for (socket, _, server) in servers {
+        server.join().expect("fake server should finish");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    for (encoding, elapsed, output) in outputs {
+        assert!(
+            output.status.success(),
+            "{encoding} CLI request failed: {output:?}"
+        );
+        let response: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("CLI output should be JSON");
+        assert_eq!(response["complete"], true);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{encoding} CLI request took {elapsed:?} despite a complete response"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn binary_cli_request_mode_auto_spawns_daemon_when_discovery_is_missing() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock().lock().unwrap();

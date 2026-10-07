@@ -29,7 +29,11 @@ to 16 KiB, its backend event queue to 256 events, and its pending-path set to
 4,096 entries. Exceeding an event or pending-path limit schedules a whole
 replica rescan rather than dropping a change. A lost Watchman connection marks
 the replica dirty, retries after 100 ms, 500 ms, and 2 s, and exits with a V1
-protocol error only if recovery is exhausted.
+protocol error only if recovery is exhausted. Recovery retains each validated
+canonical watch target; if a watched directory was deleted during the outage,
+the helper resubscribes from its nearest existing directory ancestor. The
+connection gap still schedules a whole-replica rescan, and failed watch
+restoration remains subject to the same bounded retries.
 
 | Argument | Required | Purpose |
 | --- | --- | --- |

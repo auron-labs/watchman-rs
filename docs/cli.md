@@ -141,6 +141,7 @@ diagnostic report in all builds.
 - `--output-encoding=bser-v2` uses explicit BSER v2 framing.
 - `--output-encoding=bser-v1` is rejected in compatibility request mode, matching the upstream CLI.
 - `--server-encoding=json|bser|bser-v2` controls the CLI<->daemon wire format independently of stdout encoding.
+- Without `--persistent`, request mode returns after complete response envelopes arrive instead of waiting for socket close; `--persistent` remains attached until the server closes the connection.
 - Positional compatibility request arguments stay stringly typed like upstream; use `-j` / `--json-command` for structured JSON payloads such as query objects.
 - `-j` and `--json-command` accept a single JSON array or BSER request on stdin instead of parsing positional argv request arguments.
 - BSER `-j` input preserves the incoming BSER framing version on stdout unless `--output-encoding` explicitly selects something else.

@@ -95,6 +95,93 @@ async fn watchman_backend_recovers_after_restart_and_reset_removes_the_subscript
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchman_backend_recovers_when_nested_watch_path_is_deleted() {
+    let fixture = DaemonFixture::new("deleted-nested");
+    let nested = fixture.root.join("nested/tree");
+    std::fs::create_dir_all(&nested).expect("create nested watch path");
+    let mut daemon = fixture.start_daemon().await;
+    let connector = Connector::new().unix_domain_socket(&fixture.socket);
+    let mut backend = WatchmanBackend::connect(connector)
+        .await
+        .expect("connect Watchman backend");
+    let root_watch = backend
+        .watch(WatchRequest {
+            logical_id: 1,
+            generation: 1,
+            path: fixture.root.clone(),
+        })
+        .await
+        .expect("register root logical watch");
+    let nested_watch = backend
+        .watch(WatchRequest {
+            logical_id: 2,
+            generation: 1,
+            path: nested.clone(),
+        })
+        .await
+        .expect("register nested logical watch");
+
+    let marker = nested.join("before-delete-marker.txt");
+    std::fs::write(&marker, b"marker").expect("write pre-delete marker");
+    loop {
+        let event = timeout(Duration::from_secs(60), backend.next_event())
+            .await
+            .expect("timed out waiting for nested watch marker")
+            .expect("Watchman backend event stream closed");
+        if event.watch == Some(nested_watch)
+            && matches!(&event.event, BackendEvent::Changed(path) if path == &marker)
+        {
+            break;
+        }
+    }
+
+    std::fs::remove_dir_all(&nested).expect("delete nested watch path");
+    stop(&mut daemon).await;
+    let _ignored = std::fs::remove_file(&fixture.socket);
+    daemon = fixture.start_daemon().await;
+
+    loop {
+        let recovered = timeout(Duration::from_secs(60), backend.next_event())
+            .await
+            .expect("timed out waiting for Watchman recovery")
+            .expect("Watchman backend event stream closed");
+        if recovered.watch.is_none() {
+            assert_eq!(
+                recovered.event,
+                BackendEvent::RescanRequired(std::path::PathBuf::new()),
+                "recovery must request a conservative whole-replica rescan"
+            );
+            break;
+        }
+    }
+
+    let recreated_file = nested.join("recreated/file.txt");
+    std::fs::create_dir_all(recreated_file.parent().expect("recreated parent"))
+        .expect("recreate nested watch path");
+    std::fs::write(&recreated_file, b"after restart").expect("write recreated file");
+    loop {
+        let event = timeout(Duration::from_secs(60), backend.next_event())
+            .await
+            .expect("timed out waiting for recreated nested watch change")
+            .expect("Watchman backend event stream closed");
+        if event.watch == Some(nested_watch)
+            && matches!(&event.event, BackendEvent::Changed(path) if path == &recreated_file)
+        {
+            break;
+        }
+    }
+    assert_ne!(
+        root_watch, nested_watch,
+        "logical watches keep distinct handles"
+    );
+    backend
+        .shutdown()
+        .await
+        .expect("shutdown recovered backend");
+    stop(&mut daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchman_backend_reports_error_after_recovery_is_exhausted() {
     let fixture = DaemonFixture::new("exhausted");
     let mut daemon = fixture.start_daemon().await;

@@ -24,6 +24,11 @@ UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman \
   mise exec -- cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
 ```
 
+These are separate helper-backend acceptance runs. The downstream Unison
+application scenario instead forces the Rust helper's Watchman backend in both
+daemon lanes; it does not compare the native-notify backend or an upstream
+helper.
+
 The workflow also configures a Windows locked build-and-test job plus dedicated
 Ubuntu and native macOS parity jobs. The latter builds the exact source-pinned
 upstream oracle rather than using Homebrew's Watchman binary, then runs the
@@ -51,10 +56,12 @@ From the source tree, tests are concentrated around:
 
 ## Practical tips
 
-Run real Git, Jest, Django, Metro, and Mercurial checks against both daemons with
-`python3 scripts/run-downstream-boat.py`. See the
-[downstream sandbox guide](downstream-sandbox-plan.md) for Boat setup, selecting
-projects, output, and the remaining qualification scenarios.
+Run the eight-project downstream matrix with
+`python3 scripts/run-downstream-boat.py`. Its default selection runs 32
+positive/negative cases and compares 63 application scenarios per daemon.
+See the [downstream sandbox guide](downstream-sandbox-plan.md) for Boat setup,
+project-specific integration scope, recorded results, and the separate
+qualification work still outstanding.
 
 - Many tests mutate environment variables such as `WATCHMAN_SOCK` and `WATCHMAN_RUST_EXIT_AFTER_BIND`, so follow the existing locking patterns in test helpers when adding new env-sensitive tests.
 - If a test depends on root discovery, create a `.watchmanconfig` file in the temp root.

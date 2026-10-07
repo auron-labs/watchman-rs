@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run real Watchman consumers in a disposable Boat VM (requires a signed-in CLI)."""
+"""Compare real applications against Rust and original Watchman in a disposable Boat VM."""
 
 import argparse
 import datetime
@@ -14,7 +14,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parent.parent
-PROJECTS = ("git", "jest", "django", "metro", "mercurial")
+PROJECTS = ("git", "jest", "django", "metro", "mercurial", "unison", "watchman-make", "buck2")
 
 
 def bundle(destination):
@@ -163,6 +163,14 @@ def main():
             status = status or 1
         if any(row["status"] != "pass" for row in report["results"]):
             status = status or 1
+        comparisons = report.get("parity", [])
+        if len(comparisons) != len(args.projects) or {r["project"] for r in comparisons} != set(args.projects):
+            print("Downloaded summary lacks complete application parity comparisons.", file=sys.stderr)
+            status = status or 1
+        for row in comparisons:
+            print(f"{row['project']:10} parity {row['status']} ({row.get('scenarios_compared', 0)} scenarios compared)")
+            if row["status"] != "pass" or not row.get("scenarios_compared"):
+                status = status or 1
     else:
         print("No complete summary was downloaded; see local logs.", file=sys.stderr)
         status = status or 1

@@ -165,9 +165,9 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
         encode_request_payload(&request_value, request.server_encoding, json_text_request)?;
     stream.write_all(&payload)?;
     let (responses, closed) = match request.server_encoding {
-        RequestServerEncoding::Json => read_json_responses(&mut stream)?,
+        RequestServerEncoding::Json => read_json_responses(&mut stream, request.persistent)?,
         RequestServerEncoding::Bser | RequestServerEncoding::BserV2 => {
-            read_bser_responses(&mut stream)?
+            read_bser_responses(&mut stream, request.persistent)?
         }
     };
     write_cli_responses(&request, responses)?;
@@ -704,6 +704,9 @@ async fn read_json_responses(
                 responses.push(serde_json::from_slice(line)?);
             }
         }
+        if !persistent && !responses.is_empty() && buffer.is_empty() {
+            break;
+        }
     }
 
     if !buffer.is_empty() {
@@ -718,6 +721,7 @@ async fn read_json_responses(
 #[cfg(unix)]
 fn read_json_responses(
     stream: &mut std::os::unix::net::UnixStream,
+    persistent: bool,
 ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut buffer = Vec::new();
@@ -739,6 +743,9 @@ fn read_json_responses(
                         continue;
                     }
                     responses.push(serde_json::from_slice(line)?);
+                }
+                if !persistent && !responses.is_empty() && buffer.is_empty() {
+                    break;
                 }
             }
             Err(err)
@@ -807,6 +814,9 @@ async fn read_bser_responses(
             let frame = buffer.drain(..frame_len).collect::<Vec<_>>();
             responses.push(decode_bser_response(&frame)?);
         }
+        if !persistent && !responses.is_empty() && buffer.is_empty() {
+            break;
+        }
     }
 
     if !buffer.is_empty() {
@@ -821,6 +831,7 @@ async fn read_bser_responses(
 #[cfg(unix)]
 fn read_bser_responses(
     stream: &mut std::os::unix::net::UnixStream,
+    persistent: bool,
 ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut buffer = Vec::new();
@@ -841,6 +852,9 @@ fn read_bser_responses(
                     }
                     let frame = buffer.drain(..frame_len).collect::<Vec<_>>();
                     responses.push(decode_bser_response(&frame)?);
+                }
+                if !persistent && !responses.is_empty() && buffer.is_empty() {
+                    break;
                 }
             }
             Err(err)
