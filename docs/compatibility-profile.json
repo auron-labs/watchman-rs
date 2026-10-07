@@ -208,7 +208,8 @@
     ],
     "platform_native_watcher_capabilities": [
       {"os": "linux", "capability": "watcher-inotify"},
-      {"os": "macos", "capability": "watcher-fsevents"}
+      {"os": "macos", "capability": "watcher-fsevents"},
+      {"os": "windows", "capability": "watcher-inotify"}
     ],
     "omitted_optional_capabilities": [
       "watcher-eden",

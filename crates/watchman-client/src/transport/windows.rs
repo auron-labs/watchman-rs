@@ -14,10 +14,17 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::NamedPipeClient;
+use winapi::shared::winerror::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
 use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+use winapi::um::namedpipeapi::WaitNamedPipeW;
 use winapi::um::winbase::FILE_FLAG_OVERLAPPED;
 use winapi::um::winnt::{GENERIC_READ, GENERIC_WRITE};
+
+/// Total time to wait for a pipe instance to appear or become free.
+const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Per-attempt `WaitNamedPipeW` budget.
+const INSTANCE_WAIT_MS: u32 = 500;
 
 use crate::Error;
 
@@ -28,6 +35,12 @@ pub struct NamedPipe {
 
 impl NamedPipe {
     /// Connect to a Watchman server's named pipe.
+    ///
+    /// A single `CreateFileW` is not enough: the server creates the pipe
+    /// asynchronously relative to client startup, and every instance can be
+    /// busy while existing clients drain. Retry the not-found and busy
+    /// errors, waiting for an instance like `WaitNamedPipe` does, for a
+    /// bounded period before reporting failure.
     pub async fn connect(path: PathBuf) -> Result<Self, Error> {
         let win_path = path
             .as_os_str()
@@ -35,24 +48,40 @@ impl NamedPipe {
             .chain(Some(0))
             .collect::<Vec<_>>();
 
-        let handle = unsafe {
-            // SAFETY: `win_path` is NUL-terminated and remains valid for this call.
-            CreateFileW(
-                win_path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                std::ptr::null_mut(),
-            )
+        let deadline = std::time::Instant::now() + CONNECT_WAIT;
+        let handle = loop {
+            let handle = unsafe {
+                // SAFETY: `win_path` is NUL-terminated and remains valid for this call.
+                CreateFileW(
+                    win_path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                break handle;
+            }
+            let error = IoError::last_os_error();
+            let retryable = matches!(
+                error.raw_os_error(),
+                Some(code) if code == ERROR_FILE_NOT_FOUND as i32 || code == ERROR_PIPE_BUSY as i32
+            );
+            if !retryable || std::time::Instant::now() >= deadline {
+                return Err(Error::Connect {
+                    endpoint: path,
+                    source: Box::new(error),
+                });
+            }
+            unsafe {
+                // SAFETY: `win_path` is NUL-terminated. This returns after at
+                // most INSTANCE_WAIT_MS, whether or not an instance came free.
+                WaitNamedPipeW(win_path.as_ptr(), INSTANCE_WAIT_MS);
+            }
         };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(Error::Connect {
-                endpoint: path,
-                source: Box::new(IoError::last_os_error()),
-            });
-        }
 
         let io = unsafe {
             // SAFETY: `CreateFileW` returned a fresh owned handle. This is the only wrapper

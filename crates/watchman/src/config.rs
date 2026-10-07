@@ -246,11 +246,13 @@ fn current_signature() -> EnvSignature {
     }
 }
 
-fn load_global_config_files() -> io::Result<(Option<PathBuf>, Map<String, Value>)> {
+type LoadedGlobalConfig = (Option<PathBuf>, Map<String, Value>);
+
+fn load_global_config_files() -> io::Result<LoadedGlobalConfig> {
     load_system_config()
 }
 
-fn load_system_config() -> io::Result<(Option<PathBuf>, Map<String, Value>)> {
+fn load_system_config() -> io::Result<LoadedGlobalConfig> {
     let config_path = std::env::var_os("WATCHMAN_CONFIG_FILE")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -332,7 +334,7 @@ fn type_error(name: &str, expected: &str) -> io::Error {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Configuration {
     pub(crate) fn from_local(local: Map<String, Value>) -> Self {
         Self { local: Some(local) }

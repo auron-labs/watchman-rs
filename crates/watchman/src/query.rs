@@ -7,13 +7,10 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{
-    collections::{HashMap, HashSet},
-    os::unix::fs::{FileTypeExt, MetadataExt},
-};
 
 use serde_json::Value;
 use serde_json::json;
@@ -21,6 +18,7 @@ use sha1::{Digest, Sha1};
 
 use pcre2::bytes::RegexBuilder;
 
+use crate::file_metadata::{PlatformFileTypeExt, PlatformMetadataExt};
 use crate::state::{ParsedClock, parse_clock};
 use crate::view::{ExpensiveFieldCacheKey, FileRecord, InMemoryView, QuerySnapshot};
 
@@ -1429,7 +1427,9 @@ fn path_bytes(path: &Path) -> Cow<'_, [u8]> {
 
 #[cfg(not(unix))]
 fn path_bytes(path: &Path) -> Cow<'_, [u8]> {
-    Cow::Owned(path.to_string_lossy().into_owned().into_bytes())
+    // Watchman's logical path namespace is '/'-delimited on every host; a
+    // Windows PathBuf must not leak native '\' separators into patterns.
+    Cow::Owned(path.to_string_lossy().replace('\\', "/").into_bytes())
 }
 
 fn path_matches(file: &FileRecord, candidate: &Path, path: &ParsedPath) -> bool {

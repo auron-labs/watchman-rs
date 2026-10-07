@@ -5,8 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use crate::file_metadata::PlatformMetadataExt;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread;

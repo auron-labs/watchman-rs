@@ -160,7 +160,10 @@ fn file_event_outcome_flows_through_shared_apply_events_path() {
         .watch_path_with_watcher(&root_path, "fsevents")
         .unwrap();
 
-    let created = root_path.join("created.txt");
+    // Root paths are canonicalized at watch time (\\?\ + long names on
+    // Windows), so a real watcher reports paths under the canonical root.
+    let canonical_root = std::fs::canonicalize(&root_path).unwrap();
+    let created = canonical_root.join("created.txt");
     root.apply_watcher_outcome(WatcherOutcome::ApplyEvents(vec![FileChange {
         path: created.clone(),
         kind: FileChangeKind::Create,

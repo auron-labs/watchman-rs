@@ -1412,9 +1412,10 @@ fn json_error_position(input: &str, err: &serde_json::Error) -> usize {
         + column
 }
 
-fn decode_and_validate_request(
-    data: &[u8],
-) -> Result<(NegotiatedEncoding, Vec<serde_json::Value>), (NegotiatedEncoding, serde_json::Value)> {
+type RequestValidation =
+    Result<(NegotiatedEncoding, Vec<serde_json::Value>), (NegotiatedEncoding, serde_json::Value)>;
+
+fn decode_and_validate_request(data: &[u8]) -> RequestValidation {
     let (encoding, request) = match decode_request(data) {
         Ok(decoded) => decoded,
         Err(err) => {
@@ -1667,17 +1668,18 @@ mod tests {
     #[cfg(unix)]
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    #[cfg(unix)]
     use std::time::Duration;
 
-    use super::{
-        Args, Encoding, NegotiatedEncoding, SessionCleanup, SocketPermissions, bser_value_to_json,
-        configure_socket_file, decode_and_validate_request, decode_request, handle_client,
-        malformed_request_error, parse_bser_request_len, proxy_connection, read_request,
-        select_statefile, try_split_request, write_envelope,
-    };
     #[cfg(unix)]
-    use super::{PROXY_IO_TIMEOUT, set_unix_stream_read_timeout, set_unix_stream_write_timeout};
+    use super::{
+        Args, PROXY_IO_TIMEOUT, SocketPermissions, configure_socket_file, proxy_connection,
+        select_statefile, set_unix_stream_read_timeout, set_unix_stream_write_timeout,
+    };
+    use super::{
+        Encoding, NegotiatedEncoding, SessionCleanup, bser_value_to_json,
+        decode_and_validate_request, decode_request, handle_client, malformed_request_error,
+        parse_bser_request_len, read_request, try_split_request, write_envelope,
+    };
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
     #[cfg(unix)]

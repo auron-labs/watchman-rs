@@ -6,6 +6,7 @@
  */
 
 use serde::Deserialize;
+#[cfg(unix)]
 use serde_json::Value;
 use serde_json::json;
 #[cfg(unix)]
@@ -13,6 +14,7 @@ use sha1::{Digest, Sha1};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use watchman::file_metadata::PlatformMetadataExt;
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 use watchman::fs_detect::detect_case_sensitivity;
 use watchman::prelude::*;
@@ -34,6 +36,20 @@ pub mod byte_paths;
 /// sync interval, so tests that require a genuine sync use this budget; a
 /// tighter bound makes the assertion depend on watcher latency.
 const CLOCK_SYNC_TIMEOUT_MS: u64 = 2_000;
+
+/// Names of the file entries in a `files` result array, with directory
+/// entries dropped. On Windows NTFS a content write to a child file bumps the
+/// parent directory's mtime, so a `since` result can contain directory
+/// entries a Unix run would never produce; the tests only assert the files.
+fn file_names(files: &serde_json::Value, root: &std::path::Path) -> Vec<String> {
+    files
+        .as_array()
+        .expect("files must be an array")
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .filter(|name| !root.join(name).is_dir())
+        .collect()
+}
 
 query_result_type! {
     struct TimestampQueryResultFields {
@@ -1294,7 +1310,12 @@ fn query_generator_parity_respects_relative_root_case_and_glob_flags() {
     std::fs::write(root.join(".hidden.c"), b"hidden").unwrap();
     std::fs::write(root.join("HelloFile"), b"x").unwrap();
     std::fs::write(root.join("hello.c"), b"x").unwrap();
-    std::fs::write(root.join("escape*star.h"), b"x").unwrap();
+    #[cfg(unix)]
+    {
+        // Windows forbids a literal '*' in filenames, so the noescape fixture
+        // and its assertions are unix-only.
+        std::fs::write(root.join("escape*star.h"), b"x").unwrap();
+    }
 
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -1336,25 +1357,28 @@ fn query_generator_parity_respects_relative_root_case_and_glob_flags() {
         json!([".hidden.c", "hello.c"])
     );
 
-    let noescape_disabled = state.handle_request(
-        &[
-            json!("query"),
-            json!(root.clone()),
-            json!({"fields": ["name"], "glob": ["escape\\*star.h"], "glob_noescape": false}),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(noescape_disabled[0]["files"], json!(["escape*star.h"]));
+    #[cfg(unix)]
+    {
+        let noescape_disabled = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"fields": ["name"], "glob": ["escape\\*star.h"], "glob_noescape": false}),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(noescape_disabled[0]["files"], json!(["escape*star.h"]));
 
-    let noescape_enabled = state.handle_request(
-        &[
-            json!("query"),
-            json!(root.clone()),
-            json!({"fields": ["name"], "glob": ["escape\\*star.h"], "glob_noescape": true}),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(noescape_enabled[0]["files"], json!([]));
+        let noescape_enabled = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({"fields": ["name"], "glob": ["escape\\*star.h"], "glob_noescape": true}),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(noescape_enabled[0]["files"], json!([]));
+    }
 
     let case_sensitive_true = state.handle_request(
         &[
@@ -1438,13 +1462,13 @@ fn query_since_unions_with_path_generator_and_only_dedups_when_requested() {
         "/tmp/sock",
     );
     assert_eq!(
-        union[0]["files"],
-        json!([
+        file_names(&union[0]["files"], &root),
+        [
             "changed-outside.txt",
             "scoped/overlap.txt",
             "scoped/keep.txt",
             "scoped/overlap.txt"
-        ])
+        ]
     );
 
     let deduped = state.handle_request(
@@ -1465,12 +1489,12 @@ fn query_since_unions_with_path_generator_and_only_dedups_when_requested() {
         "/tmp/sock",
     );
     assert_eq!(
-        deduped[0]["files"],
-        json!([
+        file_names(&deduped[0]["files"], &root),
+        [
             "changed-outside.txt",
             "scoped/overlap.txt",
             "scoped/keep.txt"
-        ])
+        ]
     );
 }
 
@@ -1526,8 +1550,8 @@ fn query_since_unions_with_glob_generator_and_dedups_overlap() {
         "/tmp/sock",
     );
     assert_eq!(
-        response[0]["files"],
-        json!(["changed-outside.txt", "src/changed.rs", "src/static.rs"])
+        file_names(&response[0]["files"], &root),
+        ["changed-outside.txt", "src/changed.rs", "src/static.rs"]
     );
 }
 
@@ -1977,7 +2001,11 @@ fn query_expression_case_sensitivity_and_match_flags_follow_upstream_contract() 
     std::fs::create_dir_all(root.join("src/inner")).unwrap();
     std::fs::write(root.join(".hidden.RS"), b"hidden").unwrap();
     std::fs::write(root.join("HelloFile"), b"x").unwrap();
-    std::fs::write(root.join("escape*star.h"), b"x").unwrap();
+    #[cfg(unix)]
+    {
+        // Windows forbids a literal '*' in filenames; unix-only fixture.
+        std::fs::write(root.join("escape*star.h"), b"x").unwrap();
+    }
     std::fs::write(root.join("src/inner/helper.TXT"), b"helper").unwrap();
 
     let mut state = ProtocolState::default();
@@ -2011,18 +2039,21 @@ fn query_expression_case_sensitivity_and_match_flags_follow_upstream_contract() 
     );
     assert_eq!(match_dotfiles[0]["files"], json!([".hidden.RS"]));
 
-    let match_noescape = state.handle_request(
-        &[
-            json!("query"),
-            json!(root.clone()),
-            json!({
-                "fields": ["name"],
-                "expression": ["match", "escape\\*star.h", "basename", {"noescape": false}],
-            }),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(match_noescape[0]["files"], json!(["escape*star.h"]));
+    #[cfg(unix)]
+    {
+        let match_noescape = state.handle_request(
+            &[
+                json!("query"),
+                json!(root.clone()),
+                json!({
+                    "fields": ["name"],
+                    "expression": ["match", "escape\\*star.h", "basename", {"noescape": false}],
+                }),
+            ],
+            "/tmp/sock",
+        );
+        assert_eq!(match_noescape[0]["files"], json!(["escape*star.h"]));
+    }
 
     let name_case_insensitive = state.handle_request(
         &[

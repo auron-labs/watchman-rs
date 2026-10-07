@@ -165,7 +165,7 @@ impl DiagCmd {
         self.watchman_cli_path.as_deref()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn run_to<W: Write>(&self, out: &mut W) -> anyhow::Result<()> {
         self.run_to_with_progress(out, None).await
     }
@@ -281,6 +281,7 @@ impl<'a, W: Write> DiagReport<'a, W> {
     }
 
     fn system_section(&self) -> anyhow::Result<String> {
+        #[allow(unused_mut)]
         let mut body = format!(
             "status: ok\nplatform: {}\narch: {}\npackage version: {}\nbuildinfo: {}\nprocess id: {}",
             std::env::consts::OS,
@@ -690,6 +691,17 @@ fn state_log_runtime_roots(socket: Option<&Path>) -> Vec<PathBuf> {
         if let Some(path) = std::env::var_os("LOCALAPPDATA") {
             push_unique(PathBuf::from(path).join("watchman"));
         }
+        // There is no per-user euid to name a conventional temp runtime dir
+        // on Windows, so probe any watchman-* directory there instead — the
+        // same convention unix watches via `watchman-{euid}`.
+        if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && is_watchman_runtime_dir(&path) {
+                    push_unique(path);
+                }
+            }
+        }
     }
 
     roots
@@ -1030,10 +1042,14 @@ mod tests {
 
     use std::ffi::OsString;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
+    #[cfg(unix)]
     use std::thread;
 
+    #[cfg(unix)]
     use crate::protocol::Encoding;
 
     struct EnvVarGuard {
@@ -1048,6 +1064,7 @@ mod tests {
             Self { key, old }
         }
 
+        #[cfg(unix)]
         fn unset(key: &'static str) -> Self {
             let old = std::env::var_os(key);
             unsafe { std::env::remove_var(key) };
@@ -1064,6 +1081,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn diag_report_connects_and_captures_failed_probe_sections() {
@@ -1189,6 +1207,7 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn diag_report_skips_eden_watch_sanity_check() {
@@ -1390,8 +1409,18 @@ mod tests {
 
     #[test]
     fn state_log_section_without_socket_reports_file_availability_without_contents() {
-        let runtime_root =
-            std::env::temp_dir().join(format!("watchman-{}", unsafe { libc::geteuid() }));
+        let _lock = crate::test_support::env_lock().lock().unwrap();
+        // Sandbox the Windows runtime-root environment so discovery sees only
+        // this test's dirs; the unix probe list ignores these variables.
+        let sandbox =
+            std::env::temp_dir().join(format!("watchman-state-log-sandbox-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        fs::create_dir_all(&sandbox).unwrap();
+        let _temp_guard = EnvVarGuard::set("TEMP", &sandbox);
+        let _tmp_guard = EnvVarGuard::set("TMP", &sandbox);
+        let _local_guard = EnvVarGuard::set("LOCALAPPDATA", &sandbox);
+
+        let runtime_root = std::env::temp_dir().join(format!("watchman-{}", std::process::id()));
         fs::create_dir_all(&runtime_root).unwrap();
 
         let ok_state_dir = runtime_root.join("watchman-state");
@@ -1452,7 +1481,10 @@ mod tests {
         let runtime_root = std::env::temp_dir().join(format!(
             "watchman-{}-{}",
             std::process::id(),
-            std::thread::current().name().unwrap_or("unnamed")
+            std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .replace(':', "-")
         ));
         let _ = fs::remove_dir_all(&runtime_root);
         fs::create_dir_all(&runtime_root).unwrap();
@@ -1483,6 +1515,7 @@ mod tests {
         assert!(!rendered.contains("secret=other"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn failed_cli_probe_omits_command_output() {
         let socket = temp_path("diag-redact-probe.sock");
@@ -1538,6 +1571,7 @@ mod tests {
         assert!(progress.contains("[watchman diag] state-log"), "{progress}");
     }
 
+    #[cfg(unix)]
     fn write_watchman_cli(cli: &Path, sock: &Path, args_log: &Path) {
         let payload = serde_bser::ser::serialize(
             Vec::new(),
@@ -1559,11 +1593,13 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
+    #[cfg(unix)]
     enum WatcherKind {
         PlatformNative,
         Eden,
     }
 
+    #[cfg(unix)]
     impl WatcherKind {
         fn as_str(self) -> &'static str {
             match self {
@@ -1579,6 +1615,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn spawn_server(
         sock: &Path,
         root: &Path,
@@ -1660,6 +1697,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn diag_query_result(root: &Path) -> serde_json::Value {
         let hello = query_file_entry(root, "hello.txt");
         let config = query_file_entry(root, ".watchmanconfig");
@@ -1672,6 +1710,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn query_file_entry(root: &Path, name: &str) -> serde_json::Value {
         let metadata = fs::metadata(root.join(name)).unwrap();
         #[cfg(unix)]
@@ -1697,6 +1736,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn wait_for_socket(sock: &Path) {
         for _ in 0..50 {
             if sock.exists() {
@@ -1718,6 +1758,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     fn prepend_path(bin_dir: &Path) -> OsString {
         let mut paths = vec![bin_dir.to_path_buf()];
         paths.extend(std::env::split_paths(
@@ -1726,6 +1767,7 @@ mod tests {
         std::env::join_paths(paths).unwrap()
     }
 
+    #[cfg(unix)]
     fn bytes_to_hex(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len() * 2);
         for b in bytes {
