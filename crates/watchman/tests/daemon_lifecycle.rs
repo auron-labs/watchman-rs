@@ -4109,11 +4109,12 @@ fn daemon_preserves_state_metadata_value_distinctions() {
         "$bytes".to_string(),
         serde_bser::value::Value::Array(vec![serde_bser::value::Value::Integer(255)]),
     );
-    let cases: Vec<(
-        &[u8],
+    type BserCase = (
+        &'static [u8],
         Option<serde_bser::value::Value>,
         Option<IndependentBserValue>,
-    )> = vec![
+    );
+    let cases: Vec<BserCase> = vec![
         (
             b"object",
             Some(serde_bser::value::Value::Object(object_metadata)),

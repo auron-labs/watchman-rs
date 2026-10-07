@@ -25,8 +25,6 @@ use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 pub mod byte_paths;

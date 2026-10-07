@@ -614,7 +614,7 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     }
     assert_eq!(
         profile.protocol.platform_native_watcher_capabilities.len(),
-        2,
+        3,
         "the profile declares one native watcher capability for each supported OS"
     );
     assert!(
@@ -630,6 +630,15 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
             .platform_native_watcher_capabilities
             .iter()
             .any(|watcher| watcher.os == "macos" && watcher.capability == "watcher-fsevents")
+    );
+    // Windows has no dedicated watcher capability; the notify backend is
+    // advertised under the generic `watcher-inotify` name there too.
+    assert!(
+        profile
+            .protocol
+            .platform_native_watcher_capabilities
+            .iter()
+            .any(|watcher| watcher.os == "windows" && watcher.capability == "watcher-inotify")
     );
     assert!(!profile.protocol.omitted_optional_capabilities.is_empty());
     for capability in &profile.protocol.omitted_optional_capabilities {
