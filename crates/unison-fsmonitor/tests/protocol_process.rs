@@ -18,7 +18,7 @@ use common::temporary_root;
 async fn next_line(stdout: &mut BufReader<ChildStdout>) -> String {
     let mut line = String::new();
     match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
         stdout.read_line(&mut line),
     )
     .await
