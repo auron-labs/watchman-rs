@@ -26,6 +26,15 @@
 //! - The device/fifo/socket file-type predicates are always `false`: none of
 //!   those node types exist on Windows filesystems.
 
+// On Unix the platform traits ARE the std extension traits: re-exporting
+// them under the `Platform*` names keeps every call site identical while
+// avoiding an ambiguous second trait providing the same methods.
+#[cfg(unix)]
+pub use std::os::unix::fs::{
+    FileTypeExt as PlatformFileTypeExt, MetadataExt as PlatformMetadataExt,
+};
+
+#[cfg(not(unix))]
 pub trait PlatformMetadataExt {
     fn mode(&self) -> u32;
     fn uid(&self) -> u32;
@@ -41,72 +50,12 @@ pub trait PlatformMetadataExt {
     fn ctime_nsec(&self) -> i64;
 }
 
+#[cfg(not(unix))]
 pub trait PlatformFileTypeExt {
     fn is_block_device(&self) -> bool;
     fn is_char_device(&self) -> bool;
     fn is_fifo(&self) -> bool;
     fn is_socket(&self) -> bool;
-}
-
-#[cfg(unix)]
-mod imp {
-    use super::{PlatformFileTypeExt, PlatformMetadataExt};
-    use std::fs::{FileType, Metadata};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-    impl PlatformMetadataExt for Metadata {
-        fn mode(&self) -> u32 {
-            MetadataExt::mode(self)
-        }
-        fn uid(&self) -> u32 {
-            MetadataExt::uid(self)
-        }
-        fn gid(&self) -> u32 {
-            MetadataExt::gid(self)
-        }
-        fn ino(&self) -> u64 {
-            MetadataExt::ino(self)
-        }
-        fn dev(&self) -> u64 {
-            MetadataExt::dev(self)
-        }
-        fn nlink(&self) -> u64 {
-            MetadataExt::nlink(self)
-        }
-        fn atime(&self) -> i64 {
-            MetadataExt::atime(self)
-        }
-        fn atime_nsec(&self) -> i64 {
-            MetadataExt::atime_nsec(self)
-        }
-        fn mtime(&self) -> i64 {
-            MetadataExt::mtime(self)
-        }
-        fn mtime_nsec(&self) -> i64 {
-            MetadataExt::mtime_nsec(self)
-        }
-        fn ctime(&self) -> i64 {
-            MetadataExt::ctime(self)
-        }
-        fn ctime_nsec(&self) -> i64 {
-            MetadataExt::ctime_nsec(self)
-        }
-    }
-
-    impl PlatformFileTypeExt for FileType {
-        fn is_block_device(&self) -> bool {
-            FileTypeExt::is_block_device(self)
-        }
-        fn is_char_device(&self) -> bool {
-            FileTypeExt::is_char_device(self)
-        }
-        fn is_fifo(&self) -> bool {
-            FileTypeExt::is_fifo(self)
-        }
-        fn is_socket(&self) -> bool {
-            FileTypeExt::is_socket(self)
-        }
-    }
 }
 
 #[cfg(windows)]
