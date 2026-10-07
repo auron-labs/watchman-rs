@@ -1,5 +1,17 @@
 # Testing
 
+## End-to-end testing by OS
+
+Use these guides to qualify one candidate revision, including process tests,
+real applications where supported, and host-native packaged binaries:
+
+- [Linux x86_64](testing/linux.md)
+- [macOS x86_64 and arm64](testing/macos.md)
+- [Windows x86_64](testing/windows.md), including the remaining acceptance gaps
+
+Keep source, downstream, and archive evidence separate. A configured CI job,
+skipped test, or successful run on another OS does not establish qualification.
+
 ## Clean-checkout gate
 
 The configured `clean-checkout` CI job targets Linux x86_64, macOS 15 Intel,
