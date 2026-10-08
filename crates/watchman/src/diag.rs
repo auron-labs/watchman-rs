@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use structopt::StructOpt;
+use clap::Args;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -122,17 +122,12 @@ impl WatchmanCli {
     }
 }
 
-#[derive(Debug, StructOpt)]
-#[structopt(
-    name = "diag",
-    bin_name = "watchman diag",
-    about = "Collect a diagnostic report from the running Watchman service"
-)]
+#[derive(Args, Debug)]
 pub struct DiagCmd {
-    #[structopt(long = "socket", parse(from_os_str))]
+    #[arg(long = "socket")]
     socket: Option<PathBuf>,
 
-    #[structopt(long = "watchman-cli-path", parse(from_os_str))]
+    #[arg(long = "watchman-cli-path")]
     watchman_cli_path: Option<PathBuf>,
 }
 

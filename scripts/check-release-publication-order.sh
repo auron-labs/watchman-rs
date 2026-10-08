@@ -43,7 +43,8 @@ grep -Fqx '        run: bash scripts/verify-release-archives.sh dist' <<<"$verif
   fail 'Verify release archives step must run the archive verifier'
 
 build_step=$(sed -n "${build_line},$((verify_line - 1))p" "$workflow")
-grep -Fqx '        uses: goreleaser/goreleaser-action@v7' <<<"$build_step" || fail 'release build must use GoReleaser'
+grep -Eq '^        uses: goreleaser/goreleaser-action@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$build_step" ||
+  fail 'release build must use a pinned GoReleaser release'
 grep -Eq '^[[:space:]]*args: .*--skip=publish([[:space:]]|$)' <<<"$build_step" || fail 'release build must skip GoReleaser publishing'
 
 goreleaser_actions=$(grep -Ec '^[[:space:]]*uses: goreleaser/goreleaser-action@' "$workflow" || true)

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 #[cfg(windows)]
 use anyhow::Context;
-use structopt::StructOpt;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 
 use crate::audit::AuditCmd;
 use crate::diag::DiagCmd;
@@ -98,75 +98,84 @@ pub struct RequestCommand {
     pub no_local: bool,
 }
 
-#[derive(StructOpt, Debug)]
-#[structopt(about = "Watchman daemon and diagnostic commands")]
+#[derive(Parser, Debug)]
+#[command(about = "Watchman daemon and diagnostic commands")]
 pub struct Cli {
-    #[structopt(subcommand)]
+    #[command(subcommand)]
     command: Option<CliCommand>,
 
-    #[structopt(flatten)]
+    #[command(flatten)]
     daemon: DaemonArgs,
 }
 
-#[derive(StructOpt, Debug)]
+#[derive(Subcommand, Debug)]
 enum CliCommand {
-    #[structopt(name = "audit")]
+    #[command(
+        name = "audit",
+        about = "Audit Watchman's in-memory database with the filesystem"
+    )]
     Audit(AuditCmd),
-    #[structopt(name = "diag")]
+    #[command(
+        name = "diag",
+        about = "Collect a diagnostic report from the running Watchman service"
+    )]
     Diag(DiagCmd),
-    #[structopt(name = "rage")]
+    #[command(
+        name = "rage",
+        about = "Legacy diagnostic command; use `watchman diag` for shareable diagnostics"
+    )]
     Rage(RageCmd),
 }
 
-#[derive(Clone, Debug, Default, StructOpt)]
+#[derive(Clone, Debug, Default, ClapArgs)]
 struct DaemonArgs {
-    #[structopt(short = "f", long = "foreground")]
+    #[arg(short = 'f', long = "foreground")]
     foreground: bool,
 
-    #[structopt(long = "inetd")]
+    #[arg(long = "inetd")]
     inetd: bool,
 
-    #[structopt(short = "S", long = "no-site-spawner")]
+    #[arg(short = 'S', long = "no-site-spawner")]
     no_site_spawner: bool,
 
-    #[structopt(long = "no-spawn", hidden = true)]
+    #[arg(long = "no-spawn", hide = true)]
     no_spawn: bool,
 
-    #[structopt(short = "U", long = "sockname", parse(from_os_str))]
+    #[arg(short = 'U', long = "sockname")]
     sockname: Option<PathBuf>,
 
-    #[structopt(short = "u", long = "unix-listener-path", parse(from_os_str))]
+    #[arg(short = 'u', long = "unix-listener-path")]
     unix_listener_path: Option<PathBuf>,
 
-    #[structopt(long = "named-pipe-path", parse(from_os_str))]
+    #[arg(long = "named-pipe-path")]
     named_pipe_path: Option<PathBuf>,
 
-    #[structopt(short = "o", long = "logfile", parse(from_os_str))]
+    #[arg(short = 'o', long = "logfile")]
     logfile: Option<PathBuf>,
 
-    #[structopt(long = "log-level")]
+    #[arg(long = "log-level")]
     log_level: Option<u8>,
 
-    #[structopt(long = "verbose")]
+    #[arg(long = "verbose")]
     verbose: bool,
 
-    #[structopt(long = "statefile", parse(from_os_str))]
+    #[arg(long = "statefile")]
     statefile: Option<PathBuf>,
 
-    #[structopt(short = "n", long = "no-save-state")]
+    #[arg(short = 'n', long = "no-save-state")]
     no_save_state: bool,
 
-    #[structopt(long = "pidfile", parse(from_os_str))]
+    #[arg(long = "pidfile")]
     pidfile: Option<PathBuf>,
 }
 
 impl Cli {
-    pub fn from_iter_safe<I, T>(iter: I) -> Result<Self, structopt::clap::Error>
+    pub fn from_iter_safe<I, T>(iter: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
-        <Self as StructOpt>::from_iter_safe(iter)
+        Self::try_parse_from(iter)
     }
 
     pub fn into_invocation(self) -> anyhow::Result<Invocation> {
@@ -1146,6 +1155,30 @@ mod tests {
         assert!(args.foreground);
         assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
         assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_preserves_non_utf8_daemon_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let socket = OsString::from_vec(b"/tmp/watchman-\xff.sock".to_vec());
+        let cli = Cli::from_iter_safe([
+            OsString::from("watchman"),
+            OsString::from("--foreground"),
+            OsString::from("--sockname"),
+            socket.clone(),
+        ])
+        .expect("non-UTF-8 socket paths should parse");
+
+        let Invocation::Daemon(args) = cli
+            .into_invocation()
+            .expect("daemon invocation should work")
+        else {
+            panic!("expected daemon invocation");
+        };
+
+        assert_eq!(args.unix_listener_path.as_os_str(), socket);
     }
 
     #[test]

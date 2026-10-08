@@ -40,9 +40,9 @@ use crate::diag::connector_from_cli_overrides;
 #[cfg(feature = "fb")]
 use crate::prelude::GetConfigRequest;
 use anyhow::Result;
+use clap::Args;
 #[cfg(feature = "fb")]
 use duct::Expression;
-use structopt::StructOpt;
 #[cfg(feature = "fb")]
 use sysinfo::System;
 #[cfg(all(feature = "fb", target_os = "linux"))]
@@ -677,17 +677,12 @@ fn endpoint_path(endpoint: &Endpoint) -> &Path {
     }
 }
 
-#[derive(StructOpt, Debug)]
-#[structopt(
-    name = "rage",
-    bin_name = "watchman rage",
-    about = "Legacy diagnostic command; use `watchman diag` for shareable diagnostics"
-)]
+#[derive(Args, Debug)]
 pub struct RageCmd {
-    #[structopt(long = "socket", parse(from_os_str))]
+    #[arg(long = "socket")]
     socket: Option<PathBuf>,
 
-    #[structopt(long = "watchman-cli-path", parse(from_os_str))]
+    #[arg(long = "watchman-cli-path")]
     watchman_cli_path: Option<PathBuf>,
 }
 

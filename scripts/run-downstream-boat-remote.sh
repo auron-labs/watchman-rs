@@ -15,7 +15,8 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-[[ $(uname -m) == x86_64 ]] || {
+host_arch=$(uname -m)
+[[ $host_arch == x86_64 ]] || {
   echo 'This oracle requires x86_64' >&2
   exit 2
 }

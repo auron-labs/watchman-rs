@@ -24,41 +24,36 @@ use crate::diag::connector_from_cli_overrides;
 use crate::prelude::*;
 use crate::{Client, ResolvedRoot};
 use ahash::AHashMap;
+use clap::Args;
 use jwalk::WalkDir;
 use serde::Deserialize;
-use structopt::StructOpt;
 
-#[derive(StructOpt, Debug)]
-#[structopt(
-    name = "audit",
-    bin_name = "watchman audit",
-    about = "Audit Watchman's in-memory database with the filesystem"
-)]
+#[derive(Args, Debug)]
 pub struct AuditCmd {
-    #[structopt(name = "path", parse(from_os_str))]
+    #[arg(value_name = "path")]
     path: PathBuf,
 
-    #[structopt(long = "socket", parse(from_os_str))]
+    #[arg(long = "socket")]
     socket: Option<PathBuf>,
 
-    #[structopt(long = "watchman-cli-path", parse(from_os_str))]
+    #[arg(long = "watchman-cli-path")]
     watchman_cli_path: Option<PathBuf>,
 
-    #[structopt(
+    #[arg(
         long = "settle_period",
-        about = "milliseconds to wait for filesystem change notifications to settle"
+        help = "milliseconds to wait for filesystem change notifications to settle"
     )]
     settle_period_ms: Option<u64>,
 
-    #[structopt(
+    #[arg(
         long = "settle_timeout",
-        about = "fail query if settle_timeout milliseconds elapses before settle_period is reached"
+        help = "fail query if settle_timeout milliseconds elapses before settle_period is reached"
     )]
     settle_timeout_ms: Option<u64>,
 
-    #[structopt(
+    #[arg(
         long = "sync_timeout",
-        about = "seconds to wait for Watchman query result",
+        help = "seconds to wait for Watchman query result",
         default_value = "120"
     )]
     sync_timeout_secs: u64,

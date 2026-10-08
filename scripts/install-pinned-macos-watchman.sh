@@ -16,15 +16,18 @@ git init --quiet "$source_dir"
 git -C "$source_dir" remote add origin "$repository"
 git -C "$source_dir" fetch --quiet --depth=1 origin "$revision"
 git -C "$source_dir" checkout --quiet --detach FETCH_HEAD
-[[ $(git -C "$source_dir" rev-parse HEAD) == "$revision" ]] || {
+source_revision=$(git -C "$source_dir" rev-parse HEAD)
+[[ $source_revision == "$revision" ]] || {
   echo "upstream Watchman checkout did not resolve the pinned revision" >&2
   exit 1
 }
-[[ $(git -C "$source_dir" remote get-url origin) == "$repository" ]] || {
+source_repository=$(git -C "$source_dir" remote get-url origin)
+[[ $source_repository == "$repository" ]] || {
   echo "upstream Watchman checkout has an unexpected origin" >&2
   exit 1
 }
-[[ -z $(git -C "$source_dir" status --porcelain) ]] || {
+source_status=$(git -C "$source_dir" status --porcelain)
+[[ -z $source_status ]] || {
   echo "upstream Watchman checkout is not clean" >&2
   exit 1
 }

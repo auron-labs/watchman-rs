@@ -38,9 +38,11 @@ if ((status != 0)); then
   exit "$status"
 fi
 
-mapfile -t profile_digests < <(
-  sed -nE 's/.*COMPATIBILITY_ORACLE_SHA256: ([0-9a-fA-F]{64})[[:space:]]*$/\1/p' "$profile_log"
-)
+profile_digest_output=$(sed -nE 's/.*COMPATIBILITY_ORACLE_SHA256: ([0-9a-fA-F]{64})[[:space:]]*$/\1/p' "$profile_log")
+profile_digests=()
+if [[ -n "$profile_digest_output" ]]; then
+  mapfile -t profile_digests <<<"$profile_digest_output"
+fi
 if ((${#profile_digests[@]} != 1)); then
   printf 'compatibility profile validation did not emit one oracle SHA-256\n' >&2
   exit 2
@@ -48,7 +50,8 @@ fi
 expected_digest=${profile_digests[0]}
 actual_digest=
 
-if [[ $(uname -s) == Darwin ]]; then
+host_os=$(uname -s)
+if [[ $host_os == Darwin ]]; then
   expected_revision=$(sed -nE '/"macos_oracle"/,/^[[:space:]]*}/ s/^[[:space:]]*"source_revision": "([0-9a-f]{40})",?$/\1/p' "$profile")
   if [[ -z "$expected_revision" || ${WATCHMAN_ORACLE_SOURCE_REVISION:-} != "$expected_revision" ]]; then
     printf 'macOS parity requires the pinned source-built oracle revision %s\n' "$expected_revision" >&2
@@ -65,7 +68,7 @@ validate_macos_oracle() {
     printf 'macOS parity requires an oracle receipt and source directory\n' >&2
     return 1
   }
-  local repository revision receipt_source oracle version digest actual_digest
+  local repository revision receipt_source oracle version digest actual_digest actual_version
   repository=$(sed -nE 's/^repository=(.+)$/\1/p' "$receipt")
   revision=$(sed -nE 's/^revision=([0-9a-f]{40})$/\1/p' "$receipt")
   receipt_source=$(sed -nE 's/^source_dir=(.+)$/\1/p' "$receipt")
@@ -78,9 +81,12 @@ validate_macos_oracle() {
     printf 'macOS oracle receipt does not match the pinned source/build identity\n' >&2
     return 1
   }
-  [[ $(git -C "$source_dir" remote get-url origin) == "$repository" &&
-  $(git -C "$source_dir" rev-parse HEAD) == "$revision" &&
-  -z $(git -C "$source_dir" status --porcelain) ]] || {
+  local source_repository source_revision source_status
+  source_repository=$(git -C "$source_dir" remote get-url origin)
+  source_revision=$(git -C "$source_dir" rev-parse HEAD)
+  source_status=$(git -C "$source_dir" status --porcelain)
+  [[ $source_repository == "$repository" && $source_revision == "$revision" &&
+    -z $source_status ]] || {
     printf 'macOS oracle source checkout provenance is invalid\n' >&2
     return 1
   }
@@ -89,15 +95,18 @@ validate_macos_oracle() {
     printf 'macOS oracle executable digest differs from its build receipt\n' >&2
     return 1
   }
-  [[ $("$WATCHMAN_CPP_BIN" --version) == "$version" ]] || {
+  actual_version=$("$WATCHMAN_CPP_BIN" --version)
+  [[ $actual_version == "$version" ]] || {
     printf 'macOS oracle executable version differs from its build receipt\n' >&2
     return 1
   }
 }
 
-mapfile -t required_scenarios < <(
-  sed -nE 's/.*COMPATIBILITY_REQUIRED_SCENARIO: ([[:alnum:]_]+)[[:space:]]*$/\1/p' "$profile_log"
-)
+required_scenario_output=$(sed -nE 's/.*COMPATIBILITY_REQUIRED_SCENARIO: ([[:alnum:]_]+)[[:space:]]*$/\1/p' "$profile_log")
+required_scenarios=()
+if [[ -n "$required_scenario_output" ]]; then
+  mapfile -t required_scenarios <<<"$required_scenario_output"
+fi
 if ((${#required_scenarios[@]} == 0)); then
   printf 'compatibility profile declares no required parity scenarios\n' >&2
   exit 2
@@ -136,9 +145,11 @@ for scenario in "${required_scenarios[@]}"; do
   required_set["$scenario"]=1
 done
 
-mapfile -t executed_scenarios < <(
-  sed -nE 's/^test (cpp_and_rust_[[:alnum:]_]+) \.\.\. ok$/\1/p' "$parity_log"
-)
+executed_scenario_output=$(sed -nE 's/^test (cpp_and_rust_[[:alnum:]_]+) \.\.\. ok$/\1/p' "$parity_log")
+executed_scenarios=()
+if [[ -n "$executed_scenario_output" ]]; then
+  mapfile -t executed_scenarios <<<"$executed_scenario_output"
+fi
 if ((${#executed_scenarios[@]} != ${#required_scenarios[@]})); then
   printf 'compatibility parity executed %d of %d declared required scenario(s)\n' \
     "${#executed_scenarios[@]}" "${#required_scenarios[@]}" >&2

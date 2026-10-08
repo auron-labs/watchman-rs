@@ -19,6 +19,7 @@ path = "src/main.rs"
 ahash = "0.8.11"
 anyhow = "1.0"
 bytes = { version = "1.9", features = ["serde"] }
+clap = { version = "4.5.7", features = ["derive"] }
 duct = "1.1.2"
 futures = { version = "0.3.13", features = ["async-await", "compat"] }
 jwalk = "0.9.0"
@@ -29,16 +30,12 @@ serde = { version = "1.0", features = ["derive"] }
 serde_bser = { path = "../serde_bser", version = "0.5.0" }
 serde_json = "1.0"
 sha1 = "0.11"
-structopt = "0.3.26"
 sysinfo = "0.39.6"
 tabular = "0.2.0"
 thiserror = "2.0"
 tokio = { version = "1.45", features = ["full", "test-util"] }
 tokio-util = { version = "0.7", features = ["full"] }
 watchman-client = { path = "../watchman-client", version = "0.2.0" }
-
-[dev-dependencies]
-clap = { version = "4.5.7", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.31.3", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
@@ -49,7 +46,7 @@ nix = { version = "0.31.3", features = ["dir", "event", "hostname", "inotify", "
 [target."cfg(unix)".dependencies]
 nix = { version = "0.31.3", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
 
-[target.'cfg(windows)'.dependencies]
+[target."cfg(windows)".dependencies]
 winapi = { version = "0.3", features = ["fileapi", "handleapi", "namedpipeapi", "winbase", "winerror", "winuser"] }
 
 [features]

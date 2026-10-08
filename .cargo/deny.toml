@@ -4,6 +4,11 @@
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "CC0-1.0", "Unlicense", "MPL-2.0"]
 confidence-threshold = 0.8
 
+[[licenses.exceptions]]
+name = "unicode-ident"
+# Its declared license requires Unicode-3.0 alongside MIT or Apache-2.0.
+allow = ["Unicode-3.0"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
@@ -14,13 +19,13 @@ highlight = "all"
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-vulnerability = "deny"
-unmaintained = "warn"
+# Scope unmaintained-advisory failures to the full graph; `--warn unmaintained`
+# retains warning-only reporting when invoking cargo-deny.
+unmaintained = "all"
 yanked = "warn"
-unsound = "deny"
+unsound = "all"
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-
-[sources.allow-registry]
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

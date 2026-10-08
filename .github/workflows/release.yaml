@@ -7,12 +7,14 @@ on:
       - master
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
       daemon_release_created: ${{ steps.release.outputs['crates/watchman--release_created'] }}
       daemon_tag_name: ${{ steps.release.outputs['crates/watchman--tag_name'] }}
@@ -32,19 +34,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ needs.release-please.outputs.daemon_tag_name }}
       - name: Compute release build metadata
         id: buildinfo
+        env:
+          DAEMON_TAG_NAME: ${{ needs.release-please.outputs.daemon_tag_name }}
         run: |
-          echo "value=${{ needs.release-please.outputs.daemon_tag_name }}+$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'value=%s+%s\n' "$DAEMON_TAG_NAME" "$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          lookup-only: true
       - name: Install zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          use-cache: false
       - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@cargo-zigbuild
+        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        with:
+          tool: cargo-zigbuild
       - name: Build release artifacts
         uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
         with:

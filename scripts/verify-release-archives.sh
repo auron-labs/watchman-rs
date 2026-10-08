@@ -54,14 +54,22 @@ stop_archive_daemon() {
 
   run_archive_shutdown
   [[ -f "$archive_daemon_pidfile" ]] || return 0
-  pid=$(<"$archive_daemon_pidfile")
+  pid=$(<"$archive_daemon_pidfile") || {
+    echo "cannot read archive daemon PID file: $archive_daemon_pidfile" >&2
+    return 1
+  }
   [[ "$pid" =~ ^[0-9]+$ ]] || return 0
 
   for _ in {1..20}; do
     kill -0 "$pid" 2>/dev/null || return 0
-    sleep 0.05
+    sleep 0.05 || return 1
   done
 
+  # This is a predicate: ps failures are explicitly converted to an
+  # unverified result by is_archive_daemon_process, and must never authorize a
+  # signal to the PID.
+  # Recheck the same fail-closed predicate immediately before SIGKILL.
+  # shellcheck disable=SC2310
   if ! is_archive_daemon_process "$pid"; then
     echo "refusing to signal unverified archive daemon PID $pid" >&2
     return 1
@@ -69,9 +77,10 @@ stop_archive_daemon() {
   kill -TERM "$pid" 2>/dev/null || true
   for _ in {1..20}; do
     kill -0 "$pid" 2>/dev/null || return 0
-    sleep 0.05
+    sleep 0.05 || return 1
   done
 
+  # shellcheck disable=SC2310
   if ! is_archive_daemon_process "$pid"; then
     echo "refusing to force-stop unverified archive daemon PID $pid" >&2
     return 1
@@ -79,7 +88,7 @@ stop_archive_daemon() {
   kill -KILL "$pid" 2>/dev/null || true
   for _ in {1..20}; do
     kill -0 "$pid" 2>/dev/null || return 0
-    sleep 0.05
+    sleep 0.05 || return 1
   done
 
   echo "packaged archive daemon PID $pid did not stop" >&2
@@ -87,9 +96,16 @@ stop_archive_daemon() {
 }
 cleanup_archive_smoke() {
   local result=$?
+  local stop_status
 
-  stop_archive_daemon || result=1
-  rm -rf "$temporary_dir"
+  # Cleanup must run even when the smoke command failed; capture its result
+  # without invoking the function in a conditional context that masks errors.
+  set +e
+  stop_archive_daemon
+  stop_status=$?
+  set -e
+  if ((stop_status != 0)); then result=1; fi
+  rm -rf "$temporary_dir" || result=1
   trap - EXIT
   exit "$result"
 }
@@ -219,8 +235,13 @@ archive_smoke() {
   # Probe the packaged CLI until the auto-spawned daemon has published its
   # endpoint. This checks discovery instead of injecting WATCHMAN_SOCK.
   for _ in {1..100}; do
-    if discovered=$(run_packaged "$watchman" --no-spawn get-sockname 2>/dev/null) &&
-      grep -Fq "$runtime_socket" <<<"$discovered"; then
+    # A failed probe is the expected not-ready result; retry it, but preserve
+    # the command status explicitly instead of relying on a conditional call.
+    set +e
+    discovered=$(run_packaged "$watchman" --no-spawn get-sockname 2>/dev/null)
+    discovery_status=$?
+    set -e
+    if ((discovery_status == 0)) && grep -Fq "$runtime_socket" <<<"$discovered"; then
       break
     fi
     sleep 0.05
