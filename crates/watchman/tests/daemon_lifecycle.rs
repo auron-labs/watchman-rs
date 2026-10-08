@@ -23,11 +23,13 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(any(unix, windows))]
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(unix)]
@@ -47,6 +49,7 @@ use watchman::args::Args;
 use watchman::daemon::{run_foreground, spawn_background};
 #[cfg(unix)]
 use watchman::pdu::SubscribeRequest;
+#[cfg(unix)]
 use watchman::process_lock::{ProcessLock, read_pidfile};
 use watchman::signals;
 #[cfg(unix)]
@@ -79,9 +82,12 @@ impl QueryFieldList for InvalidSubscriptionFields {
 // Darwin caps Unix socket paths at SUN_LEN, and the default TMPDIR is already
 // long. Keep the shared fixture root and per-fixture leaf compact so every
 // derived socket, pidfile, and discovery path stays well under the limit.
+#[cfg(unix)]
 const FIXTURE_ROOT_PREFIX: &str = "wm";
+#[cfg(unix)]
 const FIXTURE_SLUG_LEN: usize = 8;
 
+#[cfg(unix)]
 fn fixture_slug(name: &str) -> String {
     let slug: String = name
         .chars()
@@ -95,6 +101,7 @@ fn fixture_slug(name: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn unique_path(name: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     static RUNTIME_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -118,6 +125,7 @@ fn lifecycle_test_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|err| err.into_inner())
 }
 
+#[cfg(unix)]
 #[test]
 fn second_lock_attempt_fails() {
     let path = unique_path("lock");
@@ -126,6 +134,7 @@ fn second_lock_attempt_fails() {
     assert!(second.is_err(), "second lock attempt should fail");
 }
 
+#[cfg(unix)]
 #[test]
 fn pidfile_contains_active_pid() {
     let path = unique_path("pid");
@@ -141,6 +150,7 @@ fn lifecycle_entrypoints_exist() {
     let _background: fn(Args) -> anyhow::Result<()> = spawn_background;
 }
 
+#[cfg(unix)]
 #[test]
 fn foreground_mode_writes_pid() {
     let _guard = lifecycle_test_lock();
@@ -646,6 +656,7 @@ fn foreground_startup_does_not_autowire_cpp_delegate() {
     cleanup_runtime_dir(&runtime_dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn background_spawn_refuses_second_instance() {
     let socket = unique_path("background.sock");
@@ -2499,11 +2510,13 @@ fn binary_accepts_named_pipe_path_for_compatibility_on_unix_startup() {
     signals::reset_stop_state_for_test();
 }
 
+#[cfg(unix)]
 struct EnvVarGuard {
     key: &'static str,
     old: Option<std::ffi::OsString>,
 }
 
+#[cfg(unix)]
 impl EnvVarGuard {
     fn set<K: AsRef<std::ffi::OsStr>>(key: &'static str, value: K) -> Self {
         let old = std::env::var_os(key);
@@ -2512,6 +2525,7 @@ impl EnvVarGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
         match self.old.as_ref() {
@@ -2916,6 +2930,7 @@ fn binary_logs_malformed_selected_global_config_and_listens() {
     signals::reset_stop_state_for_test();
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_and_sigint_share_stop_state() {
     let _guard = lifecycle_test_lock();
@@ -4094,11 +4109,12 @@ fn daemon_preserves_state_metadata_value_distinctions() {
         "$bytes".to_string(),
         serde_bser::value::Value::Array(vec![serde_bser::value::Value::Integer(255)]),
     );
-    let cases: Vec<(
-        &[u8],
+    type BserCase = (
+        &'static [u8],
         Option<serde_bser::value::Value>,
         Option<IndependentBserValue>,
-    )> = vec![
+    );
+    let cases: Vec<BserCase> = vec![
         (
             b"object",
             Some(serde_bser::value::Value::Object(object_metadata)),

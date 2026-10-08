@@ -326,7 +326,7 @@ impl<B: Backend> Monitor<B> {
         let pending = std::mem::take(&mut state.pending);
         let mut responses = pending
             .into_iter()
-            .map(|path| path_bytes(&path).map(Response::Recursive))
+            .map(|path| logical_path_bytes(&path).map(Response::Recursive))
             .collect::<Result<Vec<_>, _>>()?;
         responses.push(Response::Done);
         Ok(responses)
@@ -417,11 +417,35 @@ fn path_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
     Ok(path.as_os_str().as_bytes().to_vec())
 }
 
-#[cfg(windows)]
+// Only test fixtures encode absolute replica roots on Windows.
+#[cfg(all(windows, test))]
 fn path_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
     path.to_str()
         .map(|value| value.as_bytes().to_vec())
         .ok_or(ProtocolError::InvalidPath)
+}
+
+/// Encode a replica-relative logical path for the wire. Unison paths always
+/// use '/' separators, so a pending PathBuf on Windows must render its
+/// components that way instead of leaking the native '\' separator.
+#[cfg(unix)]
+fn logical_path_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
+    path_bytes(path)
+}
+
+#[cfg(windows)]
+fn logical_path_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
+    let mut rendered = String::new();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return Err(ProtocolError::InvalidPath);
+        };
+        if !rendered.is_empty() {
+            rendered.push('/');
+        }
+        rendered.push_str(part.to_str().ok_or(ProtocolError::InvalidPath)?);
+    }
+    Ok(rendered.into_bytes())
 }
 
 /// Whether an event carrying `generation` was produced before this owner

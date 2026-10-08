@@ -278,7 +278,13 @@ pub fn path_value(path: &Path) -> Value {
 
 #[cfg(not(unix))]
 pub fn path_value(path: &Path) -> Value {
-    Value::String(path.to_string_lossy().into_owned())
+    // Root-relative paths live in Watchman's '/'-delimited logical namespace;
+    // absolute host paths keep their native rendering.
+    if path.is_absolute() {
+        Value::String(path.to_string_lossy().into_owned())
+    } else {
+        Value::String(path.to_string_lossy().replace('\\', "/"))
+    }
 }
 
 /// Serializes a protocol value, emitting tagged byte strings as BSER byte
@@ -378,12 +384,15 @@ impl Serialize for ByteStringMode<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::path_value;
     use super::{
         ByteAware, ByteStringAware, as_byte_string, byte_string_value, escape_reserved_keys,
-        from_bser_response, from_bser_value, normalize_request_text, path_from_value, path_value,
+        from_bser_response, from_bser_value, normalize_request_text, path_from_value,
         restore_reserved_keys,
     };
     use serde_json::json;
+    #[cfg(unix)]
     use std::path::Path;
 
     #[test]

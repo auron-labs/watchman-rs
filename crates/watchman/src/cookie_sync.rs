@@ -297,6 +297,7 @@ fn read_ignore_vcs(root_path: &Path) -> io::Result<Vec<String>> {
     Ok(ignore_vcs)
 }
 
+#[cfg(unix)]
 fn get_hostname() -> String {
     let mut buffer = [0_u8; 256];
     // SAFETY: libc::gethostname writes at most the provided buffer length.
@@ -308,6 +309,16 @@ fn get_hostname() -> String {
     } else {
         "localhost".to_string()
     }
+}
+
+#[cfg(windows)]
+fn get_hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn get_hostname() -> String {
+    "localhost".to_string()
 }
 
 #[cfg(test)]

@@ -119,6 +119,12 @@ mod tests {
         .unwrap()
     }
 
+    // A path that is absolute on every platform — `is_absolute` checks must
+    // see a real host-absolute path, not a unix-style "/tmp/..." literal.
+    fn absolute_temp_dir() -> String {
+        std::env::temp_dir().to_string_lossy().into_owned()
+    }
+
     #[test]
     fn lookup_local_saved_state_rejects_non_object_config() {
         let err = match lookup_local_saved_state(
@@ -167,7 +173,7 @@ mod tests {
             Path::new("/tmp"),
             &saved_state_config(json!({
                 "project": 7,
-                "local-storage-path": "/tmp/cache",
+                "local-storage-path": absolute_temp_dir(),
             })),
             "deadbeef",
         ) {
@@ -183,7 +189,7 @@ mod tests {
             Path::new("/tmp"),
             &saved_state_config(json!({
                 "project": "demo",
-                "local-storage-path": "/tmp/cache",
+                "local-storage-path": absolute_temp_dir(),
                 "project-metadata": 7,
             })),
             "deadbeef",
@@ -197,7 +203,7 @@ mod tests {
             Path::new("/tmp"),
             &saved_state_config(json!({
                 "project": "demo",
-                "local-storage-path": "/tmp/cache",
+                "local-storage-path": absolute_temp_dir(),
                 "max-commits": "ten",
             })),
             "deadbeef",
@@ -212,7 +218,7 @@ mod tests {
                 Path::new("/tmp"),
                 &saved_state_config(json!({
                     "project": "demo",
-                    "local-storage-path": "/tmp/cache",
+                    "local-storage-path": absolute_temp_dir(),
                     "max-commits": invalid,
                 })),
                 "deadbeef",

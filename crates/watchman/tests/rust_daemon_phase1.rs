@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![cfg(unix)]
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixListener;

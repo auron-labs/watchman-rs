@@ -18,10 +18,12 @@ pub mod config;
 pub mod cookie_sync;
 pub mod daemon;
 pub mod debug_cmds;
+#[cfg(unix)]
 pub mod delegate;
 pub mod diag;
 pub use watchman_client::expr;
 pub use watchman_client::fields;
+pub mod file_metadata;
 pub mod fs_detect;
 pub mod logging;
 #[cfg(windows)]

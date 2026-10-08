@@ -18,6 +18,7 @@ use serde_json::json;
 use crate::config;
 use crate::cookie_sync::SyncResult;
 use crate::debug_cmds;
+#[cfg(unix)]
 use crate::delegate::CppDelegate;
 use crate::logging;
 use crate::persistence;
@@ -228,14 +229,11 @@ const SUPPORTED_CAPABILITIES: &[&str] = &[
     "wildmatch-multislash",
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 const WATCHER_CAPABILITY: Option<&str> = Some("watcher-inotify");
 
 #[cfg(target_os = "macos")]
 const WATCHER_CAPABILITY: Option<&str> = Some("watcher-fsevents");
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const WATCHER_CAPABILITY: Option<&str> = None;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
@@ -272,6 +270,7 @@ pub struct ProtocolState {
     triggers: TriggerRegistry,
     statefile: Option<PathBuf>,
     statefile_writable: bool,
+    #[cfg(unix)]
     cpp_delegate: Option<CppDelegate>,
     prepared_sync: Option<PreparedSync>,
 }
@@ -2473,7 +2472,13 @@ impl ProtocolState {
     }
 
     pub fn should_proxy_saved_state_subscription(&self, request: &[serde_json::Value]) -> bool {
-        self.cpp_delegate.is_some()
+        // The delegated C++ daemon is Unix-socket-only; on other platforms there
+        // is nothing to proxy to.
+        #[cfg(unix)]
+        let has_delegate = self.cpp_delegate.is_some();
+        #[cfg(not(unix))]
+        let has_delegate = false;
+        has_delegate
             && request.first().and_then(Value::as_str) == Some(COMMAND_SUBSCRIBE)
             && request.get(3).is_some_and(query_requests_scm)
             && request
@@ -2494,6 +2499,7 @@ impl ProtocolState {
             .transpose()
     }
 
+    #[cfg(unix)]
     pub fn configure_cpp_delegate(&mut self, delegate: CppDelegate) -> std::io::Result<()> {
         self.cpp_delegate = Some(delegate);
         self.sync_cpp_delegate()
@@ -2509,11 +2515,17 @@ impl ProtocolState {
         persistence::save_statefile(path, &self.roots, &self.triggers)
     }
 
+    #[cfg(unix)]
     fn sync_cpp_delegate(&self) -> std::io::Result<()> {
         let Some(delegate) = self.cpp_delegate.as_ref() else {
             return Ok(());
         };
         delegate.sync(&self.roots, &self.triggers)
+    }
+
+    #[cfg(not(unix))]
+    fn sync_cpp_delegate(&self) -> std::io::Result<()> {
+        Ok(())
     }
 
     pub fn persist_and_sync(&self) -> std::io::Result<()> {
@@ -2994,16 +3006,13 @@ fn resolve_scm_query(
     })
 }
 
-fn subscribe_policies(
-    query: &serde_json::Value,
-) -> Result<
-    (
-        std::collections::BTreeSet<String>,
-        std::collections::BTreeSet<String>,
-        bool,
-    ),
-    String,
-> {
+type SubscribePolicySelection = (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+    bool,
+);
+
+fn subscribe_policies(query: &serde_json::Value) -> Result<SubscribePolicySelection, String> {
     let Some(query) = query.as_object() else {
         return Err("query must be an object".to_string());
     };
@@ -3399,6 +3408,7 @@ mod tests {
 
     use super::handle_client_mode_request;
     use super::{parse_flush_subscriptions_sync_timeout, parse_sync_timeout_option};
+    #[cfg(unix)]
     use crate::delegate::CppDelegate;
     use crate::session::ClientSession;
     use crate::watcher::{FileChange, FileChangeKind, WatcherOutcome};
@@ -3445,6 +3455,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn saved_state_subscribe_proxy_gate_requires_delegate_and_saved_state_scm_since() {
         let request = vec![

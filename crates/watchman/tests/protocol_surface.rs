@@ -7,6 +7,7 @@
 
 use serde_json::json;
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::fs;
 use std::time::Duration;
 
@@ -918,7 +919,10 @@ fn poll_runtime_activity_runs_age_out_on_configured_cadence() {
     )
     .unwrap();
 
-    let deleted = root.join("deleted.txt");
+    // The registered root is canonicalized (\\?\ + long names on Windows),
+    // so watcher events arrive under the canonical path.
+    let canonical_root = std::fs::canonicalize(&root).unwrap();
+    let deleted = canonical_root.join("deleted.txt");
     std::fs::write(&deleted, b"gone soon").unwrap();
 
     let mut state = ProtocolState::default();
@@ -1085,6 +1089,7 @@ fn watch_del_purges_daemon_subscription_tracking_for_rewatched_root() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn poll_runtime_activity_reloads_global_config_after_sighup() {
     let _guard = protocol_surface_test_lock();
@@ -1157,6 +1162,7 @@ fn poll_runtime_activity_reloads_global_config_after_sighup() {
     signals::reset_stop_state_for_test();
 }
 
+#[cfg(unix)]
 #[test]
 fn poll_runtime_activity_preserves_local_idle_reap_override_after_sighup() {
     let _guard = protocol_surface_test_lock();

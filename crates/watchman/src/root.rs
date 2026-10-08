@@ -5,10 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use crate::file_metadata::PlatformMetadataExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
