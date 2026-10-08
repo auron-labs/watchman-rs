@@ -60,12 +60,18 @@ mkdir -p "$prefix"
 # daemon instead of failing over to a usable socket.
 (cd "$source_dir" && ./autogen.sh && ./configure --prefix="$prefix" --enable-lenient --without-python --disable-cppclient --disable-statedir && make -j2 && make install)
 oracle="$prefix/bin/watchman"
-[[ -x "$oracle" ]] || { echo "pinned macOS Watchman build produced no executable" >&2; exit 1; }
+[[ -x "$oracle" ]] || {
+  echo "pinned macOS Watchman build produced no executable" >&2
+  exit 1
+}
 version=$("$oracle" --version)
-[[ $version == 4.9.0* ]] || { echo "pinned macOS Watchman has unexpected version: $version" >&2; exit 1; }
+[[ $version == 4.9.0* ]] || {
+  echo "pinned macOS Watchman has unexpected version: $version" >&2
+  exit 1
+}
 digest=$(shasum -a 256 "$oracle" | awk '{print $1}')
 receipt="$prefix/watchman-oracle-receipt"
-cat > "$receipt" <<EOF
+cat >"$receipt" <<EOF
 repository=$repository
 revision=$revision
 source_dir=$source_dir

@@ -14,7 +14,7 @@ cleanup_test() {
 }
 trap cleanup_test EXIT
 export VERIFY_TEST_LOG="$temporary_dir/packaged-commands.log"
-: > "$VERIFY_TEST_LOG"
+: >"$VERIFY_TEST_LOG"
 
 case "$(uname -s)" in
   Darwin) archive_os=macos ;;
@@ -23,7 +23,7 @@ case "$(uname -s)" in
 esac
 case "$(uname -m)" in
   x86_64) archive_arch=x86_64 ;;
-  arm64|aarch64) archive_arch=arm64 ;;
+  arm64 | aarch64) archive_arch=arm64 ;;
   *) archive_arch=other ;;
 esac
 
@@ -36,8 +36,8 @@ create_archive() {
   local include_helper=${2:-true}
 
   rm -f "$package"/*
-  printf 'license\n' > "$package/LICENSE"
-  cat > "$package/watchman" <<'EOF'
+  printf 'license\n' >"$package/LICENSE"
+  cat >"$package/watchman" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -99,7 +99,7 @@ esac
 EOF
   chmod +x "$package/watchman"
   if [[ "$include_helper" == true ]]; then
-    cat > "$package/unison-fsmonitor" <<'EOF'
+    cat >"$package/unison-fsmonitor" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ ${UNISON_FSMONITOR_BACKEND:-} == watchman ]]
@@ -123,7 +123,7 @@ EOF
 }
 
 write_checksums() {
-  (cd "$dist" && shasum -a 256 -- *.tar.gz > checksums.txt)
+  (cd "$dist" && shasum -a 256 -- *.tar.gz >checksums.txt)
 }
 
 expect_failure() {
@@ -137,7 +137,7 @@ expect_rejected_checksum() {
   local description=$1
   local entry=$2
 
-  printf '%s\n' "$entry" > "$dist/checksums.txt"
+  printf '%s\n' "$entry" >"$dist/checksums.txt"
   if "${verifier[@]}" "$dist" 2>"$temporary_dir/verify.err"; then
     printf 'expected archive verifier to reject %s\n' "$description" >&2
     exit 1
@@ -207,7 +207,7 @@ rm "$dist/checksums.txt"
 expect_failure
 
 write_checksums
-printf '%064d  %s\n' 0 "$(basename "$archive")" > "$dist/checksums.txt"
+printf '%064d  %s\n' 0 "$(basename "$archive")" >"$dist/checksums.txt"
 expect_failure
 
 # The validator must reject hashes that are not exactly 64 hexadecimal

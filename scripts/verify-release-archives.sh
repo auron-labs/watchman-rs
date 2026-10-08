@@ -11,7 +11,7 @@ case "$host_os" in
 esac
 case "$(uname -m)" in
   x86_64) host_archive_arch=x86_64 ;;
-  arm64|aarch64) host_archive_arch='(arm64|aarch64)' ;;
+  arm64 | aarch64) host_archive_arch='(arm64|aarch64)' ;;
   *) host_archive_arch=unsupported ;;
 esac
 
@@ -99,10 +99,10 @@ checksum_names="$temporary_dir/checksum-names"
 
 shopt -s nullglob
 archives=("$dist_dir"/*.tar.gz)
-(( ${#archives[@]} > 0 )) || fail "no release archives found in $dist_dir"
+((${#archives[@]} > 0)) || fail "no release archives found in $dist_dir"
 for archive in "${archives[@]}"; do
   basename "$archive"
-done | LC_ALL=C sort > "$archive_names"
+done | LC_ALL=C sort >"$archive_names"
 
 # GoReleaser writes SHA-256 checksums as "hash  filename". Restrict entries
 # to the release archives so a stale or unrelated checksum set cannot pass.
@@ -113,7 +113,7 @@ if ! awk '
   NF != 2 || length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/ ||
     length($2) <= 7 || index($2, "/") != 0 || $2 !~ /\.tar\.gz$/ { exit 1 }
   { filename = $2; sub(/^\*/, "", filename); print filename }
-' "$checksums_file" | LC_ALL=C sort > "$checksum_names"; then
+' "$checksums_file" | LC_ALL=C sort >"$checksum_names"; then
   fail "invalid release checksum entry in $checksums_file"
 fi
 
@@ -205,8 +205,8 @@ archive_smoke() {
   statefile="${runtime_socket%.sock}.state"
   archive_root=$(mktemp -d "$temporary_dir/root.XXXXXX")
   chmod 700 "$archive_root"
-  printf '{}\n' > "$archive_root/.watchmanconfig"
-  printf 'archive smoke\n' > "$archive_root/archive-smoke.txt"
+  printf '{}\n' >"$archive_root/.watchmanconfig"
+  printf 'archive smoke\n' >"$archive_root/archive-smoke.txt"
   run_packaged "$watchman" --version
 
   # This request starts the detached daemon through the archive's own CLI.
@@ -244,17 +244,18 @@ archive_smoke() {
   # Forced Watchman mode cannot fall back to native notifications. The helper
   # receives the archive's daemon explicitly, while WATCHMAN_SOCK stays unset
   # so its connector must discover the daemon through that packaged binary.
-  helper_output=$(env \
-    -u WATCHMAN_SOCK \
-    -u WATCHMAN_CPP_BINARY \
-    -u WATCHMAN_BINARY \
-    -u WATCHMAN_USE_RUST \
-    -u WATCHMAN_RUST_BINARY \
-    -u WATCHMAN_CONFIG_FILE \
-    UNISON_FSMONITOR_BACKEND=watchman \
-    UNISON_FSMONITOR_WATCHMAN="$watchman" \
-    XDG_RUNTIME_DIR="$archive_runtime" \
-    "$helper" <<EOF
+  helper_output=$(
+    env \
+      -u WATCHMAN_SOCK \
+      -u WATCHMAN_CPP_BINARY \
+      -u WATCHMAN_BINARY \
+      -u WATCHMAN_USE_RUST \
+      -u WATCHMAN_RUST_BINARY \
+      -u WATCHMAN_CONFIG_FILE \
+      UNISON_FSMONITOR_BACKEND=watchman \
+      UNISON_FSMONITOR_WATCHMAN="$watchman" \
+      XDG_RUNTIME_DIR="$archive_runtime" \
+      "$helper" <<EOF
 VERSION 1
 START archive-smoke $archive_root .
 RESET archive-smoke
@@ -281,7 +282,7 @@ EOF
 }
 
 if [[ "$host_archive_os" != unsupported && "$host_archive_arch" != unsupported ]]; then
-  (( ${#native_archives[@]} == 1 )) || fail "expected exactly one host-native release archive, found ${#native_archives[@]}"
+  ((${#native_archives[@]} == 1)) || fail "expected exactly one host-native release archive, found ${#native_archives[@]}"
 
   native_archive=${native_archives[0]}
   root=$(validated_archive_root "$native_archive")

@@ -4,7 +4,10 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 socket=${1:?usage: run-independent-watchman-consumers.sh SOCKET ROOT}
 watch_root=${2:?usage: run-independent-watchman-consumers.sh SOCKET ROOT}
-[[ $# -eq 2 ]] || { echo 'usage: run-independent-watchman-consumers.sh SOCKET ROOT' >&2; exit 2; }
+[[ $# -eq 2 ]] || {
+  echo 'usage: run-independent-watchman-consumers.sh SOCKET ROOT' >&2
+  exit 2
+}
 [[ "$socket" = /* && "$watch_root" = /* ]] || {
   echo 'consumer socket and root must be absolute paths' >&2
   exit 2

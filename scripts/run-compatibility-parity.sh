@@ -33,7 +33,7 @@ set +e
 (cd "$root" && "${command[@]}" test --locked -p watchman --test cpp_smoketest compatibility_profile_is_complete -- --exact --nocapture) 2>&1 | tee "$profile_log"
 status=${PIPESTATUS[0]}
 set -e
-if (( status != 0 )); then
+if ((status != 0)); then
   printf 'compatibility profile validation failed\n' >&2
   exit "$status"
 fi
@@ -41,7 +41,7 @@ fi
 mapfile -t profile_digests < <(
   sed -nE 's/.*COMPATIBILITY_ORACLE_SHA256: ([0-9a-fA-F]{64})[[:space:]]*$/\1/p' "$profile_log"
 )
-if (( ${#profile_digests[@]} != 1 )); then
+if ((${#profile_digests[@]} != 1)); then
   printf 'compatibility profile validation did not emit one oracle SHA-256\n' >&2
   exit 2
 fi
@@ -73,14 +73,14 @@ validate_macos_oracle() {
   version=$(sed -nE 's/^version=(.+)$/\1/p' "$receipt")
   digest=$(sed -nE 's/^sha256=([0-9a-f]{64})$/\1/p' "$receipt")
   [[ $repository == https://github.com/facebook/watchman.git && $revision == "$expected_revision" &&
-     $receipt_source == "$source_dir" && $oracle == "$WATCHMAN_CPP_BIN" &&
-     $version == 4.9.0* && -n $digest ]] || {
+    $receipt_source == "$source_dir" && $oracle == "$WATCHMAN_CPP_BIN" &&
+    $version == 4.9.0* && -n $digest ]] || {
     printf 'macOS oracle receipt does not match the pinned source/build identity\n' >&2
     return 1
   }
   [[ $(git -C "$source_dir" remote get-url origin) == "$repository" &&
-     $(git -C "$source_dir" rev-parse HEAD) == "$revision" &&
-     -z $(git -C "$source_dir" status --porcelain) ]] || {
+  $(git -C "$source_dir" rev-parse HEAD) == "$revision" &&
+  -z $(git -C "$source_dir" status --porcelain) ]] || {
     printf 'macOS oracle source checkout provenance is invalid\n' >&2
     return 1
   }
@@ -98,7 +98,7 @@ validate_macos_oracle() {
 mapfile -t required_scenarios < <(
   sed -nE 's/.*COMPATIBILITY_REQUIRED_SCENARIO: ([[:alnum:]_]+)[[:space:]]*$/\1/p' "$profile_log"
 )
-if (( ${#required_scenarios[@]} == 0 )); then
+if ((${#required_scenarios[@]} == 0)); then
   printf 'compatibility profile declares no required parity scenarios\n' >&2
   exit 2
 fi
@@ -122,7 +122,7 @@ set +e
 (cd "$root" && "${command[@]}" test --locked -p watchman --test cpp_smoketest -- --ignored --test-threads=1 --nocapture) 2>&1 | tee "$parity_log"
 status=${PIPESTATUS[0]}
 set -e
-if (( status != 0 )); then
+if ((status != 0)); then
   exit "$status"
 fi
 
@@ -139,7 +139,7 @@ done
 mapfile -t executed_scenarios < <(
   sed -nE 's/^test (cpp_and_rust_[[:alnum:]_]+) \.\.\. ok$/\1/p' "$parity_log"
 )
-if (( ${#executed_scenarios[@]} != ${#required_scenarios[@]} )); then
+if ((${#executed_scenarios[@]} != ${#required_scenarios[@]})); then
   printf 'compatibility parity executed %d of %d declared required scenario(s)\n' \
     "${#executed_scenarios[@]}" "${#required_scenarios[@]}" >&2
   exit 1
@@ -151,7 +151,7 @@ for scenario in "${executed_scenarios[@]}"; do
   fi
   unset 'required_set[$scenario]'
 done
-if (( ${#required_set[@]} != 0 )); then
+if ((${#required_set[@]} != 0)); then
   printf 'compatibility parity did not execute declared scenario(s):\n' >&2
   printf '  %s\n' "${!required_set[@]}" >&2
   exit 1

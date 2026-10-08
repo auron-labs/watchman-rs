@@ -14,9 +14,11 @@ skipped test, or successful run on another OS does not establish qualification.
 
 ## Clean-checkout gate
 
-The configured `clean-checkout` CI job targets Linux x86_64, macOS 15 Intel,
-and macOS 15 arm64 hosts. It verifies the declared architecture, uses locked
-dependencies, and runs:
+Routine CI runs formatting, workspace Clippy, lockfile validation, release
+guardrail tests, and a dependency audit on Linux. The `clean-checkout` job
+builds and tests on Linux x86_64, macOS 15 Intel, and macOS 15 arm64, verifying
+each declared architecture and using locked dependencies. The equivalent
+local source gate is:
 
 ```sh
 mise exec -- cargo build --locked --workspace
@@ -41,18 +43,24 @@ application scenario instead forces the Rust helper's Watchman backend in both
 daemon lanes; it does not compare the native-notify backend or an upstream
 helper.
 
-The workflow also configures a Windows locked build-and-test job plus dedicated
-Ubuntu and native macOS parity jobs. The latter builds the exact source-pinned
-upstream oracle rather than using Homebrew's Watchman binary, then runs the
-FSEvents case-rename, churn, and recrawl regression on temporary
-case-insensitive APFS and case-sensitive APFS images. The source-build receipt
-is revalidated against the checkout and executable; its digest is local-build
-identity, not a cross-host reproducibility claim. The parity wrapper validates
-the full profile, rejects an absent or mismatched oracle, and requires exactly
-the declared scenario set. The APFS tests use host-generated ordinary FSEvents
-changes but inject the documented dropped-stream classification; they do not
-claim that hosted CI induces a kernel overflow. Workflow configuration is not a
-record of a successful CI run.
+The workflow also configures a Windows locked build-and-test job. Process
+suites run serially on every OS. Protocol-corpus and framing regressions run
+as part of the workspace tests, not in a duplicate job. Formatting and Clippy
+run once on Linux rather than on each supported host.
+
+The macOS `clean-checkout` runs include the native FSEvents case-rename, churn,
+and recrawl regression on temporary case-insensitive APFS and case-sensitive
+APFS images. They use host-generated ordinary FSEvents changes but inject the
+documented dropped-stream classification; they do not claim that hosted CI
+induces a kernel overflow. Workflow configuration is not a record of a
+successful CI run.
+
+Full pinned-upstream parity and the downstream application matrix are manual
+qualification checks, not CI jobs. This avoids upstream source builds and
+large comparison suites on every push or pull request. Follow the OS guides
+above to run them before claiming candidate qualification; routine CI success
+does not replace that evidence. The separate weekly/manual protocol-fuzz
+workflow remains bounded to ten minutes.
 
 ## What the tests cover
 

@@ -3,12 +3,12 @@ name = "watchman-client"
 version = "0.2.0"
 edition = "2021"
 description = "Rust client bindings for the Watchman filesystem watching service"
-license = "MIT"
-repository = "https://github.com/auron-labs/watchman-rs"
-homepage = "https://github.com/auron-labs/watchman-rs"
 documentation = "https://docs.rs/watchman-client"
-keywords = ["watchman", "filesystem", "bser", "api-bindings"]
-categories = ["filesystem", "api-bindings"]
+homepage = "https://github.com/auron-labs/watchman-rs"
+repository = "https://github.com/auron-labs/watchman-rs"
+license = "MIT"
+keywords = ["api-bindings", "bser", "filesystem", "watchman"]
+categories = ["api-bindings", "filesystem"]
 
 [dependencies]
 anyhow = "1.0"
@@ -16,7 +16,7 @@ bytes = "1.9"
 futures = { version = "0.3.13", features = ["async-await", "compat"] }
 maplit = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_bser = { version = "0.5.0", path = "../serde_bser" }
+serde_bser = { path = "../serde_bser", version = "0.5.0" }
 thiserror = "2.0"
 tokio = { version = "1.45", features = ["io-util", "net", "process", "rt", "sync"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
@@ -31,6 +31,9 @@ winapi = { version = "0.3", features = ["fileapi", "handleapi", "namedpipeapi", 
 clap = { version = "4.5.7", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.45", features = ["macros", "rt-multi-thread", "time"] }
+
+[target."cfg(windows)".dependencies]
+winapi = { version = "0.3", features = ["fileapi", "handleapi", "winbase"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"] }

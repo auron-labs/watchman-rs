@@ -26,11 +26,11 @@ verify_command_line=$(line_number '^[[:space:]]*run: bash scripts/verify-release
 archive_upload_command_line=$(line_number '^[[:space:]]*gh release upload[[:space:]]')
 brew_upload_command_line=$(line_number '^[[:space:]]*gh api --method PUT /repos/aaronflorey/homebrew-tap/contents/Formula/watchman\.rb[[:space:]]*\\?$')
 
-(( build_line < verify_line )) || fail 'archive verification must follow the release build'
-(( verify_line < archive_upload_line )) || fail 'archive verification must precede GitHub archive upload'
-(( verify_line < brew_upload_line )) || fail 'archive verification must precede Homebrew publication'
-(( verify_command_line < archive_upload_command_line )) || fail 'archive verification command must precede GitHub archive upload'
-(( verify_command_line < brew_upload_command_line )) || fail 'archive verification command must precede Homebrew publication'
+((build_line < verify_line)) || fail 'archive verification must follow the release build'
+((verify_line < archive_upload_line)) || fail 'archive verification must precede GitHub archive upload'
+((verify_line < brew_upload_line)) || fail 'archive verification must precede Homebrew publication'
+((verify_command_line < archive_upload_command_line)) || fail 'archive verification command must precede GitHub archive upload'
+((verify_command_line < brew_upload_command_line)) || fail 'archive verification command must precede Homebrew publication'
 
 verify_step=$(awk -v start="$verify_line" '
   NR < start { next }

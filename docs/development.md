@@ -12,7 +12,7 @@ mise exec -- cargo build --locked --workspace
 Without `mise`, run the same `cargo` command directly.
 Use the [testing guide](testing.md#clean-checkout-gate) for formatting, lint,
 tests, and acceptance gates. See [Architecture](architecture.md) for crate
-boundaries and [Contributing](../CONTRIBUTING.md) for pull-request expectations.
+boundaries.
 
 ## Release workflow
 

@@ -179,10 +179,9 @@ More detailed failure modes live in [`docs/troubleshooting.md`](docs/troubleshoo
 
 ## Development
 
-See [Contributing](CONTRIBUTING.md) for pull-request expectations and
-[Development](docs/development.md) for local setup and release packaging.
+See [Development](docs/development.md) for local setup and release packaging.
 The [testing guide](docs/testing.md) contains the CI checks, pinned upstream
-parity setup, and real-Unison acceptance commands. The
+manual parity setup, and real-Unison acceptance commands. The
 [compatibility profile](docs/compatibility.md) defines the supported boundary
 and required evidence.
 

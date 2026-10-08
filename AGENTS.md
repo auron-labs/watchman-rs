@@ -18,7 +18,6 @@ every document.
 | Git, Jest, Django, Metro, or Mercurial integration | [Downstream sandbox guide](docs/downstream-sandbox-plan.md), including its local runner check and separate Boat VM workflow |
 | Packaging or releases | [Development](docs/development.md), [release workflow](.github/workflows/release.yaml), and [archive configuration](.goreleaser.yaml) |
 
-For remaining qualification and release work, see [TODO.md](TODO.md).
 `.scratch/` contains historical assessments, ticket evidence, and proposed
 follow-up plans. Consult it when the task references that work; verify status
 claims against current source and tests. `.scratch/STATE.md` is generated and

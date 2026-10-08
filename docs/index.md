@@ -16,6 +16,3 @@ Unison filesystem-monitor helper, diagnostics, and a BSER codec.
 | Test Git, Jest, Django, Metro, or Mercurial integration | [Downstream sandbox guide](downstream-sandbox-plan.md) |
 | Check the supported compatibility boundary and evidence | [Compatibility profile](compatibility.md) |
 | Diagnose failures, stop the daemon, or remove an installation | [Troubleshooting](troubleshooting.md) |
-
-Contributors should also read [Contributing](../CONTRIBUTING.md).
-[TODO.md](../TODO.md) tracks remaining qualification and release work.

@@ -4,9 +4,9 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 mkdir results
 cp source.json results/source.json
-uname -a > results/host.txt
-df -T / >> results/host.txt
-cat /proc/sys/fs/inotify/{max_user_watches,max_user_instances,max_queued_events} >> results/host.txt
+uname -a >results/host.txt
+df -T / >>results/host.txt
+cat /proc/sys/fs/inotify/{max_user_watches,max_user_instances,max_queued_events} >>results/host.txt
 image="watchman-downstream:$(date +%s)-$$"
 container=
 cleanup() {
@@ -15,15 +15,22 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-[[ $(uname -m) == x86_64 ]] || { echo 'This oracle requires x86_64' >&2; exit 2; }
+[[ $(uname -m) == x86_64 ]] || {
+  echo 'This oracle requires x86_64' >&2
+  exit 2
+}
 docker build --progress=plain -f tests/compatibility-consumers/downstream/Dockerfile \
   -t "$image" . 2>&1 | tee results/build.log
-docker image inspect "$image" > results/image.json
+docker image inspect "$image" >results/image.json
 image_id=$(docker image inspect --format '{{.Id}}' "$image")
-docker run --rm --network=none --entrypoint cat "$image_id" /opt/manifest.json > results/manifest.json
+docker run --rm --network=none --entrypoint cat "$image_id" /opt/manifest.json >results/manifest.json
 if [[ $# -eq 0 ]]; then set -- git jest django metro mercurial unison watchman-make buck2; fi
 for project in "$@"; do
-  case "$project" in git|jest|django|metro|mercurial|unison|watchman-make|buck2) ;; *) echo "Unknown project: $project" >&2; exit 2;; esac
+  case "$project" in git | jest | django | metro | mercurial | unison | watchman-make | buck2) ;; *)
+    echo "Unknown project: $project" >&2
+    exit 2
+    ;;
+  esac
   lanes=(original rust)
   # Metro requires suffix-set, absent from the existing 4.9 parity oracle.
   if [[ "$project" == metro ]]; then lanes=(original_modern rust); fi
@@ -42,7 +49,7 @@ for project in "$@"; do
         "$image_id" "$project" "$lane" "$control" >"results/$name.log" 2>&1
       code=$?
       set -e
-      printf '%s\n' "$code" > "results/$name.exit"
+      printf '%s\n' "$code" >"results/$name.exit"
       docker rm -f "$container" >/dev/null 2>&1 || true
       container=
     done

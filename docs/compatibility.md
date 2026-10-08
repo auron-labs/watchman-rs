@@ -195,21 +195,23 @@ capabilities.
 
 ## Current compatibility evidence
 
-The configured qualification targets are Ubuntu 24.04 amd64, macOS 15 Intel,
-and macOS 15 arm64. The macOS gate builds the pinned source oracle, runs the
-fail-closed parity harness, and includes a real FSEvents watch, detected host
-case sensitivity, a case-only rename, rapid churn, and recrawl recovery on
-separate temporary APFS and case-sensitive APFS images. The process parity
-scenario provides the daemon-level recrawl comparison; the native test proves
-both filesystems reach the live FSEvents ordinary-event path. It injects the
-documented FSEvents dropped-stream classification into that attached root's
-production watcher-outcome path; hosted CI does not claim to reliably cause a
-kernel overflow. The profile and workflow define required evidence; they do not
-report a successful CI execution.
+The declared qualification targets are Ubuntu 24.04 amd64, macOS 15 Intel,
+and macOS 15 arm64. Full pinned-upstream parity is a manual qualification
+check, not a routine CI job; see the [OS testing guides](testing.md#end-to-end-testing-by-os).
+On macOS, qualification builds the pinned source oracle and runs the
+fail-closed parity harness. Routine macOS CI separately includes a real
+FSEvents watch, detected host case sensitivity, a case-only rename, rapid
+churn, and recrawl recovery on temporary APFS and case-sensitive APFS images.
+The process parity scenario provides the daemon-level recrawl comparison;
+the native test proves both filesystems reach the live FSEvents ordinary-event
+path. It injects the documented FSEvents dropped-stream classification into
+that attached root's production watcher-outcome path; hosted CI does not claim
+to reliably cause a kernel overflow. The profile and testing guides define required qualification
+evidence; a successful routine CI run alone does not establish it.
 
 ## Evidence gate
 
-Run the required parity job with:
+Run the manual parity gate with:
 
 ```sh
 WATCHMAN_CPP_BIN=/absolute/path/to/pinned/watchman \

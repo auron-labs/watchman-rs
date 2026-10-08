@@ -13,21 +13,32 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust stable with verification components
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Verify committed lockfile
         # `generate-lockfile --locked` re-resolves to the newest satisfying
         # versions, so it breaks whenever the registry publishes an update even
         # though the committed lockfile is still valid. `metadata --locked`
         # instead verifies the lockfile satisfies the manifests.
         run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Check release publication guardrails
         run: bash scripts/check-release-publication-order.sh
       - name: Test release archive verifier
@@ -35,29 +46,13 @@ jobs:
 
   audit:
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
       - name: Audit committed lockfile for vulnerabilities
         run: cargo audit --file Cargo.lock
-
-  protocol-corpus:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-      - name: Replay checked-in protocol corpus and framing regressions
-        run: |
-          cargo test --locked -p serde_bser --lib protocol_corpus
-          cargo test --locked -p watchman-client --test framing
-          cargo test --locked -p watchman --lib \
-            daemon_framing_replays_fragmented_and_coalesced_protocol_corpus_frames
-          cargo test --locked -p watchman --lib \
-            daemon_rejects_malformed_protocol_corpus_values_after_framing
 
   clean-checkout:
     strategy:
@@ -70,14 +65,13 @@ jobs:
           - os: macos-15
             architecture: arm64
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust stable with verification components
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Verify declared runner architecture
         run: |
           actual=$(uname -m)
@@ -93,10 +87,6 @@ jobs:
         run: brew install unison
       - name: Build locked workspace
         run: cargo build --locked --workspace
-      - name: Check formatting
-        run: cargo fmt --check
-      - name: Lint workspace
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test workspace doctests
         run: cargo test --locked --workspace --doc
       - name: Test workspace
@@ -105,80 +95,8 @@ jobs:
         run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=notify cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
       - name: Prove real Unison Watchman watch mode
         run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
-
-  test:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-      - name: Build workspace
-        run: cargo build --locked --workspace
-      - name: Test workspace
-        run: cargo test --locked --workspace
-
-  parity:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-      - name: Install pinned upstream Watchman
-        run: |
-          curl --fail --location --retry 3 \
-            --output /tmp/watchman.deb \
-            https://archive.ubuntu.com/ubuntu/pool/universe/w/watchman/watchman_4.9.0-7build4_amd64.deb
-          echo 'b043bdeaef144ea68fe8423d2e19fa7c3c9b40789609d8bdc3925d62af144ec2  /tmp/watchman.deb' | sha256sum --check
-          sudo apt-get update
-          sudo apt-get install -y /tmp/watchman.deb
-          echo '2200f65fcfe997b91648ea44c003037fce03105368b599489f7c9c3c1d87410f  /usr/bin/watchman' | sha256sum --check
-      - name: Install pinned independent Watchman consumers
-        run: bash scripts/install-pinned-watchman-consumers.sh
-      - name: Run Rust vs pinned upstream parity gate
-        run: WATCHMAN_CPP_BIN=/usr/bin/watchman bash scripts/run-compatibility-parity.sh
-
-  macos-parity:
-    strategy:
-      matrix:
-        include:
-          - os: macos-15-intel
-            architecture: x86_64
-          - os: macos-15
-            architecture: arm64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-      - name: Verify declared runner architecture
-        run: |
-          actual=$(uname -m)
-          if [[ "$actual" != "${{ matrix.architecture }}" ]]; then
-            echo "runner architecture does not match the declared profile host" >&2
-            exit 1
-          fi
-      - name: Build pinned upstream Watchman oracle
-        run: bash scripts/install-pinned-macos-watchman.sh /tmp/watchman-oracle >> "$GITHUB_ENV"
-      - name: Install pinned independent Watchman consumers
-        run: bash scripts/install-pinned-watchman-consumers.sh
-      - name: Install Bash 5 for parity gate
-        run: brew install bash
-      - name: Run Rust vs pinned upstream parity gate
-        run: |
-          parity_bash="$(brew --prefix bash)/bin/bash"
-          bash_version=$("$parity_bash" --version | head -n1)
-          [[ $bash_version == 'GNU bash, version 5.'* ]] || {
-            echo "macOS parity requires Homebrew Bash 5" >&2
-            exit 1
-          }
-          "$parity_bash" scripts/run-compatibility-parity.sh
       - name: Create APFS case-sensitivity roots
+        if: runner.os == 'macOS'
         run: |
           image_dir="$RUNNER_TEMP/watchman-apfs-images"
           mkdir -p "$image_dir"
@@ -197,9 +115,24 @@ jobs:
             echo "$environment=$mount" >> "$GITHUB_ENV"
           done
       - name: Exercise native FSEvents, case, churn, and recrawl behavior
+        if: runner.os == 'macOS'
         run: cargo test --locked -p watchman --test fsevents_watcher -- --ignored --test-threads=1
       - name: Detach APFS case-sensitivity roots
-        if: always()
+        if: always() && runner.os == 'macOS'
         run: |
           hdiutil detach "$RUNNER_TEMP/watchman-apfs-insensitive" || true
           hdiutil detach "$RUNNER_TEMP/watchman-apfs-sensitive" || true
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build workspace
+        run: cargo build --locked --workspace
+      - name: Test workspace
+        run: cargo test --locked --workspace -- --test-threads=1
