@@ -80,7 +80,6 @@ async fn dispatch(invocation: Invocation) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -98,14 +97,14 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
 
     let (_socket, mut stream) = match explicit_socket {
         Some(socket) => {
-            let stream = match UnixStream::connect(&socket) {
+            let stream = match watchman_client::connect_unix_socket(&socket) {
                 Ok(stream) => stream,
                 Err(err) if allow_spawn && error_kind_allows_spawn(&err) => {
                     spawn_requested_daemon(&request, socket.clone())?;
                     if is_null_request {
                         return Ok(());
                     }
-                    UnixStream::connect(&socket).map_err(|connect_err| {
+                    watchman_client::connect_unix_socket(&socket).map_err(|connect_err| {
                         anyhow::Error::new(connect_err).context(format!(
                             "spawned a background daemon for explicit socket {}, but could not connect",
                             socket.display()
@@ -161,13 +160,17 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let wait_for_unilateral =
+        request_value.first().and_then(|value| value.as_str()) == Some("subscribe");
     let payload =
         encode_request_payload(&request_value, request.server_encoding, json_text_request)?;
     stream.write_all(&payload)?;
     let (responses, closed) = match request.server_encoding {
-        RequestServerEncoding::Json => read_json_responses(&mut stream, request.persistent)?,
+        RequestServerEncoding::Json => {
+            read_json_responses(&mut stream, request.persistent, wait_for_unilateral)?
+        }
         RequestServerEncoding::Bser | RequestServerEncoding::BserV2 => {
-            read_bser_responses(&mut stream, request.persistent)?
+            read_bser_responses(&mut stream, request.persistent, wait_for_unilateral)?
         }
     };
     write_cli_responses(&request, responses)?;
@@ -181,8 +184,6 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn connect_existing_request_socket()
 -> anyhow::Result<(std::path::PathBuf, std::os::unix::net::UnixStream)> {
-    use std::os::unix::net::UnixStream;
-
     let discovery_result = watchman::daemon::read_discovery_socket_path();
     let default_socket = watchman::daemon::default_socket_path();
     let mut candidates = Vec::new();
@@ -200,7 +201,7 @@ fn connect_existing_request_socket()
 
     let mut last_error = None;
     for socket in candidates {
-        match UnixStream::connect(&socket) {
+        match watchman_client::connect_unix_socket(&socket) {
             Ok(stream) => return Ok((socket, stream)),
             Err(err) => last_error = Some((socket, err)),
         }
@@ -718,10 +719,21 @@ async fn read_json_responses(
     Ok((responses, closed))
 }
 
+#[cfg(any(unix, windows))]
+fn has_unilateral_envelope(responses: &[serde_json::Value]) -> bool {
+    responses.iter().any(|response| {
+        response
+            .get("unilateral")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    })
+}
+
 #[cfg(unix)]
 fn read_json_responses(
     stream: &mut std::os::unix::net::UnixStream,
     persistent: bool,
+    wait_for_unilateral: bool,
 ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut buffer = Vec::new();
@@ -744,7 +756,15 @@ fn read_json_responses(
                     }
                     responses.push(serde_json::from_slice(line)?);
                 }
-                if !persistent && !responses.is_empty() && buffer.is_empty() {
+                // A subscribe request produces an ack and a settle unilateral
+                // that the server emits a tick later, so it may not land in
+                // the same read. Keep collecting until it arrives or the
+                // stream's read timeout expires.
+                if !persistent
+                    && !responses.is_empty()
+                    && buffer.is_empty()
+                    && !(wait_for_unilateral && !has_unilateral_envelope(&responses))
+                {
                     break;
                 }
             }
@@ -832,6 +852,7 @@ async fn read_bser_responses(
 fn read_bser_responses(
     stream: &mut std::os::unix::net::UnixStream,
     persistent: bool,
+    wait_for_unilateral: bool,
 ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut buffer = Vec::new();
@@ -853,7 +874,11 @@ fn read_bser_responses(
                     let frame = buffer.drain(..frame_len).collect::<Vec<_>>();
                     responses.push(decode_bser_response(&frame)?);
                 }
-                if !persistent && !responses.is_empty() && buffer.is_empty() {
+                if !persistent
+                    && !responses.is_empty()
+                    && buffer.is_empty()
+                    && !(wait_for_unilateral && !has_unilateral_envelope(&responses))
+                {
                     break;
                 }
             }

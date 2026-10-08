@@ -51,6 +51,9 @@ pub use client::{
     SubscriptionData, Value,
 };
 
+#[cfg(unix)]
+pub use transport::connect_unix_socket;
+
 #[doc(hidden)]
 pub const COMMAND_SHUTDOWN_SERVER: &str = "shutdown-server";
 

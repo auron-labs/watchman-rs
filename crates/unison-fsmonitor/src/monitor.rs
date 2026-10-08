@@ -9,6 +9,9 @@ use crate::registry::WatchRegistry;
 #[derive(Debug)]
 struct Replica {
     fspath: PathBuf,
+    /// Canonical spelling of `fspath` for matching canonicalized backend
+    /// rescan paths.
+    fspath_canonical: PathBuf,
     scan_base: PathBuf,
     scan_relative: PathBuf,
     logical_watches: Vec<u64>,
@@ -23,6 +26,11 @@ struct Route {
     physical: PathBuf,
     /// The physical path whose descendants correspond to `report`.
     source: PathBuf,
+    /// Canonical spelling of `physical`/`source` for matching backend events:
+    /// macOS FSEvents reports canonical paths while other backends report the
+    /// registered (literal) path, so events are matched against both.
+    canonical_physical: PathBuf,
+    canonical_source: PathBuf,
     /// Location of `source` in the replica namespace.
     report: PathBuf,
 }
@@ -154,7 +162,10 @@ impl<B: Backend> Monitor<B> {
                             // previous incarnation's shared-watch event.
                             continue;
                         }
-                        if let Ok(relative) = path.strip_prefix(&route.source) {
+                        let relative = path
+                            .strip_prefix(&route.source)
+                            .or_else(|_| path.strip_prefix(&route.canonical_source));
+                        if let Ok(relative) = relative {
                             let mapped = if relative.as_os_str().is_empty() {
                                 route.report.clone()
                             } else {
@@ -162,7 +173,8 @@ impl<B: Backend> Monitor<B> {
                             };
                             queue_path(&mut replica.pending, mapped, max_pending_paths);
                         } else if route.source != route.physical
-                            && path.starts_with(&route.physical)
+                            && (path.starts_with(&route.physical)
+                                || path.starts_with(&route.canonical_physical))
                         {
                             // A followed link may be a file, so its backend
                             // watch is its parent. Events for that parent are
@@ -185,6 +197,8 @@ impl<B: Backend> Monitor<B> {
                     if path.as_os_str().is_empty()
                         || path.starts_with(&replica.fspath)
                         || replica.fspath.starts_with(&path)
+                        || path.starts_with(&replica.fspath_canonical)
+                        || replica.fspath_canonical.starts_with(&path)
                     {
                         queue_path(&mut replica.pending, PathBuf::new(), max_pending_paths);
                     }
@@ -228,6 +242,15 @@ impl<B: Backend> Monitor<B> {
         if physical.strip_prefix(&fspath).is_err() {
             return Err(ProtocolError::InvalidPath);
         }
+        // Watches stay on the literal path, but events are also matched
+        // against canonical spellings: macOS FSEvents reports canonical paths,
+        // so a replica root under a symlink (e.g. TMPDIR under /var) would
+        // otherwise drop every event.
+        let fspath_canonical = std::fs::canonicalize(&fspath).unwrap_or_else(|_| fspath.clone());
+        let canonical_source =
+            std::fs::canonicalize(&scan_base).unwrap_or_else(|_| scan_base.clone());
+        let canonical_physical =
+            std::fs::canonicalize(&physical).unwrap_or_else(|_| physical.clone());
         self.active_scan = Some(ScanContext {
             replica: replica.clone(),
         });
@@ -249,12 +272,15 @@ impl<B: Backend> Monitor<B> {
             replica,
             Replica {
                 fspath,
+                fspath_canonical,
                 scan_base: scan_base.clone(),
                 scan_relative: relative.clone(),
                 logical_watches: vec![logical_id],
                 routes: vec![Route {
-                    source: scan_base.clone(),
+                    source: scan_base,
                     physical,
+                    canonical_source,
+                    canonical_physical,
                     report: relative,
                 }],
                 pending: BTreeSet::new(),
@@ -290,7 +316,12 @@ impl<B: Backend> Monitor<B> {
         let physical = watch_ancestor(&resolved)?;
         // `source` is the requested (or link-resolved) path so events outside
         // it are filtered, while `physical` retains the watched ancestor for
-        // conservative reports.
+        // conservative reports. Canonical spellings are kept alongside for
+        // matching canonicalized backend events (macOS FSEvents).
+        let canonical_source =
+            std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        let canonical_physical =
+            std::fs::canonicalize(&physical).unwrap_or_else(|_| physical.clone());
         let (source, report) = (resolved, logical);
         let logical_id = self.allocate_logical_id();
         let generation = self
@@ -313,6 +344,8 @@ impl<B: Backend> Monitor<B> {
             .push(Route {
                 physical,
                 source,
+                canonical_source,
+                canonical_physical,
                 report,
             });
         Ok(vec![Response::Ok])

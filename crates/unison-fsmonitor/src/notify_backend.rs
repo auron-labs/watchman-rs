@@ -92,8 +92,9 @@ impl Backend for NotifyBackend {
         let overflowed = Arc::clone(&self.overflowed);
         let generation = Arc::clone(&self.generation);
         let failed = Arc::clone(&self.failed);
+        let rescan_root = path.clone();
         let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-            for event in normalize(result) {
+            for event in normalize(result, &rescan_root) {
                 if !queue_event(&tx, &overflowed, &failed, &generation, Some(tag), event) {
                     return;
                 }
@@ -124,10 +125,12 @@ impl Backend for NotifyBackend {
 
 /// Explicit overflow remains recoverable. A callback error cannot guarantee
 /// continued coverage, so it is fatal rather than an attempted rescan.
-fn normalize(result: notify::Result<Event>) -> Vec<BackendEvent> {
+/// Rescans carry the watched path so the monitor scopes them to the owning
+/// replica instead of rescanning every replica on one watch's signal.
+fn normalize(result: notify::Result<Event>, rescan_root: &Path) -> Vec<BackendEvent> {
     match result {
         Ok(event) if event.need_rescan() || event.paths.is_empty() => {
-            vec![BackendEvent::RescanRequired(PathBuf::new())]
+            vec![BackendEvent::RescanRequired(rescan_root.to_path_buf())]
         }
         Ok(event) => event.paths.into_iter().map(BackendEvent::Changed).collect(),
         Err(_) => vec![BackendEvent::Failed],
@@ -171,6 +174,7 @@ mod tests {
 
     #[test]
     fn terminal_watcher_failure_is_not_a_recoverable_rescan() {
+        let rescan_root = Path::new("/watched");
         for error in [
             notify::Error::watch_not_found(),
             notify::Error::new(notify::ErrorKind::MaxFilesWatch),
@@ -178,11 +182,14 @@ mod tests {
             notify::Error::path_not_found(),
             notify::Error::io(std::io::Error::other("read")),
         ] {
-            assert_eq!(normalize(Err(error)), vec![BackendEvent::Failed]);
+            assert_eq!(
+                normalize(Err(error), rescan_root),
+                vec![BackendEvent::Failed]
+            );
         }
         assert_eq!(
-            normalize(Ok(Event::default())),
-            vec![BackendEvent::RescanRequired(PathBuf::new())]
+            normalize(Ok(Event::default()), rescan_root),
+            vec![BackendEvent::RescanRequired(rescan_root.to_path_buf())]
         );
     }
 

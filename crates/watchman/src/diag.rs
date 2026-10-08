@@ -1410,8 +1410,11 @@ mod tests {
     #[test]
     fn state_log_section_without_socket_reports_file_availability_without_contents() {
         let _lock = crate::test_support::env_lock().lock().unwrap();
-        // Sandbox the Windows runtime-root environment so discovery sees only
-        // this test's dirs; the unix probe list ignores these variables.
+        // Sandbox the runtime-root environment so discovery sees only this
+        // test's dirs. Windows probes TEMP/TMP/LOCALAPPDATA plus a temp_dir()
+        // scan; unix probes XDG_RUNTIME_DIR/watchman and
+        // temp_dir()/watchman-{euid}, so TMPDIR and XDG_RUNTIME_DIR are
+        // redirected and the fixture dir is named for the real euid.
         let sandbox =
             std::env::temp_dir().join(format!("watchman-state-log-sandbox-{}", std::process::id()));
         let _ = fs::remove_dir_all(&sandbox);
@@ -1419,8 +1422,16 @@ mod tests {
         let _temp_guard = EnvVarGuard::set("TEMP", &sandbox);
         let _tmp_guard = EnvVarGuard::set("TMP", &sandbox);
         let _local_guard = EnvVarGuard::set("LOCALAPPDATA", &sandbox);
+        #[cfg(unix)]
+        let _tmpdir_guard = EnvVarGuard::set("TMPDIR", &sandbox);
+        #[cfg(unix)]
+        let _xdg_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", sandbox.join("xdg-runtime"));
 
-        let runtime_root = std::env::temp_dir().join(format!("watchman-{}", std::process::id()));
+        #[cfg(unix)]
+        let runtime_name = format!("watchman-{}", unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
+        let runtime_name = format!("watchman-{}", std::process::id());
+        let runtime_root = std::env::temp_dir().join(runtime_name);
         fs::create_dir_all(&runtime_root).unwrap();
 
         let ok_state_dir = runtime_root.join("watchman-state");

@@ -11,6 +11,8 @@
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(unix)]
+pub use unix::connect_unix_socket;
 #[cfg(windows)]
 pub use windows::NamedPipe;
 
