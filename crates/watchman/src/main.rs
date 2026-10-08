@@ -80,7 +80,6 @@ async fn dispatch(invocation: Invocation) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -98,14 +97,14 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
 
     let (_socket, mut stream) = match explicit_socket {
         Some(socket) => {
-            let stream = match UnixStream::connect(&socket) {
+            let stream = match watchman_client::connect_unix_socket(&socket) {
                 Ok(stream) => stream,
                 Err(err) if allow_spawn && error_kind_allows_spawn(&err) => {
                     spawn_requested_daemon(&request, socket.clone())?;
                     if is_null_request {
                         return Ok(());
                     }
-                    UnixStream::connect(&socket).map_err(|connect_err| {
+                    watchman_client::connect_unix_socket(&socket).map_err(|connect_err| {
                         anyhow::Error::new(connect_err).context(format!(
                             "spawned a background daemon for explicit socket {}, but could not connect",
                             socket.display()
@@ -181,8 +180,6 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn connect_existing_request_socket()
 -> anyhow::Result<(std::path::PathBuf, std::os::unix::net::UnixStream)> {
-    use std::os::unix::net::UnixStream;
-
     let discovery_result = watchman::daemon::read_discovery_socket_path();
     let default_socket = watchman::daemon::default_socket_path();
     let mut candidates = Vec::new();
@@ -200,7 +197,7 @@ fn connect_existing_request_socket()
 
     let mut last_error = None;
     for socket in candidates {
-        match UnixStream::connect(&socket) {
+        match watchman_client::connect_unix_socket(&socket) {
             Ok(stream) => return Ok((socket, stream)),
             Err(err) => last_error = Some((socket, err)),
         }

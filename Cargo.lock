@@ -1502,6 +1502,7 @@ dependencies = [
  "bytes",
  "clap 4.6.7",
  "futures 0.3.34",
+ "libc",
  "maplit",
  "serde",
  "serde_bser",
