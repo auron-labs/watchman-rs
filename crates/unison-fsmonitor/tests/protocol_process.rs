@@ -373,9 +373,16 @@ async fn two_replicas_wait_cancellation_and_live_events_in_a_process() {
         String::from_utf8_lossy(&output.stderr)
     );
     let lines: Vec<&str> = rest.lines().collect();
+    // FSEvents reports the replica root directory itself when a child is
+    // created (its mtime changes), which the helper faithfully reports as the
+    // bare root entry `RECURSIVE ` and which subsumes the specific path.
+    // inotify reports only the file. Accept either truthful report.
     assert!(
-        lines.contains(&"RECURSIVE my%20file"),
-        "expected percent-encoded changed path, got: {lines:?}"
+        lines
+            .iter()
+            .any(|line| *line == "RECURSIVE my%20file" || *line == "RECURSIVE "),
+        "expected the changed path or a root-level report, got: {lines:?}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(lines.last(), Some(&"DONE"));
     assert!(!rest.contains("one"), "cancelled replica leaked: {rest}");

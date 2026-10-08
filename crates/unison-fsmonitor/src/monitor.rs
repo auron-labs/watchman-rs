@@ -228,6 +228,17 @@ impl<B: Backend> Monitor<B> {
         if physical.strip_prefix(&fspath).is_err() {
             return Err(ProtocolError::InvalidPath);
         }
+        // Native backends report canonical paths. Resolve the watched ancestor
+        // and re-apply its unwatched tail so events still match when a replica
+        // path contains a symlink (e.g. macOS TMPDIR under /var, /tmp).
+        let tail = scan_base
+            .strip_prefix(&physical)
+            .expect("watch ancestor contains the scan base")
+            .to_path_buf();
+        let physical = std::fs::canonicalize(&physical).unwrap_or_else(|_| physical.clone());
+        let source = physical.join(&tail);
+        let fspath = std::fs::canonicalize(&fspath).unwrap_or(fspath);
+        let scan_base = source.clone();
         self.active_scan = Some(ScanContext {
             replica: replica.clone(),
         });
@@ -249,11 +260,11 @@ impl<B: Backend> Monitor<B> {
             replica,
             Replica {
                 fspath,
-                scan_base: scan_base.clone(),
+                scan_base,
                 scan_relative: relative.clone(),
                 logical_watches: vec![logical_id],
                 routes: vec![Route {
-                    source: scan_base.clone(),
+                    source,
                     physical,
                     report: relative,
                 }],
@@ -290,8 +301,14 @@ impl<B: Backend> Monitor<B> {
         let physical = watch_ancestor(&resolved)?;
         // `source` is the requested (or link-resolved) path so events outside
         // it are filtered, while `physical` retains the watched ancestor for
-        // conservative reports.
-        let (source, report) = (resolved, logical);
+        // conservative reports. Both are canonicalized to match the paths
+        // native backends actually deliver.
+        let tail = resolved
+            .strip_prefix(&physical)
+            .expect("watch ancestor contains the resolved path")
+            .to_path_buf();
+        let physical = std::fs::canonicalize(&physical).unwrap_or_else(|_| physical.clone());
+        let (source, report) = (physical.join(&tail), logical);
         let logical_id = self.allocate_logical_id();
         let generation = self
             .replicas
@@ -776,6 +793,7 @@ mod tests {
         ));
         let root = base.join("root");
         std::fs::create_dir_all(root.join("sub")).expect("create root and sub");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
         let root_bytes = path_bytes(&root).expect("encode root");
 
         let mut monitor = Monitor::new(FakeBackend::default());
@@ -974,6 +992,9 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&base).expect("create root");
+        // Native backends report canonical paths; fixtures must do the same
+        // when TMPDIR is a symlinked spelling such as macOS's /var.
+        let base = std::fs::canonicalize(&base).expect("canonicalize root");
         let root = path_bytes(&base).expect("encode root");
 
         let mut monitor = Monitor::new(FakeBackend::default());
@@ -1020,6 +1041,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&base).expect("create root");
+        let base = std::fs::canonicalize(&base).expect("canonicalize root");
         std::fs::write(base.join("watched"), b"file").expect("create watched file");
         let root = path_bytes(&base).expect("encode root");
 
@@ -1080,6 +1102,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&base).expect("create root");
+        let base = std::fs::canonicalize(&base).expect("canonicalize root");
         std::fs::write(base.join("file"), b"file").expect("create file");
         let root = path_bytes(&base).expect("encode root");
 
