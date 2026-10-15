@@ -108,7 +108,7 @@ Record the executed test names/counts, not just the target's exit status.
 
 ## 4. Record the acceptance gaps before a Windows release
 
-Do not run the Unix commands from the [Linux guide](linux.md) and count an empty
+Do not run the Unix commands from the [Linux guide](LINUX.md) and count an empty
 test target as acceptance. Both `watchman_e2e.rs` and `unison_e2e.rs` begin with
 `#![cfg(unix)]`; on Windows they do not execute their E2E tests, even with
 `--ignored`.

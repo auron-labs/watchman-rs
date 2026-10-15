@@ -331,7 +331,7 @@ not upstream support claims.
 3. Use the original Watchman already pinned in
    [compatibility-profile.json](compatibility-profile.json): Ubuntu 24.04 amd64
    `4.9.0-7build4`. Reuse the download and checksum verification in
-   [the Linux parity setup](testing/linux.md#3-run-pinned-upstream-parity-and-independent-clients). Keep its executable at
+   [the Linux parity setup](testing/LINUX.md#3-run-pinned-upstream-parity-and-independent-clients). Keep its executable at
    `/opt/original/bin/watchman` and ours at `/opt/rust/bin/watchman`; leave no
    additional `watchman` executable on the ordinary runtime `PATH`.
 4. Build a disposable test image containing the selected application packages,

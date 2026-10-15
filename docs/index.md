@@ -12,7 +12,7 @@ Unison filesystem-monitor helper, diagnostics, and a BSER codec.
 | Understand crate boundaries and runtime flow | [Architecture](architecture.md) |
 | Build locally or understand release packaging | [Development](development.md) |
 | Run workspace, parity, or real-Unison checks | [Testing](testing.md) |
-| Test a candidate end to end on each OS | [Linux](testing/linux.md), [macOS](testing/macos.md), [Windows](testing/windows.md) |
+| Test a candidate end to end on each OS | [Linux](testing/LINUX.md), [macOS](testing/macos.md), [Windows](testing/windows.md) |
 | Test Git, Jest, Django, Metro, or Mercurial integration | [Downstream sandbox guide](downstream-sandbox-plan.md) |
 | Check the supported compatibility boundary and evidence | [Compatibility profile](compatibility.md) |
 | Diagnose failures, stop the daemon, or remove an installation | [Troubleshooting](troubleshooting.md) |

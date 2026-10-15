@@ -82,7 +82,7 @@ For helper recovery failures, isolate the existing process suite:
 mise exec -- cargo test --locked -p unison-fsmonitor --test watchman_e2e -- --test-threads=1 --nocapture
 ```
 
-Also require the [release guardrails and dependency audit](linux.md#1-build-and-run-the-source-gate).
+Also require the [release guardrails and dependency audit](LINUX.md#1-build-and-run-the-source-gate).
 Run those commands natively if collecting a self-contained macOS report.
 
 ## 2. Build the pinned oracle and run parity
