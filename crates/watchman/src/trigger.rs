@@ -380,7 +380,10 @@ fn run_trigger(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("<unknown>");
-            eprintln!("trigger {root:?}:{trigger_name} failed: {err}");
+            let _ = crate::logging::write_log(
+                crate::logging::LogLevel::Err,
+                &format!("trigger {root:?}:{trigger_name} failed: {err}"),
+            );
             Ok(TriggerRunOutcome::Deferred)
         }
     }
@@ -404,11 +407,17 @@ fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<bool, String> {
             .is_some_and(|writer| match writer.join() {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
-                    eprintln!("failed to write trigger stdin: {err}");
+                    let _ = crate::logging::write_log(
+                        crate::logging::LogLevel::Err,
+                        &format!("failed to write trigger stdin: {err}"),
+                    );
                     true
                 }
                 Err(_) => {
-                    eprintln!("trigger stdin writer panicked");
+                    let _ = crate::logging::write_log(
+                        crate::logging::LogLevel::Err,
+                        "trigger stdin writer panicked",
+                    );
                     true
                 }
             });
@@ -418,9 +427,12 @@ fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<bool, String> {
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("<unknown>");
-        eprintln!(
-            "trigger {:?}:{} failed with status {status}",
-            "<root>", trigger_name
+        let _ = crate::logging::write_log(
+            crate::logging::LogLevel::Err,
+            &format!(
+                "trigger {:?}:{} failed with status {status}",
+                "<root>", trigger_name
+            ),
         );
     }
     if stdin_delivery_failed {

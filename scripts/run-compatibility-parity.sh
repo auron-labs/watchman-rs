@@ -4,6 +4,14 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${WATCHMAN_CPP_BIN:?Set WATCHMAN_CPP_BIN to the absolute pinned upstream executable}"
 profile="$root/docs/compatibility-profile.json"
+export WATCHMAN_PARITY_TARGET=${WATCHMAN_PARITY_TARGET:-modern}
+case "$WATCHMAN_PARITY_TARGET" in
+  modern | legacy) ;;
+  *)
+    printf 'WATCHMAN_PARITY_TARGET must be modern or legacy\n' >&2
+    exit 2
+    ;;
+esac
 
 if command -v mise >/dev/null 2>&1; then
   command=(mise exec -- cargo)
@@ -31,8 +39,13 @@ trap 'rm -f "$profile_log"' EXIT
 
 set +e
 (cd "$root" && "${command[@]}" test --locked -p watchman --test cpp_smoketest compatibility_profile_is_complete -- --exact --nocapture) 2>&1 | tee "$profile_log"
-status=${PIPESTATUS[0]}
+pipeline_status=("${PIPESTATUS[@]}")
+status=${pipeline_status[0]}
 set -e
+if ((pipeline_status[1] != 0)); then
+  printf 'could not retain compatibility profile output\n' >&2
+  exit "${pipeline_status[1]}"
+fi
 if ((status != 0)); then
   printf 'compatibility profile validation failed\n' >&2
   exit "$status"
@@ -49,9 +62,14 @@ if ((${#profile_digests[@]} != 1)); then
 fi
 expected_digest=${profile_digests[0]}
 actual_digest=
+rust_bin=$(sed -nE 's/^COMPATIBILITY_RUST_BIN: (.+)$/\1/p' "$profile_log")
+if [[ -z "$rust_bin" || ! -x "$rust_bin" ]]; then
+  printf 'compatibility profile validation did not identify the Rust executable\n' >&2
+  exit 2
+fi
 
 host_os=$(uname -s)
-if [[ $host_os == Darwin ]]; then
+if [[ $WATCHMAN_PARITY_TARGET == legacy && $host_os == Darwin ]]; then
   expected_revision=$(sed -nE '/"macos_oracle"/,/^[[:space:]]*}/ s/^[[:space:]]*"source_revision": "([0-9a-f]{40})",?$/\1/p' "$profile")
   if [[ -z "$expected_revision" || ${WATCHMAN_ORACLE_SOURCE_REVISION:-} != "$expected_revision" ]]; then
     printf 'macOS parity requires the pinned source-built oracle revision %s\n' "$expected_revision" >&2
@@ -112,7 +130,9 @@ if ((${#required_scenarios[@]} == 0)); then
   exit 2
 fi
 
-if [[ -n "$expected_revision" ]]; then
+if [[ $WATCHMAN_PARITY_TARGET == modern ]]; then
+  python3 "$root/scripts/modern-watchman-oracle.py" check
+elif [[ -n "$expected_revision" ]]; then
   validate_macos_oracle
 elif command -v sha256sum >/dev/null 2>&1; then
   actual_digest=$(sha256sum "$WATCHMAN_CPP_BIN" | awk '{print $1}')
@@ -122,51 +142,22 @@ else
   printf 'no SHA-256 utility is available to validate the oracle\n' >&2
   exit 2
 fi
-if [[ -z "$expected_revision" && "$actual_digest" != "$expected_digest" ]]; then
+if [[ $WATCHMAN_PARITY_TARGET == legacy && -z "$expected_revision" && "$actual_digest" != "$expected_digest" ]]; then
   printf 'oracle digest mismatch: expected %s, got %s\n' "$expected_digest" "$actual_digest" >&2
   exit 1
 fi
 
 set +e
 (cd "$root" && "${command[@]}" test --locked -p watchman --test cpp_smoketest -- --ignored --test-threads=1 --nocapture) 2>&1 | tee "$parity_log"
-status=${PIPESTATUS[0]}
+pipeline_status=("${PIPESTATUS[@]}")
+status=${pipeline_status[0]}
 set -e
-if ((status != 0)); then
-  exit "$status"
+if ((pipeline_status[1] != 0)); then
+  printf 'could not retain compatibility parity output\n' >&2
+  exit "${pipeline_status[1]}"
 fi
 
-if grep -Eq '(^|[[:space:]])PARITY_SKIP([:]|[[:space:]])' "$parity_log"; then
-  printf 'compatibility parity reported an unapproved skip\n' >&2
-  exit 1
-fi
-
-declare -A required_set=()
-for scenario in "${required_scenarios[@]}"; do
-  required_set["$scenario"]=1
-done
-
-executed_scenario_output=$(sed -nE 's/^test (cpp_and_rust_[[:alnum:]_]+) \.\.\. ok$/\1/p' "$parity_log")
-executed_scenarios=()
-if [[ -n "$executed_scenario_output" ]]; then
-  mapfile -t executed_scenarios <<<"$executed_scenario_output"
-fi
-if ((${#executed_scenarios[@]} != ${#required_scenarios[@]})); then
-  printf 'compatibility parity executed %d of %d declared required scenario(s)\n' \
-    "${#executed_scenarios[@]}" "${#required_scenarios[@]}" >&2
-  exit 1
-fi
-for scenario in "${executed_scenarios[@]}"; do
-  if [[ -z "${required_set[$scenario]+present}" ]]; then
-    printf 'compatibility parity executed undeclared scenario: %s\n' "$scenario" >&2
-    exit 1
-  fi
-  unset 'required_set[$scenario]'
-done
-if ((${#required_set[@]} != 0)); then
-  printf 'compatibility parity did not execute declared scenario(s):\n' >&2
-  printf '  %s\n' "${!required_set[@]}" >&2
-  exit 1
-fi
-
-printf 'compatibility parity executed exactly %d declared required scenario(s)\n' \
-  "${#executed_scenarios[@]}"
+python3 "$root/scripts/check-parity-results.py" "$parity_log" \
+  --status "$status" --target "$WATCHMAN_PARITY_TARGET" \
+  --oracle "$WATCHMAN_CPP_BIN" --rust-bin "$rust_bin" \
+  --command "${command[@]}" test --locked -p watchman --test cpp_smoketest -- --ignored --test-threads=1 --nocapture

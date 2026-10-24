@@ -17,6 +17,7 @@ use std::os::unix::fs::symlink;
 pub mod common;
 
 use watchman::protocol::ProtocolState;
+use watchman::root::RootRegistry;
 use watchman::session::ClientSession;
 use watchman::signals;
 
@@ -27,6 +28,17 @@ fn string_set(value: &serde_json::Value) -> BTreeSet<String> {
         .iter()
         .map(|entry| entry.as_str().unwrap().to_owned())
         .collect()
+}
+
+#[test]
+fn public_debug_status_helper_keeps_legacy_entrypoint() {
+    let roots = RootRegistry::default();
+    let session = ClientSession::default();
+    let status = watchman::debug_cmds::debug_status(&roots, &session);
+
+    assert_eq!(status["roots"], json!([]));
+    assert_eq!(status["connections"], json!(0));
+    assert_eq!(status["current_global_lock_hold_ms"], json!(0.0));
 }
 
 /// A positive sync timeout must leave the platform watcher enough time to

@@ -10,16 +10,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::Configuration;
 use crate::cookie_sync::{CookieSync, SyncResult};
 use crate::fs_detect::{detect_case_sensitivity, detect_watchman_filesystem_type};
 use crate::view::{ExpensiveFieldCacheStats, IgnoreRules, InMemoryView, QueryableView};
+#[cfg(test)]
+use crate::watcher::WatcherEventSender;
 use crate::watcher::{
-    WatcherBackendRuntime, WatcherNameStatus, WatcherOutcome, attach_watcher_backend,
-    classify_watcher_name,
+    WatcherBackendRuntime, WatcherNameStatus, WatcherOutcome,
+    attach_watcher_backend_with_pending_events, classify_watcher_name,
 };
 
 const WATCHER_CONFIG_KEY: &str = "watcher";
@@ -30,6 +33,10 @@ const DEFAULT_CONTENT_HASH_MAX_ITEMS: usize = 128 * 1024;
 const DEFAULT_CONTENT_HASH_NEGATIVE_CACHE_TTL_MS: u64 = 2_000;
 const DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE: usize = 1_024;
 const DEFAULT_SYMLINK_TARGET_MAX_ITEMS: usize = 32 * 1024;
+const CRAWL_PENDING: u8 = 0;
+const CRAWL_RUNNING: u8 = 1;
+const CRAWL_RECRAWLING: u8 = 2;
+const CRAWL_IDLE: u8 = 3;
 
 fn default_watcher() -> &'static str {
     #[cfg(target_os = "macos")]
@@ -189,7 +196,11 @@ pub struct WatchedRoot {
     view: Arc<InMemoryView>,
     cookie_sync: CookieSync,
     backend: Mutex<Option<WatcherBackendRuntime>>,
-    canceled: Mutex<bool>,
+    backend_attached: AtomicBool,
+    pending_watcher_events: Arc<AtomicUsize>,
+    canceled: AtomicBool,
+    crawl_status: AtomicU8,
+    done_initial: AtomicBool,
     asserted_states: Mutex<BTreeSet<String>>,
     created_at: Instant,
     last_activity: Mutex<Instant>,
@@ -232,7 +243,11 @@ impl WatchedRoot {
             cookie_sync: CookieSync::new(canonical_path.clone()),
             watcher,
             backend: Mutex::new(None),
-            canceled: Mutex::new(false),
+            backend_attached: AtomicBool::new(false),
+            pending_watcher_events: Arc::new(AtomicUsize::new(0)),
+            canceled: AtomicBool::new(false),
+            crawl_status: AtomicU8::new(CRAWL_PENDING),
+            done_initial: AtomicBool::new(false),
             asserted_states: Mutex::new(BTreeSet::new()),
             created_at: Instant::now(),
             last_activity: Mutex::new(Instant::now()),
@@ -258,7 +273,44 @@ impl WatchedRoot {
     }
 
     pub fn mark_ready(&self) {
+        self.crawl_status.store(CRAWL_RUNNING, Ordering::Release);
         self.view.mark_ready();
+        self.done_initial.store(true, Ordering::Release);
+        self.crawl_status.store(CRAWL_IDLE, Ordering::Release);
+    }
+
+    pub fn crawl_status(&self) -> &'static str {
+        match self.crawl_status.load(Ordering::Acquire) {
+            CRAWL_RUNNING => "crawling",
+            CRAWL_RECRAWLING => "recrawling",
+            CRAWL_IDLE => "idle",
+            _ => "pending",
+        }
+    }
+
+    pub fn done_initial(&self) -> bool {
+        self.done_initial.load(Ordering::Acquire)
+    }
+
+    pub fn health(&self) -> &'static str {
+        if self.is_canceled() || self.failure_reason().is_some() {
+            return "unhealthy";
+        }
+        if !self.done_initial() {
+            return "starting";
+        }
+        if self.warning().is_some() {
+            return "degraded";
+        }
+        if self.backend_attached.load(Ordering::Acquire) {
+            "healthy"
+        } else {
+            "unknown"
+        }
+    }
+
+    pub fn pending_watcher_events(&self) -> usize {
+        self.pending_watcher_events.load(Ordering::Acquire)
     }
 
     pub fn has_backend(&self) -> bool {
@@ -278,10 +330,38 @@ impl WatchedRoot {
 
     pub fn prepare_for_use(&self) -> io::Result<()> {
         if !self.has_backend() {
-            let backend = attach_watcher_backend(self.watcher(), self.canonical_path())?;
-            let mut slot = self.backend.lock().expect("backend lock poisoned");
-            if slot.is_none() {
-                *slot = Some(backend);
+            let backend = match attach_watcher_backend_with_pending_events(
+                self.watcher(),
+                self.canonical_path(),
+                Some(Arc::clone(&self.pending_watcher_events)),
+            ) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    self.set_failure_reason(Some(format!(
+                        "failed to attach watcher backend: {err}"
+                    )));
+                    let _ = crate::logging::write_log(
+                        crate::logging::LogLevel::Err,
+                        &format!(
+                            "watcher error attaching to {}: {err}",
+                            self.canonical_path().display()
+                        ),
+                    );
+                    return Err(err);
+                }
+            };
+            let installed = {
+                let mut slot = self.backend.lock().expect("backend lock poisoned");
+                if slot.is_none() {
+                    *slot = Some(backend);
+                    self.backend_attached.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            };
+            if installed {
+                self.set_failure_reason(None);
                 self.mark_ready();
                 self.set_permission_warning_from_tree();
             }
@@ -334,8 +414,17 @@ impl WatchedRoot {
                 }
             }
             WatcherOutcome::DesyncedRecrawl { reason } => {
+                if reason.starts_with("notify error:") || reason == "notify channel disconnected" {
+                    let _ = crate::logging::write_log(
+                        crate::logging::LogLevel::Err,
+                        &format!(
+                            "watcher error for {}: {reason}",
+                            self.canonical_path.display()
+                        ),
+                    );
+                }
                 let warning = self.schedule_recrawl_warning(reason);
-                self.view.mark_recrawl_with_warning(reason.clone(), warning);
+                self.mark_recrawl_with_warning(reason.clone(), warning);
                 self.cookie_sync.abort_all_cookies();
                 should_touch_activity = true;
             }
@@ -356,8 +445,7 @@ impl WatchedRoot {
 
     pub fn mark_debug_recrawl(&self) {
         let warning = self.schedule_recrawl_warning("debug-recrawl");
-        self.view
-            .mark_recrawl_with_warning("debug-recrawl", warning);
+        self.mark_recrawl_with_warning("debug-recrawl", warning);
         self.cookie_sync.abort_all_cookies();
         let now = Instant::now();
         *self.last_activity.lock().expect("activity lock poisoned") = now;
@@ -365,6 +453,12 @@ impl WatchedRoot {
             .last_watcher_activity
             .lock()
             .expect("watcher activity lock poisoned") = now;
+    }
+
+    pub fn mark_recrawl_with_warning(&self, reason: impl Into<String>, warning: Option<String>) {
+        self.crawl_status.store(CRAWL_RECRAWLING, Ordering::Release);
+        self.view.mark_recrawl_with_warning(reason, warning);
+        self.crawl_status.store(CRAWL_IDLE, Ordering::Release);
     }
 
     pub fn set_asserted_state(&self, name: &str, enter: bool) {
@@ -431,7 +525,10 @@ impl WatchedRoot {
             let Some(backend) = slot.as_ref() else {
                 return Ok(Vec::new());
             };
-            backend.drain_outcomes(self.canonical_path())?
+            backend.drain_outcomes_with_pending_events(
+                self.canonical_path(),
+                &self.pending_watcher_events,
+            )?
         };
 
         for outcome in &outcomes {
@@ -443,22 +540,27 @@ impl WatchedRoot {
     /// Replaces the live backend with a watcher that never emits an event.
     /// Tests use this to make cookie observation depend on the deadline.
     #[cfg(test)]
-    pub(crate) fn install_silent_backend_for_test(
-        &self,
-    ) -> std::sync::mpsc::Sender<Result<notify::Event, notify::Error>> {
+    pub(crate) fn install_silent_backend_for_test(&self) -> WatcherEventSender {
         use notify::Watcher;
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let driver = tx.clone();
+        let driver = WatcherEventSender::new(tx, Some(Arc::clone(&self.pending_watcher_events)));
+        let callback_sender = driver.clone();
         let watcher = notify::RecommendedWatcher::new(
             move |result: Result<notify::Event, notify::Error>| {
-                let _ = tx.send(result);
+                let _ = callback_sender.send(result);
             },
             notify::Config::default(),
         )
         .expect("failed to create silent watcher");
-        *self.backend.lock().expect("backend lock poisoned") =
-            Some(WatcherBackendRuntime::new_inotify(watcher, rx));
+        let old_backend = self
+            .backend
+            .lock()
+            .expect("backend lock poisoned")
+            .replace(WatcherBackendRuntime::new_inotify(watcher, rx));
+        self.backend_attached.store(true, Ordering::Release);
+        drop(old_backend);
+        self.pending_watcher_events.store(0, Ordering::Release);
         driver
     }
 
@@ -533,12 +635,11 @@ impl WatchedRoot {
     }
 
     pub fn is_canceled(&self) -> bool {
-        *self.canceled.lock().expect("canceled lock poisoned")
+        self.canceled.load(Ordering::Acquire)
     }
 
     fn cancel(&self) {
-        let mut canceled = self.canceled.lock().expect("canceled lock poisoned");
-        *canceled = true;
+        self.canceled.store(true, Ordering::Release);
     }
 
     pub fn cancel_with_failure_reason(&self, reason: String) {
@@ -663,12 +764,34 @@ pub struct RootResolution {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct RootDiagnosticsSnapshot {
+    roots: RwLock<Vec<Arc<WatchedRoot>>>,
+}
+
+impl RootDiagnosticsSnapshot {
+    pub(crate) fn active_roots(&self) -> Vec<Arc<WatchedRoot>> {
+        self.roots
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .filter(|root| !root.is_canceled())
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct RootRegistry {
     roots: BTreeMap<PathBuf, Arc<WatchedRoot>>,
     next_root_number: u64,
+    diagnostic_snapshot: Arc<RootDiagnosticsSnapshot>,
 }
 
 impl RootRegistry {
+    pub(crate) fn diagnostic_snapshot(&self) -> Arc<RootDiagnosticsSnapshot> {
+        Arc::clone(&self.diagnostic_snapshot)
+    }
+
     pub fn watch_path(&mut self, path: impl AsRef<Path>) -> std::io::Result<Arc<WatchedRoot>> {
         let canonical = canonicalize_path(path.as_ref())?;
         validate_root_admission(&canonical)?;
@@ -768,12 +891,15 @@ impl RootRegistry {
         let key = self
             .find_enclosing_root(&canonical)
             .map(|(root, _)| root.canonical_path().to_path_buf());
-        Ok(key.and_then(|root| self.roots.remove(&root)))
+        let removed = key.and_then(|root| self.roots.remove(&root));
+        self.refresh_diagnostic_snapshot();
+        Ok(removed)
     }
 
     pub fn remove_all(&mut self) -> Vec<PathBuf> {
         let roots = self.list_roots();
         self.roots.clear();
+        self.refresh_diagnostic_snapshot();
         roots
     }
 
@@ -802,7 +928,16 @@ impl RootRegistry {
             case_sensitive,
         ));
         self.roots.insert(canonical, Arc::clone(&root));
+        self.refresh_diagnostic_snapshot();
         Ok(root)
+    }
+
+    fn refresh_diagnostic_snapshot(&self) {
+        *self
+            .diagnostic_snapshot
+            .roots
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = self.roots.values().cloned().collect();
     }
 
     fn allocate_root_number(&mut self) -> u64 {
@@ -1356,9 +1491,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    fn install_silent_backend(
-        root: &WatchedRoot,
-    ) -> std::sync::mpsc::Sender<Result<notify::Event, notify::Error>> {
+    fn install_silent_backend(root: &WatchedRoot) -> crate::watcher::WatcherEventSender {
         root.install_silent_backend_for_test()
     }
 

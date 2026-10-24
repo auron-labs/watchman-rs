@@ -7,14 +7,13 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
-use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use notify::{Error as NotifyError, Event as NotifyEvent, RecommendedWatcher};
 
-use crate::watcher_fsevents::start_fsevents_backend;
 use crate::watcher_fsevents::translate_fsevents_notify_event;
-use crate::watcher_linux::start_linux_backend;
 use crate::watcher_linux::translate_notify_event;
 
 const SUPPORTED_WATCHERS: &[&str] = &["inotify", "fsevents"];
@@ -90,6 +89,42 @@ pub enum WatcherOutcome {
     CancelRoot,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct WatcherEventSender {
+    sender: Sender<Result<NotifyEvent, NotifyError>>,
+    pending_events: Option<Arc<AtomicUsize>>,
+}
+
+impl WatcherEventSender {
+    pub(crate) fn new(
+        sender: Sender<Result<NotifyEvent, NotifyError>>,
+        pending_events: Option<Arc<AtomicUsize>>,
+    ) -> Self {
+        Self {
+            sender,
+            pending_events,
+        }
+    }
+
+    pub(crate) fn send(
+        &self,
+        event: Result<NotifyEvent, NotifyError>,
+    ) -> Result<(), mpsc::SendError<Result<NotifyEvent, NotifyError>>> {
+        if let Some(pending_events) = &self.pending_events {
+            pending_events.fetch_add(1, Ordering::Release);
+        }
+        match self.sender.send(event) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let Some(pending_events) = &self.pending_events {
+                    decrement_pending_events(pending_events);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum WatcherBackendRuntime {
     Inotify {
@@ -135,6 +170,22 @@ impl WatcherBackendRuntime {
     }
 
     pub fn drain_outcomes(&self, root_path: &Path) -> io::Result<Vec<WatcherOutcome>> {
+        self.drain_outcomes_inner(root_path, None)
+    }
+
+    pub(crate) fn drain_outcomes_with_pending_events(
+        &self,
+        root_path: &Path,
+        pending_events: &AtomicUsize,
+    ) -> io::Result<Vec<WatcherOutcome>> {
+        self.drain_outcomes_inner(root_path, Some(pending_events))
+    }
+
+    fn drain_outcomes_inner(
+        &self,
+        root_path: &Path,
+        pending_events: Option<&AtomicUsize>,
+    ) -> io::Result<Vec<WatcherOutcome>> {
         let mut outcomes = Vec::new();
         let receiver = match self {
             Self::Inotify { receiver, .. } | Self::Fsevents { receiver, .. } => receiver,
@@ -142,21 +193,32 @@ impl WatcherBackendRuntime {
 
         loop {
             match receiver.try_recv() {
-                Ok(Ok(event)) => match self {
-                    Self::Inotify { .. } => {
-                        outcomes.push(translate_notify_event(root_path, event)?)
+                Ok(Ok(event)) => {
+                    if let Some(pending_events) = pending_events {
+                        decrement_pending_events(pending_events);
                     }
-                    Self::Fsevents { .. } => {
-                        outcomes.push(translate_fsevents_notify_event(root_path, event)?)
+                    match self {
+                        Self::Inotify { .. } => {
+                            outcomes.push(translate_notify_event(root_path, event)?)
+                        }
+                        Self::Fsevents { .. } => {
+                            outcomes.push(translate_fsevents_notify_event(root_path, event)?)
+                        }
                     }
-                },
+                }
                 Ok(Err(err)) => {
+                    if let Some(pending_events) = pending_events {
+                        decrement_pending_events(pending_events);
+                    }
                     outcomes.push(WatcherOutcome::DesyncedRecrawl {
                         reason: format!("notify error: {err}"),
                     });
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    if let Some(pending_events) = pending_events {
+                        pending_events.store(0, Ordering::Release);
+                    }
                     outcomes.push(WatcherOutcome::DesyncedRecrawl {
                         reason: "notify channel disconnected".to_string(),
                     });
@@ -166,6 +228,12 @@ impl WatcherBackendRuntime {
         }
         Ok(outcomes)
     }
+}
+
+fn decrement_pending_events(pending_events: &AtomicUsize) {
+    let _ = pending_events.try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+        Some(pending.saturating_sub(1))
+    });
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -190,11 +258,24 @@ pub fn attach_watcher_backend(
     watcher: &str,
     root_path: &Path,
 ) -> io::Result<WatcherBackendRuntime> {
+    attach_watcher_backend_with_pending_events(watcher, root_path, None)
+}
+
+pub(crate) fn attach_watcher_backend_with_pending_events(
+    watcher: &str,
+    root_path: &Path,
+    pending_events: Option<Arc<AtomicUsize>>,
+) -> io::Result<WatcherBackendRuntime> {
     validate_supported_watcher(watcher)?;
 
     match watcher {
-        "inotify" => start_linux_backend(root_path),
-        "fsevents" => start_fsevents_backend(root_path),
+        "inotify" => {
+            crate::watcher_linux::start_linux_backend_with_pending_events(root_path, pending_events)
+        }
+        "fsevents" => crate::watcher_fsevents::start_fsevents_backend_with_pending_events(
+            root_path,
+            pending_events,
+        ),
         other => unreachable!("validated watcher backend must be dispatchable: {other}"),
     }
 }
@@ -233,6 +314,72 @@ pub fn classify_fsevents_event(_root_path: &Path, event: FseventsEvent) -> Watch
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::Watcher;
+
+    #[test]
+    fn pending_backend_events_decrement_on_consumption_and_errors() {
+        let (tx, rx) = mpsc::channel();
+        let pending_events = Arc::new(AtomicUsize::new(0));
+        let watcher = RecommendedWatcher::new(
+            |_: Result<NotifyEvent, NotifyError>| {},
+            notify::Config::default(),
+        )
+        .unwrap();
+        let runtime = WatcherBackendRuntime::new_inotify(watcher, rx);
+        let sender = WatcherEventSender::new(tx, Some(Arc::clone(&pending_events)));
+
+        sender
+            .send(Ok(NotifyEvent {
+                kind: notify::EventKind::Any,
+                paths: Vec::new(),
+                attrs: Default::default(),
+            }))
+            .unwrap();
+        assert_eq!(pending_events.load(Ordering::Acquire), 1);
+        assert_eq!(
+            runtime
+                .drain_outcomes_with_pending_events(Path::new("/tmp"), &pending_events)
+                .unwrap(),
+            [WatcherOutcome::ApplyEvents(Vec::new())]
+        );
+        assert_eq!(pending_events.load(Ordering::Acquire), 0);
+
+        sender
+            .send(Err(NotifyError::generic("injected watcher error")))
+            .unwrap();
+        assert_eq!(pending_events.load(Ordering::Acquire), 1);
+        let outcomes = runtime
+            .drain_outcomes_with_pending_events(Path::new("/tmp"), &pending_events)
+            .unwrap();
+        assert!(matches!(
+            &outcomes[..],
+            [WatcherOutcome::DesyncedRecrawl { reason }] if reason.contains("injected watcher error")
+        ));
+        assert_eq!(pending_events.load(Ordering::Acquire), 0);
+
+        drop(sender);
+        assert!(matches!(
+            runtime
+                .drain_outcomes_with_pending_events(Path::new("/tmp"), &pending_events)
+                .unwrap()
+                .as_slice(),
+            [WatcherOutcome::DesyncedRecrawl { reason }]
+                if reason == "notify channel disconnected"
+        ));
+        assert_eq!(pending_events.load(Ordering::Acquire), 0);
+
+        let (failed_tx, failed_rx) = mpsc::channel();
+        let failed_pending_events = Arc::new(AtomicUsize::new(0));
+        let failed_sender =
+            WatcherEventSender::new(failed_tx, Some(Arc::clone(&failed_pending_events)));
+        drop(failed_rx);
+        assert!(
+            failed_sender
+                .send(Err(NotifyError::generic("receiver closed")))
+                .is_err()
+        );
+        assert_eq!(failed_pending_events.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn backend_contracts_dispatches_supported_backends_to_runtime_handles() {

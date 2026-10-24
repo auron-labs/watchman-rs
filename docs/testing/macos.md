@@ -87,6 +87,13 @@ Run those commands natively if collecting a self-contained macOS report.
 
 ## 2. Build the pinned oracle and run parity
 
+Use [the modern oracle guide](modern-oracle.md) for the primary source-pinned
+development target on each native architecture. Keep its build receipt and
+parity output separate from the legacy lane below. Both lanes require native
+execution; a target declaration is not a qualification result.
+
+The following procedure retains the explicit legacy 4.9 regression target.
+
 Do not use Homebrew's Watchman as the oracle. The repository installer builds
 only the source revision declared by the [compatibility profile](../compatibility-profile.json),
 using Homebrew for build tools. It creates an installed executable and a build
@@ -101,6 +108,7 @@ bash scripts/install-pinned-macos-watchman.sh "$qualification_dir/oracle" \
 export WATCHMAN_CPP_BIN="$qualification_dir/oracle/bin/watchman"
 export WATCHMAN_ORACLE_RECEIPT="$qualification_dir/oracle/watchman-oracle-receipt"
 export WATCHMAN_ORACLE_SOURCE_REVISION="$(git -C "$WATCHMAN_ORACLE_SOURCE_DIR" rev-parse HEAD)"
+export WATCHMAN_PARITY_TARGET=legacy
 bash scripts/install-pinned-watchman-consumers.sh
 WATCHMAN_PARITY_LOG="$qualification_dir/parity.log" \
   "$parity_bash" scripts/run-compatibility-parity.sh

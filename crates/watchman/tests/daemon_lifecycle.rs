@@ -57,6 +57,29 @@ use watchman::socket_perms::ensure_runtime_directory;
 #[cfg(unix)]
 use watchman::{CanonicalPath, Connector, SubscriptionData};
 
+#[cfg(any(unix, windows))]
+#[test]
+fn binary_help_advertises_client_request_interface() {
+    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg("--help")
+        .output()
+        .expect("watchman help should run");
+    assert!(output.status.success(), "help failed: {output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    for option in [
+        "-j, --json-command",
+        "-p, --persistent",
+        "--server-encoding",
+        "--output-encoding",
+        "--no-spawn",
+        "--no-local",
+        "--no-pretty",
+    ] {
+        assert!(help.contains(option), "help omitted {option}: {help}");
+    }
+    assert!(output.stderr.is_empty());
+}
+
 #[cfg(unix)]
 use watchman::prelude::*;
 
@@ -830,6 +853,446 @@ fn binary_can_daemonize_and_accept_requests() {
 
 #[cfg(unix)]
 #[test]
+fn background_binary_writes_default_log_next_to_selected_statefile() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("background-default-log");
+    let socket = runtime_dir.join("watchman.sock");
+    let pidfile = runtime_dir.join("watchman.pid");
+    let statefile = runtime_dir.join("selected-state.json");
+    let logfile = statefile.with_extension("log");
+    let root = runtime_dir.join("watched-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+    wait_for_file(&logfile);
+    let watched = send_json_request(&socket, &json!(["watch", root.clone()]));
+    assert_eq!(watched["watch"], json!(root));
+    let contents = wait_for_log_entry(&logfile, "crawl");
+    assert!(
+        contents.contains(&root.display().to_string()),
+        "crawl log omitted root {}: {contents}",
+        root.display()
+    );
+    let recrawl = send_json_request(&socket, &json!(["debug-recrawl", root]));
+    assert_eq!(recrawl["recrawl"], json!(true));
+    let contents = wait_for_log_entry(&logfile, "recrawl started");
+    assert!(
+        contents.contains("debug-recrawl"),
+        "recrawl log omitted its reason: {contents}"
+    );
+    wait_for_log_entry(&logfile, "client disconnected: peer closed the connection");
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn background_log_does_not_alias_log_suffix_statefile() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("background-log-suffix-state");
+    let socket = runtime_dir.join("watchman.sock");
+    let pidfile = runtime_dir.join("watchman.pid");
+    let statefile = runtime_dir.join("selected-state.log");
+    let logfile = runtime_dir.join("selected-state.log.log");
+    let root = runtime_dir.join("watched-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
+
+    let start = || {
+        let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+            .arg(format!("--unix-listener-path={}", socket.display()))
+            .arg(format!("--pidfile={}", pidfile.display()))
+            .arg(format!("--statefile={}", statefile.display()))
+            .status()
+            .expect("watchman binary should launch");
+        assert!(status.success(), "daemon launcher should exit successfully");
+        wait_for_socket(&socket);
+        wait_for_file(&pidfile);
+    };
+
+    start();
+    let watched = send_json_request(&socket, &json!(["watch", root.clone()]));
+    assert_eq!(watched["watch"], json!(root));
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+
+    let saved_state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&statefile).expect("watch should persist selected statefile"),
+    )
+    .expect("default logging must not corrupt the selected statefile");
+    assert!(saved_state.is_object());
+    wait_for_file(&logfile);
+
+    start();
+    let watches = send_json_request(&socket, &json!(["watch-list"]));
+    assert_eq!(watches["roots"], json!([root]));
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn background_no_save_state_log_suffix_listener_uses_distinct_logfile() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("background-log-suffix-listener");
+    let socket = runtime_dir.join("watchman.listener.log");
+    let pidfile = runtime_dir.join("watchman.pid");
+    let logfile = runtime_dir.join("watchman.listener.log.log");
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg("--no-save-state")
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+    wait_for_file(&logfile);
+    assert!(!socket.with_extension("state").exists());
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn background_debug_status_reports_live_health_and_connection_counts() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("debug-health");
+    let socket = runtime_dir.join("watchman.sock");
+    let pidfile = runtime_dir.join("watchman.pid");
+    let statefile = runtime_dir.join("watchman.state");
+    let logfile = statefile.with_extension("log");
+    let root = runtime_dir.join("watched-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    for index in 0..20_000 {
+        std::fs::write(root.join(format!("file-{index}")), b"x").unwrap();
+    }
+    let root = std::fs::canonicalize(root).unwrap();
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+    wait_for_socket(&socket);
+
+    let mut idle_diagnostic = connect_unix_stream(&socket);
+    idle_diagnostic
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let watch_socket = socket.clone();
+    let watch_root = root.clone();
+    let (watch_started, watch_started_rx) = std::sync::mpsc::channel();
+    let watch = std::thread::spawn(move || {
+        let mut stream = connect_unix_stream(&watch_socket);
+        write_json_stream_request(&mut stream, &json!(["watch-project", watch_root]));
+        watch_started.send(()).unwrap();
+        read_json_stream_response(&mut stream)
+    });
+    watch_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("watch-project request should be sent");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let (during_crawl, mut sampled_lock_hold_ms) = loop {
+        let status =
+            send_json_request_timeout(&socket, &json!(["debug-status"]), Duration::from_secs(2));
+        let root_status = status["roots"].as_array().and_then(|roots| roots.first());
+        if root_status.is_some_and(|root| root["crawl_status"] == "crawling") {
+            let lock_hold_ms = status["current_global_lock_hold_ms"]
+                .as_f64()
+                .expect("status should report a numeric current lock hold");
+            break (status, lock_hold_ms);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "debug-status never observed initial crawl: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    write_json_stream_request(&mut idle_diagnostic, &json!(["debug-status"]));
+    let reused_idle_status =
+        read_json_stream_response_timeout(&mut idle_diagnostic, Duration::from_secs(2));
+    assert_eq!(
+        reused_idle_status["roots"][0]["crawl_status"],
+        json!("crawling"),
+        "an idle diagnostic connection must read status during a crawl"
+    );
+
+    let event_root = root.clone();
+    let event_writer = std::thread::spawn(move || {
+        for index in 0..5_000 {
+            std::fs::write(event_root.join(format!("queued-event-{index}")), b"x")
+                .expect("write watcher event");
+        }
+    });
+    let slow_hold_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut observed_watcher_backlog = false;
+    while std::time::Instant::now() < slow_hold_deadline {
+        write_json_stream_request(&mut idle_diagnostic, &json!(["debug-status"]));
+        let status =
+            read_json_stream_response_timeout(&mut idle_diagnostic, Duration::from_secs(2));
+        let root_status = &status["roots"][0];
+        if root_status["crawl_status"] != json!("crawling") {
+            break;
+        }
+        sampled_lock_hold_ms = sampled_lock_hold_ms.max(
+            status["current_global_lock_hold_ms"]
+                .as_f64()
+                .expect("status should report a numeric current lock hold"),
+        );
+        observed_watcher_backlog |= root_status["pending_watcher_events"]
+            .as_u64()
+            .is_some_and(|count| count > 0);
+        if observed_watcher_backlog && sampled_lock_hold_ms >= 100.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    event_writer
+        .join()
+        .expect("watcher event writer should finish");
+    assert!(
+        observed_watcher_backlog,
+        "real watcher queue backlog was not visible during the crawl"
+    );
+    let root_status = &during_crawl["roots"][0];
+    assert_eq!(root_status["done_initial"], json!(false));
+    assert_eq!(root_status["health"], json!("starting"));
+    assert!(during_crawl["connections"].as_u64().unwrap() >= 2);
+    if cfg!(target_os = "linux") {
+        assert!(during_crawl["threads"].as_u64().unwrap() >= 2);
+        assert_eq!(during_crawl["thread_count_source"], json!("procfs"));
+    } else {
+        assert!(during_crawl["threads"].is_null());
+        assert_eq!(during_crawl["thread_count_source"], json!("unavailable"));
+    }
+    assert!(sampled_lock_hold_ms > 0.0);
+
+    let watched = watch.join().expect("watch-project client should finish");
+    assert_eq!(watched["watch"], json!(root));
+    let ready =
+        send_json_request_timeout(&socket, &json!(["debug-status"]), Duration::from_secs(2));
+    assert_eq!(ready["roots"][0]["crawl_status"], json!("idle"));
+    assert_eq!(ready["roots"][0]["done_initial"], json!(true));
+    assert_eq!(ready["roots"][0]["health"], json!("healthy"));
+    assert!(ready["roots"][0]["pending_watcher_events"].is_number());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status =
+            send_json_request_timeout(&socket, &json!(["debug-status"]), Duration::from_secs(2));
+        if status["roots"][0]["pending_watcher_events"] == json!(0) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watcher event was not reflected in debug-status: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(idle_diagnostic);
+
+    let recrawl_socket = socket.clone();
+    let recrawl_root = root.clone();
+    let (recrawl_started, recrawl_started_rx) = std::sync::mpsc::channel();
+    let recrawl = std::thread::spawn(move || {
+        let mut stream = connect_unix_stream(&recrawl_socket);
+        write_json_stream_request(&mut stream, &json!(["debug-recrawl", recrawl_root]));
+        recrawl_started.send(()).unwrap();
+        read_json_stream_response(&mut stream)
+    });
+    recrawl_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("debug-recrawl request should be sent");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status =
+            send_json_request_timeout(&socket, &json!(["debug-status"]), Duration::from_secs(2));
+        if status["roots"][0]["crawl_status"] == json!("recrawling") {
+            assert_eq!(status["roots"][0]["done_initial"], json!(true));
+            assert_eq!(status["roots"][0]["health"], json!("degraded"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "debug-status never observed recrawl: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        recrawl.join().expect("debug-recrawl client should finish")["recrawl"],
+        json!(true)
+    );
+
+    let idle_connection = connect_unix_stream(&socket);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status =
+            send_json_request_timeout(&socket, &json!(["debug-status"]), Duration::from_secs(2));
+        if status["connections"].as_u64().unwrap_or_default() >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "idle client was not counted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(idle_connection);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status =
+            send_json_request_timeout(&socket, &json!(["debug-status"]), Duration::from_secs(2));
+        if status["connections"] == json!(1) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "closed idle connection remained counted: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    if sampled_lock_hold_ms >= 100.0 {
+        wait_for_log_entry(&logfile, "slow global protocol-state lock hold");
+    }
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn background_binary_uses_socket_adjacent_log_without_saved_state() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("background-no-state-log");
+    let socket = runtime_dir.join("watchman.sock");
+    let pidfile = runtime_dir.join("watchman.pid");
+    let logfile = socket.with_extension("log");
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg("--no-save-state")
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+    wait_for_file(&logfile);
+    assert!(
+        !socket.with_extension("state").exists(),
+        "--no-save-state must not create a statefile"
+    );
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn background_binary_preserves_explicit_logfile_and_off_level() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock_guard();
+    signals::reset_stop_state_for_test();
+
+    let runtime_dir = secure_runtime_dir("background-explicit-log");
+    let socket = runtime_dir.join("watchman.sock");
+    let pidfile = runtime_dir.join("watchman.pid");
+    let statefile = runtime_dir.join("selected-state.json");
+    let default_logfile = statefile.with_extension("log");
+    let logfile = runtime_dir.join("operator.log");
+    let root = runtime_dir.join("watched-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let _daemon_cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime_dir);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_watchman"))
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .arg(format!("--pidfile={}", pidfile.display()))
+        .arg(format!("--statefile={}", statefile.display()))
+        .arg(format!("--logfile={}", logfile.display()))
+        .arg("--log-level=0")
+        .status()
+        .expect("watchman binary should launch");
+    assert!(status.success(), "daemon launcher should exit successfully");
+
+    wait_for_socket(&socket);
+    wait_for_file(&pidfile);
+    wait_for_file(&logfile);
+    let watched = send_json_request(&socket, &json!(["watch", root]));
+    assert!(watched.get("error").is_none(), "watch failed: {watched}");
+
+    let contents = std::fs::read_to_string(&logfile).unwrap();
+    assert!(
+        contents.is_empty(),
+        "off level should suppress logs: {contents}"
+    );
+    assert!(
+        !default_logfile.exists(),
+        "explicit --logfile must suppress the derived default log"
+    );
+
+    send_shutdown_server(&socket);
+    wait_for_absence(&socket);
+    wait_for_absence(&pidfile);
+    signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
 fn binary_restart_makes_saved_clock_fresh() {
     let _guard = lifecycle_test_lock();
     let _env_guard = common::env_lock_guard();
@@ -1433,12 +1896,16 @@ fn binary_cli_request_mode_accepts_json_command_stdin() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("watchman json-command request should start");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin should be piped")
+    let mut stdin = child.stdin.take().expect("stdin should be piped");
+    stdin
         .write_all(br#"["get-sockname"]"#)
         .expect("stdin request write should succeed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let finished_without_eof = child.try_wait().unwrap().is_some();
+    drop(stdin);
     let output = child
         .wait_with_output()
         .expect("watchman json-command request should finish");
@@ -1455,6 +1922,10 @@ fn binary_cli_request_mode_accepts_json_command_stdin() {
     let _ = std::fs::remove_file(&logfile);
     let _ = std::fs::remove_file(&statefile);
     signals::reset_stop_state_for_test();
+    assert!(
+        finished_without_eof,
+        "CLI waited for stdin EOF before responding"
+    );
 }
 
 // A v2 response whose metadata contains both a Utf8String and a ByteString that
@@ -1802,6 +2273,121 @@ fn binary_cli_request_mode_no_pretty_overrides_pretty() {
     let _ = std::fs::remove_file(&logfile);
     let _ = std::fs::remove_file(&statefile);
     signals::reset_stop_state_for_test();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_persistent_streams_live_subscription() {
+    let _guard = lifecycle_test_lock();
+    let _env_guard = common::env_lock().lock().unwrap();
+    let runtime = secure_runtime_dir("cli-live-subscription");
+    let socket = runtime.join("sock");
+    let _cleanup = SpawnedDaemonCleanup::new(socket.clone(), runtime.clone());
+    let root = runtime.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}").unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_watchman"))
+            .arg(format!("--unix-listener-path={}", socket.display()))
+            .arg(format!("--pidfile={}", runtime.join("pid").display()))
+            .arg(format!("--logfile={}", runtime.join("log").display()))
+            .arg(format!("--statefile={}", runtime.join("state").display()))
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_for_socket(&socket);
+    let mut control = connect_unix_stream(&socket);
+    control
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write_json_stream_request(&mut control, &json!(["watch", root]));
+    assert!(
+        read_json_stream_response(&mut control)
+            .get("error")
+            .is_none()
+    );
+
+    for encoding in ["json", "bser", "bser-v2"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_watchman"))
+            .args([
+                "-j",
+                "--persistent",
+                "--no-spawn",
+                "--no-pretty",
+                "--sockname",
+            ])
+            .arg(&socket)
+            .args(["--server-encoding", encoding, "--output-encoding", encoding])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!(["subscribe", root, encoding, {"fields": ["name"]}])
+        )
+        .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            loop {
+                let response: anyhow::Result<serde_json::Value> = if encoding == "json" {
+                    let mut line = String::new();
+                    use std::io::BufRead;
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => serde_json::from_str(&line).map_err(Into::into),
+                    }
+                } else {
+                    serde_bser::from_reader(&mut reader)
+                        .map(|value| watchman::protocol_value::from_bser_response(value, true))
+                        .map_err(Into::into)
+                };
+                match response {
+                    Ok(value) => {
+                        if sender.send(value).is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ack = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("subscription acknowledgement must arrive while the session is open");
+            assert_eq!(ack["subscribe"], encoding);
+            let filename = format!("after-ack-{encoding}.txt");
+            std::fs::write(root.join(&filename), b"changed after acknowledgement").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let event = receiver
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .expect("post-edit subscription event must arrive while the session is open");
+                if event["files"]
+                    .as_array()
+                    .is_some_and(|files| files.contains(&json!(filename)))
+                {
+                    assert_eq!(event["subscription"], encoding);
+                    break;
+                }
+            }
+            assert!(child.try_wait().unwrap().is_none());
+        }));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(stdin);
+        reader.join().unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -4806,6 +5392,18 @@ fn wait_for_file(path: &std::path::Path) {
 }
 
 #[cfg(unix)]
+fn wait_for_log_entry(path: &std::path::Path, needle: &str) -> String {
+    for _ in 0..400 {
+        let contents = std::fs::read_to_string(path).unwrap_or_default();
+        if contents.contains(needle) {
+            return contents;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("log entry {needle:?} did not appear in {}", path.display());
+}
+
+#[cfg(unix)]
 fn send_shutdown_server(path: &std::path::Path) {
     let mut stream = connect_unix_stream(path);
     stream
@@ -4836,6 +5434,50 @@ fn send_json_request(path: &std::path::Path, request: &serde_json::Value) -> ser
 }
 
 #[cfg(unix)]
+fn send_json_request_timeout(
+    path: &std::path::Path,
+    request: &serde_json::Value,
+    timeout: Duration,
+) -> serde_json::Value {
+    let mut stream = connect_unix_stream(path);
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut payload = serde_json::to_vec(request).expect("request should serialize");
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .expect("request write should succeed");
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut response = Vec::new();
+    loop {
+        let mut chunk = [0_u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => panic!("daemon closed connection before responding"),
+            Ok(n) => {
+                response.extend_from_slice(&chunk[..n]);
+                if response.contains(&b'\n') {
+                    let end = response
+                        .iter()
+                        .position(|byte| *byte == b'\n')
+                        .expect("response newline was found");
+                    return serde_json::from_slice(&response[..end])
+                        .expect("response should be valid json");
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && std::time::Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(error) => panic!("daemon response was not received within {timeout:?}: {error}"),
+        }
+    }
+}
+
+#[cfg(unix)]
 fn write_json_stream_request(stream: &mut UnixStream, request: &serde_json::Value) {
     let mut payload = serde_json::to_vec(request).expect("request should serialize");
     payload.push(b'\n');
@@ -4846,7 +5488,15 @@ fn write_json_stream_request(stream: &mut UnixStream, request: &serde_json::Valu
 
 #[cfg(unix)]
 fn read_json_stream_response(stream: &mut UnixStream) -> serde_json::Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    read_json_stream_response_timeout(stream, Duration::from_secs(15))
+}
+
+#[cfg(unix)]
+fn read_json_stream_response_timeout(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + timeout;
     let mut response = Vec::new();
     loop {
         let mut byte = [0_u8; 1];
@@ -4867,7 +5517,7 @@ fn read_json_stream_response(stream: &mut UnixStream) -> serde_json::Value {
             {
                 continue;
             }
-            Err(error) => panic!("JSON response read should succeed: {error}"),
+            Err(error) => panic!("JSON response was not received within {timeout:?}: {error}"),
         }
     }
 }

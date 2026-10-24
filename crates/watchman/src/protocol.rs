@@ -17,13 +17,14 @@ use serde_json::json;
 
 use crate::config;
 use crate::cookie_sync::SyncResult;
+use crate::daemon_diagnostics::DaemonDiagnostics;
 use crate::debug_cmds;
 #[cfg(unix)]
 use crate::delegate::CppDelegate;
 use crate::logging;
 use crate::persistence;
 use crate::poison;
-use crate::root::{RootRegistry, RootResolution, WatchedRoot};
+use crate::root::{RootDiagnosticsSnapshot, RootRegistry, RootResolution, WatchedRoot};
 use crate::scm::ScmQueryResult;
 use crate::session::{ClientSession, SessionResponse};
 use crate::signals;
@@ -270,6 +271,7 @@ pub struct ProtocolState {
     triggers: TriggerRegistry,
     statefile: Option<PathBuf>,
     statefile_writable: bool,
+    daemon_diagnostics: Arc<DaemonDiagnostics>,
     #[cfg(unix)]
     cpp_delegate: Option<CppDelegate>,
     prepared_sync: Option<PreparedSync>,
@@ -285,6 +287,14 @@ struct StateTransition<'a> {
 }
 
 impl ProtocolState {
+    pub(crate) fn daemon_diagnostics(&self) -> Arc<DaemonDiagnostics> {
+        Arc::clone(&self.daemon_diagnostics)
+    }
+
+    pub(crate) fn root_diagnostics_snapshot(&self) -> Arc<RootDiagnosticsSnapshot> {
+        self.roots.diagnostic_snapshot()
+    }
+
     pub fn with_statefile(statefile: Option<PathBuf>) -> Self {
         Self {
             statefile,
@@ -1568,7 +1578,7 @@ impl ProtocolState {
             .and_then(Value::as_str)
         {
             root.root.set_warning(Some(simulated_warning.to_string()));
-            root.root.view().mark_recrawl_with_warning(
+            root.root.mark_recrawl_with_warning(
                 "simulated warning",
                 Some(simulated_warning.to_string()),
             );
@@ -1729,10 +1739,12 @@ impl ProtocolState {
         session: &ClientSession,
         request: &[serde_json::Value],
     ) -> serde_json::Value {
-        if request.len() != 1 {
-            return command_error("wrong number of arguments for 'debug-status'");
-        }
-        debug_cmds::debug_status(&self.roots, session)
+        debug_status_response(
+            request,
+            &self.roots.active_roots(),
+            session,
+            &self.daemon_diagnostics,
+        )
     }
 
     fn handle_debug_watcher_info(&mut self, request: &[serde_json::Value]) -> serde_json::Value {
@@ -2068,9 +2080,12 @@ impl ProtocolState {
                 .triggers
                 .execute_pending(root.root.canonical_path(), root.root.view())
             {
-                eprintln!(
-                    "trigger execution failed for {}: {err}",
-                    root.root.canonical_path().display()
+                let _ = crate::logging::write_log(
+                    crate::logging::LogLevel::Err,
+                    &format!(
+                        "trigger execution failed for {}: {err}",
+                        root.root.canonical_path().display()
+                    ),
                 );
             }
         }
@@ -2719,6 +2734,21 @@ fn inject_relative_root(
         crate::protocol_value::path_value(&relative_root),
     );
     serde_json::Value::Object(query_obj)
+}
+
+pub(crate) fn debug_status_response(
+    request: &[serde_json::Value],
+    roots: &[Arc<WatchedRoot>],
+    session: &ClientSession,
+    diagnostics: &DaemonDiagnostics,
+) -> serde_json::Value {
+    if request.len() != 1 {
+        return command_error("wrong number of arguments for 'debug-status'");
+    }
+    if let Some(reason) = poison::poisoned_reason() {
+        return command_error(&reason);
+    }
+    debug_cmds::debug_status_with_diagnostics(roots, session, diagnostics)
 }
 
 fn command_error(message: &str) -> serde_json::Value {

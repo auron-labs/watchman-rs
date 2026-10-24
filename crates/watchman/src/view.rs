@@ -326,6 +326,7 @@ pub struct InMemoryView {
     ready: Mutex<bool>,
     ready_cv: Condvar,
     state: Mutex<ViewState>,
+    diagnostic_recrawl_info: Mutex<Option<RecrawlInfo>>,
 }
 
 impl InMemoryView {
@@ -361,6 +362,7 @@ impl InMemoryView {
             ready: Mutex::new(false),
             ready_cv: Condvar::new(),
             state: Mutex::new(state),
+            diagnostic_recrawl_info: Mutex::new(None),
         }
     }
 
@@ -389,7 +391,20 @@ impl InMemoryView {
             return;
         }
 
+        let started_at = Instant::now();
+        let _ = crate::logging::write_log(
+            crate::logging::LogLevel::Debug,
+            &format!("crawl started for {}", self.root_path.display()),
+        );
         self.crawl_root();
+        let _ = crate::logging::write_log(
+            crate::logging::LogLevel::Debug,
+            &format!(
+                "crawl finished for {} in {:?}",
+                self.root_path.display(),
+                started_at.elapsed()
+            ),
+        );
 
         let mut ready = self.ready.lock().expect("ready lock poisoned");
         if *ready {
@@ -412,8 +427,18 @@ impl InMemoryView {
     }
 
     pub fn mark_recrawl_with_warning(&self, reason: impl Into<String>, warning: Option<String>) {
+        let reason = reason.into();
+        let started_at = Instant::now();
+        let _ = crate::logging::write_log(
+            crate::logging::LogLevel::Debug,
+            &format!("recrawl started for {}: {reason}", self.root_path.display()),
+        );
         let mut state = self.state.lock().expect("state lock poisoned");
         state.clock.mark_recrawl(reason, warning);
+        *self
+            .diagnostic_recrawl_info
+            .lock()
+            .expect("recrawl diagnostic lock poisoned") = state.clock.recrawl_info();
         state.cursors.clear();
         state.last_age_out_tick = 0;
         let tick = state.clock.tick();
@@ -454,6 +479,15 @@ impl InMemoryView {
         }
         state.files.retain(|_, entry| entry.exists);
         state.pending.clear();
+        drop(state);
+        let _ = crate::logging::write_log(
+            crate::logging::LogLevel::Debug,
+            &format!(
+                "recrawl finished for {} in {:?}",
+                self.root_path.display(),
+                started_at.elapsed()
+            ),
+        );
     }
 
     pub fn set_named_cursor(&self, name: impl Into<String>, tick: u64) {
@@ -613,11 +647,8 @@ impl InMemoryView {
     }
 
     pub fn clear_watcher_debug_info(&self) {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .pending
-            .clear();
+        let mut state = self.state.lock().expect("state lock poisoned");
+        state.pending.clear();
     }
 
     pub fn reconcile_with_disk(&self) {
@@ -976,11 +1007,10 @@ impl QueryableView for InMemoryView {
     }
 
     fn recrawl_info(&self) -> Option<RecrawlInfo> {
-        self.state
+        self.diagnostic_recrawl_info
             .lock()
-            .expect("state lock poisoned")
-            .clock
-            .recrawl_info()
+            .expect("recrawl diagnostic lock poisoned")
+            .clone()
     }
 }
 

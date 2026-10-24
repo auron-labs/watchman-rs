@@ -1,6 +1,26 @@
 {
   "schema_version": 1,
   "profile": "qualified-owner-only-local",
+  "primary_target": "modern",
+  "modern_oracle": {
+    "repository": "https://github.com/facebook/watchman.git",
+    "source_revision": "765774121ba10a0d4bd8c458a8a76ab44af2dfa5",
+    "version": "20261017.093359.0",
+    "installer": "scripts/modern-watchman-oracle.py",
+    "build_features": ["bser-v2", "pcre2", "native-inotify-or-fsevents"],
+    "cmake_defines": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "BUILD_SHARED_LIBS": "OFF",
+      "USE_SYS_PYTHON": "ON",
+      "ENABLE_EDEN_SUPPORT": "OFF",
+      "WATCHMAN_STATE_DIR": "",
+      "INSTALL_WATCHMAN_STATE_DIR": "OFF",
+      "WATCHMAN_USE_XDG_STATE_HOME": "OFF",
+      "WATCHMAN_VERSION_OVERRIDE": ""
+    },
+    "scope": "primary parity development target on supported_hosts; not a qualification claim; version-specific expectations must follow the modern contract inventory",
+    "legacy_policy": "oracle and macos_oracle retain the explicit 4.9 regression target; select WATCHMAN_PARITY_TARGET=legacy; never merge conflicting modern and legacy expectations"
+  },
   "claim": "declared owner-only local compatibility boundary for Linux x86_64/inotify and macOS x86_64/arm64/FSEvents; qualification requires the configured fail-closed gates and is not established by this profile alone",
   "oracle": {
     "project": "facebook/watchman",
@@ -300,6 +320,7 @@
       "cpp_and_rust_daemons_match_on_empty_expression_deletion_scenario",
       "cpp_and_rust_daemons_match_on_permission_denied_scenario",
       "cpp_and_rust_daemons_match_on_fields_contract_scenario",
+      "cpp_and_rust_daemons_match_on_query_inventory_scenario",
       "cpp_and_rust_daemons_match_on_type_expression_scenario",
       "cpp_and_rust_daemons_match_on_size_expression_scenario",
       "cpp_and_rust_daemons_match_on_big_file_size_scenario",
@@ -332,6 +353,7 @@
       "cpp_and_rust_daemons_match_on_git_always_include_directories_scope_scenario",
       "cpp_and_rust_daemons_match_on_cli_request_scenario",
       "cpp_and_rust_daemons_match_on_json_command_stdin_surface_scenario",
+      "cpp_and_rust_daemons_match_on_live_cli_scenario",
       "cpp_and_rust_daemons_match_on_cli_autospawn_scenario",
       "cpp_and_rust_daemons_match_on_short_alias_cli_scenario",
       "cpp_and_rust_binaries_match_on_version_flag_scenario",

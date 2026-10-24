@@ -26,7 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable with verification components
-        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -46,6 +46,10 @@ jobs:
         run: bash scripts/check-release-publication-order.sh
       - name: Test release archive verifier
         run: bash scripts/test-verify-release-archives.sh
+      - name: Test modern oracle identity checks
+        run: python3 tests/compatibility-consumers/test_modern_oracle.py
+      - name: Test parity result validation
+        run: python3 tests/compatibility-consumers/test_parity_results.py
 
   audit:
     runs-on: ubuntu-22.04
@@ -55,7 +59,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-audit
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-audit
       - name: Audit committed lockfile for vulnerabilities
@@ -78,7 +82,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
       - name: Cache Rust artifacts
@@ -142,7 +146,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
       - name: Cache Rust artifacts

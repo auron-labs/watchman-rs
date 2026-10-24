@@ -7,18 +7,30 @@
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::watcher::{FileChange, FileChangeKind, WatcherBackendRuntime, WatcherOutcome};
+use crate::watcher::{
+    FileChange, FileChangeKind, WatcherBackendRuntime, WatcherEventSender, WatcherOutcome,
+};
 
 pub fn start_fsevents_backend(root_path: &Path) -> io::Result<WatcherBackendRuntime> {
+    start_fsevents_backend_with_pending_events(root_path, None)
+}
+
+pub(crate) fn start_fsevents_backend_with_pending_events(
+    root_path: &Path,
+    pending_events: Option<Arc<AtomicUsize>>,
+) -> io::Result<WatcherBackendRuntime> {
     let (tx, rx) = mpsc::channel();
+    let sender = WatcherEventSender::new(tx, pending_events);
     let mut watcher = RecommendedWatcher::new(
         move |result| {
-            let _ = tx.send(result);
+            let _ = sender.send(result);
         },
         Config::default(),
     )

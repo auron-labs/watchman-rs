@@ -76,6 +76,39 @@ From the source tree, tests are concentrated around:
 
 ## Practical tips
 
+The primary modern source target and explicit legacy 4.9 lane are described in
+[the oracle guide](testing/modern-oracle.md). The parity wrapper defaults to
+`modern` and requires its source/build receipt; select
+`WATCHMAN_PARITY_TARGET=legacy` for the original OS-guide oracle procedures.
+
+The parity harness includes a matrix for every expression and result-field name
+in the pinned [query inventory](upstream-contract/queries.inventory.json): 19
+expression result sets, all 30 fields in object and singleton rows, timestamp
+units against filesystem metadata, default/empty field lists, and invalid-field
+rejection. A regular test reconciles the matrix names with both source versions.
+This closes name coverage for that matrix; it does not cover every operand,
+query option, command, configuration key, or SDK API in the full upstream inventory.
+
+The live CLI scenario keeps stdin open for JSON and BSER v1/v2 requests. It
+requires a one-shot reply, then a persistent subscription acknowledgement,
+initial snapshot, and post-edit event before closing input. Query comparisons
+retain response errors, warnings, missing/null fields, and unexpected members;
+only file-list ordering is sorted. Required permission tests fail under root,
+and a process that exceeds the shutdown deadline fails instead of counting a
+forced kill as successful exit.
+
+To test the harness without an oracle:
+
+```sh
+python3 tests/compatibility-consumers/test_parity_results.py
+mise exec -- cargo test --locked -p watchman --test cpp_smoketest -- --test-threads=1
+```
+
+The second command runs the Rust side of both new scenarios and comparator
+controls; ignored differential cases remain unverified. The full parity command
+below always executes the selected oracle and writes per-scenario results and
+input identities next to the raw log; see [the evidence gate](compatibility.md#evidence-gate).
+
 Run the eight-project downstream matrix with
 `python3 scripts/run-downstream-boat.py`. Its default selection runs 32
 positive/negative cases and compares 63 application scenarios per daemon.

@@ -167,10 +167,10 @@ fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
     stream.write_all(&payload)?;
     let (responses, closed) = match request.server_encoding {
         RequestServerEncoding::Json => {
-            read_json_responses(&mut stream, request.persistent, wait_for_unilateral)?
+            read_json_responses(&mut stream, &request, wait_for_unilateral)?
         }
         RequestServerEncoding::Bser | RequestServerEncoding::BserV2 => {
-            read_bser_responses(&mut stream, request.persistent, wait_for_unilateral)?
+            read_bser_responses(&mut stream, &request, wait_for_unilateral)?
         }
     };
     write_cli_responses(&request, responses)?;
@@ -290,9 +290,9 @@ async fn run_request(mut request: RequestCommand) -> anyhow::Result<()> {
         encode_request_payload(&request_value, request.server_encoding, json_text_request)?;
     stream.write_all(&payload).await?;
     let (responses, closed) = match request.server_encoding {
-        RequestServerEncoding::Json => read_json_responses(&mut stream, request.persistent).await?,
+        RequestServerEncoding::Json => read_json_responses(&mut stream, &request).await?,
         RequestServerEncoding::Bser | RequestServerEncoding::BserV2 => {
-            read_bser_responses(&mut stream, request.persistent).await?
+            read_bser_responses(&mut stream, &request).await?
         }
     };
     write_cli_responses(&request, responses)?;
@@ -364,13 +364,7 @@ fn run_request(_request: RequestCommand) -> anyhow::Result<()> {
 
 fn build_request(request: &mut RequestCommand) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     if request.json_stdin {
-        let mut stdin = std::io::stdin().lock();
-        let mut payload = Vec::new();
-        std::io::Read::read_to_end(&mut stdin, &mut payload)?;
-        if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
-            anyhow::bail!("--json-command expected a JSON array request on stdin");
-        }
-        let (request_value, input_encoding) = decode_stdin_request(&payload)?;
+        let (request_value, input_encoding) = decode_stdin_request(std::io::stdin().lock())?;
         if !request.server_encoding_explicit {
             request.server_encoding = match input_encoding {
                 StdinRequestEncoding::Json => request.server_encoding,
@@ -480,31 +474,39 @@ enum StdinRequestEncoding {
 }
 
 fn decode_stdin_request(
-    payload: &[u8],
+    mut reader: impl std::io::BufRead,
 ) -> anyhow::Result<(Vec<serde_json::Value>, StdinRequestEncoding)> {
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) {
+    if reader.fill_buf()?.first() != Some(&0) {
+        let value = serde_json::Deserializer::from_reader(reader)
+            .into_iter::<serde_json::Value>()
+            .next()
+            .transpose()
+            .context("failed to parse stdin JSON request")?
+            .context("--json-command expected a JSON array request on stdin")?;
         let serde_json::Value::Array(request) = value else {
             anyhow::bail!("--json-command expected a JSON array request on stdin");
         };
         return Ok((request, StdinRequestEncoding::Json));
     }
 
-    let (request, input_encoding) = decode_bser_request(payload).context(
+    let (request, input_encoding) = decode_bser_request(reader).context(
         "failed to parse stdin JSON or BSER request; --json-command expected a JSON array or BSER request on stdin",
     )?;
     Ok((request, input_encoding))
 }
 
 fn decode_bser_request(
-    data: &[u8],
+    mut reader: impl std::io::Read,
 ) -> anyhow::Result<(Vec<serde_json::Value>, StdinRequestEncoding)> {
-    let encoding = match data.get(..2) {
-        Some([0, 1]) => StdinRequestEncoding::BserV1,
-        Some([0, 2]) => StdinRequestEncoding::BserV2,
-        Some(magic) => anyhow::bail!("invalid BSER header: {magic:?}"),
-        None => anyhow::bail!("empty BSER request"),
+    let mut magic = [0; 2];
+    reader.read_exact(&mut magic)?;
+    let encoding = match magic {
+        [0, 1] => StdinRequestEncoding::BserV1,
+        [0, 2] => StdinRequestEncoding::BserV2,
+        _ => anyhow::bail!("invalid BSER header: {magic:?}"),
     };
-    let request: Vec<serde_bser::value::Value> = serde_bser::from_slice(data)?;
+    let request: Vec<serde_bser::value::Value> =
+        serde_bser::from_reader(std::io::Read::chain(magic.as_slice(), reader))?;
     let mut request = request
         .into_iter()
         .map(bser_value_to_json)
@@ -604,6 +606,7 @@ fn write_cli_responses(
 ) -> anyhow::Result<()> {
     use std::io::Write;
 
+    let mut stdout = std::io::stdout().lock();
     match request.output_encoding {
         RequestOutputEncoding::Json => {
             for mut response in responses {
@@ -614,11 +617,10 @@ fn write_cli_responses(
                 } else {
                     serde_json::to_string(&response)?
                 };
-                println!("{text}");
+                writeln!(stdout, "{text}")?;
             }
         }
         RequestOutputEncoding::Bser | RequestOutputEncoding::BserV2 => {
-            let mut stdout = std::io::stdout();
             for response in responses {
                 let payload = match request.output_encoding {
                     RequestOutputEncoding::Bser => serde_bser::serialize_v1(
@@ -644,6 +646,7 @@ fn write_cli_responses(
         }
     }
 
+    stdout.flush()?;
     Ok(())
 }
 
@@ -667,10 +670,12 @@ fn restore_sockname_text_for_json(response: &mut serde_json::Value) {
 #[cfg(windows)]
 async fn read_json_responses(
     stream: &mut watchman::named_pipe::NamedPipe,
-    persistent: bool,
+    request: &RequestCommand,
 ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     use tokio::io::AsyncReadExt;
 
+    let persistent = request.persistent;
+    let mut received = false;
     let mut buffer = Vec::new();
     let mut responses = Vec::new();
     let mut chunk = [0; 4096];
@@ -708,12 +713,16 @@ async fn read_json_responses(
         if !persistent && !responses.is_empty() && buffer.is_empty() {
             break;
         }
+        if persistent && !responses.is_empty() {
+            write_cli_responses(request, std::mem::take(&mut responses))?;
+            received = true;
+        }
     }
 
     if !buffer.is_empty() {
         responses.push(serde_json::from_slice(&buffer)?);
     }
-    if responses.is_empty() {
+    if !received && responses.is_empty() {
         anyhow::bail!("watchman server closed the named pipe without replying");
     }
     Ok((responses, closed))
@@ -732,9 +741,11 @@ fn has_unilateral_envelope(responses: &[serde_json::Value]) -> bool {
 #[cfg(unix)]
 fn read_json_responses(
     stream: &mut std::os::unix::net::UnixStream,
-    persistent: bool,
+    request: &RequestCommand,
     wait_for_unilateral: bool,
 ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
+    let persistent = request.persistent;
+    let mut received = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut buffer = Vec::new();
     let mut responses = Vec::new();
@@ -782,12 +793,16 @@ fn read_json_responses(
             }
             Err(err) => return Err(err.into()),
         }
+        if persistent && !responses.is_empty() {
+            write_cli_responses(request, std::mem::take(&mut responses))?;
+            received = true;
+        }
     }
 
     if !buffer.is_empty() {
         responses.push(serde_json::from_slice(&buffer)?);
     }
-    if responses.is_empty() {
+    if !received && responses.is_empty() {
         anyhow::bail!("watchman server closed the socket without replying");
     }
     Ok((responses, closed))
@@ -796,10 +811,12 @@ fn read_json_responses(
 #[cfg(windows)]
 async fn read_bser_responses(
     stream: &mut watchman::named_pipe::NamedPipe,
-    persistent: bool,
+    request: &RequestCommand,
 ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     use tokio::io::AsyncReadExt;
 
+    let persistent = request.persistent;
+    let mut received = false;
     let mut buffer = Vec::new();
     let mut responses = Vec::new();
     let mut chunk = [0; 4096];
@@ -837,12 +854,16 @@ async fn read_bser_responses(
         if !persistent && !responses.is_empty() && buffer.is_empty() {
             break;
         }
+        if persistent && !responses.is_empty() {
+            write_cli_responses(request, std::mem::take(&mut responses))?;
+            received = true;
+        }
     }
 
     if !buffer.is_empty() {
         anyhow::bail!("watchman server returned an incomplete BSER response frame");
     }
-    if responses.is_empty() {
+    if !received && responses.is_empty() {
         anyhow::bail!("watchman server closed the named pipe without replying");
     }
     Ok((responses, closed))
@@ -851,9 +872,11 @@ async fn read_bser_responses(
 #[cfg(unix)]
 fn read_bser_responses(
     stream: &mut std::os::unix::net::UnixStream,
-    persistent: bool,
+    request: &RequestCommand,
     wait_for_unilateral: bool,
 ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
+    let persistent = request.persistent;
+    let mut received = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut buffer = Vec::new();
     let mut responses = Vec::new();
@@ -896,12 +919,16 @@ fn read_bser_responses(
             }
             Err(err) => return Err(err.into()),
         }
+        if persistent && !responses.is_empty() {
+            write_cli_responses(request, std::mem::take(&mut responses))?;
+            received = true;
+        }
     }
 
     if !buffer.is_empty() {
         anyhow::bail!("watchman server returned an incomplete BSER response frame");
     }
-    if responses.is_empty() {
+    if !received && responses.is_empty() {
         anyhow::bail!("watchman server closed the socket without replying");
     }
     Ok((responses, closed))
@@ -943,10 +970,64 @@ fn bser_frame_len(buffer: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufReader, Cursor, Read};
+
     use serde_json::json;
+
+    use super::{StdinRequestEncoding, decode_stdin_request};
 
     #[cfg(any(unix, windows))]
     use super::{cli_validation_error, validate_cli_request};
+
+    #[test]
+    fn stdin_request_finishes_without_eof() {
+        struct OpenStdin;
+
+        impl Read for OpenStdin {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("request parser waited for stdin EOF"))
+            }
+        }
+
+        let request = vec![json!("version")];
+        let cases = [
+            (br#"["version"]"#.to_vec(), 0),
+            (b"[\n  \"version\"\n]\n".to_vec(), 0),
+            (
+                serde_bser::ser::serialize_v1(Vec::new(), &request).unwrap(),
+                1,
+            ),
+            (serde_bser::ser::serialize(Vec::new(), &request).unwrap(), 2),
+        ];
+        for (input, version) in cases {
+            let reader = BufReader::with_capacity(1, Cursor::new(input).chain(OpenStdin));
+            let (decoded, encoding) = decode_stdin_request(reader).unwrap();
+            assert_eq!(decoded, request);
+            assert!(matches!(
+                (version, encoding),
+                (0, StdinRequestEncoding::Json)
+                    | (1, StdinRequestEncoding::BserV1)
+                    | (2, StdinRequestEncoding::BserV2)
+            ));
+        }
+    }
+
+    #[test]
+    fn stdin_request_rejects_invalid_or_incomplete_input() {
+        for input in [
+            b"".as_slice(),
+            b" \n",
+            b"{}",
+            b"[\"version\"",
+            b"[invalid]",
+            b"\0",
+            b"\0\x03",
+            b"\0\x01",
+            b"\0\x02",
+        ] {
+            assert!(decode_stdin_request(input).is_err(), "input: {input:?}");
+        }
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

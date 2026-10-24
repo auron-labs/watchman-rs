@@ -2,6 +2,7 @@ use std::env;
 use std::path::PathBuf;
 
 use watchman_client::Connector;
+use watchman_client::expr::{Expr, NameTerm};
 use watchman_client::prelude::{CanonicalPath, NameOnly, QueryRequestCommon};
 
 #[tokio::main]
@@ -22,9 +23,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .resolve_root(CanonicalPath::canonicalize(root)?)
         .await?;
     let query = client
-        .query::<NameOnly>(&watch, QueryRequestCommon::default())
+        .query::<NameOnly>(
+            &watch,
+            QueryRequestCommon {
+                expression: Some(Expr::Name(NameTerm {
+                    paths: vec![PathBuf::from("consumer.txt")],
+                    wholename: true,
+                })),
+                ..QueryRequestCommon::default()
+            },
+        )
         .await?;
-    if version.version.is_empty() || query.files.is_none() {
+    let files = query.files.ok_or("missing query files")?;
+    if version.version.is_empty()
+        || !query.is_fresh_instance
+        || files.len() != 1
+        || files[0].name.as_path() != std::path::Path::new("consumer.txt")
+    {
         return Err("unexpected Watchman response".into());
     }
 

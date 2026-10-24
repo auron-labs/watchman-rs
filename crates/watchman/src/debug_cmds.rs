@@ -7,6 +7,7 @@
 
 use serde_json::json;
 
+use crate::daemon_diagnostics::{DaemonDiagnostics, process_thread_count};
 use crate::root::{RootRegistry, WatchedRoot};
 use crate::session::ClientSession;
 use crate::view::ExpensiveFieldCacheStats;
@@ -71,10 +72,12 @@ pub fn root_status(root: &WatchedRoot) -> serde_json::Value {
         "cancelled": root.is_canceled(),
         "canceled": root.is_canceled(),
         "fstype": root.filesystem_type(),
-        "watcher": root.backend_name().unwrap_or_else(|| root.watcher().to_string()),
+        "watcher": root.watcher(),
         "uptime": root.uptime_seconds(),
-        "crawl_status": "idle",
-        "done_initial": true,
+        "crawl_status": root.crawl_status(),
+        "done_initial": root.done_initial(),
+        "health": root.health(),
+        "pending_watcher_events": root.pending_watcher_events(),
         "warning": root.warning(),
         "failure_reason": root.failure_reason(),
         "recrawl_info": root.view().recrawl_info().map(|info| json!({
@@ -86,12 +89,25 @@ pub fn root_status(root: &WatchedRoot) -> serde_json::Value {
 }
 
 pub fn debug_status(roots: &RootRegistry, session: &ClientSession) -> serde_json::Value {
+    let active_roots = roots.active_roots();
+    debug_status_with_diagnostics(&active_roots, session, &DaemonDiagnostics::default())
+}
+
+pub(crate) fn debug_status_with_diagnostics(
+    roots: &[std::sync::Arc<WatchedRoot>],
+    session: &ClientSession,
+    diagnostics: &DaemonDiagnostics,
+) -> serde_json::Value {
+    let (threads, thread_count_source) = process_thread_count();
     json!({
         "version": crate::PROTOCOL_VERSION,
+        "connections": diagnostics.connections(),
+        "threads": threads,
+        "thread_count_source": thread_count_source,
+        "current_global_lock_hold_ms": diagnostics.current_global_lock_hold_ms(),
         "roots": roots
-            .active_roots()
-            .into_iter()
-            .map(|root| root_status(&root))
+            .iter()
+            .map(|root| root_status(root.as_ref()))
             .collect::<Vec<_>>(),
         "clients": [session.debug_status()],
     })

@@ -234,6 +234,7 @@ rustc-ice-*.txt
 !Cargo.lock
 /target/
 /parity.log
+/parity.log.json
 __pycache__/
 *.py[cod]
 /litho.toml

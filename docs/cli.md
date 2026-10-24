@@ -72,6 +72,55 @@ watchman audit /path/to/repo
 - `1` — filesystem differences were found.
 - `2` — the Watchman query failed, including timeout-style failures.
 
+## Background logging and `debug-status`
+
+On Unix, a background daemon started by request-mode auto-spawn writes a log by
+default. The default path is derived from the selected statefile by replacing
+its final extension with `.log`; for the default runtime socket this is
+`$XDG_RUNTIME_DIR/watchman/watchman-<euid>.log` (or
+`${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.log` when `XDG_RUNTIME_DIR` is
+unset). With `--no-save-state`, the selected socket path becomes the base
+instead, with its final extension replaced by `.log`. See
+the [configuration reference](configuration.md#daemon-logging-and-health) for
+custom-path examples, rotation, and log-level precedence. If the derived log or
+its `.1` rotated sibling would equal the selected statefile or listener path,
+`.log` is appended to the log filename until both paths are distinct; for
+example, a statefile named `watchman.log` uses `watchman.log.log`.
+
+`debug-status` returns a live diagnostic snapshot. Its daemon-wide fields are:
+
+| Field | Meaning and units |
+| --- | --- |
+| `version` | Protocol version. |
+| `connections` | Number of client handlers currently serving accepted connections. |
+| `threads` | Linux process thread count, read from `/proc/self/task`; JSON `null` when unavailable. |
+| `thread_count_source` | `procfs` when the count was read, otherwise `unavailable`. No estimated fallback is used. |
+| `current_global_lock_hold_ms` | Age in milliseconds of the currently held global protocol-state lock, as a floating-point number; `0.0` when it is not held. This is not a historical maximum. |
+| `roots` | Array of active root records, described below. |
+| `clients` | The requesting session only, with `state`, `owner`, and `subscriptions`; this is not a list of all daemon connections. |
+
+Each root record includes `path`, `cancelled` and its compatibility alias
+`canceled`, `fstype`, `watcher`, `uptime` (seconds), `crawl_status`,
+`done_initial`, `health`, `pending_watcher_events`, `warning`,
+`failure_reason`, and `recrawl_info`. `recrawl_info` is `null` or contains a
+reason, a clock `at_tick`, and a warning. `watcher` is the root's watcher
+backend selection after resolving `auto` (for example, `inotify` on Linux); it
+does not by itself mean the backend is attached.
+
+`crawl_status` is `pending`, `crawling`, `recrawling`, or `idle`; `done_initial`
+is boolean. `health` is `unhealthy` for a canceled root or one with a failure
+reason; otherwise it is `starting` until the initial crawl finishes, `degraded`
+when a warning is present, `healthy` when the watcher is attached with no
+warning, or `unknown` when the initial crawl is done but no watcher is
+attached. `pending_watcher_events` counts queued watcher-channel messages
+(including queued error notifications), not individual paths, view changes, or
+debug history. It decreases as messages are consumed and is a count, not a
+queue limit.
+
+The lock duration is measured from acquisition. Holds of 100 ms or longer are
+logged at error level when the configured log level allows errors. Status is a
+snapshot and may change between requests; it is not an alpha-readiness claim.
+
 ## `watchman diag`
 
 Defined in `crates/watchman/src/diag.rs`.
@@ -141,8 +190,10 @@ diagnostic report in all builds.
 - `--output-encoding=bser-v2` uses explicit BSER v2 framing.
 - `--output-encoding=bser-v1` is rejected in compatibility request mode, matching the upstream CLI.
 - `--server-encoding=json|bser|bser-v2` controls the CLI<->daemon wire format independently of stdout encoding.
-- Without `--persistent`, request mode returns after complete response envelopes arrive instead of waiting for socket close; `--persistent` remains attached until the server closes the connection.
+- Without `--persistent`, request mode returns after complete response envelopes arrive instead of waiting for socket close. With `--persistent`, decoded responses are written and flushed as they arrive while the connection remains open; server EOF is reported as an unsuccessful exit. JSON, BSER v1, and BSER v2 output retain their selected encoding.
 - Positional compatibility request arguments stay stringly typed like upstream; use `-j` / `--json-command` for structured JSON payloads such as query objects.
 - `-j` and `--json-command` accept a single JSON array or BSER request on stdin instead of parsing positional argv request arguments.
+- Client request flags are listed in `watchman --help`. The stdin flag is lowercase `-j`.
+- Stdin request mode sends the request as soon as one complete JSON array or BSER frame arrives; callers can keep stdin open while reading responses, including with `--persistent`.
 - BSER `-j` input preserves the incoming BSER framing version on stdout unless `--output-encoding` explicitly selects something else.
 - `--no-pretty` is accepted and overrides `--pretty`, forcing compact JSON output.

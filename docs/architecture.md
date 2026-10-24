@@ -21,7 +21,9 @@ The workspace in `Cargo.toml` contains four members:
 The daemon:
 
 - binds the resolved Unix socket path on Unix, defaulting to the runtime socket path when `--unix-listener-path` is omitted, or a named pipe on Windows;
-- optionally writes logs, state, and PID files;
+- writes to a configured logfile, with Unix background mode deriving a default
+  from the selected statefile (or listener when state saving is disabled), and
+  optionally writes a PID file;
 - restores watched roots and trigger registrations from the selected statefile,
   unless `--no-save-state` is used;
 - serves client requests over the socket.

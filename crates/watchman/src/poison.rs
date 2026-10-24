@@ -34,7 +34,7 @@ the underlying problem.  You will find more information on fixing this at\n\
         trouble_url(),
         syscall
     );
-    eprintln!("{message}");
+    let _ = crate::logging::write_log(crate::logging::LogLevel::Err, &message);
     *slot = Some(message);
 }
 

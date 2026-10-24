@@ -60,6 +60,8 @@ const COMPATIBILITY_PROFILE: &str = include_str!("../../../docs/compatibility-pr
 struct CompatibilityProfile {
     schema_version: u64,
     profile: String,
+    primary_target: String,
+    modern_oracle: serde_json::Value,
     claim: String,
     oracle: OracleProfile,
     macos_oracle: MacosOracleProfile,
@@ -334,6 +336,7 @@ fn compatibility_profile_is_complete() {
         "COMPATIBILITY_ORACLE_SHA256: {}",
         profile.oracle.executable_sha256
     );
+    println!("COMPATIBILITY_RUST_BIN: {}", env!("CARGO_BIN_EXE_watchman"));
     for scenario in &profile.test_configuration.required_scenarios {
         println!("COMPATIBILITY_REQUIRED_SCENARIO: {scenario}");
     }
@@ -351,6 +354,18 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     );
     assert_nonempty("profile", &profile.profile);
     assert_nonempty("claim", &profile.claim);
+    assert_eq!(profile.primary_target, "modern");
+    assert!(profile.modern_oracle.is_object());
+    let modern_profile = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/modern-watchman-oracle.py"))
+        .arg("profile")
+        .output()
+        .expect("python3 must validate the modern oracle profile");
+    assert!(
+        modern_profile.status.success(),
+        "modern oracle profile is invalid: {}",
+        String::from_utf8_lossy(&modern_profile.stderr)
+    );
 
     assert_nonempty("oracle.project", &profile.oracle.project);
     assert_nonempty("oracle.version", &profile.oracle.version);
@@ -760,7 +775,25 @@ fn validate_configured_parity_binaries() {
         let profile = compatibility_profile();
         validate_compatibility_profile(&profile);
 
-        if cfg!(target_os = "macos") {
+        let target = std::env::var("WATCHMAN_PARITY_TARGET")
+            .unwrap_or_else(|_| profile.primary_target.clone());
+        if target == "modern" {
+            let output = Command::new("python3")
+                .arg(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../scripts/modern-watchman-oracle.py"),
+                )
+                .arg("check")
+                .output()
+                .map_err(|error| format!("cannot validate modern oracle: {error}"))?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+            }
+            let digest = String::from_utf8_lossy(&output.stdout);
+            validate_parity_binaries(&oracle, &rust_bin, digest.trim())
+        } else if target != "legacy" {
+            Err(format!("unknown WATCHMAN_PARITY_TARGET: {target}"))
+        } else if cfg!(target_os = "macos") {
             let revision = std::env::var("WATCHMAN_ORACLE_SOURCE_REVISION")
                 .map_err(|_| "macOS parity requires WATCHMAN_ORACLE_SOURCE_REVISION".to_string())?;
             if revision != profile.macos_oracle.source_revision {
@@ -3415,8 +3448,12 @@ impl ChildGuard {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        panic!(
+            "{} process did not exit within {timeout:?}; log {}: {}",
+            self.implementation,
+            self.log.display(),
+            fs::read_to_string(&self.log).unwrap_or_default()
+        );
     }
 }
 
@@ -8492,11 +8529,11 @@ async fn run_empty_expression_deletion_scenario(
 }
 
 async fn run_permission_denied_scenario(implementation: Implementation) -> serde_json::Value {
-    if unsafe { libc::geteuid() } == 0 {
-        return json!({
-            "skipped_as_root": true,
-        });
-    }
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "PARITY_SKIP: permission-denied behavior requires a non-root user"
+    );
 
     let paths = scenario_paths(&format!("permission-denied-{}", implementation.name()));
     let denied_subdir = paths.root.join("subdir");
@@ -15318,3 +15355,5 @@ fn wait_for_daemon_ready_for_path(sock: &Path) {
 
 // Keep support items in the test crate's root scope so Cargo reports the same test names.
 include!("cpp_smoketest/comparison_support.rs");
+include!("cpp_smoketest/live_cli.rs");
+include!("cpp_smoketest/query_inventory.rs");

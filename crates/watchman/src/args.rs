@@ -99,7 +99,21 @@ pub struct RequestCommand {
 }
 
 #[derive(Parser, Debug)]
-#[command(about = "Watchman daemon and diagnostic commands")]
+#[command(
+    about = "Watchman client, daemon, and diagnostic commands",
+    after_help = "Client requests:
+    watchman [OPTIONS] COMMAND [ARGS...]
+    watchman [OPTIONS] -j < request.json
+
+Client options:
+    -j, --json-command             Read one JSON array or BSER request from stdin
+    -p, --persistent               Wait for further responses
+        --server-encoding <FORMAT> Server encoding: json, bser (default), bser-v2
+        --output-encoding <FORMAT> Output encoding: json (default), bser, bser-v2
+        --pretty                  Pretty print JSON output
+        --no-pretty               Use compact JSON output; overrides --pretty
+        --no-local                Disable local fallback when --no-spawn is set"
+)]
 pub struct Cli {
     #[command(subcommand)]
     command: Option<CliCommand>,
@@ -138,7 +152,7 @@ struct DaemonArgs {
     #[arg(short = 'S', long = "no-site-spawner")]
     no_site_spawner: bool,
 
-    #[arg(long = "no-spawn", hide = true)]
+    #[arg(long = "no-spawn", help = "Do not start a daemon if none is reachable")]
     no_spawn: bool,
 
     #[arg(short = 'U', long = "sockname")]

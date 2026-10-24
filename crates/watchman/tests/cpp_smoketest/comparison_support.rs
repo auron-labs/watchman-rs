@@ -459,15 +459,15 @@ fn normalize_content_sha1hex_query(value: serde_json::Value) -> serde_json::Valu
     })
 }
 
-fn normalize_name_query(value: serde_json::Value) -> serde_json::Value {
-    let mut files = value["files"].as_array().cloned().unwrap_or_default();
-    files.sort_by_key(file_sort_key);
-    json!({
-        "files": files,
-        "is_fresh_instance": value.get("is_fresh_instance").cloned(),
-        "clock": value.get("clock").cloned(),
-        "version": value.get("version").cloned(),
-    })
+fn normalize_name_query(mut value: serde_json::Value) -> serde_json::Value {
+    // Query result order is unspecified; every other response distinction matters.
+    if let Some(files) = value
+        .get_mut("files")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        files.sort_by_key(file_sort_key);
+    }
+    value
 }
 
 fn summarize_big_file_query(value: serde_json::Value) -> serde_json::Value {
@@ -493,35 +493,11 @@ fn summarize_big_query_response(size: usize, value: serde_json::Value) -> serde_
 }
 
 fn normalize_name_exists_query(value: serde_json::Value) -> serde_json::Value {
-    let mut files = value["files"].as_array().cloned().unwrap_or_default();
-    files.sort_by_key(file_sort_key);
-    json!({
-        "files": files,
-        "is_fresh_instance": value.get("is_fresh_instance").cloned(),
-        "clock": value.get("clock").cloned(),
-        "version": value.get("version").cloned(),
-    })
+    normalize_name_query(value)
 }
 
 fn normalize_name_new_exists_query(value: serde_json::Value) -> serde_json::Value {
-    let mut files = value["files"].as_array().cloned().unwrap_or_default();
-    files.sort_by_key(file_sort_key);
-    let files = files
-        .into_iter()
-        .map(|entry| {
-            json!({
-                "name": entry.get("name").cloned().unwrap_or(serde_json::Value::Null),
-                "new": entry.get("new").cloned().unwrap_or(serde_json::Value::Null),
-                "exists": entry.get("exists").cloned().unwrap_or(serde_json::Value::Null),
-            })
-        })
-        .collect::<Vec<_>>();
-    json!({
-        "files": files,
-        "is_fresh_instance": value.get("is_fresh_instance").cloned(),
-        "clock": value.get("clock").cloned(),
-        "version": value.get("version").cloned(),
-    })
+    normalize_name_query(value)
 }
 
 fn normalize_recrawl_warning_query(value: serde_json::Value) -> serde_json::Value {
@@ -1805,6 +1781,40 @@ fn comparator_rejects_wrong_freshness() {
     let rust = normalize_snapshot(json!({"is_fresh_instance": true}), &paths);
     let cpp = normalize_snapshot(json!({"is_fresh_instance": false}), &paths);
     assert_ne!(rust, cpp);
+}
+
+#[test]
+fn query_summaries_preserve_errors_missing_fields_and_invalid_shapes() {
+    let paths = scenario_paths("query-response-distinction");
+    for summarize in [
+        normalize_name_query,
+        normalize_name_exists_query,
+        normalize_name_new_exists_query,
+    ] {
+        let responses = [
+            json!({"files": []}),
+            json!({}),
+            json!({"files": null}),
+            json!({"files": false}),
+            json!({"files": {}}),
+            json!({"files": [], "error": "query failed"}),
+            json!({"files": [], "warning": "recrawl required"}),
+            json!({"files": [], "is_fresh_instance": false}),
+            json!({"files": [], "is_fresh_instance": null}),
+            json!({"files": [{"name": "one", "new": false}]}),
+            json!({"files": [{"name": "one", "new": false, "exists": null}]}),
+        ];
+        for (index, response) in responses.iter().enumerate() {
+            let actual = normalize_snapshot(summarize(response.clone()), &paths);
+            for other in &responses[..index] {
+                assert_ne!(actual, normalize_snapshot(summarize(other.clone()), &paths));
+            }
+        }
+        assert_eq!(
+            summarize(json!({"files": ["b", "a", "a"]})),
+            json!({"files": ["a", "a", "b"]})
+        );
+    }
 }
 
 #[test]

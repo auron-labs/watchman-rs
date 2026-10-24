@@ -39,8 +39,11 @@ restoration remains subject to the same bounded retries.
 | --- | --- | --- |
 | `--foreground` | no | Keep the daemon in the foreground instead of double-forking. |
 | `--unix-listener-path=PATH` | no | Unix socket path the daemon binds to. If omitted, defaults to the per-user runtime socket path (see below). |
-| `--logfile=PATH` | no | Write daemon logs to this file. |
+| `--logfile=PATH` | no | Write daemon logs to this file; Unix background mode otherwise derives a default logfile. |
+| `--log-level` | no | Set the log filter: `0` for `off`, `1` for `error`, or `2` for `debug`. |
+| `--verbose` | no | Also write enabled log messages to stderr. |
 | `--statefile=PATH` | no | Override the listener-derived protocol-state path. Unusable state is skipped with a warning and is not overwritten during that daemon run. |
+| `--no-save-state` | no | Disable statefile restore and persistence. |
 | `--pidfile=PATH` | no | Write the daemon PID through a process lock file. |
 | `--named-pipe-path=PATH` | no (no-op on Unix) | Windows named-pipe path. It is accepted on Unix for CLI compatibility and ignored by the Unix-domain transport. |
 
@@ -54,6 +57,55 @@ unset, the corresponding fallback is
 `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state`. A custom listener `/path/name`
 uses `/path/name.state`, including `/path/name.sock.state` for a listener named
 `/path/name.sock`.
+
+### Daemon logging and health
+
+On Unix, a background daemon started by request-mode auto-spawn writes a log by
+default; `--logfile=PATH` (or `-o PATH`) selects an explicit path instead. When
+no explicit path is given, the default logfile is the selected statefile with
+its final extension replaced by `.log`: `.state` becomes `.log`,
+`/path/name.state` becomes `/path/name.log`, and `/path/name.sock.state`
+becomes `/path/name.sock.log`.
+With `--no-save-state`, no statefile is selected and the daemon uses the
+selected listener path with its final extension replaced by `.log` instead
+(for example, `/path/name.sock` becomes `/path/name.log`). An explicit
+`--statefile` supplies the base for the derived log unless `--no-save-state`
+disables state handling.
+
+The daemon avoids aliasing the selected statefile or listener with either the
+active log or its rotated sibling (`<logfile>.1`). If the normal `.log` path
+collides, it appends `.log` to the log filename until both paths are distinct.
+For example, a statefile `/path/state.log` uses `/path/state.log.log`, and a
+statefile `/path/state.log.1` also uses `/path/state.log.log` because the normal
+`/path/state.log` rotation sibling would overwrite the statefile. With
+`--no-save-state`, a listener `/path/watchman.log` uses
+`/path/watchman.log.log`.
+
+The active logfile and its single rotated sibling (`<logfile>.1`) are each
+limited to 10 MiB; a new rotation replaces the previous `.1` file. An explicit
+`--logfile` takes precedence over the derived path. Unless a level is supplied,
+the filter is `error`, except that Unix background mode selects `debug` when it
+has just derived the default logfile. Thus an explicit `--log-level` overrides
+that background default, and an explicit logfile without a level remains at
+`error`. `--log-level` values `0`, `1`, and `2` mean `off`, `error`, and
+`debug`; foreground mode does not derive a logfile and sends enabled
+error-level messages to stderr even when a logfile is configured. `--verbose`
+mirrors enabled messages to stderr; in foreground mode without a logfile it
+selects `debug` regardless of `--log-level`.
+
+Daemon log verbosity is not read from the global JSON config. The runtime
+`log-level` and `global-log-level` protocol commands accept `off`, `error`, or
+`debug` and change the process-wide filter. Debug-level entries record crawl
+and recrawl start/finish. Error-level entries record watcher errors, client
+disconnect failures, and slow global lock holds; the ordinary peer-closed
+message is debug-level. `debug-status` also reports
+`connections` (active client handlers), `threads`
+and `thread_count_source` (Linux `/proc/self/task` count, or unavailable with
+JSON `null` and no estimate fallback), `current_global_lock_hold_ms` (current
+hold age in milliseconds; zero when idle), and each active root's `crawl_status`,
+`health`, and `pending_watcher_events` (queued watcher-channel messages, not view
+changes). See the [CLI reference](cli.md#background-logging-and-debug-status)
+for the exact fields, units, and health states.
 
 Clean same-version restarts restore watched roots and trigger registrations.
 Persistence is best-effort, not crash-durable, and does not provide backups or

@@ -5,9 +5,33 @@ This document is the human-readable companion to
 qualified, owner-only local compatibility boundary; it does not expand the
 existing owner-only v0.1 launch into an unrestricted upstream claim.
 
-## Pinned oracle
+## Primary parity target
 
-Parity uses one immutable upstream input: the Ubuntu amd64 `watchman`
+Modern upstream revision `765774121ba10a0d4bd8c458a8a76ab44af2dfa5` is the
+primary development target, matching the modern
+[contract inventory](upstream-contract/README.md). Its source-derived version is
+`20261017.093359.0`. This is a development snapshot, not a published release.
+The target hosts remain Ubuntu 24.04 x86_64/inotify and native macOS 15
+x86_64/arm64 with FSEvents. Windows remains build-and-test only.
+
+The [modern oracle guide](testing/modern-oracle.md) builds that exact source into
+a private directory using upstream getdeps, Release/static-library settings,
+PCRE2, and Eden disabled. It records and validates the source origin/revision,
+clean checkout, actual CMake settings, host, version, cache hash, and executable
+hash. A local build digest identifies that build; it is not a cross-host
+reproducibility claim. External saved-state providers, Eden, kqueue and C++ ABI
+replacement are outside the owner-only native-watcher target.
+
+`WATCHMAN_PARITY_TARGET=modern` is now the parity gate default. Selecting the
+target does not certify modern parity or change daemon capabilities or the
+Rust wire version. The current scenario list is the starting regression set;
+the failure-triage task must reconcile version-specific assertions before
+claiming qualification. Modern/legacy differences must remain named expectations,
+not broad normalizations or automatic fallback to the other oracle.
+
+## Legacy regression oracle
+
+The explicit `WATCHMAN_PARITY_TARGET=legacy` regression lane retains the Ubuntu amd64 `watchman`
 4.9.0-7build4 package, containing Watchman 4.9.0 from upstream source revision
 `8e0ba724d85de2c89f48161807e878667b9ed089`. The package SHA-256 is
 `b043bdeaef144ea68fe8423d2e19fa7c3c9b40789609d8bdc3925d62af144ec2`; the
@@ -37,8 +61,9 @@ binary under test when it is the oracle. A distribution `watchman` found on
 
 ## Supported boundary
 
-This is a declared, owner-only local boundary, not a claim that every gate has
-run for the checkout from which this document is read. Linux qualification uses
+This is the existing declared legacy owner-only local boundary, not a claim
+that every gate has run for this checkout or that modern parity is complete.
+Legacy Linux qualification uses
 the immutable Ubuntu package above. macOS qualification builds only upstream
 source revision `8e0ba724d85de2c89f48161807e878667b9ed089` with the exact
 command in `scripts/install-pinned-macos-watchman.sh`; it rejects any other
@@ -214,9 +239,14 @@ evidence; a successful routine CI run alone does not establish it.
 Run the manual parity gate with:
 
 ```sh
-WATCHMAN_CPP_BIN=/absolute/path/to/pinned/watchman \
+WATCHMAN_PARITY_TARGET=legacy WATCHMAN_CPP_BIN=/absolute/path/to/pinned/watchman \
   bash scripts/run-compatibility-parity.sh
 ```
+
+For the primary modern target, use the separate source-build/receipt procedure
+in [the modern oracle guide](testing/modern-oracle.md). A 4.9 executable is not
+accepted as a modern oracle. The existing downstream Metro release fixture has
+its own pin and is not a substitute for the modern source target.
 
 The wrapper first validates the complete machine-readable profile, then uses
 the profile's declared scenario names as the required set. It fails if the
@@ -225,6 +255,16 @@ any declared scenario is not reported as executed, an undeclared scenario is
 reported, or a scenario emits an unapproved `PARITY_SKIP` marker. The harness
 keeps the first operation and wire traces in the failure output. It does not
 retry a mismatching or failed semantic run.
+
+The result adapter also rejects duplicate results, missing or inconsistent
+libtest summaries, ignored required cases, and a failing test-command status.
+After a scenario run, `${WATCHMAN_PARITY_LOG:-parity.log}.json` records each
+required scenario as `ok`, `FAILED`, `ignored`, or `UNRUN`, including failed
+runs. It retains the selected upstream revision, executable and log hashes,
+host/toolchain, build-receipt hash when supplied, and fingerprints of tracked,
+modified, and untracked source/test inputs. Keep the report beside its raw log;
+it describes that run and must be regenerated after relevant inputs change.
+Failures before scenario execution remain setup failures in the wrapper output.
 
 The required test configuration is the process harness at
 `crates/watchman/tests/cpp_smoketest.rs`, invoked with
@@ -242,6 +282,8 @@ isolated daemon: `pywatchman` 3.0.0, `fb-watchman` 2.0.2, and Rust
 `compatibility-profile.json` and locked in
 `tests/compatibility-consumers/`. Each client performs a version request,
 `watch-project`, and a name-only query through the daemon's isolated socket.
+Each query must return exactly the fixture's `consumer.txt` with fresh-instance
+status; an empty or mistyped file list fails acceptance.
 The consumer runner does not discover or launch an upstream executable, and a
 missing client dependency is a failing parity result rather than a skip.
 

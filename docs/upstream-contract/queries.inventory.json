@@ -1,0 +1,1893 @@
+{
+  "section": "queries",
+  "surfaces": [
+    {
+      "kind": "query-key",
+      "name": "path",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 40
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 119
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "glob",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 151
+        },
+        {
+          "version": "legacy",
+          "path": "query/glob.cpp",
+          "line": 138
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "glob_noescape",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 166
+        },
+        {
+          "version": "legacy",
+          "path": "query/glob.cpp",
+          "line": 155
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "glob_includedotfiles",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 172
+        },
+        {
+          "version": "legacy",
+          "path": "query/glob.cpp",
+          "line": 159
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "suffix",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 202
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 90
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "since",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 126
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 63
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "expression",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 115
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 180
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "fields",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 299
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 286
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "relative_root",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 90
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 145
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "case_sensitive",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 253
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 180
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "dedup_results",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 213
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 221
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "always_include_directories",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 242
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "empty_on_fresh_instance",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 230
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 234
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "fail_if_no_saved_state",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 236
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "omit_changed_files",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 239
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "settle_period",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 151
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "settle_timeout",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 152
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "sync_timeout",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 170
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 191
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "lock_timeout",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 181
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 206
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "bench",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 247
+        },
+        {
+          "version": "legacy",
+          "path": "query/eval.cpp",
+          "line": 333
+        }
+      ]
+    },
+    {
+      "kind": "query-key",
+      "name": "request_id",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 116
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "allof",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 370
+        },
+        {
+          "version": "legacy",
+          "path": "query/base.cpp",
+          "line": 123
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 183
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "anyof",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 371
+        },
+        {
+          "version": "legacy",
+          "path": "query/base.cpp",
+          "line": 124
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 183
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "dirname",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/dirname.cpp",
+          "line": 191
+        },
+        {
+          "version": "legacy",
+          "path": "query/dirname.cpp",
+          "line": 129
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/dirname.cpp",
+          "line": 90
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "empty",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/empty.cpp",
+          "line": 99
+        },
+        {
+          "version": "legacy",
+          "path": "query/empty.cpp",
+          "line": 37
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/empty.cpp",
+          "line": 48
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "exists",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/empty.cpp",
+          "line": 46
+        },
+        {
+          "version": "legacy",
+          "path": "query/empty.cpp",
+          "line": 17
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/empty.cpp",
+          "line": 20
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "false",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 139
+        },
+        {
+          "version": "legacy",
+          "path": "query/base.cpp",
+          "line": 61
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 138
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "idirname",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/dirname.cpp",
+          "line": 192
+        },
+        {
+          "version": "legacy",
+          "path": "query/dirname.cpp",
+          "line": 130
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/dirname.cpp",
+          "line": 90
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "imatch",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/match.cpp",
+          "line": 225
+        },
+        {
+          "version": "legacy",
+          "path": "query/match.cpp",
+          "line": 107
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/match.cpp",
+          "line": 112
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "iname",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/name.cpp",
+          "line": 200
+        },
+        {
+          "version": "legacy",
+          "path": "query/name.cpp",
+          "line": 154
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/name.cpp",
+          "line": 72
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "ipcre",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/pcre.cpp",
+          "line": 173
+        },
+        {
+          "version": "legacy",
+          "path": "query/pcre.cpp",
+          "line": 109
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/pcre.cpp",
+          "line": 35
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "match",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/match.cpp",
+          "line": 224
+        },
+        {
+          "version": "legacy",
+          "path": "query/match.cpp",
+          "line": 106
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/match.cpp",
+          "line": 112
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "name",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/name.cpp",
+          "line": 199
+        },
+        {
+          "version": "legacy",
+          "path": "query/name.cpp",
+          "line": 153
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/name.cpp",
+          "line": 72
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "not",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 77
+        },
+        {
+          "version": "legacy",
+          "path": "query/base.cpp",
+          "line": 35
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 36
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "pcre",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/pcre.cpp",
+          "line": 172
+        },
+        {
+          "version": "legacy",
+          "path": "query/pcre.cpp",
+          "line": 108
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/pcre.cpp",
+          "line": 35
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "since",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/since.cpp",
+          "line": 182
+        },
+        {
+          "version": "legacy",
+          "path": "query/since.cpp",
+          "line": 130
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/since.cpp",
+          "line": 90
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "size",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/intcompare.cpp",
+          "line": 144
+        },
+        {
+          "version": "legacy",
+          "path": "query/intcompare.cpp",
+          "line": 103
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/intcompare.cpp",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "suffix",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/suffix.cpp",
+          "line": 122
+        },
+        {
+          "version": "legacy",
+          "path": "query/suffix.cpp",
+          "line": 29
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/suffix.cpp",
+          "line": 35
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "true",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 108
+        },
+        {
+          "version": "legacy",
+          "path": "query/base.cpp",
+          "line": 48
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/base.cpp",
+          "line": 107
+        }
+      ]
+    },
+    {
+      "kind": "expression",
+      "name": "type",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/type.cpp",
+          "line": 134
+        },
+        {
+          "version": "legacy",
+          "path": "query/type.cpp",
+          "line": 59
+        },
+        {
+          "version": "modern",
+          "path": "watchman/query/type.cpp",
+          "line": 75
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "name",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "symlink_target",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "exists",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "size",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "mode",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "uid",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "gid",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "atime",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "atime_ms",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "atime_us",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "atime_ns",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "atime_f",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "mtime",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "mtime_ms",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "mtime_us",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "mtime_ns",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "mtime_f",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "ctime",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "ctime_ms",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "ctime_us",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "ctime_ns",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "ctime_f",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "ino",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "dev",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "nlink",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "new",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "oclock",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "cclock",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "type",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-field",
+      "name": "content.sha1hex",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/fieldlist.cpp",
+          "line": 171
+        },
+        {
+          "version": "legacy",
+          "path": "query/fieldlist.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.field",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/since.cpp",
+          "line": 132
+        }
+      ]
+    },
+    {
+      "kind": "clockspec",
+      "name": "clock-string",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 120
+        },
+        {
+          "version": "legacy",
+          "path": "clockspec.cpp",
+          "line": 1
+        }
+      ]
+    },
+    {
+      "kind": "clockspec",
+      "name": "timestamp",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 120
+        },
+        {
+          "version": "legacy",
+          "path": "clockspec.cpp",
+          "line": 1
+        }
+      ]
+    },
+    {
+      "kind": "clockspec",
+      "name": "named-cursor",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 120
+        },
+        {
+          "version": "legacy",
+          "path": "clockspec.cpp",
+          "line": 1
+        }
+      ]
+    },
+    {
+      "kind": "clockspec",
+      "name": "fresh-instance-clock",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 141
+        },
+        {
+          "version": "legacy",
+          "path": "clockspec.cpp",
+          "line": 1
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "match[3].noescape",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/match.cpp",
+          "line": 142
+        },
+        {
+          "version": "legacy",
+          "path": "query/match.cpp",
+          "line": 73
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "match[3].includedotfiles",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/match.cpp",
+          "line": 149
+        },
+        {
+          "version": "legacy",
+          "path": "query/match.cpp",
+          "line": 75
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "imatch[3].noescape",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/match.cpp",
+          "line": 142
+        },
+        {
+          "version": "legacy",
+          "path": "query/match.cpp",
+          "line": 73
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "imatch[3].includedotfiles",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/match.cpp",
+          "line": 149
+        },
+        {
+          "version": "legacy",
+          "path": "query/match.cpp",
+          "line": 75
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since[2].field",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/since.cpp",
+          "line": 29
+        },
+        {
+          "version": "legacy",
+          "path": "query/since.cpp",
+          "line": 13
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "path[].depth",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 58
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 141
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 73
+        },
+        {
+          "version": "legacy",
+          "path": "clockspec.cpp",
+          "line": 76
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.mergebase",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 75
+        },
+        {
+          "version": "legacy",
+          "path": "clockspec.cpp",
+          "line": 78
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.mergebase-with",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 77
+        },
+        {
+          "version": "legacy",
+          "path": "clockspec.cpp",
+          "line": 80
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.saved-state",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 76
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.saved-state.storage",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 81
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.saved-state.config",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 80
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.saved-state.commit-id",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 82
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.saved-state.config.project",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/saved_state/SavedStateInterface.cpp",
+          "line": 18
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.saved-state.config.project-metadata",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/saved_state/SavedStateInterface.cpp",
+          "line": 26
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.saved-state.config.max-commits",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/saved_state/LocalSavedStateInterface.cpp",
+          "line": 26
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.scm.saved-state.config.local-storage-path",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/saved_state/LocalSavedStateInterface.cpp",
+          "line": 40
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "since.clock",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Clock.cpp",
+          "line": 64
+        },
+        {
+          "version": "legacy",
+          "path": "clockspec.cpp",
+          "line": 63
+        }
+      ]
+    },
+    {
+      "kind": "query-nested-key",
+      "name": "path[].path",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/parse.cpp",
+          "line": 53
+        },
+        {
+          "version": "legacy",
+          "path": "query/parse.cpp",
+          "line": 141
+        }
+      ]
+    }
+  ],
+  "unresolved": [
+    "Manifold saved-state config members are implemented only in the conditionally built external integration; this source snapshot does not define their complete schema."
+  ]
+}

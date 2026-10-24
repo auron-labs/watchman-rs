@@ -8,12 +8,14 @@
 use crate::args::Args;
 #[cfg(unix)]
 use crate::config::{Configuration, initialize_global_config_for_daemon};
+use crate::daemon_diagnostics::DaemonDiagnostics;
 use crate::logging;
 #[cfg(windows)]
 use crate::named_pipe::NamedPipeServer;
 use crate::process_lock::ProcessLock;
 use crate::protocol::{Encoding, ProtocolState, RequestSync};
 use crate::protocol_value;
+use crate::root::RootDiagnosticsSnapshot;
 use crate::session::ClientSession;
 use crate::signals;
 #[cfg(unix)]
@@ -29,6 +31,7 @@ use nix::unistd::Uid;
 use serde_json::json;
 use std::io::ErrorKind;
 use std::io::{Read, Write};
+use std::ops::{Deref, DerefMut};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
@@ -40,7 +43,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
 
 #[cfg(test)]
@@ -97,7 +100,82 @@ pub fn set_unix_stream_write_timeout(
 
 struct SessionCleanup {
     state: Arc<Mutex<ProtocolState>>,
+    diagnostics: Arc<DaemonDiagnostics>,
     session_id: u64,
+}
+
+const SLOW_GLOBAL_LOCK_HOLD: std::time::Duration = std::time::Duration::from_millis(100);
+
+struct ProtocolStateGuard<'a> {
+    guard: Option<MutexGuard<'a, ProtocolState>>,
+    diagnostics: &'a DaemonDiagnostics,
+    acquired_at: std::time::Instant,
+}
+
+impl Deref for ProtocolStateGuard<'_> {
+    type Target = ProtocolState;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard
+            .as_deref()
+            .expect("protocol state guard is present")
+    }
+}
+
+impl DerefMut for ProtocolStateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard
+            .as_deref_mut()
+            .expect("protocol state guard is present")
+    }
+}
+
+impl Drop for ProtocolStateGuard<'_> {
+    fn drop(&mut self) {
+        let held_for = self.acquired_at.elapsed();
+        self.diagnostics.global_lock_released();
+        drop(self.guard.take());
+        if held_for >= SLOW_GLOBAL_LOCK_HOLD {
+            let _ = logging::write_log(
+                logging::LogLevel::Err,
+                &format!("slow global protocol-state lock hold: {held_for:?}"),
+            );
+        }
+    }
+}
+
+fn lock_protocol_state<'a>(
+    state: &'a Mutex<ProtocolState>,
+    diagnostics: &'a DaemonDiagnostics,
+) -> ProtocolStateGuard<'a> {
+    let guard = state.lock().unwrap_or_else(|err| err.into_inner());
+    track_protocol_state_guard(guard, diagnostics)
+}
+
+fn try_lock_protocol_state<'a>(
+    state: &'a Mutex<ProtocolState>,
+    diagnostics: &'a DaemonDiagnostics,
+) -> Option<ProtocolStateGuard<'a>> {
+    match state.try_lock() {
+        Ok(guard) => Some(track_protocol_state_guard(guard, diagnostics)),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(err)) => {
+            Some(track_protocol_state_guard(err.into_inner(), diagnostics))
+        }
+    }
+}
+
+fn track_protocol_state_guard<'a>(
+    guard: MutexGuard<'a, ProtocolState>,
+    diagnostics: &'a DaemonDiagnostics,
+) -> ProtocolStateGuard<'a> {
+    let acquired_at = std::time::Instant::now();
+    diagnostics.global_lock_acquired();
+    ProtocolStateGuard {
+        guard: Some(guard),
+        diagnostics,
+        acquired_at,
+    }
 }
 
 #[derive(Debug)]
@@ -146,9 +224,7 @@ impl From<Encoding> for NegotiatedEncoding {
 
 impl Drop for SessionCleanup {
     fn drop(&mut self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
+        lock_protocol_state(&self.state, &self.diagnostics)
             .clear_daemon_session_subscriptions(self.session_id);
     }
 }
@@ -291,9 +367,15 @@ fn take_inherited_fd(key: &str) -> anyhow::Result<Option<std::os::fd::RawFd>> {
 }
 
 #[cfg(unix)]
-fn run_background_daemon(args: Args, mut startup: BackgroundStartup) -> anyhow::Result<()> {
+fn run_background_daemon(mut args: Args, mut startup: BackgroundStartup) -> anyhow::Result<()> {
     let result = (|| -> anyhow::Result<()> {
         detach_background_daemon(args.verbose)?;
+        if args.logfile.is_none() {
+            args.logfile = Some(default_logfile_path(&args));
+            if args.log_level.is_none() {
+                args.log_level = Some(logging::LogLevel::Debug);
+            }
+        }
         publish_pid(&args, startup.lock.as_ref())?;
         serve(args, Some(&mut startup.status))
     })();
@@ -401,6 +483,31 @@ fn select_statefile(args: &Args) -> Option<std::path::PathBuf> {
     args.statefile
         .clone()
         .or_else(|| Some(default_statefile_path(&args.unix_listener_path)))
+}
+
+#[cfg(unix)]
+fn default_logfile_path(args: &Args) -> std::path::PathBuf {
+    let statefile = select_statefile(args);
+    let base = statefile.as_deref().unwrap_or(&args.unix_listener_path);
+    let mut logfile = base.with_extension("log");
+    while log_path_conflicts_with(&logfile, &args.unix_listener_path)
+        || statefile
+            .as_deref()
+            .is_some_and(|statefile| log_path_conflicts_with(&logfile, statefile))
+    {
+        let mut file_name = logfile
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("watchman"))
+            .to_os_string();
+        file_name.push(".log");
+        logfile.set_file_name(file_name);
+    }
+    logfile
+}
+
+#[cfg(unix)]
+fn log_path_conflicts_with(logfile: &std::path::Path, protected_path: &std::path::Path) -> bool {
+    logfile == protected_path || logging::rotated_path(logfile) == protected_path
 }
 
 #[cfg(unix)]
@@ -521,17 +628,9 @@ fn configure_socket_file(
 #[cfg(unix)]
 fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
     signals::install_signal_handlers();
-    logging::initialize(
-        args.logfile.as_deref(),
-        args.log_level.unwrap_or(logging::LogLevel::Err),
-        args.verbose,
-    )?;
     let owns_socket_path = !args.inetd;
-    if let Some(err) =
-        initialize_global_config_for_daemon().context("loading global watchman config")?
-    {
-        eprintln!("failed to load global watchman config: {err}");
-    }
+    let config_warning =
+        initialize_global_config_for_daemon().context("loading global watchman config")?;
     let config = Configuration::global().expect("daemon global config was initialized");
     let access =
         owner_only_access(&config).context("validating owner-only runtime socket configuration")?;
@@ -540,6 +639,18 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
     } else {
         None
     };
+    logging::initialize_with_stderr(
+        args.logfile.as_deref(),
+        args.log_level.unwrap_or(logging::LogLevel::Err),
+        args.verbose,
+        args.foreground,
+    )?;
+    if let Some(err) = config_warning {
+        let _ = logging::write_log(
+            logging::LogLevel::Err,
+            &format!("failed to load global watchman config: {err}"),
+        );
+    }
     let listener = if args.inetd {
         inherited_inetd_listener(&args.unix_listener_path)?
     } else {
@@ -552,10 +663,12 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
     };
     listener.set_nonblocking(true)?;
     let statefile = select_statefile(&args);
-    let (state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
-    let state = Arc::new(Mutex::new(state));
+    let (initial_state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
+    let diagnostics = initial_state.daemon_diagnostics();
+    let root_diagnostics = initial_state.root_diagnostics_snapshot();
+    let state = Arc::new(Mutex::new(initial_state));
     for warning in warnings {
-        eprintln!("{warning}");
+        let _ = logging::write_log(logging::LogLevel::Err, &warning);
     }
 
     publish_discovery_socket_path(&args.unix_listener_path)?;
@@ -578,11 +691,11 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
         let (stream, _) = match listener.accept() {
             Ok(result) => result,
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
-                for error in state.poll_runtime_activity() {
-                    eprintln!("{error}");
+                if let Some(mut state) = try_lock_protocol_state(&state, &diagnostics) {
+                    for error in state.poll_runtime_activity() {
+                        let _ = logging::write_log(logging::LogLevel::Err, &error);
+                    }
                 }
-                drop(state);
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 continue;
             }
@@ -590,6 +703,9 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
         };
         stream.set_nonblocking(false)?;
         let state = Arc::clone(&state);
+        let client_diagnostics = Arc::clone(&diagnostics);
+        let proxy_diagnostics = Arc::clone(&diagnostics);
+        let client_root_diagnostics = Arc::clone(&root_diagnostics);
         let sockname = sockname.clone();
         thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
@@ -598,16 +714,18 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
                     stream,
                     state,
                     &sockname,
-                    |stream, state, request_bytes, request| {
+                    client_diagnostics,
+                    client_root_diagnostics,
+                    move |stream, state, request_bytes, request| {
                         let should_proxy = {
-                            let state = state.lock().unwrap_or_else(|err| err.into_inner());
+                            let state = lock_protocol_state(state, &proxy_diagnostics);
                             state.should_proxy_saved_state_subscription(request)
                         };
                         if !should_proxy {
                             return Ok(false);
                         }
                         let delegated = {
-                            let state = state.lock().unwrap_or_else(|err| err.into_inner());
+                            let state = lock_protocol_state(state, &proxy_diagnostics);
                             state.open_cpp_delegate_stream()?
                         };
                         let Some(mut delegated) = delegated else {
@@ -620,15 +738,15 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
                 )
             })();
             if let Err(err) = result {
-                eprintln!("{err}");
+                let _ = logging::write_log(
+                    logging::LogLevel::Err,
+                    &format!("client disconnected: {err:#}"),
+                );
             }
         });
     }
 
-    state
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .persist_and_sync()?;
+    lock_protocol_state(&state, &diagnostics).persist_and_sync()?;
     drop(listener);
     cleanup_runtime_artifacts(&socket_path, pidfile_path.as_deref(), owns_socket_path);
     Ok(())
@@ -642,10 +760,11 @@ fn serve(args: Args, _startup_status: Option<&mut std::fs::File>) -> anyhow::Res
 #[cfg(windows)]
 fn serve_named_pipe(args: Args) -> anyhow::Result<()> {
     signals::install_signal_handlers();
-    logging::initialize(
+    logging::initialize_with_stderr(
         args.logfile.as_deref(),
         args.log_level.unwrap_or(logging::LogLevel::Err),
         args.verbose,
+        args.foreground,
     )?;
     let pipe_path = args
         .named_pipe_path
@@ -656,10 +775,12 @@ fn serve_named_pipe(args: Args) -> anyhow::Result<()> {
     } else {
         args.statefile.clone()
     };
-    let (state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
-    let state = Arc::new(Mutex::new(state));
+    let (initial_state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
+    let diagnostics = initial_state.daemon_diagnostics();
+    let root_diagnostics = initial_state.root_diagnostics_snapshot();
+    let state = Arc::new(Mutex::new(initial_state));
     for warning in warnings {
-        eprintln!("{warning}");
+        let _ = logging::write_log(logging::LogLevel::Err, &warning);
     }
 
     let mut pipe = NamedPipeServer::create(pipe_path)
@@ -684,20 +805,27 @@ fn serve_named_pipe(args: Args) -> anyhow::Result<()> {
         pipe = NamedPipeServer::create(pipe_path)
             .with_context(|| format!("creating named pipe {}", pipe_path.display()))?;
         let state = Arc::clone(&state);
+        let diagnostics = Arc::clone(&diagnostics);
+        let root_diagnostics = Arc::clone(&root_diagnostics);
         let sockname = sockname.clone();
         thread::spawn(move || {
-            if let Err(err) =
-                handle_client(stream, state, &sockname, |_stream, _state, _, _| Ok(false))
-            {
-                eprintln!("{err}");
+            if let Err(err) = handle_client(
+                stream,
+                state,
+                &sockname,
+                diagnostics,
+                root_diagnostics,
+                |_stream, _state, _, _| Ok(false),
+            ) {
+                let _ = logging::write_log(
+                    logging::LogLevel::Err,
+                    &format!("client disconnected: {err:#}"),
+                );
             }
         });
     }
 
-    state
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .persist_and_sync()?;
+    lock_protocol_state(&state, &diagnostics).persist_and_sync()?;
     Ok(())
 }
 
@@ -1040,6 +1168,8 @@ fn handle_client<S, P>(
     mut stream: S,
     state: Arc<Mutex<ProtocolState>>,
     sockname: &str,
+    diagnostics: Arc<DaemonDiagnostics>,
+    root_diagnostics: Arc<RootDiagnosticsSnapshot>,
     mut proxy_request: P,
 ) -> anyhow::Result<()>
 where
@@ -1054,8 +1184,10 @@ where
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let _cleanup = SessionCleanup {
         state: Arc::clone(&state),
+        diagnostics: Arc::clone(&diagnostics),
         session_id,
     };
+    let _connection = diagnostics.connection_opened();
     let mut session = ClientSession::default();
     let mut session_encoding = NegotiatedEncoding::from(Encoding::Json);
     let mut pending = Vec::new();
@@ -1066,14 +1198,20 @@ where
         let buf = match read_request(&mut stream, &mut pending)? {
             ReadRequestResult::Request(buf) => buf,
             ReadRequestResult::Idle => {
-                let overloaded = {
-                    let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
-                    for error in state.poll_runtime_activity() {
-                        eprintln!("{error}");
-                    }
-                    state.drain_daemon_session_unilateral(session_id, &mut session)
-                };
+                let overloaded =
+                    if let Some(mut state) = try_lock_protocol_state(&state, &diagnostics) {
+                        for error in state.poll_runtime_activity() {
+                            let _ = logging::write_log(logging::LogLevel::Err, &error);
+                        }
+                        state.drain_daemon_session_unilateral(session_id, &mut session)
+                    } else {
+                        false
+                    };
                 if overloaded {
+                    let _ = logging::write_log(
+                        logging::LogLevel::Err,
+                        "client disconnected: session output limit reached",
+                    );
                     break;
                 }
                 for envelope in session.poll_unilateral() {
@@ -1081,13 +1219,23 @@ where
                 }
                 continue;
             }
-            ReadRequestResult::Closed => break,
+            ReadRequestResult::Closed => {
+                let _ = logging::write_log(
+                    logging::LogLevel::Debug,
+                    "client disconnected: peer closed the connection",
+                );
+                break;
+            }
         };
         // hint: Logic changed on both sides. Requires understanding intent of each change.
         let (encoding, request) = match decode_and_validate_request(&buf) {
             Ok(decoded) => decoded,
             Err((encoding, envelope)) => {
                 // ponytail: C++ closes without response for malformed BSER; just close for BSER.
+                let _ = logging::write_log(
+                    logging::LogLevel::Err,
+                    "client disconnected: malformed request",
+                );
                 if !encoding.is_bser() {
                     write_envelope(&mut stream, encoding, &envelope)?;
                 }
@@ -1095,6 +1243,34 @@ where
             }
         };
         session_encoding = encoding;
+        if request.first().and_then(serde_json::Value::as_str)
+            == Some(crate::protocol::COMMAND_DEBUG_STATUS)
+        {
+            let roots = root_diagnostics.active_roots();
+            let response =
+                crate::protocol::debug_status_response(&request, &roots, &session, &diagnostics);
+            write_envelope(&mut stream, encoding, &response)?;
+            let overloaded = if let Some(mut state) = try_lock_protocol_state(&state, &diagnostics)
+            {
+                for error in state.poll_runtime_activity() {
+                    let _ = logging::write_log(logging::LogLevel::Err, &error);
+                }
+                state.drain_daemon_session_unilateral(session_id, &mut session)
+            } else {
+                false
+            };
+            if overloaded {
+                let _ = logging::write_log(
+                    logging::LogLevel::Err,
+                    "client disconnected: session output limit reached",
+                );
+                break;
+            }
+            for envelope in session.poll_unilateral() {
+                write_envelope(&mut stream, encoding, &envelope)?;
+            }
+            continue;
+        }
         if proxy_request(&mut stream, &state, &buf, &request)? {
             break;
         }
@@ -1103,7 +1279,7 @@ where
         // releasing the daemon-wide state lock so an unrelated healthy client
         // can still make progress.
         let prepared_sync = {
-            let state = state.lock().unwrap_or_else(|err| err.into_inner());
+            let state = lock_protocol_state(&state, &diagnostics);
             state.plan_request_sync(&request)
         };
         let prepared_sync = prepared_sync.map(|sync| {
@@ -1112,7 +1288,7 @@ where
             (root, timeout, result)
         });
         let response = {
-            let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut state = lock_protocol_state(&state, &diagnostics);
             // Install and consume the prepared observation inside one critical
             // section so another session cannot steal it and force this one to
             // synchronize inline while holding the daemon-wide lock.
@@ -1129,13 +1305,17 @@ where
             write_envelope(&mut stream, encoding, &envelope)?;
         }
         let overloaded = {
-            let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut state = lock_protocol_state(&state, &diagnostics);
             for error in state.poll_runtime_activity() {
-                eprintln!("{error}");
+                let _ = logging::write_log(logging::LogLevel::Err, &error);
             }
             state.drain_daemon_session_unilateral(session_id, &mut session)
         };
         if overloaded {
+            let _ = logging::write_log(
+                logging::LogLevel::Err,
+                "client disconnected: session output limit reached",
+            );
             break;
         }
         for envelope in session.poll_unilateral() {
@@ -1672,13 +1852,15 @@ mod tests {
 
     #[cfg(unix)]
     use super::{
-        Args, PROXY_IO_TIMEOUT, SocketPermissions, configure_socket_file, proxy_connection,
-        select_statefile, set_unix_stream_read_timeout, set_unix_stream_write_timeout,
+        Args, PROXY_IO_TIMEOUT, SocketPermissions, configure_socket_file, default_logfile_path,
+        proxy_connection, select_statefile, set_unix_stream_read_timeout,
+        set_unix_stream_write_timeout,
     };
     use super::{
-        Encoding, NegotiatedEncoding, SessionCleanup, bser_value_to_json,
-        decode_and_validate_request, decode_request, handle_client, malformed_request_error,
-        parse_bser_request_len, read_request, try_split_request, write_envelope,
+        DaemonDiagnostics, Encoding, NegotiatedEncoding, RootDiagnosticsSnapshot, SessionCleanup,
+        bser_value_to_json, decode_and_validate_request, decode_request, handle_client,
+        malformed_request_error, parse_bser_request_len, read_request, try_split_request,
+        write_envelope,
     };
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
@@ -1687,6 +1869,16 @@ mod tests {
     use crate::test_support::decode_hex_fixture;
     use serde_bser::frame::MAX_FRAME_BYTES;
     use serde_json::json;
+
+    fn diagnostics_for(
+        state: &Arc<Mutex<ProtocolState>>,
+    ) -> (Arc<DaemonDiagnostics>, Arc<RootDiagnosticsSnapshot>) {
+        let state = state.lock().unwrap_or_else(|err| err.into_inner());
+        (
+            state.daemon_diagnostics(),
+            state.root_diagnostics_snapshot(),
+        )
+    }
 
     #[test]
     fn splits_json_requests_on_newline() {
@@ -1737,6 +1929,58 @@ mod tests {
                 true,
             )),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_logfile_avoids_statefile_and_listener_rotation_collisions() {
+        let args = |unix_listener_path, statefile, no_save_state| Args {
+            foreground: false,
+            inetd: false,
+            no_site_spawner: false,
+            unix_listener_path,
+            named_pipe_path: None,
+            logfile: None,
+            log_level: None,
+            verbose: false,
+            statefile,
+            no_save_state,
+            pidfile: None,
+        };
+        let listener = PathBuf::from("/tmp/watchman-tests/listener.sock");
+
+        assert_eq!(
+            default_logfile_path(&args(
+                listener.clone(),
+                Some(PathBuf::from("/tmp/watchman-tests/state.log")),
+                false,
+            )),
+            PathBuf::from("/tmp/watchman-tests/state.log.log")
+        );
+        assert_eq!(
+            default_logfile_path(&args(
+                listener.clone(),
+                Some(PathBuf::from("/tmp/watchman-tests/state.log.1")),
+                false,
+            )),
+            PathBuf::from("/tmp/watchman-tests/state.log.log")
+        );
+        assert_eq!(
+            default_logfile_path(&args(
+                PathBuf::from("/tmp/watchman-tests/listener.log"),
+                None,
+                true,
+            )),
+            PathBuf::from("/tmp/watchman-tests/listener.log.log")
+        );
+        assert_eq!(
+            default_logfile_path(&args(
+                PathBuf::from("/tmp/watchman-tests/listener.log.1"),
+                None,
+                true,
+            )),
+            PathBuf::from("/tmp/watchman-tests/listener.log.log")
         );
     }
 
@@ -1995,12 +2239,15 @@ mod tests {
     #[test]
     fn malformed_peer_does_not_poison_the_daemon_state() {
         let state = Arc::new(Mutex::new(ProtocolState::default()));
+        let (diagnostics, root_diagnostics) = diagnostics_for(&state);
         let mut malformed = vec![0, 1, super::BSER_INT64];
         malformed.extend_from_slice(&i64::MAX.to_le_bytes());
         let error = handle_client(
             Cursor::new(malformed),
             Arc::clone(&state),
             "/tmp/sock",
+            Arc::clone(&diagnostics),
+            Arc::clone(&root_diagnostics),
             |_stream, _state, _request_bytes, _request| Ok(false),
         )
         .unwrap_err();
@@ -2011,6 +2258,8 @@ mod tests {
             &mut valid,
             state,
             "/tmp/sock",
+            diagnostics,
+            root_diagnostics,
             |_stream, _state, _request_bytes, _request| Ok(false),
         )
         .expect("a later client should still be served");
@@ -2036,6 +2285,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
+        let (diagnostics, root_diagnostics) = diagnostics_for(&state);
         let watched = state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -2049,6 +2299,8 @@ mod tests {
         watched.install_silent_backend_for_test();
 
         let stalled_state = Arc::clone(&state);
+        let stalled_diagnostics = Arc::clone(&diagnostics);
+        let stalled_root_diagnostics = Arc::clone(&root_diagnostics);
         let stalled_root = root.clone();
         let stalled = std::thread::spawn(move || {
             let mut payload = serde_json::to_vec(&json!([
@@ -2063,6 +2315,8 @@ mod tests {
                 &mut stream,
                 stalled_state,
                 "/tmp/sock",
+                stalled_diagnostics,
+                stalled_root_diagnostics,
                 |_stream, _state, _bytes, _request| Ok(false),
             )
             .expect("stalled client request should finish");
@@ -2096,6 +2350,8 @@ mod tests {
             &mut healthy,
             Arc::clone(&state),
             "/tmp/sock",
+            Arc::clone(&diagnostics),
+            Arc::clone(&root_diagnostics),
             |_stream, _state, _bytes, _request| Ok(false),
         )
         .expect("healthy client should be served");
@@ -2393,8 +2649,10 @@ mod tests {
             assert!(locked.has_daemon_subscription_root_for_test(&root));
         }
 
+        let diagnostics = diagnostics_for(&state).0;
         let cleanup = SessionCleanup {
             state: Arc::clone(&state),
+            diagnostics,
             session_id: 1,
         };
         drop(cleanup);
@@ -2444,8 +2702,10 @@ mod tests {
             assert_eq!(asserted[0]["states"], json!(["busy", "busy"]));
         }
 
+        let diagnostics = diagnostics_for(&state).0;
         let cleanup = SessionCleanup {
             state: Arc::clone(&state),
+            diagnostics,
             session_id: 1,
         };
         drop(cleanup);

@@ -2,7 +2,7 @@ scope: project
 agent:
   - codex
   - opencode
-
+  - claude
 skills:
   - source: https://github.com/Jeffallan/claude-skills
     skills:
@@ -11,30 +11,9 @@ skills:
       - code-documenter
       - fullstack-guardian
       - rust-engineer
-      - legacy-maintainer
+
       - test-master
       - the-fool
       - cli-developer
       - debugging-wizard
-      - fine-tuning-expert
-      - legacy-modernizer
-      - security-reviewer
-
-  - source: https://github.com/mattpocock/skills
-    skills:
-      - ask-matt
-      - code-review
-      - codebase-design
-      - grill-with-docs
-      - implement
-      - improve-codebase-architecture
-      - resolving-merge-conflicts
-      - setup-matt-pocock-skills
-      - tdd
-      - to-spec
-      - to-tickets
-      - to-questionnaire
-      - wait-what
-      - wayfinder
-      - wizard
-      - research
+extends: [workflow]

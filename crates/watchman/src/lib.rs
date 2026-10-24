@@ -17,6 +17,7 @@ pub mod audit;
 pub mod config;
 pub mod cookie_sync;
 pub mod daemon;
+mod daemon_diagnostics;
 pub mod debug_cmds;
 #[cfg(unix)]
 pub mod delegate;

@@ -22,9 +22,13 @@ function command(request) {
 (async () => {
   const version = await command(['version']);
   const watch = await command(['watch-project', process.argv[3]]);
-  const query = await command(['query', watch.watch, {fields: ['name']}]);
+  const query = await command(['query', watch.watch, {
+    fields: ['name'], expression: ['name', 'consumer.txt', 'wholename'],
+  }]);
   client.end();
-  if (!version.version || !Array.isArray(query.files)) {
+  if (typeof version.version !== 'string' || !version.version ||
+      !Array.isArray(query.files) || query.files.length !== 1 ||
+      query.files[0] !== 'consumer.txt' || query.is_fresh_instance !== true) {
     throw new Error('unexpected Watchman response');
   }
   console.log('independent Node Watchman client passed');

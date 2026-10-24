@@ -156,6 +156,14 @@ overflow, or soak coverage specified below.
 
 ## 3. Run pinned upstream parity and independent clients
 
+The primary development target is now the modern source revision. Build and
+run it using [the modern oracle guide](modern-oracle.md), preserving its receipt
+and a separate parity log. Its initial failures still need classification;
+the target declaration is not modern qualification evidence.
+
+Also retain the explicit legacy regression lane below. Do not run the 4.9
+package as the modern oracle.
+
 The following installation replaces the VM's system Watchman package. Run it
 only on the disposable Ubuntu host, not a workstation using upstream Watchman.
 The hashes come from the [compatibility profile](../compatibility-profile.json).
@@ -169,7 +177,7 @@ sudo apt-get update
 sudo apt-get install -y "$qualification_dir/watchman.deb"
 echo '2200f65fcfe997b91648ea44c003037fce03105368b599489f7c9c3c1d87410f  /usr/bin/watchman' | sha256sum --check
 bash scripts/install-pinned-watchman-consumers.sh
-WATCHMAN_CPP_BIN=/usr/bin/watchman WATCHMAN_PARITY_LOG="$qualification_dir/parity.log" \
+WATCHMAN_PARITY_TARGET=legacy WATCHMAN_CPP_BIN=/usr/bin/watchman WATCHMAN_PARITY_LOG="$qualification_dir/parity.log" \
   bash scripts/run-compatibility-parity.sh
 ```
 

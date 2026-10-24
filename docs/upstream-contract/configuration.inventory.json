@@ -1,0 +1,2416 @@
+{
+  "section": "configuration",
+  "surfaces": [
+    {
+      "kind": "config-key",
+      "name": "allow_crawling_other_mounts",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/init.cpp",
+          "line": 266
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "binary_change_check_interval",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/listener.cpp",
+          "line": 524
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "content_hash_max_items",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/InMemoryView.cpp",
+          "line": 470
+        },
+        {
+          "version": "legacy",
+          "path": "InMemoryView.cpp",
+          "line": 85
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "content_hash_max_file_size_to_warm",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/InMemoryView.cpp",
+          "line": 479
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "eden_file_count_threshold_for_fresh_instance",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/eden.cpp",
+          "line": 776
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "content_hash_max_warm_per_settle",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/InMemoryView.cpp",
+          "line": 477
+        },
+        {
+          "version": "legacy",
+          "path": "InMemoryView.cpp",
+          "line": 91
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "content_hash_negative_cache_ttl_ms",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/InMemoryView.cpp",
+          "line": 473
+        },
+        {
+          "version": "legacy",
+          "path": "InMemoryView.cpp",
+          "line": 87
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "content_hash_warm_wait_before_settle",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/InMemoryView.cpp",
+          "line": 482
+        },
+        {
+          "version": "legacy",
+          "path": "InMemoryView.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "content_hash_warming",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/InMemoryView.cpp",
+          "line": 475
+        },
+        {
+          "version": "legacy",
+          "path": "InMemoryView.cpp",
+          "line": 89
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "enable-sanity-check",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/listener.cpp",
+          "line": 515
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "enable_parallel_crawl",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/init.cpp",
+          "line": 257
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "eden_enable_glob_upper_bounds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/eden.cpp",
+          "line": 779
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "eden_retry_connection_count",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/eden.cpp",
+          "line": 772
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "eden_split_glob_pattern",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/eden.cpp",
+          "line": 774
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "enforce_unique_subscription_names",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/cmds/subscribe.cpp",
+          "line": 526
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "exit_on_binary_change",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/listener.cpp",
+          "line": 520
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "fsevents_enable_stream_flush",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/fsevents.cpp",
+          "line": 570
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "fsevents_latency",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/fsevents.cpp",
+          "line": 418
+        },
+        {
+          "version": "legacy",
+          "path": "watcher/fsevents.cpp",
+          "line": 354
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "fsevents_ring_log_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/fsevents.cpp",
+          "line": 585
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "fsevents_try_resync",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/fsevents.cpp",
+          "line": 568
+        },
+        {
+          "version": "legacy",
+          "path": "watcher/fsevents.cpp",
+          "line": 451
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "fsevents_watch_files",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/fsevents.cpp",
+          "line": 581
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "gc_age_seconds",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/init.cpp",
+          "line": 263
+        },
+        {
+          "version": "legacy",
+          "path": "root/init.cpp",
+          "line": 85
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "gc_interval_seconds",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/init.cpp",
+          "line": 262
+        },
+        {
+          "version": "legacy",
+          "path": "root/init.cpp",
+          "line": 84
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "hint_num_dirs",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/Watcher.h",
+          "line": 16
+        },
+        {
+          "version": "legacy",
+          "path": "watchman_root.h",
+          "line": 15
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "hint_num_files_per_dir",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/iothread.cpp",
+          "line": 536
+        },
+        {
+          "version": "legacy",
+          "path": "root/crawler.cpp",
+          "line": 81
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "idle_reap_age_seconds",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/init.cpp",
+          "line": 265
+        },
+        {
+          "version": "legacy",
+          "path": "root/init.cpp",
+          "line": 87
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "ignore_dirs",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/init.cpp",
+          "line": 200
+        },
+        {
+          "version": "legacy",
+          "path": "root/init.cpp",
+          "line": 36
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "ignore_vcs",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/init.cpp",
+          "line": 138
+        },
+        {
+          "version": "legacy",
+          "path": "root/vcs.cpp",
+          "line": 9
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "in_memory_view_ring_log_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/InMemoryView.cpp",
+          "line": 484
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "inotify_ring_log_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/inotify.cpp",
+          "line": 200
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "inject_block_in_io_thread_start",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/iothread.cpp",
+          "line": 179
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "iothrottle",
+      "versions": [
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "legacy",
+          "path": "root/iothread.cpp",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "macos_spawn_with_sh",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 501
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "notify_sleep_ms",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/iothread.cpp",
+          "line": 259
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "parallel_crawl_thread_count",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/iothread.cpp",
+          "line": 696
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "prefer_split_fsevents_watcher",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/kqueue_and_fsevents.cpp",
+          "line": 310
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "reasonable_fd_max",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/CloseRandomFds.cpp",
+          "line": 96
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "settle",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/init.cpp",
+          "line": 260
+        },
+        {
+          "version": "legacy",
+          "path": "root/init.cpp",
+          "line": 82
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "should_deelevate_on_startup",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 887
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "subscription_lock_timeout_ms",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/cmds/subscribe.cpp",
+          "line": 242
+        },
+        {
+          "version": "legacy",
+          "path": "cmds/subscribe.cpp",
+          "line": 190
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "subprocess_path_env",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 484
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "suppress_recrawl_warnings",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/threading.cpp",
+          "line": 27
+        },
+        {
+          "version": "legacy",
+          "path": "root/threading.cpp",
+          "line": 19
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "symlink_target_max_items",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/InMemoryView.cpp",
+          "line": 471
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "unconditional_log_if_results_contain_file_prefixes",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/query/eval.cpp",
+          "line": 36
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "use-unix-domain",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Connect.cpp",
+          "line": 17
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "watch_symlinks",
+      "versions": [
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "legacy",
+          "path": "root/stat.cpp",
+          "line": 171
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "watcher",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/WatcherRegistry.cpp",
+          "line": 80
+        },
+        {
+          "version": "legacy",
+          "path": "watcher/auto.cpp",
+          "line": 55
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "win32_batch_latency_ms",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/win32.cpp",
+          "line": 130
+        },
+        {
+          "version": "legacy",
+          "path": "watcher/win32.cpp",
+          "line": 124
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "win32_rdcw_buf_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/win32.cpp",
+          "line": 132
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "_use_fsevents_exclusions",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/watcher/fsevents.cpp",
+          "line": 440
+        },
+        {
+          "version": "legacy",
+          "path": "watcher/fsevents.cpp",
+          "line": 381
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_CONFIG_FILE",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/WatchmanConfig.cpp",
+          "line": 28
+        },
+        {
+          "version": "legacy",
+          "path": "cfg.cpp",
+          "line": 28
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_ENCODING",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/python/pywatchman/__init__.py",
+          "line": 913
+        },
+        {
+          "version": "legacy",
+          "path": "python/pywatchman/__init__.py",
+          "line": 817
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_SOCK",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/python/pywatchman/__init__.py",
+          "line": 963
+        },
+        {
+          "version": "legacy",
+          "path": "python/pywatchman/__init__.py",
+          "line": 875
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_ROOT",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/TriggerCommand.cpp",
+          "line": 382
+        },
+        {
+          "version": "legacy",
+          "path": "cmds/trigger.cpp",
+          "line": 316
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_STATE_DIR",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/PerfSample.cpp",
+          "line": 261
+        },
+        {
+          "version": "legacy",
+          "path": "perf.cpp",
+          "line": 196
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "__sock_file_group",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/listener.cpp",
+          "line": 134
+        },
+        {
+          "version": "legacy",
+          "path": "listener.cpp",
+          "line": 389
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "_use_bulkstat",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/fs/UnixDirHandle.cpp",
+          "line": 183
+        },
+        {
+          "version": "legacy",
+          "path": "opendir.cpp",
+          "line": 133
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "disable_hg_autopullcommits",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 168
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "enable-xplatlogger-watchman-events",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 136
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "enable_hg_telemetry_logging",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 87
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "enforce_root_files",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/WatchmanConfig.cpp",
+          "line": 230
+        },
+        {
+          "version": "legacy",
+          "path": "cfg.cpp",
+          "line": 151
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "fsmonitor.detectrace",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 112
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "illegal_fstypes",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/resolve.cpp",
+          "line": 71
+        },
+        {
+          "version": "legacy",
+          "path": "root/resolve.cpp",
+          "line": 60
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "illegal_fstypes_advice",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/root/resolve.cpp",
+          "line": 76
+        },
+        {
+          "version": "legacy",
+          "path": "root/resolve.cpp",
+          "line": 65
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "log_dir",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 658
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "min_acceptable_nice_value",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 96
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "perf_logger_command",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/PerfSample.cpp",
+          "line": 205
+        },
+        {
+          "version": "legacy",
+          "path": "perf.cpp",
+          "line": 154
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "perf_logger_command_max_samples_per_call",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/PerfSample.cpp",
+          "line": 215
+        },
+        {
+          "version": "legacy",
+          "path": "perf.cpp",
+          "line": 164
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "perf_sampling_thresh",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/PerfSample.cpp",
+          "line": 117
+        },
+        {
+          "version": "legacy",
+          "path": "perf.cpp",
+          "line": 88
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "root_files",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/WatchmanConfig.cpp",
+          "line": 230
+        },
+        {
+          "version": "legacy",
+          "path": "cfg.cpp",
+          "line": 160
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "root_restrict_files",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/WatchmanConfig.cpp",
+          "line": 251
+        },
+        {
+          "version": "legacy",
+          "path": "cfg.cpp",
+          "line": 174
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scribe-cat",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 146
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scribe-category",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 147
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scribe-sampling-rate",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/LogEvent.cpp",
+          "line": 21
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "secondary_sock_group",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/listener.cpp",
+          "line": 106
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "slow_command_log_threshold_seconds",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Client.cpp",
+          "line": 156
+        },
+        {
+          "version": "legacy",
+          "path": "cmds/reg.cpp",
+          "line": 183
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "sock_group",
+      "versions": [
+        "legacy",
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 577
+        },
+        {
+          "version": "modern",
+          "path": "watchman/listener.cpp",
+          "line": 136
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "spawn_watchman_service",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 847
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 955
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "thread_pool_max_items",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 205
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 178
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "thread_pool_worker_threads",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 204
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 177
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "troubleshooting_url",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/WatchmanConfig.cpp",
+          "line": 391
+        },
+        {
+          "version": "legacy",
+          "path": "cfg.cpp",
+          "line": 292
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "win32_concurrent_accepts",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/listener.cpp",
+          "line": 264
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "xplatlogger-connect-timeout-ms",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 91
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "xplatlogger-flush-timeout-ms",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 89
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "xplatlogger-initial-backoff-ms",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 85
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "xplatlogger-max-backoff-ms",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 87
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "xplatlogger-max-batch-size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 79
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "xplatlogger-max-consecutive-failures",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 82
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "xplatlogger-queue-limit-bytes",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 76
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "xplatlogger-rpc-timeout-ms",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/telemetry/WatchmanStructuredLogger.cpp",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "HOME",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/WatchmanConfig.cpp",
+          "line": 94
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "USERPROFILE",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/WatchmanConfig.cpp",
+          "line": 94
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "PATH",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 484
+        }
+      ]
+    },
+    {
+      "kind": "build-setting",
+      "name": "WATCHMAN_BUILD_INFO",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 178
+        },
+        {
+          "version": "legacy",
+          "path": "watchman_system.h",
+          "line": 18
+        }
+      ]
+    },
+    {
+      "kind": "build-setting",
+      "name": "WATCHMAN_STATE_DIR",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 211
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 555
+        }
+      ]
+    },
+    {
+      "kind": "build-setting",
+      "name": "WATCHMAN_IO_BUF_SIZE",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Constants.h",
+          "line": 19
+        },
+        {
+          "version": "legacy",
+          "path": "watchman.h",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "kind": "build-setting",
+      "name": "WATCHMAN_BATCH_LIMIT",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/Constants.h",
+          "line": 20
+        },
+        {
+          "version": "legacy",
+          "path": "watchman.h",
+          "line": 30
+        }
+      ]
+    },
+    {
+      "kind": "build-setting",
+      "name": "WATCHMAN_CONFIG_FILE",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/WatchmanConfig.cpp",
+          "line": 29
+        },
+        {
+          "version": "legacy",
+          "path": "winbuild/config.h",
+          "line": 173
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "EDEN_HG_BINARY",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 34
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_WIN7_COMPAT",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/stream_win.cpp",
+          "line": 203
+        },
+        {
+          "version": "legacy",
+          "path": "stream_win.cpp",
+          "line": 188
+        },
+        {
+          "version": "modern",
+          "path": "watchman/python/pywatchman/__init__.py",
+          "line": 472
+        },
+        {
+          "version": "legacy",
+          "path": "python/pywatchman/__init__.py",
+          "line": 415
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "PWALK_THREAD",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/fs/ParallelWalkMain.cpp",
+          "line": 69
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_NO_SPAWN",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 754
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "TMUX",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/main.cpp",
+          "line": 964
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 1022
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_TRANSPORT",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/python/pywatchman/__init__.py",
+          "line": 890
+        },
+        {
+          "version": "legacy",
+          "path": "python/pywatchman/__init__.py",
+          "line": 803
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "XDG_STATE_HOME",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 178
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "HOMEDRIVE",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 141
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "HOMEPATH",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 142
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "USER",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 111
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 696
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "LOGNAME",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 111
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 696
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "TMPDIR",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 85
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 737
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "TMP",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 85
+        },
+        {
+          "version": "legacy",
+          "path": "main.cpp",
+          "line": 737
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_TEST_STATE_DIR",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/UserDir.cpp",
+          "line": 200
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_BINARY",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/lib/WatchmanInstance.py",
+          "line": 187
+        },
+        {
+          "version": "legacy",
+          "path": "tests/integration/WatchmanInstance.py",
+          "line": 137
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_TEST_CONFIG",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/lib/WatchmanInstance.py",
+          "line": 52
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_WAIT_PATH",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/test_wm_wait.py",
+          "line": 24
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_SRC_DIR",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/test_nodejs.py",
+          "line": 22
+        },
+        {
+          "version": "legacy",
+          "path": "tests/integration/test_nodejs.py",
+          "line": 27
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_CPPCLIENT_BINARY",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/test_cppclient.py",
+          "line": 21
+        },
+        {
+          "version": "legacy",
+          "path": "tests/integration/test_cppclient.py",
+          "line": 23
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "NODE_BIN",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/lib/node.py",
+          "line": 14
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "YARN_PATH",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/lib/node.py",
+          "line": 18
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_SUSRES",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/lib/WatchmanInstance.py",
+          "line": 272
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "WATCHMAN_TEST_KEEP",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/lib/TempDir.py",
+          "line": 110
+        },
+        {
+          "version": "legacy",
+          "path": "tests/integration/TempDir.py",
+          "line": 92
+        }
+      ]
+    },
+    {
+      "kind": "environment",
+      "name": "TESTING_VIA_BUCK",
+      "versions": [
+        "modern",
+        "legacy"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/integration/test_capabilities.py",
+          "line": 222
+        },
+        {
+          "version": "legacy",
+          "path": "tests/integration/WatchmanInstance.py",
+          "line": 39
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_commits_prior_cache_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 289
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 75
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_commits_prior_cache_error_ttl_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 293
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 75
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_commits_prior_fetch_timeout_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 297
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 75
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_mergebase_cache_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 289
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 76
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_mergebase_cache_error_ttl_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 293
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 76
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_mergebase_fetch_timeout_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 297
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 76
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_files_since_mergebase_cache_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 289
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 79
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_files_since_mergebase_cache_error_ttl_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 293
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 79
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_git_files_since_mergebase_fetch_timeout_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 297
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Git.cpp",
+          "line": 79
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_commits_prior_cache_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 289
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 131
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_commits_prior_cache_error_ttl_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 293
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 131
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_commits_prior_fetch_timeout_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 297
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 131
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_mergebase_cache_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 289
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 132
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_mergebase_cache_error_ttl_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 293
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 132
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_mergebase_fetch_timeout_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 297
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 132
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_files_since_mergebase_cache_size",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 289
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 135
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_files_since_mergebase_cache_error_ttl_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 293
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 135
+        }
+      ]
+    },
+    {
+      "kind": "config-key",
+      "name": "scm_hg_files_since_mergebase_fetch_timeout_seconds",
+      "versions": [
+        "modern"
+      ],
+      "sources": [
+        {
+          "version": "modern",
+          "path": "watchman/LRUCache.h",
+          "line": 297
+        },
+        {
+          "version": "modern",
+          "path": "watchman/scm/Mercurial.cpp",
+          "line": 135
+        }
+      ]
+    }
+  ],
+  "unresolved": [
+    "Modern xplatlogger-* defaults are supplied by facebook::eden::XplatLoggerOptions from an external dependency; Watchman forwards the option defaults and records no literal values in this snapshot. See watchman/telemetry/WatchmanStructuredLogger.cpp:71-95."
+  ]
+}
