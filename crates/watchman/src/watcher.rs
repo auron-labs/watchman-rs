@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use notify::{Error as NotifyError, Event as NotifyEvent, RecommendedWatcher};
 
-use crate::watcher_fsevents::translate_fsevents_notify_event;
+use crate::watcher_fsevents::{DirectoryCaseCache, translate_fsevents_notify_event_cached};
 use crate::watcher_linux::translate_notify_event;
 
 const SUPPORTED_WATCHERS: &[&str] = &["inotify", "fsevents"];
@@ -187,6 +187,7 @@ impl WatcherBackendRuntime {
         pending_events: Option<&AtomicUsize>,
     ) -> io::Result<Vec<WatcherOutcome>> {
         let mut outcomes = Vec::new();
+        let mut case_cache = DirectoryCaseCache::default();
         let receiver = match self {
             Self::Inotify { receiver, .. } | Self::Fsevents { receiver, .. } => receiver,
         };
@@ -202,7 +203,11 @@ impl WatcherBackendRuntime {
                             outcomes.push(translate_notify_event(root_path, event)?)
                         }
                         Self::Fsevents { .. } => {
-                            outcomes.push(translate_fsevents_notify_event(root_path, event)?)
+                            outcomes.push(translate_fsevents_notify_event_cached(
+                                root_path,
+                                event,
+                                &mut case_cache,
+                            )?)
                         }
                     }
                 }

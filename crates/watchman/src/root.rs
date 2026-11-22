@@ -531,8 +531,24 @@ impl WatchedRoot {
             )?
         };
 
+        // Apply each run of consecutive event batches as one view update so a
+        // burst of watcher events costs one pass instead of one per event.
+        let mut batched_changes = Vec::new();
         for outcome in &outcomes {
-            self.apply_watcher_outcome(outcome.clone());
+            match outcome {
+                WatcherOutcome::ApplyEvents(changes) => batched_changes.extend_from_slice(changes),
+                _ => {
+                    if !batched_changes.is_empty() {
+                        self.apply_watcher_outcome(WatcherOutcome::ApplyEvents(std::mem::take(
+                            &mut batched_changes,
+                        )));
+                    }
+                    self.apply_watcher_outcome(outcome.clone());
+                }
+            }
+        }
+        if !batched_changes.is_empty() {
+            self.apply_watcher_outcome(WatcherOutcome::ApplyEvents(batched_changes));
         }
         Ok(outcomes)
     }
