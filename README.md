@@ -41,8 +41,8 @@ each containing `watchman`, `unison-fsmonitor`, and `LICENSE` in one top-level
 directory. Only the latest release is supported. For checksum verification and
 the exact archive launch steps, see [Getting started](docs/getting-started.md).
 
-To build from a clean checkout, the repo is pinned to stable Rust with
-`mise.toml`:
+Building from a clean checkout requires Rust 1.100 or newer (the crates'
+`rust-version`); `mise.toml` pins Rust 1.100.0:
 
 ```sh
 mise exec -- cargo build --workspace

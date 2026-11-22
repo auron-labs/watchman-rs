@@ -2,7 +2,8 @@
 
 ## Local workflow
 
-Use stable Rust, as selected by [`mise.toml`](../mise.toml).
+Use Rust 1.100 or newer (the crates' `rust-version`); [`mise.toml`](../mise.toml)
+pins Rust 1.100.0.
 Build from the repository root:
 
 ```sh

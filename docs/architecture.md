@@ -13,10 +13,16 @@ The workspace in `Cargo.toml` contains four members:
 
 ### Daemon
 
-`crates/watchman/src/main.rs` parses `Args`, then either:
+`crates/watchman/src/main.rs` parses the command line with the clap `Cli` in
+`crates/watchman/src/args.rs` (daemon flags and the `audit`, `diag`, and `rage`
+subcommands). When that grammar rejects the arguments, it falls back to
+`parse_compat_invocation(...)` for client requests
+(`watchman [OPTIONS] COMMAND [ARGS...]`). For daemon startup, it then either:
 
-- runs in the foreground with `run_foreground(...)`, or
-- double-forks with `spawn_background(...)`.
+- runs in the foreground with `run_foreground(...)` (`--foreground` or
+  `--inetd`), or
+- double-forks with `spawn_background(...)`, which request-mode auto-spawn
+  also uses when no daemon is reachable.
 
 The daemon:
 

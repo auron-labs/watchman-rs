@@ -60,8 +60,8 @@ must not be edited manually.
 
 ## Validate the change
 
-Run commands from the repository root with stable Rust. If using `mise`,
-prefix Cargo commands with `mise exec --`.
+Run commands from the repository root with Rust 1.100 or newer (`mise.toml`
+pins 1.100.0). If using `mise`, prefix Cargo commands with `mise exec --`.
 
 During Rust development, start with the affected package and test target, for
 example:
