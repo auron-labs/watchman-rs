@@ -10,14 +10,17 @@ use serde_json::json;
 use crate::daemon_diagnostics::{DaemonDiagnostics, process_thread_count};
 use crate::root::{RootRegistry, WatchedRoot};
 use crate::session::ClientSession;
-use crate::view::ExpensiveFieldCacheStats;
+use crate::view::ExpensiveField;
 use crate::view::QueryableView;
 
-fn cache_stats_fields(
-    stats: ExpensiveFieldCacheStats,
-    negative_cache_items: Option<usize>,
-) -> serde_json::Value {
+pub fn cache_stats_response(root: &WatchedRoot, field: ExpensiveField) -> serde_json::Value {
+    let stats = match field {
+        ExpensiveField::Sha1Hex => root.content_hash_cache_stats(),
+        ExpensiveField::SymlinkTarget => root.symlink_target_cache_stats(),
+    };
+
     json!({
+        "version": crate::PROTOCOL_VERSION,
         "cacheHit": stats.hits,
         "cacheShare": 0,
         "cacheMiss": stats.misses,
@@ -32,38 +35,8 @@ fn cache_stats_fields(
         "hits": stats.hits,
         "misses": stats.misses,
         "evictions": stats.evictions,
-        "negativeCacheItems": negative_cache_items,
+        "negativeCacheItems": null,
     })
-}
-
-pub fn cache_stats_response(root: &WatchedRoot, command: &str) -> serde_json::Value {
-    let stats = match command {
-        crate::protocol::COMMAND_DEBUG_CONTENTHASH => root.content_hash_cache_stats(),
-        crate::protocol::COMMAND_DEBUG_SYMLINK_TARGET_CACHE => root.symlink_target_cache_stats(),
-        _ => ExpensiveFieldCacheStats::default(),
-    };
-
-    let negative_cache_items = match command {
-        crate::protocol::COMMAND_DEBUG_CONTENTHASH => None,
-        crate::protocol::COMMAND_DEBUG_SYMLINK_TARGET_CACHE => None,
-        _ => None,
-    };
-
-    let mut response = json!({
-        "version": crate::PROTOCOL_VERSION,
-    });
-
-    response
-        .as_object_mut()
-        .expect("cache stats response should be an object")
-        .extend(
-            cache_stats_fields(stats, negative_cache_items)
-                .as_object()
-                .expect("cache stats fields should be an object")
-                .clone(),
-        );
-
-    response
 }
 
 pub fn root_status(root: &WatchedRoot) -> serde_json::Value {
@@ -98,12 +71,12 @@ pub(crate) fn debug_status_with_diagnostics(
     session: &ClientSession,
     diagnostics: &DaemonDiagnostics,
 ) -> serde_json::Value {
-    let (threads, thread_count_source) = process_thread_count();
+    let threads = process_thread_count();
     json!({
         "version": crate::PROTOCOL_VERSION,
         "connections": diagnostics.connections(),
         "threads": threads,
-        "thread_count_source": thread_count_source,
+        "thread_count_source": if threads.is_some() { "procfs" } else { "unavailable" },
         "current_global_lock_hold_ms": diagnostics.current_global_lock_hold_ms(),
         "roots": roots
             .iter()

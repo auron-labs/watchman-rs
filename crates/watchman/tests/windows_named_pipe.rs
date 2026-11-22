@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![cfg(test)]
 #![cfg(windows)]
 
 use std::io;
@@ -15,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use watchman::Connector;
 use watchman::named_pipe::NamedPipe;
 
-pub mod common;
+mod common;
 
 struct Server {
     child: Child,
@@ -66,8 +67,7 @@ async fn connect(pipe: &std::path::Path) -> NamedPipe {
     loop {
         match NamedPipe::connect(pipe.to_path_buf()).await {
             Ok(stream) => return stream,
-            Err(err) if tokio::time::Instant::now() < deadline => {
-                let _ = err;
+            Err(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Err(err) => panic!("could not connect to named pipe {}: {err}", pipe.display()),
@@ -170,9 +170,8 @@ async fn foreground_named_pipe_handles_framing_concurrent_clients_and_shutdown()
     assert_eq!(shutdown["shutdown-server"], true);
     server.wait_for_exit().await;
 
-    let err = match NamedPipe::connect(pipe).await {
-        Ok(_) => panic!("named pipe should close after shutdown"),
-        Err(err) => err,
+    let Err(err) = NamedPipe::connect(pipe).await else {
+        panic!("named pipe should close after shutdown");
     };
     let io_err = match err {
         watchman::Error::Connect { source, .. } => source,

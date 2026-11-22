@@ -5,73 +5,23 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#[cfg(feature = "debug_bytes")]
-use std::fmt;
 use std::io;
-use std::result;
-
-use anyhow::Context as _;
-use anyhow::bail;
-use byteorder::ByteOrder;
-use byteorder::NativeEndian;
-
-#[cfg(feature = "debug_bytes")]
-macro_rules! debug_bytes {
-    ($($arg:tt)*) => {
-       eprint!($($arg)*);
-    }
-}
-
-#[cfg(not(feature = "debug_bytes"))]
-macro_rules! debug_bytes {
-    ($($arg:tt)*) => {};
-}
-
-#[cfg(feature = "debug_bytes")]
-struct ByteBuf<'a>(&'a [u8]);
-#[cfg(feature = "debug_bytes")]
-impl<'a> fmt::LowerHex for ByteBuf<'a> {
-    fn fmt(&self, fmtr: &mut fmt::Formatter) -> result::Result<(), fmt::Error> {
-        for byte in self.0 {
-            let val = *byte;
-            if (b'-'..=b'9').contains(&val)
-                || val.is_ascii_uppercase()
-                || val.is_ascii_lowercase()
-                || val == b'_'
-            {
-                fmtr.write_fmt(format_args!("{}", val as char))?;
-            } else {
-                fmtr.write_fmt(format_args!(r"\x{:02x}", byte))?;
-            }
-        }
-        Ok(())
-    }
-}
 
 pub trait DeRead<'de> {
-    /// read next byte (if peeked byte not discarded return it)
-    fn next(&mut self) -> anyhow::Result<u8>;
-    /// peek next byte (peeked byte should come in next and next_bytes unless discarded)
-    fn peek(&mut self) -> anyhow::Result<u8>;
-    /// how many bytes have been read so far.
-    /// this doesn't include the peeked byte
+    /// Peek the next byte. It is returned again by `next_bytes` unless
+    /// discarded.
+    fn peek(&mut self) -> io::Result<u8>;
+    /// Number of bytes consumed so far, not counting a peeked byte.
     fn read_count(&self) -> usize;
-    /// discard peeked byte
+    /// Discard the peeked byte.
     fn discard(&mut self);
-    /// read next byte (if peeked byte not discarded include it)
+    /// Read the next `len` bytes, including a peeked byte that has not been
+    /// discarded.
     fn next_bytes<'s>(
         &'s mut self,
         len: usize,
         scratch: &'s mut Vec<u8>,
-    ) -> anyhow::Result<Reference<'de, 's, [u8]>>;
-    /// read u32 as native endian
-    fn next_u32(&mut self, scratch: &mut Vec<u8>) -> anyhow::Result<u32> {
-        let bytes = self
-            .next_bytes(4, scratch)
-            .context("error while parsing u32")?
-            .get_ref();
-        Ok(NativeEndian::read_u32(bytes))
-    }
+    ) -> io::Result<Reference<'de, 's, [u8]>>;
 }
 
 pub struct SliceRead<'a> {
@@ -100,7 +50,6 @@ where
     R: io::Read,
 {
     pub fn new(reader: R) -> Self {
-        debug_bytes!("Read bytes:\n");
         IoRead {
             reader,
             read_count: 0,
@@ -109,30 +58,16 @@ where
     }
 }
 
-impl<R> Drop for IoRead<R>
-where
-    R: io::Read,
-{
-    fn drop(&mut self) {
-        debug_bytes!("\n");
-    }
+fn eof(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, format!("eof while {what}"))
 }
 
 impl<'a> DeRead<'a> for SliceRead<'a> {
-    fn next(&mut self) -> anyhow::Result<u8> {
-        if self.index >= self.slice.len() {
-            bail!("eof while reading next byte");
-        }
-        let ch = self.slice[self.index];
-        self.index += 1;
-        Ok(ch)
-    }
-
-    fn peek(&mut self) -> anyhow::Result<u8> {
-        if self.index >= self.slice.len() {
-            bail!("eof while peeking next byte");
-        }
-        Ok(self.slice[self.index])
+    fn peek(&mut self) -> io::Result<u8> {
+        self.slice
+            .get(self.index)
+            .copied()
+            .ok_or_else(|| eof("peeking next byte"))
     }
 
     #[inline]
@@ -142,25 +77,21 @@ impl<'a> DeRead<'a> for SliceRead<'a> {
 
     #[inline]
     fn discard(&mut self) {
-        if self.index < self.slice.len() {
-            self.index += 1;
-        }
+        self.index += 1;
     }
 
     fn next_bytes<'s>(
         &'s mut self,
         len: usize,
         _scratch: &'s mut Vec<u8>,
-    ) -> anyhow::Result<Reference<'a, 's, [u8]>> {
+    ) -> io::Result<Reference<'a, 's, [u8]>> {
         // BSER has no escaping or anything similar, so just go ahead and return
         // a reference to the bytes.
         let end = self
             .index
             .checked_add(len)
-            .ok_or_else(|| anyhow::anyhow!("byte range overflow while parsing bytes/string"))?;
-        if end > self.slice.len() {
-            bail!("eof while parsing bytes/string");
-        }
+            .filter(|&end| end <= self.slice.len())
+            .ok_or_else(|| eof("parsing bytes/string"))?;
         let borrowed = &self.slice[self.index..end];
         self.index = end;
         Ok(Reference::Borrowed(borrowed))
@@ -171,30 +102,15 @@ impl<'de, R> DeRead<'de> for IoRead<R>
 where
     R: io::Read,
 {
-    fn next(&mut self) -> anyhow::Result<u8> {
-        match self.peeked.take() {
-            Some(peeked) => Ok(peeked),
-            None => {
-                let mut buffer = [0; 1];
-                self.reader.read_exact(&mut buffer)?;
-                debug_bytes!("{:x}", ByteBuf(&buffer));
-                self.read_count += 1;
-                Ok(buffer[0])
-            }
-        }
-    }
-
-    fn peek(&mut self) -> anyhow::Result<u8> {
-        match self.peeked {
-            Some(peeked) => Ok(peeked),
-            None => {
-                let mut buffer = [0; 1];
-                self.reader.read_exact(&mut buffer)?;
-                debug_bytes!("{:x}", ByteBuf(&buffer));
-                self.peeked = Some(buffer[0]);
-                self.read_count += 1;
-                Ok(buffer[0])
-            }
+    fn peek(&mut self) -> io::Result<u8> {
+        if let Some(peeked) = self.peeked {
+            Ok(peeked)
+        } else {
+            let mut buffer = [0; 1];
+            self.reader.read_exact(&mut buffer)?;
+            self.peeked = Some(buffer[0]);
+            self.read_count += 1;
+            Ok(buffer[0])
         }
     }
 
@@ -208,17 +124,14 @@ where
 
     #[inline]
     fn discard(&mut self) {
-        self.peeked = None
+        self.peeked = None;
     }
 
     fn next_bytes<'s>(
         &'s mut self,
         len: usize,
         scratch: &'s mut Vec<u8>,
-    ) -> anyhow::Result<Reference<'de, 's, [u8]>> {
-        if len == 0 && self.peeked.is_some() {
-            bail!("cannot read zero bytes while a byte is peeked");
-        }
+    ) -> io::Result<Reference<'de, 's, [u8]>> {
         scratch.resize(len, 0);
         let mut idx = 0;
         if self.peeked.is_some() {
@@ -226,7 +139,6 @@ where
         }
         if idx < len {
             self.reader.read_exact(&mut scratch[idx..len])?;
-            debug_bytes!("{:x}", ByteBuf(&scratch[idx..len]));
             self.read_count += len - idx;
         }
         if let Some(peeked) = self.peeked.take() {
@@ -246,18 +158,6 @@ impl<'b, 'c, T> Reference<'b, 'c, T>
 where
     T: ?Sized,
 {
-    pub fn map_result<F, U, E>(self, f: F) -> anyhow::Result<Reference<'b, 'c, U>>
-    where
-        F: FnOnce(&T) -> result::Result<&U, E>,
-        E: std::error::Error + Send + Sync + 'static,
-        U: ?Sized + 'b + 'c,
-    {
-        match self {
-            Reference::Borrowed(borrowed) => Ok(Reference::Borrowed(f(borrowed)?)),
-            Reference::Copied(copied) => Ok(Reference::Copied(f(copied)?)),
-        }
-    }
-
     pub fn get_ref<'a>(&self) -> &'a T
     where
         'b: 'a,

@@ -7,14 +7,12 @@
 
 //! Internal stateless code for handling BSER deserialization.
 
-use anyhow::Context as _;
-use byteorder::ByteOrder;
-use byteorder::NativeEndian;
-
 use crate::de::read::DeRead;
 use crate::de::read::Reference;
-use crate::errors::*;
-use crate::header::*;
+use crate::errors::{Error, Result};
+use crate::frame::MAX_FRAME_BYTES;
+use crate::frame::checked_frame_len;
+use crate::header::{BSER_MAGIC, BSER_VERSION_1, BSER_VERSION_2, decode_int, int_width};
 
 pub(crate) const MAX_CONTAINER_ITEMS: usize = 1_000_000;
 pub(crate) const MAX_TEMPLATE_EXPANSION: usize = 1_000_000;
@@ -23,130 +21,80 @@ pub(crate) const MAX_TEMPLATE_EXPANSION: usize = 1_000_000;
 pub struct Bunser<R> {
     read: R,
     scratch: Vec<u8>,
-    payload_end: Option<usize>,
+    /// Absolute read position at which the PDU payload ends.
+    payload_end: usize,
 }
 
 pub struct PduInfo {
     pub bser_version: u8,
     pub bser_capabilities: u32,
-    pub len: i64,
-    pub start: i64,
+}
+
+/// Validate a wire length: it must be non-negative and at most `max`.
+fn checked_len(kind: &str, len: i64, max: usize) -> Result<usize> {
+    if len < 0 {
+        return Err(Error::DeInvalidLength {
+            kind: kind.into(),
+            length: len,
+        });
+    }
+    match usize::try_from(len) {
+        Ok(len) if len <= max => Ok(len),
+        parsed => Err(Error::DeLengthTooLarge {
+            kind: kind.into(),
+            length: parsed.unwrap_or(usize::MAX),
+            max,
+        }),
+    }
 }
 
 impl<'de, R> Bunser<R>
 where
     R: DeRead<'de>,
 {
-    pub fn new(read: R) -> Self {
-        Bunser {
+    /// Read the PDU header from the start of `read`. Every later read is
+    /// bounded by the payload length it declares.
+    pub fn new(read: R) -> Result<(Self, PduInfo)> {
+        let mut bunser = Bunser {
             read,
             scratch: Vec::with_capacity(128),
-            payload_end: None,
-        }
+            payload_end: usize::MAX,
+        };
+        let info = bunser.read_pdu()?;
+        Ok((bunser, info))
     }
 
-    /// Read the PDU off the stream. This should be called in the beginning.
-    pub fn read_pdu(&mut self) -> Result<PduInfo> {
-        let frame_start = self.read.read_count();
-        let magic = self.read_bytes(2)?;
-        let magic = magic.get_ref();
+    fn read_pdu(&mut self) -> Result<PduInfo> {
+        let magic = self.take_bytes(2)?.get_ref();
         let bser_version = match magic {
             [BSER_MAGIC, BSER_VERSION_1] => BSER_VERSION_1,
             [BSER_MAGIC, BSER_VERSION_2] => BSER_VERSION_2,
             _ => {
                 return Err(Error::DeInvalidMagic {
-                    magic: Vec::from(magic),
+                    magic: magic.to_vec(),
                 });
             }
         };
         let bser_capabilities = if bser_version == BSER_VERSION_2 {
-            self.read
-                .next_u32(&mut self.scratch)
-                .map_err(Error::de_reader_error)?
+            u32::from_le_bytes(self.read_array()?)
         } else {
             0
         };
-        let len = self.check_next_int()?;
-        if len < 0 {
-            return Err(Error::DeInvalidLength {
-                kind: "PDU payload".into(),
-                length: len,
-            });
-        }
-        let payload_len = usize::try_from(len).map_err(|_| Error::DeLengthTooLarge {
-            kind: "PDU payload".into(),
-            length: usize::MAX,
-            max: crate::frame::MAX_FRAME_BYTES,
-        })?;
-        let payload_start = self.read.read_count();
-        let frame_header_len =
-            payload_start
-                .checked_sub(frame_start)
-                .ok_or_else(|| Error::DeCustom {
-                    msg: "BSER frame offset overflow".into(),
-                })?;
-        let frame_len =
-            frame_header_len
-                .checked_add(payload_len)
-                .ok_or_else(|| Error::DeLengthTooLarge {
-                    kind: "BSER frame".into(),
-                    length: payload_len,
-                    max: crate::frame::MAX_FRAME_BYTES,
-                })?;
-        if frame_len > crate::frame::MAX_FRAME_BYTES {
-            return Err(Error::DeLengthTooLarge {
-                kind: "BSER frame".into(),
-                length: frame_len,
-                max: crate::frame::MAX_FRAME_BYTES,
-            });
-        }
-        let start = payload_start;
-        let payload_end =
-            start
-                .checked_add(payload_len)
-                .ok_or_else(|| Error::DeLengthTooLarge {
-                    kind: "PDU payload".into(),
-                    length: payload_len,
-                    max: crate::frame::MAX_FRAME_BYTES,
-                })?;
-        self.payload_end = Some(payload_end);
-        let start = i64::try_from(start).map_err(|_| Error::DeLengthTooLarge {
-            kind: "PDU start".into(),
-            length: start,
-            max: i64::MAX as usize,
-        })?;
+        let payload_len = self.check_next_int()?;
+        self.payload_end = checked_frame_len(self.read.read_count(), payload_len)?;
         Ok(PduInfo {
             bser_version,
             bser_capabilities,
-            len,
-            start,
         })
     }
 
-    pub fn read_count(&self) -> i64 {
-        self.read.read_count() as i64
-    }
-
-    pub fn end(&self, pdu_info: &PduInfo) -> Result<()> {
-        let start = usize::try_from(pdu_info.start).map_err(|_| Error::DeInvalidLength {
-            kind: "PDU start".into(),
-            length: pdu_info.start,
-        })?;
-        let len = usize::try_from(pdu_info.len).map_err(|_| Error::DeInvalidLength {
-            kind: "PDU payload".into(),
-            length: pdu_info.len,
-        })?;
-        let expected = start
-            .checked_add(len)
-            .ok_or_else(|| Error::DeLengthTooLarge {
-                kind: "PDU payload".into(),
-                length: len,
-                max: crate::frame::MAX_FRAME_BYTES,
-            })?;
-        if self.read.read_count() != expected {
+    /// Check that the whole payload was consumed.
+    pub fn end(&self) -> Result<()> {
+        let read = self.read.read_count();
+        if read != self.payload_end {
             return Err(Error::DeEof {
-                expected,
-                read: self.read.read_count(),
+                expected: self.payload_end,
+                read,
             });
         }
         Ok(())
@@ -163,74 +111,47 @@ where
         self.read.discard();
     }
 
-    /// Return a borrowed or copied version of the next n bytes.
+    /// Return a borrowed or copied version of the next `len` bytes, where
+    /// `len` is a length read off the wire.
     #[inline]
     pub fn read_bytes<'s>(&'s mut self, len: i64) -> Result<Reference<'de, 's, [u8]>> {
-        if len < 0 {
-            return Err(Error::DeInvalidLength {
-                kind: "byte string".into(),
-                length: len,
-            });
-        }
-        let len = usize::try_from(len).map_err(|_| Error::DeLengthTooLarge {
-            kind: "byte string".into(),
-            length: usize::MAX,
-            max: crate::frame::MAX_FRAME_BYTES,
-        })?;
-        if len > crate::frame::MAX_FRAME_BYTES {
-            return Err(Error::DeLengthTooLarge {
-                kind: "byte string".into(),
-                length: len,
-                max: crate::frame::MAX_FRAME_BYTES,
-            });
-        }
+        let len = checked_len("byte string", len, MAX_FRAME_BYTES)?;
+        self.take_bytes(len)
+    }
+
+    fn take_bytes<'s>(&'s mut self, len: usize) -> Result<Reference<'de, 's, [u8]>> {
         self.ensure_readable(len)?;
         self.read
             .next_bytes(len, &mut self.scratch)
             .map_err(Error::de_reader_error)
     }
 
-    pub fn remaining_payload(&self) -> Option<usize> {
-        self.payload_end
-            .and_then(|end| end.checked_sub(self.read.read_count()))
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut array = [0; N];
+        array.copy_from_slice(self.take_bytes(N)?.get_ref());
+        Ok(array)
     }
 
+    fn remaining_payload(&self) -> usize {
+        self.payload_end.saturating_sub(self.read.read_count())
+    }
+
+    /// Validate an array, object or template item count. Every item takes at
+    /// least one byte, so a count beyond the remaining payload is truncated.
     pub fn check_count(&self, kind: &str, count: i64) -> Result<usize> {
-        if count < 0 {
-            return Err(Error::DeInvalidLength {
-                kind: kind.into(),
-                length: count,
+        let count = checked_len(kind, count, MAX_CONTAINER_ITEMS)?;
+        if count > self.remaining_payload() {
+            return Err(Error::DeEof {
+                expected: self.payload_end,
+                read: self.read.read_count(),
             });
-        }
-        let count = usize::try_from(count).map_err(|_| Error::DeLengthTooLarge {
-            kind: kind.into(),
-            length: usize::MAX,
-            max: MAX_CONTAINER_ITEMS,
-        })?;
-        if count > MAX_CONTAINER_ITEMS {
-            return Err(Error::DeLengthTooLarge {
-                kind: kind.into(),
-                length: count,
-                max: MAX_CONTAINER_ITEMS,
-            });
-        }
-        if let Some(remaining) = self.remaining_payload() {
-            if count > remaining {
-                return Err(Error::DeEof {
-                    expected: self.payload_end.unwrap_or(remaining),
-                    read: self.read.read_count(),
-                });
-            }
         }
         Ok(count)
     }
 
+    /// Bound the number of values a template of `item_count` rows expands to;
+    /// each row carries one value or `BSER_SKIP` per key.
     pub fn check_template_expansion(&self, key_count: usize, item_count: usize) -> Result<()> {
-        if key_count == 0 {
-            return Err(Error::DeCustom {
-                msg: "BSER template must contain at least one key".into(),
-            });
-        }
         let expansion = key_count
             .checked_mul(item_count)
             .ok_or_else(|| Error::DeCustom {
@@ -243,113 +164,43 @@ where
                 max: MAX_TEMPLATE_EXPANSION,
             });
         }
-        if let Some(remaining) = self.remaining_payload() {
-            if item_count > remaining / key_count {
-                return Err(Error::DeEof {
-                    expected: self.payload_end.unwrap_or(remaining),
-                    read: self.read.read_count(),
-                });
-            }
+        if expansion > self.remaining_payload() {
+            return Err(Error::DeEof {
+                expected: self.payload_end,
+                read: self.read.read_count(),
+            });
         }
         Ok(())
     }
 
     fn ensure_readable(&self, len: usize) -> Result<()> {
         let read = self.read.read_count();
-        if let Some(end) = self.payload_end {
-            let requested_end = read.checked_add(len).ok_or_else(|| Error::DeEof {
-                expected: end,
+        match read.checked_add(len) {
+            Some(requested_end) if requested_end <= self.payload_end => Ok(()),
+            _ => Err(Error::DeEof {
+                expected: self.payload_end,
                 read,
-            })?;
-            if requested_end > end {
-                return Err(Error::DeEof {
-                    expected: end,
-                    read,
-                });
-            }
+            }),
         }
-        Ok(())
     }
 
-    /// Return the next i8 value. This assumes the caller already knows the next
-    /// value is an i8.
-    pub fn next_i8(&mut self) -> Result<i8> {
-        self.peek()?;
-        self.read.discard();
-        let bytes = self
-            .read_bytes(1)
-            .context("error while reading i8")
-            .map_err(Error::de_reader_error)?
-            .get_ref();
-        Ok(bytes[0] as i8)
-    }
-
-    /// Return the next i16 value. This assumes the caller already knows the
-    /// next value is an i16.
-    pub fn next_i16(&mut self) -> Result<i16> {
-        self.peek()?;
-        self.read.discard();
-        let bytes = self
-            .read_bytes(2)
-            .context("error while reading i16")
-            .map_err(Error::de_reader_error)?
-            .get_ref();
-        Ok(NativeEndian::read_i16(bytes))
-    }
-
-    /// Return the next i32 value. This assumes the caller already knows the
-    /// next value is an i32.
-    pub fn next_i32(&mut self) -> Result<i32> {
-        self.peek()?;
-        self.read.discard();
-        let bytes = self
-            .read_bytes(4)
-            .context("error while reading i32")
-            .map_err(Error::de_reader_error)?
-            .get_ref();
-        Ok(NativeEndian::read_i32(bytes))
-    }
-
-    /// Return the next i64 value. This assumes the caller already knows the
-    /// next value is an i64.
-    pub fn next_i64(&mut self) -> Result<i64> {
-        self.peek()?;
-        self.read.discard();
-        let bytes = self
-            .read_bytes(8)
-            .context("error while reading i64")
-            .map_err(Error::de_reader_error)?
-            .get_ref();
-        Ok(NativeEndian::read_i64(bytes))
-    }
-
-    /// Check and return the next integer value. Errors out if the next value is
-    /// not actually an int.
+    /// Read the next integer of any width. Errors out if the next value is
+    /// not an integer.
     pub fn check_next_int(&mut self) -> Result<i64> {
-        let value = match self.peek()? {
-            BSER_INT8 => self.next_i8()? as i64,
-            BSER_INT16 => self.next_i16()? as i64,
-            BSER_INT32 => self.next_i32()? as i64,
-            BSER_INT64 => self.next_i64()?,
-            ch => {
-                return Err(Error::DeInvalidStartByte {
-                    kind: "integer".into(),
-                    byte: ch,
-                });
-            }
-        };
-
-        Ok(value)
+        let opcode = self.peek()?;
+        let width = int_width(opcode).ok_or(Error::DeInvalidStartByte {
+            kind: "integer".into(),
+            byte: opcode,
+        })?;
+        self.read.discard();
+        Ok(decode_int(self.take_bytes(width)?.get_ref()))
     }
 
+    /// Return the next f64 value. This assumes the caller already knows the
+    /// next value is a real.
     pub fn next_f64(&mut self) -> Result<f64> {
         self.peek()?;
         self.read.discard();
-        let bytes = self
-            .read_bytes(8)
-            .context("error while reading f64")
-            .map_err(Error::de_reader_error)?
-            .get_ref();
-        Ok(NativeEndian::read_f64(bytes))
+        Ok(f64::from_le_bytes(self.read_array()?))
     }
 }

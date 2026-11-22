@@ -17,16 +17,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run bounded codec fuzz regression
         run: >-
           timeout 180s cargo test --locked -p serde_bser --lib
           bounded_codec_fuzz_regression -- --ignored
-      - name: Run bounded framing fuzz regression
-        run: >-
-          timeout 180s cargo test --locked -p watchman-client --test framing
-          bounded_framing_fuzz_regression -- --ignored

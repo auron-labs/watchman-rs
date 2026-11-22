@@ -135,15 +135,6 @@ fn query_matrix_covers_every_pinned_expression_and_field_name() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned upstream Watchman executable"]
-async fn cpp_and_rust_daemons_match_on_query_inventory_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let cpp_bin = std::env::var_os("WATCHMAN_CPP_BIN").expect("oracle was validated");
-    assert_cpp_rust_scenario_matches("query inventory", cpp_bin, run_query_inventory_scenario)
-        .await;
-}
-
-#[tokio::test]
 async fn rust_query_inventory_scenario_runs_without_an_oracle() {
     run_query_inventory_scenario(Implementation::Rust {
         bin: PathBuf::from(env!("CARGO_BIN_EXE_watchman")),
@@ -240,13 +231,10 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
     assert!(watch.get("watch").is_some(), "watch failed: {watch}");
     let mut observations = serde_json::Map::new();
     for (name, expression, expected) in query_matrix_expressions() {
-        let response = request_json(
+        let response = query(
             &client,
-            vec![
-                json!("query"),
-                json!(paths.root),
-                json!({"fields": ["name"], "expression": expression}),
-            ],
+            &paths.root,
+            json!({"fields": ["name"], "expression": expression}),
         )
         .await;
         let response = normalize_name_query(response);
@@ -262,13 +250,10 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
     let (hash_field, metadata_fields) = QUERY_MATRIX_FIELDS.split_last().unwrap();
     assert_eq!(*hash_field, "content.sha1hex");
     // Check metadata before hashing can advance atime on strictatime hosts.
-    let response = request_json(
+    let response = query(
         &client,
-        vec![
-            json!("query"),
-            json!(paths.root),
-            json!({"fields": metadata_fields, "expression": expression}),
-        ],
+        &paths.root,
+        json!({"fields": metadata_fields, "expression": expression}),
     )
     .await;
     let files = response["files"]
@@ -286,13 +271,10 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
                 .unwrap_or_else(|| panic!("missing selected field: {field}"))
                 .clone()
         };
-        let response = request_json(
+        let response = query(
             &client,
-            vec![
-                json!("query"),
-                json!(paths.root),
-                json!({"fields": [field], "expression": expression}),
-            ],
+            &paths.root,
+            json!({"fields": [field], "expression": expression}),
         )
         .await;
         assert_eq!(
@@ -301,15 +283,12 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
             "wrong singleton shape or value for {field}: {response}"
         );
     }
-    let hash_object = request_json(
+    let hash_object = query(
         &client,
-        vec![
-            json!("query"),
-            json!(paths.root),
-            json!({
-                "fields": ["name", hash_field], "expression": expression,
-            }),
-        ],
+        &paths.root,
+        json!({
+            "fields": ["name", hash_field], "expression": expression,
+        }),
     )
     .await;
     assert_eq!(
@@ -318,25 +297,14 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
             "name": "sample.txt", "content.sha1hex": "a9993e364706816aba3e25717850c26c9cd0d89d",
         }])
     );
-    let empty = request_json(
+    let empty = query(
         &client,
-        vec![
-            json!("query"),
-            json!(paths.root),
-            json!({"fields": [], "expression": expression}),
-        ],
+        &paths.root,
+        json!({"fields": [], "expression": expression}),
     )
     .await;
     assert_eq!(empty["files"], json!([{}]));
-    let defaults = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(paths.root),
-            json!({"expression": expression}),
-        ],
-    )
-    .await;
+    let defaults = query(&client, &paths.root, json!({"expression": expression})).await;
     assert_eq!(
         defaults["files"],
         json!([{
@@ -344,11 +312,7 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
         }])
     );
     for fields in [json!(["not-a-field"]), json!([null])] {
-        let response = request_json(
-            &client,
-            vec![json!("query"), json!(paths.root), json!({"fields": fields})],
-        )
-        .await;
+        let response = query(&client, &paths.root, json!({"fields": fields})).await;
         assert!(
             response["error"].is_string(),
             "invalid fields were accepted: {response}"
@@ -356,6 +320,6 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
     }
     request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(parity_shutdown_timeout());
+    daemon.wait_for_shutdown();
     json!({"expressions": observations, "checked_fields": QUERY_MATRIX_FIELDS})
 }

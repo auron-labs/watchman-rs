@@ -8,19 +8,22 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::json;
 use sha1::{Digest, Sha1};
 
-use pcre2::bytes::RegexBuilder;
+use pcre2::bytes::{Regex, RegexBuilder};
 
 use crate::file_metadata::{PlatformFileTypeExt, PlatformMetadataExt};
 use crate::state::{ParsedClock, parse_clock};
-use crate::view::{ExpensiveFieldCacheKey, FileRecord, InMemoryView, QuerySnapshot};
+use crate::view::{
+    ExpensiveField, ExpensiveFieldCacheKey, FileRecord, InMemoryView, QuerySnapshot,
+};
 
 #[derive(Clone, Debug)]
 struct ParsedPath {
@@ -33,6 +36,15 @@ struct GlobOptions {
     noescape: bool,
     include_dotfiles: bool,
     case_sensitive: bool,
+}
+
+/// A glob translated to a PCRE2 regex once, when the query is parsed.
+#[derive(Clone, Debug)]
+struct GlobMatcher {
+    regex: Regex,
+    include_dotfiles: bool,
+    pattern_has_hidden_component: bool,
+    collapse_repeated_slashes: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -60,12 +72,11 @@ enum QueryExpression {
         case_insensitive: bool,
     },
     Match {
-        pattern: String,
+        matcher: GlobMatcher,
         wholename: bool,
-        options: GlobOptions,
     },
     Pcre {
-        regex: PcreRegex,
+        regex: Regex,
         wholename: bool,
     },
     DirName {
@@ -84,12 +95,6 @@ enum QueryExpression {
     AllOf(Vec<QueryExpression>),
     AnyOf(Vec<QueryExpression>),
     Not(Box<QueryExpression>),
-}
-
-#[derive(Clone, Debug)]
-struct PcreRegex {
-    pattern: String,
-    caseless: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,26 +127,22 @@ struct ParsedQuery {
     request_id: Option<String>,
     empty_on_fresh_instance: bool,
     dedup_results: bool,
-    glob: Option<Vec<String>>,
-    glob_options: GlobOptions,
+    glob: Option<Vec<GlobMatcher>>,
     path: Option<Vec<ParsedPath>>,
     suffix: Option<Vec<String>>,
     expression: Option<QueryExpression>,
     lock_timeout: Option<u64>,
-    always_include_directories: bool,
     omit_changed_files: bool,
 }
 
-const DEFAULT_QUERY_FIELDS: [&str; 5] = ["name", "exists", "new", "size", "mode"];
+pub(crate) const DEFAULT_QUERY_FIELDS: [&str; 5] = ["name", "exists", "new", "size", "mode"];
 const DEFAULT_QUERY_LOCK_TIMEOUT_MS: u64 = 60_000;
 
 pub fn execute_query(
-    view: Arc<InMemoryView>,
+    view: &InMemoryView,
     query: &serde_json::Value,
-    saved_state_info: Option<Value>,
-    cookie_files: &[PathBuf],
+    saved_state_info: Option<&Value>,
     scm_changed_files: Option<&BTreeSet<PathBuf>>,
-    scm_always_include_directories_supported: bool,
 ) -> serde_json::Value {
     let mut parsed = match parse_query(
         query,
@@ -160,11 +161,11 @@ pub fn execute_query(
     let lock_timeout = parsed.lock_timeout.unwrap_or(DEFAULT_QUERY_LOCK_TIMEOUT_MS);
 
     let mut snapshot = match view.query_snapshot_with_timeout(
-        query_since_clock(&parsed.since),
+        query_since_clock(parsed.since.as_ref()),
         Duration::from_millis(lock_timeout),
     ) {
         Ok(snapshot) => snapshot,
-        Err(error) => return query_exec_error(&error.to_string()),
+        Err(error) => return query_exec_error(&error.clone()),
     };
     if let Err(error) = resolve_relative_root(&snapshot, &mut parsed) {
         return query_exec_error(&error);
@@ -178,28 +179,14 @@ pub fn execute_query(
     {
         vec![]
     } else {
-        render_files(
-            &snapshot,
-            &parsed,
-            scm_changed_files,
-            scm_always_include_directories_supported,
-        )
+        render_files(&snapshot, &parsed, scm_changed_files)
     };
 
-    // Keep this diagnostic data in the query engine result; protocol handlers
-    // remove it before returning compatibility responses.
-    let cookie_files: Vec<Value> = cookie_files
-        .iter()
-        .map(|path| crate::protocol_value::path_value(path))
-        .collect();
     json!({
         "version": crate::PROTOCOL_VERSION,
         "is_fresh_instance": snapshot.is_fresh_instance,
         "clock": snapshot.current_clock,
         "files": files,
-        "debug": {
-            "cookie_files": cookie_files,
-        }
     })
 }
 
@@ -233,7 +220,6 @@ fn parse_query(
     let mut dedup_results =
         parse_bool_param(query_obj.get("dedup_results"), "dedup_results")?.unwrap_or(false);
 
-    let glob = parse_glob(query_obj.get("glob"))?;
     let glob_options = GlobOptions {
         noescape: parse_bool_param(query_obj.get("glob_noescape"), "glob_noescape")?
             .unwrap_or(false),
@@ -244,18 +230,20 @@ fn parse_query(
         .unwrap_or(false),
         case_sensitive,
     };
+    let glob = parse_glob(query_obj.get("glob"), glob_options)?;
 
-    let suffix = parse_suffix_generator(query_obj.get("suffix"), glob.as_ref())?;
+    let suffix = parse_suffix_generator(query_obj.get("suffix"), glob.is_some())?;
     if glob.is_some() || suffix.is_some() {
         dedup_results = true;
     }
     let _ = parse_nonnegative_integer(query_obj.get("sync_timeout"), "sync_timeout")?;
     let lock_timeout = parse_nonnegative_integer(query_obj.get("lock_timeout"), "lock_timeout")?;
-    let always_include_directories = parse_bool_param(
+    // The flag has no effect on SCM queries, which never expand directories,
+    // but a malformed value is still a query error.
+    parse_bool_param(
         query_obj.get("always_include_directories"),
         "always_include_directories",
-    )?
-    .unwrap_or(false);
+    )?;
     let omit_changed_files =
         parse_bool_param(query_obj.get("omit_changed_files"), "omit_changed_files")?
             .unwrap_or(false);
@@ -268,26 +256,27 @@ fn parse_query(
         empty_on_fresh_instance,
         dedup_results,
         glob,
-        glob_options,
         path: parse_path_generator(query_obj.get("path"))?,
         suffix,
         expression: parse_expression(query_obj.get("expression"), case_sensitive)?,
         lock_timeout,
-        always_include_directories,
         omit_changed_files,
     })
 }
 
 fn parse_fields(fields: Option<&Value>) -> Result<Vec<String>, String> {
     let mut parsed = Vec::new();
-    let entries = match fields {
-        Some(value) => value
+    let entries = if let Some(value) = fields {
+        value
             .as_array()
-            .ok_or_else(|| "query fields must be an array".to_string())?,
-        None => {
-            parsed.extend(DEFAULT_QUERY_FIELDS.iter().map(|field| field.to_string()));
-            return Ok(parsed);
-        }
+            .ok_or_else(|| "query fields must be an array".to_string())?
+    } else {
+        parsed.extend(
+            DEFAULT_QUERY_FIELDS
+                .iter()
+                .map(std::string::ToString::to_string),
+        );
+        return Ok(parsed);
     };
 
     parsed.reserve(entries.len());
@@ -296,13 +285,12 @@ fn parse_fields(fields: Option<&Value>) -> Result<Vec<String>, String> {
             .as_str()
             .ok_or_else(|| "field names must be strings".to_string())?;
         match field {
-            "name" | "exists" | "new" | "size" | "mode" | "uid" | "gid" | "mtime" | "mtime_ms"
-            | "mtime_us" | "mtime_ns" | "mtime_f" | "ctime" | "ctime_ms" | "ctime_us"
-            | "ctime_ns" | "ctime_f" | "atime" | "atime_ms" | "atime_us" | "atime_ns"
-            | "atime_f" | "ino" | "dev" | "nlink" | "type" | "cclock" | "oclock"
-            | "symlink_target" | "content.sha1hex" => parsed.push(field.to_string()),
-            _ => return Err(format!("unknown field name '{}'", field)),
+            "name" | "exists" | "new" | "size" | "mode" | "uid" | "gid" | "ino" | "dev"
+            | "nlink" | "type" | "cclock" | "oclock" | "symlink_target" | "content.sha1hex" => {}
+            _ if parse_time_field(field).is_some() => {}
+            _ => return Err(format!("unknown field name '{field}'")),
         }
+        parsed.push(field.to_string());
     }
     Ok(parsed)
 }
@@ -310,7 +298,7 @@ fn parse_fields(fields: Option<&Value>) -> Result<Vec<String>, String> {
 fn parse_since(since: Option<&Value>, allow_scm_since: bool) -> Result<Option<QuerySince>, String> {
     match since {
         None => Ok(None),
-        Some(Value::String(clock)) => Ok(Some(QuerySince::Clock(clock.to_string()))),
+        Some(Value::String(clock)) => Ok(Some(QuerySince::Clock(clock.clone()))),
         Some(Value::Number(number)) => number
             .as_i64()
             .map(QuerySince::Timestamp)
@@ -342,7 +330,7 @@ fn parse_request_id(request_id: Option<&Value>) -> Result<Option<String>, String
     }
 }
 
-fn normalize_relative_root(path: &str) -> Option<PathBuf> {
+pub(crate) fn normalize_relative_root(path: &str) -> Option<PathBuf> {
     normalize_relative_root_path(&PathBuf::from(path.replace('\\', "/")))
 }
 
@@ -351,11 +339,12 @@ fn normalize_relative_root_path(path: &Path) -> Option<PathBuf> {
     for component in path.components() {
         match component {
             std::path::Component::Normal(part) => normalized.push(part),
-            std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 normalized.pop();
             }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            std::path::Component::CurDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {}
         }
     }
 
@@ -370,7 +359,7 @@ fn parse_bool_param(value: Option<&Value>, name: &str) -> Result<Option<bool>, S
     match value {
         None => Ok(None),
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
-        Some(_) => Err(format!("{} must be a boolean", name)),
+        Some(_) => Err(format!("{name} must be a boolean")),
     }
 }
 
@@ -379,16 +368,16 @@ fn parse_nonnegative_integer(value: Option<&Value>, name: &str) -> Result<Option
         return Ok(None);
     };
 
-    let Some(number) = value.as_i64() else {
-        return Err(format!("{} must be an integer value >= 0", name));
-    };
-    if number < 0 {
-        return Err(format!("{} must be an integer value >= 0", name));
+    match value.as_i64().map(u64::try_from) {
+        Some(Ok(number)) => Ok(Some(number)),
+        _ => Err(format!("{name} must be an integer value >= 0")),
     }
-    Ok(Some(number as u64))
 }
 
-fn parse_glob(glob: Option<&Value>) -> Result<Option<Vec<String>>, String> {
+fn parse_glob(
+    glob: Option<&Value>,
+    options: GlobOptions,
+) -> Result<Option<Vec<GlobMatcher>>, String> {
     let Some(glob) = glob else {
         return Ok(None);
     };
@@ -402,11 +391,10 @@ fn parse_glob(glob: Option<&Value>) -> Result<Option<Vec<String>>, String> {
             .ok_or_else(|| "expected json string object for glob entry".to_string())?;
         if Path::new(pattern).is_absolute() || pattern.starts_with("//") {
             return Err(format!(
-                "glob `{}` is an absolute path.  All globs must be relative paths!",
-                pattern
+                "glob `{pattern}` is an absolute path.  All globs must be relative paths!"
             ));
         }
-        parsed.push(pattern.to_string());
+        parsed.push(GlobMatcher::new(pattern, options, false)?);
     }
     Ok(Some(parsed))
 }
@@ -456,12 +444,12 @@ fn path_generator_value(value: &Value) -> Option<PathBuf> {
 
 fn parse_suffix_generator(
     suffix: Option<&Value>,
-    glob: Option<&Vec<String>>,
+    has_glob: bool,
 ) -> Result<Option<Vec<String>>, String> {
     let Some(suffix) = suffix else {
         return Ok(None);
     };
-    if glob.is_some() {
+    if has_glob {
         return Err("'suffix' cannot be used together with the 'glob' generator".to_string());
     }
 
@@ -516,9 +504,9 @@ fn parse_expression_term(
                 } else {
                     term
                 };
-                Err(format!("Expected array for '{}' term", effective_term))
+                Err(format!("Expected array for '{effective_term}' term"))
             }
-            unknown => Err(format!("unknown expression term '{}'", unknown)),
+            unknown => Err(format!("unknown expression term '{unknown}'")),
         };
     }
 
@@ -559,7 +547,7 @@ fn parse_expression_term(
         "since" => parse_since_expression(terms),
         "empty" => Ok(QueryExpression::Empty),
         "exists" => Ok(QueryExpression::Exists),
-        unknown => Err(format!("unknown expression term '{}'", unknown)),
+        unknown => Err(format!("unknown expression term '{unknown}'")),
     }
 }
 
@@ -580,24 +568,21 @@ fn parse_name_expression(
 ) -> Result<QueryExpression, String> {
     let which = if case_insensitive { "iname" } else { "name" };
     if !(2..=3).contains(&terms.len()) {
-        return Err(format!("Invalid number of arguments for '{}' term", which));
+        return Err(format!("Invalid number of arguments for '{which}' term"));
     }
 
     let names_value = terms
         .get(1)
-        .ok_or_else(|| format!("Invalid number of arguments for '{}' term", which))?;
+        .ok_or_else(|| format!("Invalid number of arguments for '{which}' term"))?;
     let wholename = match terms.get(2) {
         None => false,
         Some(Value::String(scope)) if scope == "basename" => false,
         Some(Value::String(scope)) if scope == "wholename" => true,
         Some(Value::String(scope)) => {
-            return Err(format!(
-                "Invalid scope '{}' for {} expression",
-                scope, which
-            ));
+            return Err(format!("Invalid scope '{scope}' for {which} expression"));
         }
         Some(_) => {
-            return Err(format!("Argument 3 to '{}' must be a string", which));
+            return Err(format!("Argument 3 to '{which}' must be a string"));
         }
     };
     let paths = if let Some(name) = names_value.as_str() {
@@ -606,10 +591,7 @@ fn parse_name_expression(
         names_value
             .as_array()
             .ok_or_else(|| {
-                format!(
-                    "Argument 2 to '{}' must be either a string or an array of string",
-                    which
-                )
+                format!("Argument 2 to '{which}' must be either a string or an array of string")
             })?
             .iter()
             .map(|value| {
@@ -617,8 +599,7 @@ fn parse_name_expression(
                     .as_str()
                     .ok_or_else(|| {
                         format!(
-                            "Argument 2 to '{}' must be either a string or an array of string",
-                            which
+                            "Argument 2 to '{which}' must be either a string or an array of string"
                         )
                     })
                     .map(|name| normalize_name_pattern(name, case_insensitive))
@@ -673,9 +654,8 @@ fn parse_match_expression(
         return Err("invalid expression".to_string());
     }
     Ok(QueryExpression::Match {
-        pattern: pattern.to_string(),
+        matcher: GlobMatcher::new(pattern, options, true)?,
         wholename,
-        options,
     })
 }
 
@@ -720,27 +700,20 @@ fn parse_pcre_expression(
         _ => return Err("invalid expression".to_string()),
     };
 
-    let mut builder = RegexBuilder::new();
-    builder.caseless(caseless);
-    if let Err(err) = builder.build(pattern) {
-        if let Some(offset) = err.offset() {
-            return Err(format!(
+    let regex = RegexBuilder::new()
+        .caseless(caseless)
+        .build(pattern)
+        .map_err(|err| match err.offset() {
+            Some(offset) => format!(
                 "invalid {operator}: code {} at offset {} in {}",
                 err.code(),
                 offset,
                 pattern
-            ));
-        }
-        return Err(format!("invalid {operator}: {err}"));
-    }
+            ),
+            None => format!("invalid {operator}: {err}"),
+        })?;
 
-    Ok(QueryExpression::Pcre {
-        regex: PcreRegex {
-            pattern: pattern.to_string(),
-            caseless,
-        },
-        wholename,
-    })
+    Ok(QueryExpression::Pcre { regex, wholename })
 }
 
 fn parse_dirname_expression(
@@ -791,7 +764,7 @@ fn parse_type_expression(terms: &[Value]) -> Result<QueryExpression, String> {
         "p" => FileTypeTerm::Fifo,
         "s" => FileTypeTerm::Socket,
         "D" => FileTypeTerm::Door,
-        _ => return Err(format!("invalid type string '{}'", term)),
+        _ => return Err(format!("invalid type string '{term}'")),
     };
     Ok(QueryExpression::Type(file_type))
 }
@@ -854,8 +827,7 @@ fn parse_since_expression(terms: &[Value]) -> Result<QueryExpression, String> {
             _ => unreachable!(),
         };
         return Err(format!(
-            "field \"{}\" requires a timestamp value for comparison in \"since\" term",
-            field_name
+            "field \"{field_name}\" requires a timestamp value for comparison in \"since\" term"
         ));
     }
     Ok(QueryExpression::Since { value, field })
@@ -865,14 +837,10 @@ fn render_files(
     snapshot: &QuerySnapshot,
     query: &ParsedQuery,
     scm_changed_files: Option<&BTreeSet<PathBuf>>,
-    scm_always_include_directories_supported: bool,
 ) -> Vec<Value> {
     let relative_root = query.relative_root.as_deref();
     let mut runtime = QueryRuntime::new(snapshot);
     let mut rendered = Vec::new();
-    let scm_changed_files = scm_changed_files.map(|paths| {
-        effective_scm_changed_files(paths, query, scm_always_include_directories_supported)
-    });
     let candidates = if scm_changed_files.is_some() {
         (0..snapshot.files.len()).collect()
     } else {
@@ -894,7 +862,7 @@ fn render_files(
         {
             continue;
         }
-        if let Some(scm_changed_files) = scm_changed_files.as_ref() {
+        if let Some(scm_changed_files) = scm_changed_files {
             if !scm_changed_files.contains(&file.path) {
                 continue;
             }
@@ -911,25 +879,19 @@ fn render_files(
         ));
     }
 
-    if let Some(scm_changed_files) = scm_changed_files.as_ref() {
+    if let Some(scm_changed_files) = scm_changed_files {
+        let current_tick = snapshot
+            .current_clock
+            .rsplit(':')
+            .next()
+            .and_then(|tick| tick.parse().ok())
+            .unwrap_or(0);
         for path in scm_changed_files {
             if rendered_scm_files.contains(path) {
                 continue;
             }
-            let file = FileRecord {
-                path: path.clone(),
-                exists: false,
-                created_tick: 0,
-                observed_tick: snapshot
-                    .current_clock
-                    .rsplit(':')
-                    .next()
-                    .and_then(|tick| tick.parse().ok())
-                    .unwrap_or(0),
-                created_timestamp: 0,
-                observed_timestamp: 0,
-                metadata: None,
-            };
+            let mut file = FileRecord::first_seen(path.clone(), false, current_tick, 0);
+            file.created_tick = 0;
             let name = render_name_path(&file, relative_root);
             if name.as_os_str().is_empty()
                 || !in_relative_root(&file, relative_root)
@@ -997,9 +959,7 @@ fn candidate_indexes(
         generated = true;
         for (index, file) in snapshot.files.iter().enumerate() {
             let candidate_name = render_name_path(file, relative_root);
-            if globs.iter().any(|glob| {
-                glob_matches_with_options(glob, &candidate_name, query.glob_options, false)
-            }) {
+            if globs.iter().any(|glob| glob.is_match(&candidate_name)) {
                 candidates.push(index);
             }
         }
@@ -1090,8 +1050,7 @@ fn path_matches_for_generator(
     if candidate == path.path {
         return file.exists
             && std::fs::symlink_metadata(root_path.join(&file.path))
-                .map(|metadata| !metadata.file_type().is_dir())
-                .unwrap_or(true);
+                .map_or(true, |metadata| !metadata.file_type().is_dir());
     }
     path_matches(file, candidate, path)
 }
@@ -1125,52 +1084,23 @@ fn evaluate_expression(
             wholename,
             case_insensitive,
         } => {
-            let candidate = if *wholename {
-                render_name_path(file, relative_root)
-            } else {
-                file.path
-                    .file_name()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| file.path.clone())
-            };
+            let candidate = match_candidate(file, relative_root, *wholename);
             paths
                 .iter()
                 .any(|path| name_matches(&candidate, path, *case_insensitive))
         }
-        QueryExpression::Match {
-            pattern,
-            wholename,
-            options,
-        } => {
-            let candidate = if *wholename {
-                render_name_path(file, relative_root)
-            } else {
-                file.path
-                    .file_name()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| file.path.clone())
-            };
-            glob_matches_with_options(pattern, &candidate, *options, true)
+        QueryExpression::Match { matcher, wholename } => {
+            matcher.is_match(&match_candidate(file, relative_root, *wholename))
         }
-        QueryExpression::Pcre { regex, wholename } => {
-            let candidate = if *wholename {
-                render_name_path(file, relative_root)
-            } else {
-                file.path
-                    .file_name()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| file.path.clone())
-            };
-            regex
-                .is_match(path_bytes(&candidate).as_ref())
-                .unwrap_or(false)
-        }
+        QueryExpression::Pcre { regex, wholename } => regex
+            .is_match(path_bytes(&match_candidate(file, relative_root, *wholename)).as_ref())
+            .unwrap_or(false),
         QueryExpression::DirName {
             path,
             depth,
             case_insensitive,
         } => match dirname_depth_for_candidate(
-            render_name_path(file, relative_root),
+            &render_name_path(file, relative_root),
             path,
             *case_insensitive,
         ) {
@@ -1183,7 +1113,7 @@ fn evaluate_expression(
         QueryExpression::Size(relop) => runtime
             .metadata_for(file)
             .filter(|metadata| metadata.file_type().is_file())
-            .map(|metadata| metadata.len())
+            .map(std::fs::Metadata::len)
             .is_some_and(|size| compare_relop(*relop, size)),
         QueryExpression::Empty => runtime.metadata_for(file).is_some_and(|metadata| {
             let file_type = metadata.file_type();
@@ -1191,8 +1121,7 @@ fn evaluate_expression(
                 metadata.len() == 0
             } else if file_type.is_dir() {
                 std::fs::read_dir(snapshot.root_path.join(&file.path))
-                    .ok()
-                    .is_some_and(|mut entries| entries.next().is_none())
+                    .is_ok_and(|mut entries| entries.next().is_none())
             } else {
                 false
             }
@@ -1202,8 +1131,7 @@ fn evaluate_expression(
             .any(|suffix| suffix_matches(&render_name_path(file, relative_root), suffix)),
         QueryExpression::Since { value, field } => match value {
             QuerySince::Clock(clock) => match parse_clock(clock) {
-                Some(ParsedClock::Current { tick, .. })
-                | Some(ParsedClock::Legacy { tick, .. }) => {
+                Some(ParsedClock::Current { tick, .. } | ParsedClock::Legacy { tick, .. }) => {
                     let file_tick = match field {
                         SinceField::ObservedClock => file.observed_tick,
                         SinceField::CreatedClock => file.created_tick,
@@ -1222,11 +1150,11 @@ fn evaluate_expression(
                 SinceField::CreatedClock => file.exists && file.created_timestamp >= *timestamp,
                 SinceField::ModifiedTime => runtime
                     .metadata_for(file)
-                    .map(|metadata| metadata.mtime())
+                    .map(PlatformMetadataExt::mtime)
                     .is_some_and(|mtime| mtime >= *timestamp),
                 SinceField::ChangedTime => runtime
                     .metadata_for(file)
-                    .map(|metadata| metadata.ctime())
+                    .map(PlatformMetadataExt::ctime)
                     .is_some_and(|ctime| ctime >= *timestamp),
             },
         },
@@ -1300,6 +1228,9 @@ fn render_field(
     snapshot: &QuerySnapshot,
     runtime: &mut QueryRuntime<'_>,
 ) -> LazyField {
+    if let Some((kind, unit)) = parse_time_field(field) {
+        return LazyField::Ready(render_time(runtime.metadata_for(file), kind, unit));
+    }
     match field {
         "name" => LazyField::Ready(crate::protocol_value::path_value(name)),
         "exists" => LazyField::Ready(json!(file.exists)),
@@ -1329,57 +1260,6 @@ fn render_field(
                 .metadata_for(file)
                 .map_or(Value::Null, |metadata| json!(metadata.gid())),
         ),
-        "mtime" => LazyField::Ready(
-            runtime
-                .metadata_for(file)
-                .map_or(Value::Null, |metadata| json!(metadata.mtime())),
-        ),
-        "mtime_ms" => LazyField::Ready(render_time_scaled(runtime.metadata_for(file), "m", 1_000)),
-        "mtime_us" => LazyField::Ready(render_time_scaled(
-            runtime.metadata_for(file),
-            "m",
-            1_000_000,
-        )),
-        "mtime_ns" => LazyField::Ready(render_time_scaled(
-            runtime.metadata_for(file),
-            "m",
-            1_000_000_000,
-        )),
-        "mtime_f" => LazyField::Ready(render_time_float(runtime.metadata_for(file), "m")),
-        "ctime" => LazyField::Ready(
-            runtime
-                .metadata_for(file)
-                .map_or(Value::Null, |metadata| json!(metadata.ctime())),
-        ),
-        "ctime_ms" => LazyField::Ready(render_time_scaled(runtime.metadata_for(file), "c", 1_000)),
-        "ctime_us" => LazyField::Ready(render_time_scaled(
-            runtime.metadata_for(file),
-            "c",
-            1_000_000,
-        )),
-        "ctime_ns" => LazyField::Ready(render_time_scaled(
-            runtime.metadata_for(file),
-            "c",
-            1_000_000_000,
-        )),
-        "ctime_f" => LazyField::Ready(render_time_float(runtime.metadata_for(file), "c")),
-        "atime" => LazyField::Ready(
-            runtime
-                .metadata_for(file)
-                .map_or(Value::Null, |metadata| json!(metadata.atime())),
-        ),
-        "atime_ms" => LazyField::Ready(render_time_scaled(runtime.metadata_for(file), "a", 1_000)),
-        "atime_us" => LazyField::Ready(render_time_scaled(
-            runtime.metadata_for(file),
-            "a",
-            1_000_000,
-        )),
-        "atime_ns" => LazyField::Ready(render_time_scaled(
-            runtime.metadata_for(file),
-            "a",
-            1_000_000_000,
-        )),
-        "atime_f" => LazyField::Ready(render_time_float(runtime.metadata_for(file), "a")),
         "ino" => LazyField::Ready(
             runtime
                 .metadata_for(file)
@@ -1400,19 +1280,29 @@ fn render_field(
         })),
         "cclock" => LazyField::Ready(json!(format!("{}:{}", clock_prefix, file.created_tick))),
         "oclock" => LazyField::Ready(json!(format!("{}:{}", clock_prefix, file.observed_tick))),
-        "symlink_target" => runtime.symlink_target_for(file),
-        "content.sha1hex" => runtime.sha1hex_for(file),
+        "symlink_target" => runtime.expensive_field_for(file, ExpensiveField::SymlinkTarget),
+        "content.sha1hex" => runtime.expensive_field_for(file, ExpensiveField::Sha1Hex),
         // `parse_fields` rejects unsupported field names before rendering.
         _ => LazyField::Ready(Value::Null),
     }
+}
+
+/// The path a name, match or pcre term tests: the relative path for
+/// `wholename`, otherwise just the final component.
+fn match_candidate(file: &FileRecord, relative_root: Option<&Path>, wholename: bool) -> PathBuf {
+    if wholename {
+        return render_name_path(file, relative_root);
+    }
+    file.path
+        .file_name()
+        .map_or_else(|| file.path.clone(), PathBuf::from)
 }
 
 fn render_name_path(file: &FileRecord, relative_root: Option<&Path>) -> PathBuf {
     if let Some(relative_root) = relative_root {
         file.path
             .strip_prefix(relative_root)
-            .map(|path| path.to_path_buf())
-            .unwrap_or_else(|_| file.path.clone())
+            .map_or_else(|_| file.path.clone(), std::path::Path::to_path_buf)
     } else {
         file.path.clone()
     }
@@ -1440,10 +1330,8 @@ fn path_matches(file: &FileRecord, candidate: &Path, path: &ParsedPath) -> bool 
         return false;
     };
     let depth = suffix.components().count();
-    if path.depth < 0 {
-        return true;
-    }
-    depth <= path.depth as usize
+    // A negative depth means unlimited.
+    usize::try_from(path.depth).map_or(true, |max_depth| depth <= max_depth)
 }
 
 #[cfg(unix)]
@@ -1491,47 +1379,64 @@ fn name_matches(candidate: &Path, pattern: &str, case_insensitive: bool) -> bool
     normalize_name_pattern(&candidate.to_string_lossy(), case_insensitive) == pattern
 }
 
-fn glob_matches_with_options(
-    pattern: &str,
-    candidate: &Path,
-    options: GlobOptions,
-    collapse_repeated_slashes: bool,
-) -> bool {
-    let normalized_pattern: Cow<'_, [u8]> = if collapse_repeated_slashes {
-        Cow::Owned(collapse_repeated_slashes_in_path(pattern.as_bytes()))
-    } else {
-        Cow::Borrowed(pattern.as_bytes())
-    };
-    let candidate_bytes = path_bytes(candidate);
-    let normalized_candidate: Cow<'_, [u8]> = if collapse_repeated_slashes {
-        Cow::Owned(collapse_repeated_slashes_in_path(&candidate_bytes))
-    } else {
-        candidate_bytes
-    };
-    if !options.include_dotfiles
-        && candidate_has_hidden_component(&normalized_candidate)
-        && !pattern_allows_hidden_component(&normalized_pattern)
-    {
-        return false;
+impl GlobMatcher {
+    fn new(
+        pattern: &str,
+        options: GlobOptions,
+        collapse_repeated_slashes: bool,
+    ) -> Result<Self, String> {
+        let pattern: Cow<'_, [u8]> = if collapse_repeated_slashes {
+            Cow::Owned(collapse_repeated_slashes_in_path(pattern.as_bytes()))
+        } else {
+            Cow::Borrowed(pattern.as_bytes())
+        };
+        let regex = RegexBuilder::new()
+            .caseless(!options.case_sensitive)
+            .build(&glob_to_regex(&pattern, options.noescape))
+            .map_err(|err| format!("invalid glob: {err}"))?;
+        Ok(Self {
+            regex,
+            include_dotfiles: options.include_dotfiles,
+            pattern_has_hidden_component: has_hidden_component(&pattern),
+            collapse_repeated_slashes,
+        })
     }
 
+    fn is_match(&self, candidate: &Path) -> bool {
+        let candidate = path_bytes(candidate);
+        let candidate: Cow<'_, [u8]> = if self.collapse_repeated_slashes {
+            Cow::Owned(collapse_repeated_slashes_in_path(&candidate))
+        } else {
+            candidate
+        };
+        if !self.include_dotfiles
+            && !self.pattern_has_hidden_component
+            && has_hidden_component(&candidate)
+        {
+            return false;
+        }
+        self.regex.is_match(&candidate).unwrap_or(false)
+    }
+}
+
+/// Translates a watchman glob to an anchored PCRE2 pattern over path bytes.
+fn glob_to_regex(pattern: &[u8], noescape: bool) -> String {
     let mut regex = String::from("^");
-    let bytes = normalized_pattern.as_ref();
     let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if !options.noescape => {
-                if i + 1 < bytes.len() {
-                    push_regex_literal(&mut regex, bytes[i + 1] as char);
+    while i < pattern.len() {
+        match pattern[i] {
+            b'\\' if !noescape => {
+                if let Some(&escaped) = pattern.get(i + 1) {
+                    push_regex_literal(&mut regex, escaped);
                     i += 2;
                 } else {
-                    push_regex_literal(&mut regex, '\\');
+                    push_regex_literal(&mut regex, b'\\');
                     i += 1;
                 }
             }
             b'*' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                    if i + 2 < bytes.len() && bytes[i + 2] == b'/' {
+                if pattern.get(i + 1) == Some(&b'*') {
+                    if pattern.get(i + 2) == Some(&b'/') {
                         regex.push_str("(?:.*/)?");
                         i += 3;
                     } else {
@@ -1548,31 +1453,18 @@ fn glob_matches_with_options(
                 i += 1;
             }
             byte => {
-                push_regex_literal(&mut regex, byte as char);
+                push_regex_literal(&mut regex, byte);
                 i += 1;
             }
         }
     }
     regex.push('$');
-
-    let mut builder = RegexBuilder::new();
-    builder.caseless(!options.case_sensitive);
-    builder
-        .build(&regex)
-        .ok()
-        .and_then(|compiled| compiled.is_match(normalized_candidate.as_ref()).ok())
-        .unwrap_or(false)
+    regex
 }
 
-fn candidate_has_hidden_component(candidate: &[u8]) -> bool {
-    candidate
-        .split(|byte| *byte == b'/')
-        .any(|component| component.starts_with(b".") && component != b"." && component != b"..")
-}
-
-fn pattern_allows_hidden_component(pattern: &[u8]) -> bool {
-    pattern
-        .split(|byte| *byte == b'/')
+/// Whether any `/`-separated component is a dotfile name (not `.` or `..`).
+fn has_hidden_component(path: &[u8]) -> bool {
+    path.split(|byte| *byte == b'/')
         .any(|component| component.starts_with(b".") && component != b"." && component != b"..")
 }
 
@@ -1593,17 +1485,28 @@ fn collapse_repeated_slashes_in_path(value: &[u8]) -> Vec<u8> {
     normalized
 }
 
-fn push_regex_literal(regex: &mut String, ch: char) {
-    match ch {
-        '.' | '*' | '?' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' | '\\' => {
-            regex.push('\\');
-            regex.push(ch);
-        }
-        _ => regex.push(ch),
+/// Appends one literal path byte. The PCRE2 pattern is not UTF-aware, so a
+/// non-ASCII byte has to be spelled `\xHH` to match that exact byte.
+fn push_regex_literal(regex: &mut String, byte: u8) {
+    if byte.is_ascii_punctuation() {
+        regex.push('\\');
+        regex.push(byte as char);
+    } else if byte.is_ascii() {
+        regex.push(byte as char);
+    } else {
+        let _ = write!(regex, "\\x{byte:02x}");
     }
 }
 
-fn format_sha1hex_error(path: &Path, err: &std::io::Error) -> Value {
+/// An I/O failure computing `content.sha1hex`. A file that vanished, or a
+/// directory, has no hash; anything else is reported in place of the value.
+fn sha1hex_failure(path: &Path, err: &std::io::Error) -> Value {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+    ) {
+        return Value::Null;
+    }
     let message = match err.kind() {
         std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
         _ => err.to_string(),
@@ -1611,12 +1514,43 @@ fn format_sha1hex_error(path: &Path, err: &std::io::Error) -> Value {
     json!({"error": format!("w_stm_open {}: {}", path.display(), message)})
 }
 
-impl PcreRegex {
-    fn is_match(&self, candidate: &[u8]) -> Result<bool, pcre2::Error> {
-        let mut builder = RegexBuilder::new();
-        builder.caseless(self.caseless);
-        let regex = builder.build(&self.pattern)?;
-        regex.is_match(candidate)
+fn sha1hex_of_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha1::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hasher.finalize().iter().fold(
+                String::with_capacity(40),
+                |mut hex, byte| {
+                    let _ = write!(hex, "{byte:02x}");
+                    hex
+                },
+            ));
+        }
+        hasher.update(&buffer[..read]);
+    }
+}
+
+/// Computes an expensive field of the file at `path` from its lstat result.
+fn read_expensive_field(
+    field: ExpensiveField,
+    path: &Path,
+    metadata: &std::io::Result<std::fs::Metadata>,
+) -> Value {
+    match (field, metadata) {
+        (ExpensiveField::SymlinkTarget, Ok(metadata)) if metadata.file_type().is_symlink() => {
+            std::fs::read_link(path).map_or(Value::Null, |target| {
+                crate::protocol_value::path_value(&target)
+            })
+        }
+        (ExpensiveField::SymlinkTarget, _) => Value::Null,
+        (ExpensiveField::Sha1Hex, Ok(metadata)) if metadata.file_type().is_symlink() => Value::Null,
+        (ExpensiveField::Sha1Hex, Ok(_)) => {
+            sha1hex_of_file(path).map_or_else(|err| sha1hex_failure(path, &err), |hex| json!(hex))
+        }
+        (ExpensiveField::Sha1Hex, Err(err)) => sha1hex_failure(path, err),
     }
 }
 
@@ -1631,14 +1565,22 @@ fn compare_relop(relop: RelOp, value: u64) -> bool {
     }
 }
 
+const EXPENSIVE_FIELDS: [ExpensiveField; 2] =
+    [ExpensiveField::Sha1Hex, ExpensiveField::SymlinkTarget];
+
+/// Per-query progress on one expensive field.
+#[derive(Default)]
+struct ExpensiveFieldProgress {
+    resolved: HashMap<PathBuf, Value>,
+    pending: HashSet<PathBuf>,
+}
+
 struct QueryRuntime<'a> {
     snapshot: &'a QuerySnapshot,
     metadata_cache: HashMap<PathBuf, Option<std::fs::Metadata>>,
     cache_key_cache: HashMap<PathBuf, Option<ExpensiveFieldCacheKey>>,
-    resolved_symlink_target: HashMap<PathBuf, Value>,
-    resolved_sha1hex: HashMap<PathBuf, Value>,
-    pending_symlink: HashSet<PathBuf>,
-    pending_sha1: HashSet<PathBuf>,
+    sha1hex: ExpensiveFieldProgress,
+    symlink_target: ExpensiveFieldProgress,
 }
 
 impl<'a> QueryRuntime<'a> {
@@ -1647,10 +1589,15 @@ impl<'a> QueryRuntime<'a> {
             snapshot,
             metadata_cache: HashMap::new(),
             cache_key_cache: HashMap::new(),
-            resolved_symlink_target: HashMap::new(),
-            resolved_sha1hex: HashMap::new(),
-            pending_symlink: HashSet::new(),
-            pending_sha1: HashSet::new(),
+            sha1hex: ExpensiveFieldProgress::default(),
+            symlink_target: ExpensiveFieldProgress::default(),
+        }
+    }
+
+    fn progress(&mut self, field: ExpensiveField) -> &mut ExpensiveFieldProgress {
+        match field {
+            ExpensiveField::Sha1Hex => &mut self.sha1hex,
+            ExpensiveField::SymlinkTarget => &mut self.symlink_target,
         }
     }
 
@@ -1668,45 +1615,26 @@ impl<'a> QueryRuntime<'a> {
             .as_ref()
     }
 
-    fn symlink_target_for(&mut self, file: &FileRecord) -> LazyField {
+    /// The field's value when it is already known; otherwise queues the file
+    /// for [`Self::load_pending_expensive_fields`].
+    fn expensive_field_for(&mut self, file: &FileRecord, field: ExpensiveField) -> LazyField {
         if !file.exists {
             return LazyField::Ready(Value::Null);
         }
-        if let Some(value) = self.resolved_symlink_target.get(&file.path) {
+        if let Some(value) = self.progress(field).resolved.get(&file.path) {
             return LazyField::Ready(value.clone());
         }
-        if let Some(key) = self.cache_key_for(file) {
-            if let Some(value) = self
-                .snapshot
-                .expensive_field_caches
-                .get_symlink_target(&key)
-            {
-                return LazyField::Ready(value);
+        let snapshot = self.snapshot;
+        let caches = &snapshot.expensive_field_caches;
+        match self.cache_key_for(file) {
+            Some(key) => {
+                if let Some(value) = caches.get(field, &key) {
+                    return LazyField::Ready(value);
+                }
             }
-        } else {
-            self.snapshot
-                .expensive_field_caches
-                .record_symlink_target_miss();
+            None => caches.record_miss(field),
         }
-        self.pending_symlink.insert(file.path.clone());
-        LazyField::NeedData
-    }
-
-    fn sha1hex_for(&mut self, file: &FileRecord) -> LazyField {
-        if !file.exists {
-            return LazyField::Ready(Value::Null);
-        }
-        if let Some(value) = self.resolved_sha1hex.get(&file.path) {
-            return LazyField::Ready(value.clone());
-        }
-        if let Some(key) = self.cache_key_for(file) {
-            if let Some(value) = self.snapshot.expensive_field_caches.get_sha1hex(&key) {
-                return LazyField::Ready(value);
-            }
-        } else {
-            self.snapshot.expensive_field_caches.record_sha1hex_miss();
-        }
-        self.pending_sha1.insert(file.path.clone());
+        self.progress(field).pending.insert(file.path.clone());
         LazyField::NeedData
     }
 
@@ -1722,70 +1650,22 @@ impl<'a> QueryRuntime<'a> {
     }
 
     fn load_pending_expensive_fields(&mut self) {
-        let pending_symlink: Vec<PathBuf> = self.pending_symlink.drain().collect();
-        for path in pending_symlink {
-            let full = self.snapshot.root_path.join(&path);
-            let cache_key = std::fs::symlink_metadata(&full)
-                .ok()
-                .map(|metadata| ExpensiveFieldCacheKey::from_metadata(path.clone(), &metadata));
-            let value = match std::fs::symlink_metadata(&full) {
-                Ok(metadata) if metadata.file_type().is_symlink() => std::fs::read_link(&full)
-                    .map_or(Value::Null, |target| {
-                        crate::protocol_value::path_value(&target)
-                    }),
-                Ok(_) => Value::Null,
-                Err(_) => Value::Null,
-            };
-            self.resolved_symlink_target
-                .insert(path.clone(), value.clone());
-            if let Some(cache_key) = cache_key {
-                self.snapshot
-                    .expensive_field_caches
-                    .insert_symlink_target(cache_key, value);
-            }
-        }
-
-        let pending_sha1: Vec<PathBuf> = self.pending_sha1.drain().collect();
-        for path in pending_sha1 {
-            let full = self.snapshot.root_path.join(&path);
-            let cache_key = std::fs::symlink_metadata(&full)
-                .ok()
-                .map(|metadata| ExpensiveFieldCacheKey::from_metadata(path.clone(), &metadata));
-            let value = match std::fs::symlink_metadata(&full) {
-                Ok(metadata) if metadata.file_type().is_symlink() => Value::Null,
-                Ok(_) => match std::fs::read(&full) {
-                    Ok(contents) => {
-                        let mut hasher = Sha1::new();
-                        hasher.update(contents);
-                        json!(
-                            hasher
-                                .finalize()
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect::<String>()
-                        )
-                    }
-                    Err(err)
-                        if err.kind() == std::io::ErrorKind::NotFound
-                            || err.kind() == std::io::ErrorKind::IsADirectory =>
-                    {
-                        Value::Null
-                    }
-                    Err(err) => format_sha1hex_error(&full, &err),
-                },
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::NotFound
-                        || err.kind() == std::io::ErrorKind::IsADirectory =>
-                {
-                    Value::Null
+        for field in EXPENSIVE_FIELDS {
+            let pending: Vec<PathBuf> = self.progress(field).pending.drain().collect();
+            for path in pending {
+                let full = self.snapshot.root_path.join(&path);
+                let metadata = std::fs::symlink_metadata(&full);
+                let cache_key = metadata
+                    .as_ref()
+                    .ok()
+                    .map(|metadata| ExpensiveFieldCacheKey::from_metadata(path.clone(), metadata));
+                let value = read_expensive_field(field, &full, &metadata);
+                if let Some(cache_key) = cache_key {
+                    self.snapshot
+                        .expensive_field_caches
+                        .insert(field, cache_key, value.clone());
                 }
-                Err(err) => format_sha1hex_error(&full, &err),
-            };
-            self.resolved_sha1hex.insert(path.clone(), value.clone());
-            if let Some(cache_key) = cache_key {
-                self.snapshot
-                    .expensive_field_caches
-                    .insert_sha1hex(cache_key, value);
+                self.progress(field).resolved.insert(path, value);
             }
         }
     }
@@ -1812,63 +1692,71 @@ fn render_new_field(
             .is_none_or(|tick| file.created_tick > tick),
         Some(QuerySince::Timestamp(timestamp)) => runtime
             .metadata_for(file)
-            .map(|metadata| *timestamp > metadata.ctime())
-            .unwrap_or(false),
+            .is_some_and(|metadata| *timestamp > metadata.ctime()),
     }
 }
 
-fn query_since_clock(since: &Option<QuerySince>) -> Option<&str> {
+fn query_since_clock(since: Option<&QuerySince>) -> Option<&str> {
     match since {
         Some(QuerySince::Clock(clock)) => Some(clock.as_str()),
         Some(QuerySince::Timestamp(_)) | None => None,
     }
 }
 
-fn effective_scm_changed_files(
-    changed_files: &BTreeSet<PathBuf>,
-    query: &ParsedQuery,
-    always_include_directories_supported: bool,
-) -> BTreeSet<PathBuf> {
-    if !query.always_include_directories || !always_include_directories_supported {
-        return changed_files.clone();
-    }
+#[derive(Clone, Copy)]
+enum TimeKind {
+    Modified,
+    Changed,
+    Accessed,
+}
 
-    let mut expanded = changed_files.clone();
-    for path in changed_files {
-        for parent in path.ancestors().skip(1) {
-            if parent.as_os_str().is_empty() {
-                break;
-            }
-            expanded.insert(parent.to_path_buf());
+#[derive(Clone, Copy)]
+enum TimeUnit {
+    Seconds,
+    Scaled(i64),
+    Float,
+}
+
+/// Splits a time field such as `mtime_ns` into its timestamp and unit.
+fn parse_time_field(field: &str) -> Option<(TimeKind, TimeUnit)> {
+    let (kind, unit) = [
+        ("mtime", TimeKind::Modified),
+        ("ctime", TimeKind::Changed),
+        ("atime", TimeKind::Accessed),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| field.strip_prefix(prefix).map(|unit| (kind, unit)))?;
+    let unit = match unit {
+        "" => TimeUnit::Seconds,
+        "_ms" => TimeUnit::Scaled(1_000),
+        "_us" => TimeUnit::Scaled(1_000_000),
+        "_ns" => TimeUnit::Scaled(1_000_000_000),
+        "_f" => TimeUnit::Float,
+        _ => return None,
+    };
+    Some((kind, unit))
+}
+
+fn render_time(metadata: Option<&std::fs::Metadata>, kind: TimeKind, unit: TimeUnit) -> Value {
+    let Some(metadata) = metadata else {
+        return Value::Null;
+    };
+    let (secs, nanos) = match kind {
+        TimeKind::Modified => (metadata.mtime(), metadata.mtime_nsec()),
+        TimeKind::Changed => (metadata.ctime(), metadata.ctime_nsec()),
+        TimeKind::Accessed => (metadata.atime(), metadata.atime_nsec()),
+    };
+    match unit {
+        TimeUnit::Seconds => json!(secs),
+        TimeUnit::Scaled(scale) => {
+            json!(secs.saturating_mul(scale) + nanos.saturating_mul(scale) / 1_000_000_000)
         }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "float timestamps are approximate by definition"
+        )]
+        TimeUnit::Float => json!(secs as f64 + (nanos as f64 * 1e-9)),
     }
-    expanded
-}
-
-fn render_time_scaled(metadata: Option<&std::fs::Metadata>, kind: &str, scale: i64) -> Value {
-    let Some(metadata) = metadata else {
-        return Value::Null;
-    };
-    let (secs, nanos) = match kind {
-        "m" => (metadata.mtime(), metadata.mtime_nsec()),
-        "c" => (metadata.ctime(), metadata.ctime_nsec()),
-        "a" => (metadata.atime(), metadata.atime_nsec()),
-        _ => return Value::Null,
-    };
-    json!(secs.saturating_mul(scale) + nanos.saturating_mul(scale) / 1_000_000_000)
-}
-
-fn render_time_float(metadata: Option<&std::fs::Metadata>, kind: &str) -> Value {
-    let Some(metadata) = metadata else {
-        return Value::Null;
-    };
-    let (secs, nanos) = match kind {
-        "m" => (metadata.mtime(), metadata.mtime_nsec()),
-        "c" => (metadata.ctime(), metadata.ctime_nsec()),
-        "a" => (metadata.atime(), metadata.atime_nsec()),
-        _ => return Value::Null,
-    };
-    json!(secs as f64 + (nanos as f64 * 1e-9))
 }
 
 fn render_file_type_field(file_type: std::fs::FileType) -> &'static str {
@@ -1897,13 +1785,18 @@ fn render_file_type_field(file_type: std::fs::FileType) -> &'static str {
 }
 
 fn dirname_depth_for_candidate(
-    candidate: PathBuf,
+    candidate: &Path,
     wanted: &Path,
     case_insensitive: bool,
 ) -> Option<u64> {
     let parent = candidate.parent()?;
-    let candidate_parts: Vec<Vec<u8>> = parent.components().map(path_component_bytes).collect();
-    let wanted_parts: Vec<Vec<u8>> = wanted.components().map(path_component_bytes).collect();
+    let component_bytes = |path: &Path| -> Vec<Vec<u8>> {
+        path.components()
+            .map(|component| path_bytes(Path::new(component.as_os_str())).into_owned())
+            .collect()
+    };
+    let candidate_parts = component_bytes(parent);
+    let wanted_parts = component_bytes(wanted);
     if wanted_parts.len() > candidate_parts.len() {
         return None;
     }
@@ -1922,87 +1815,29 @@ fn dirname_depth_for_candidate(
     Some((candidate_parts.len() - wanted_parts.len()) as u64)
 }
 
-#[cfg(unix)]
-fn path_component_bytes(component: std::path::Component<'_>) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-
-    component.as_os_str().as_bytes().to_vec()
-}
-
-#[cfg(not(unix))]
-fn path_component_bytes(component: std::path::Component<'_>) -> Vec<u8> {
-    component
-        .as_os_str()
-        .to_string_lossy()
-        .into_owned()
-        .into_bytes()
-}
-
 fn file_type_matches(file_type: std::fs::FileType, expected: FileTypeTerm) -> bool {
     match expected {
         FileTypeTerm::Directory => file_type.is_dir(),
         FileTypeTerm::File => file_type.is_file(),
         FileTypeTerm::Symlink => file_type.is_symlink(),
-        FileTypeTerm::Block => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileTypeExt;
-                file_type.is_block_device()
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        }
-        FileTypeTerm::Char => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileTypeExt;
-                file_type.is_char_device()
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        }
-        FileTypeTerm::Fifo => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileTypeExt;
-                file_type.is_fifo()
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        }
-        FileTypeTerm::Socket => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileTypeExt;
-                file_type.is_socket()
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        }
+        FileTypeTerm::Block => file_type.is_block_device(),
+        FileTypeTerm::Char => file_type.is_char_device(),
+        FileTypeTerm::Fifo => file_type.is_fifo(),
+        FileTypeTerm::Socket => file_type.is_socket(),
         FileTypeTerm::Door => false,
     }
 }
 
-fn query_parse_error(message: &str) -> Value {
-    json!({
-        "version": crate::PROTOCOL_VERSION,
-        "error": format!("watchman::QueryParseError: failed to parse query: {}", message),
-    })
+pub(crate) fn query_parse_error(message: &str) -> Value {
+    crate::protocol::command_error(&format!(
+        "watchman::QueryParseError: failed to parse query: {message}"
+    ))
 }
 
 fn query_exec_error(message: &str) -> Value {
-    json!({
-        "version": crate::PROTOCOL_VERSION,
-        "error": format!("watchman::QueryExecError: query failed: {}", message),
-    })
+    crate::protocol::command_error(&format!(
+        "watchman::QueryExecError: query failed: {message}"
+    ))
 }
 
 #[cfg(test)]
@@ -2010,129 +1845,137 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::Arc;
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    use crate::view::ExpensiveFieldCacheStats;
 
-    fn temp_root(label: &str) -> PathBuf {
-        let unique = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock before unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("watchman-query-{label}-{nanos}-{unique}"));
-        fs::create_dir_all(&path).expect("create temp root");
-        path
+    fn crawled_view(root: &Path) -> Arc<InMemoryView> {
+        let view = Arc::new(InMemoryView::new_pending(root.to_path_buf(), "test", 1));
+        view.reconcile_with_disk();
+        view
     }
 
-    fn sha1hex(contents: &str) -> String {
-        let mut hasher = Sha1::new();
-        hasher.update(contents.as_bytes());
-        hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    }
-
-    fn query_field_value(response: &Value, field: &str) -> Value {
+    fn field_value(view: &Arc<InMemoryView>, field: &str) -> Value {
+        let response = execute_query(view, &json!({"fields": ["name", field]}), None, None);
         response["files"][0][field].clone()
     }
 
-    #[test]
-    fn execute_query_retains_cookie_debug_for_internal_consumers() {
-        let root = temp_root("cookie-debug-internal");
-        let view = Arc::new(InMemoryView::new_pending(root.clone(), "test", 1));
-        view.reconcile_with_disk();
-        let cookie = root.join(".watchman-cookie-test-1");
-
-        let response = execute_query(
-            view,
-            &json!({"fields": ["name"]}),
-            None,
-            std::slice::from_ref(&cookie),
-            None,
-            false,
-        );
-
-        assert_eq!(
-            response["debug"]["cookie_files"],
-            json!([crate::protocol_value::path_value(&cookie)])
-        );
+    /// Sorted names matched by a query that selects only `name`.
+    fn matched_names(view: &Arc<InMemoryView>, mut query: Value) -> Vec<String> {
+        query["fields"] = json!(["name"]);
+        let response = execute_query(view, &query, None, None);
+        let mut names: Vec<String> = response["files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("query failed: {response}"))
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .expect("a lone field renders bare")
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
-    fn content_sha1hex_cache_hits_and_invalidates_on_metadata_change() {
-        let root = temp_root("content-sha1hex-cache");
-        let file = root.join("sample.txt");
-        fs::write(&file, "one").expect("write initial file");
+    fn time_fields_report_the_file_timestamps_in_each_unit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        let file = fs::File::create(&path).unwrap();
+        // Distinct, non-zero sub-second parts so a swapped unit or timestamp
+        // changes the value.
+        let epoch = std::time::SystemTime::UNIX_EPOCH;
+        file.set_times(
+            fs::FileTimes::new()
+                .set_modified(epoch + Duration::new(1_700_000_000, 123_456_789))
+                .set_accessed(epoch + Duration::new(1_600_000_000, 987_654_321)),
+        )
+        .unwrap();
+        drop(file);
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let view = crawled_view(root.path());
 
-        let view = Arc::new(InMemoryView::new_pending(root.clone(), "test", 1));
-        view.reconcile_with_disk();
+        let timestamps = [
+            ("mtime", metadata.mtime(), metadata.mtime_nsec()),
+            ("ctime", metadata.ctime(), metadata.ctime_nsec()),
+            ("atime", metadata.atime(), metadata.atime_nsec()),
+        ];
+        for (prefix, secs, nanos) in timestamps {
+            let scaled = |per_second: i64| secs * per_second + nanos / (1_000_000_000 / per_second);
+            assert_eq!(field_value(&view, prefix), json!(secs), "{prefix}");
+            assert_eq!(
+                field_value(&view, &format!("{prefix}_ms")),
+                json!(scaled(1_000)),
+                "{prefix}_ms"
+            );
+            assert_eq!(
+                field_value(&view, &format!("{prefix}_us")),
+                json!(scaled(1_000_000)),
+                "{prefix}_us"
+            );
+            assert_eq!(
+                field_value(&view, &format!("{prefix}_ns")),
+                json!(scaled(1_000_000_000)),
+                "{prefix}_ns"
+            );
+            let float = field_value(&view, &format!("{prefix}_f")).as_f64().unwrap();
+            #[expect(clippy::cast_precision_loss, reason = "fixture values fit in f64")]
+            let expected = secs as f64 + nanos as f64 / 1e9;
+            assert!((float - expected).abs() < 1e-6, "{prefix}_f: {float}");
+        }
+        assert_eq!(field_value(&view, "mtime_ms"), json!(1_700_000_000_123_i64));
+    }
 
-        let query = json!({"fields": ["name", "content.sha1hex"]});
-        let first = execute_query(Arc::clone(&view), &query, None, &[], None, false);
-        assert_eq!(
-            query_field_value(&first, "content.sha1hex"),
-            json!("fe05bcdcdc4928012781a5f1a2a77cbb5398e106")
-        );
-
+    #[test]
+    fn content_sha1hex_is_cached_until_the_file_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("sample.txt");
+        fs::write(&file, "one").unwrap();
+        let view = crawled_view(root.path());
         let caches = view.expensive_field_caches();
-        assert_eq!(
-            caches.sha1hex_stats(),
-            crate::view::ExpensiveFieldCacheStats {
-                items: 1,
-                max_items: 256,
-                hits: 0,
-                misses: 1,
-                evictions: 0,
-            }
-        );
 
-        let second = execute_query(Arc::clone(&view), &query, None, &[], None, false);
-        assert_eq!(
-            query_field_value(&second, "content.sha1hex"),
-            json!(sha1hex("one"))
-        );
-        assert_eq!(
-            caches.sha1hex_stats(),
-            crate::view::ExpensiveFieldCacheStats {
-                items: 1,
-                max_items: 256,
-                hits: 1,
-                misses: 1,
-                evictions: 0,
-            }
-        );
-
-        std::thread::sleep(Duration::from_millis(5));
-        fs::write(&file, "two").expect("rewrite file with new contents");
-        view.reconcile_with_disk();
-
-        let third = execute_query(Arc::clone(&view), &query, None, &[], None, false);
-        assert_eq!(
-            query_field_value(&third, "content.sha1hex"),
-            json!(sha1hex("two"))
-        );
-
+        for _ in 0..2 {
+            assert_eq!(
+                field_value(&view, "content.sha1hex"),
+                json!("fe05bcdcdc4928012781a5f1a2a77cbb5398e106")
+            );
+        }
         let stats = caches.sha1hex_stats();
-        assert_eq!(stats.hits, 1);
-        assert_eq!(stats.misses, 2);
-        assert!(stats.items >= 1);
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+
+        // A different size changes the cache key without depending on
+        // timestamp granularity.
+        fs::write(&file, "three").unwrap();
+        view.reconcile_with_disk();
+        assert_eq!(
+            field_value(&view, "content.sha1hex"),
+            json!("b802f384302cb24fbab0a44997e820bf2e8507bb")
+        );
+        assert_eq!(caches.sha1hex_stats().misses, 2);
     }
 
     #[test]
-    fn content_sha1hex_cache_can_be_disabled_with_zero_items() {
-        let root = temp_root("content-sha1hex-cache-disabled");
-        let file = root.join("sample.txt");
-        fs::write(&file, "one").expect("write initial file");
+    fn content_sha1hex_hashes_files_larger_than_one_read() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("big.bin"), vec![b'a'; 200_000]).unwrap();
+        let view = crawled_view(root.path());
 
+        assert_eq!(
+            field_value(&view, "content.sha1hex"),
+            json!("ec99adda39f462070e2c7ecbc8433e70dc9fb54c")
+        );
+    }
+
+    #[test]
+    fn content_sha1hex_is_not_cached_with_zero_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("sample.txt"), "one").unwrap();
         let view = Arc::new(InMemoryView::new_pending_with_cache_limits(
-            root.clone(),
+            root.path().to_path_buf(),
             "test",
             1,
             0,
@@ -2140,86 +1983,134 @@ mod tests {
         ));
         view.reconcile_with_disk();
 
-        let query = json!({"fields": ["name", "content.sha1hex"]});
-        let first = execute_query(Arc::clone(&view), &query, None, &[], None, false);
+        for _ in 0..2 {
+            assert_eq!(
+                field_value(&view, "content.sha1hex"),
+                json!("fe05bcdcdc4928012781a5f1a2a77cbb5398e106")
+            );
+        }
         assert_eq!(
-            query_field_value(&first, "content.sha1hex"),
-            json!(sha1hex("one"))
+            view.expensive_field_caches().sha1hex_stats(),
+            ExpensiveFieldCacheStats {
+                items: 0,
+                max_items: 0,
+                hits: 0,
+                misses: 2,
+                evictions: 0,
+            }
         );
-
-        let second = execute_query(Arc::clone(&view), &query, None, &[], None, false);
-        assert_eq!(
-            query_field_value(&second, "content.sha1hex"),
-            json!(sha1hex("one"))
-        );
-
-        let stats = view.expensive_field_caches().sha1hex_stats();
-        assert_eq!(stats.items, 0);
-        assert_eq!(stats.max_items, 0);
-        assert_eq!(stats.hits, 0);
-        assert_eq!(stats.misses, 2);
-        assert_eq!(stats.evictions, 0);
     }
 
     #[cfg(unix)]
     #[test]
-    fn symlink_target_cache_hits_and_invalidates_on_metadata_change() {
-        let root = temp_root("symlink-target-cache");
-        let link = root.join("current");
-        symlink("target-a", &link).expect("create initial symlink");
-
-        let view = Arc::new(InMemoryView::new_pending(root.clone(), "test", 1));
-        view.reconcile_with_disk();
-
-        let query = json!({"fields": ["name", "symlink_target"]});
-        let first = execute_query(Arc::clone(&view), &query, None, &[], None, false);
-        assert_eq!(
-            query_field_value(&first, "symlink_target"),
-            json!("target-a")
-        );
-
+    fn symlink_target_is_cached_until_the_link_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("current");
+        symlink("target-a", &link).unwrap();
+        let view = crawled_view(root.path());
         let caches = view.expensive_field_caches();
-        assert_eq!(
-            caches.symlink_target_stats(),
-            crate::view::ExpensiveFieldCacheStats {
-                items: 1,
-                max_items: 256,
-                hits: 0,
-                misses: 1,
-                evictions: 0,
-            }
-        );
 
-        let second = execute_query(Arc::clone(&view), &query, None, &[], None, false);
-        assert_eq!(
-            query_field_value(&second, "symlink_target"),
-            json!("target-a")
-        );
-        assert_eq!(
-            caches.symlink_target_stats(),
-            crate::view::ExpensiveFieldCacheStats {
-                items: 1,
-                max_items: 256,
-                hits: 1,
-                misses: 1,
-                evictions: 0,
-            }
-        );
-
-        std::thread::sleep(Duration::from_millis(5));
-        fs::remove_file(&link).expect("remove symlink before retargeting");
-        symlink("target-b", &link).expect("retarget symlink");
-        view.reconcile_with_disk();
-
-        let third = execute_query(Arc::clone(&view), &query, None, &[], None, false);
-        assert_eq!(
-            query_field_value(&third, "symlink_target"),
-            json!("target-b")
-        );
-
+        for _ in 0..2 {
+            assert_eq!(field_value(&view, "symlink_target"), json!("target-a"));
+        }
         let stats = caches.symlink_target_stats();
-        assert_eq!(stats.hits, 1);
-        assert_eq!(stats.misses, 2);
-        assert!(stats.items >= 1);
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+
+        // A longer target changes the symlink's size, hence its cache key.
+        fs::remove_file(&link).unwrap();
+        symlink("target-bb", &link).unwrap();
+        view.reconcile_with_disk();
+        assert_eq!(field_value(&view, "symlink_target"), json!("target-bb"));
+        assert_eq!(caches.symlink_target_stats().misses, 2);
+    }
+
+    #[test]
+    fn glob_matches_non_ascii_names() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("caf\u{e9}.txt"), "").unwrap();
+        fs::write(root.path().join("cafe.txt"), "").unwrap();
+        let view = crawled_view(root.path());
+
+        assert_eq!(
+            matched_names(&view, json!({"glob": ["caf\u{e9}.*"]})),
+            ["caf\u{e9}.txt"]
+        );
+        assert_eq!(
+            matched_names(
+                &view,
+                json!({"expression": ["match", "caf\u{e9}.txt", "wholename"]})
+            ),
+            ["caf\u{e9}.txt"]
+        );
+    }
+
+    #[test]
+    fn glob_star_stays_within_a_component_and_double_star_crosses_them() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("a/b")).unwrap();
+        fs::write(root.path().join("top.rs"), "").unwrap();
+        fs::write(root.path().join("a/mid.rs"), "").unwrap();
+        fs::write(root.path().join("a/b/deep.rs"), "").unwrap();
+        let view = crawled_view(root.path());
+        let glob = |pattern: &str| matched_names(&view, json!({"glob": [pattern]}));
+
+        assert_eq!(glob("*.rs"), ["top.rs"]);
+        assert_eq!(glob("**/*.rs"), ["a/b/deep.rs", "a/mid.rs", "top.rs"]);
+        assert_eq!(glob("a/*.rs"), ["a/mid.rs"]);
+        assert_eq!(glob("a?mid.rs"), [] as [std::string::String; 0]);
+    }
+
+    #[test]
+    fn glob_skips_dotfiles_unless_asked_or_named() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".hidden.rs"), "").unwrap();
+        fs::write(root.path().join("shown.rs"), "").unwrap();
+        let view = crawled_view(root.path());
+
+        assert_eq!(
+            matched_names(&view, json!({"glob": ["*.rs"]})),
+            ["shown.rs"]
+        );
+        assert_eq!(
+            matched_names(&view, json!({"glob": [".*.rs"]})),
+            [".hidden.rs"]
+        );
+        assert_eq!(
+            matched_names(
+                &view,
+                json!({"glob": ["*.rs"], "glob_includedotfiles": true})
+            ),
+            [".hidden.rs", "shown.rs"]
+        );
+    }
+
+    #[test]
+    fn glob_backslash_escapes_unless_noescape() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a*b"), "").unwrap();
+        fs::write(root.path().join("axb"), "").unwrap();
+        let view = crawled_view(root.path());
+
+        assert_eq!(matched_names(&view, json!({"glob": ["a\\*b"]})), ["a*b"]);
+        assert_eq!(
+            matched_names(&view, json!({"glob": ["a*b"]})),
+            ["a*b", "axb"]
+        );
+    }
+
+    #[test]
+    fn pcre_expression_reports_invalid_patterns_when_the_query_is_parsed() {
+        let response = execute_query(
+            &InMemoryView::new_pending("/nonexistent", "test", 1),
+            &json!({"expression": ["pcre", "("]}),
+            None,
+            None,
+        );
+
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("invalid pcre"))
+        );
     }
 }

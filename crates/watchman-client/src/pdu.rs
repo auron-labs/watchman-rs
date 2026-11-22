@@ -29,7 +29,6 @@ pub struct WatchListResponse {
     pub roots: Vec<PathBuf>,
 }
 
-/// The `get-sockname` command response
 #[derive(Deserialize, Debug)]
 pub struct GetSockNameResponse {
     pub version: String,
@@ -38,24 +37,23 @@ pub struct GetSockNameResponse {
     pub error: Option<String>,
 }
 
-/// The `clock` command response
 #[derive(Deserialize, Debug)]
 pub struct ClockResponse {
     pub version: String,
     pub clock: ClockSpec,
 }
 
-/// The `clock` command request.
 #[derive(Serialize, Debug)]
 pub struct ClockRequest(pub &'static str, pub PathBuf, pub ClockRequestParams);
 
+/// The server synchronizes a `clock` request only when `sync_timeout` is
+/// present, so it is the disabled form that is omitted.
 #[derive(Serialize, Debug)]
 pub struct ClockRequestParams {
     #[serde(skip_serializing_if = "SyncTimeout::is_disabled", default)]
     pub sync_timeout: SyncTimeout,
 }
 
-/// The `get-config` command request
 #[derive(Serialize, Debug)]
 pub struct GetConfigRequest(pub &'static str, pub PathBuf);
 
@@ -68,7 +66,6 @@ pub struct WatchmanConfig {
     pub ignore_dirs: Option<Vec<PathBuf>>,
 }
 
-/// The `get-config` command response
 #[derive(Deserialize, Debug)]
 pub struct GetConfigResponse {
     pub version: String,
@@ -86,26 +83,22 @@ pub struct StateEnterLeaveParams<'a> {
     pub sync_timeout: SyncTimeout,
 }
 
-/// The `state-enter` or `state-leave` request.
-/// You should use `Client::state_enter` rather than directly constructing
-/// this type.
+/// You should use `Client::state_enter` or `Client::state_leave` rather than
+/// directly constructing this type.
 #[derive(Serialize, Debug)]
 pub struct StateEnterLeaveRequest<'a>(pub &'static str, pub PathBuf, pub StateEnterLeaveParams<'a>);
 
-/// The `state-enter` response
 #[derive(Deserialize, Debug)]
 pub struct StateEnterLeaveResponse {
     /// The watchman server version
     pub version: String,
 }
 
-/// The `watch-project` command request.
-/// You should use `Client::resolve_root` rather than directly
-/// constructing this type.
+/// You should use `Client::resolve_root` rather than directly constructing
+/// this type.
 #[derive(Serialize, Debug)]
 pub struct WatchProjectRequest(pub &'static str, pub PathBuf);
 
-/// The `watch-project` response
 #[derive(Deserialize, Debug)]
 pub struct WatchProjectResponse {
     /// The watchman server version
@@ -129,28 +122,30 @@ pub enum PathGeneratorElement {
     ConstrainedDepth { path: PathBuf, depth: i64 },
 }
 
-/// The `query` request
 #[derive(Serialize, Clone, Debug)]
 pub struct QueryRequest(pub &'static str, pub PathBuf, pub QueryRequestCommon);
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[expect(clippy::trivially_copy_pass_by_ref)]
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// The server default for the cookie synchronization timeout. A request omits
+/// `sync_timeout` when it is `SyncTimeout::Default`, so this must equal the
+/// value the server assumes in that case.
+const DEFAULT_SYNC_TIMEOUT_MS: i64 = 60_000;
+
+fn duration_to_millis(duration: std::time::Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(into = "i64")]
 pub struct SettleDurationMs(pub std::time::Duration);
 
-impl From<std::time::Duration> for SettleDurationMs {
-    fn from(duration: std::time::Duration) -> Self {
-        Self(duration)
-    }
-}
-
 impl From<SettleDurationMs> for i64 {
     fn from(val: SettleDurationMs) -> Self {
-        val.0.as_millis() as i64
+        duration_to_millis(val.0)
     }
 }
 
@@ -199,15 +194,18 @@ impl From<std::time::Duration> for SyncTimeout {
 impl From<SyncTimeout> for i64 {
     fn from(val: SyncTimeout) -> Self {
         match val {
-            SyncTimeout::Default => 60_000,
+            SyncTimeout::Default => DEFAULT_SYNC_TIMEOUT_MS,
             SyncTimeout::DisableCookie => 0,
-            SyncTimeout::Duration(d) => d.as_millis() as i64,
+            SyncTimeout::Duration(d) => duration_to_millis(d),
         }
     }
 }
 
-/// The query parameters.
 #[derive(Serialize, Default, Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a distinct Watchman query field"
+)]
 pub struct QueryRequestCommon {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glob: Option<Vec<String>>,
@@ -255,7 +253,6 @@ pub struct QueryDebugInfo {
     pub cookie_files: Option<Vec<PathBuf>>,
 }
 
-/// Holds the result of a query.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(bound(deserialize = "F: Deserialize<'de>"))]
 pub struct QueryResult<F>
@@ -313,7 +310,7 @@ pub struct SubscribeCommand(
 #[derive(Deserialize, Debug)]
 pub struct SubscribeResponse {
     pub version: String,
-    #[allow(unused)]
+    #[expect(unused)]
     subscribe: String,
     pub clock: Clock,
     #[serde(default, rename = "asserted-states")]
@@ -358,6 +355,7 @@ pub enum TriggerStdinConfig {
 }
 
 impl TriggerStdinConfig {
+    #[expect(clippy::ref_option, reason = "serde's serialize_with signature")]
     fn serialize<S>(this: &Option<Self>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -449,14 +447,6 @@ impl ClockSpec {
     pub fn null() -> Self {
         Self::StringClock("c:0:0".to_string())
     }
-
-    pub fn named_cursor(cursor: &str) -> Self {
-        Self::StringClock(format!("n:{}", cursor))
-    }
-
-    pub fn unix_timestamp(time_t: i64) -> Self {
-        Self::UnixTimestamp(time_t)
-    }
 }
 
 impl From<ClockSpec> for Value {
@@ -524,7 +514,7 @@ pub enum ContentSha1Hex {
 /// }
 /// ```
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
-#[serde(from = "String", into = "String")]
+#[serde(try_from = "String", into = "String")]
 pub enum FileType {
     BlockSpecial,
     CharSpecial,
@@ -539,13 +529,25 @@ pub enum FileType {
 
 impl fmt::Display for FileType {
     fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-        f.write_str(&String::from(*self))
+        f.write_str(match self {
+            Self::BlockSpecial => "b",
+            Self::CharSpecial => "c",
+            Self::Directory => "d",
+            Self::Regular => "f",
+            Self::Fifo => "p",
+            Self::Symlink => "l",
+            Self::Socket => "s",
+            Self::SolarisDoor => "D",
+            Self::Unknown => "?",
+        })
     }
 }
 
-impl From<String> for FileType {
-    fn from(s: String) -> Self {
-        match s.as_ref() {
+impl TryFrom<String> for FileType {
+    type Error = String;
+
+    fn try_from(code: String) -> Result<Self, String> {
+        Ok(match code.as_str() {
             "b" => Self::BlockSpecial,
             "c" => Self::CharSpecial,
             "d" => Self::Directory,
@@ -555,25 +557,14 @@ impl From<String> for FileType {
             "s" => Self::Socket,
             "D" => Self::SolarisDoor,
             "?" => Self::Unknown,
-            unknown => panic!("Watchman Server returned impossible file type {}", unknown),
-        }
+            _ => return Err(format!("unknown Watchman file type {code:?}")),
+        })
     }
 }
 
 impl From<FileType> for String {
-    fn from(val: FileType) -> Self {
-        match val {
-            FileType::BlockSpecial => "b",
-            FileType::CharSpecial => "c",
-            FileType::Directory => "d",
-            FileType::Regular => "f",
-            FileType::Fifo => "p",
-            FileType::Symlink => "l",
-            FileType::Socket => "s",
-            FileType::SolarisDoor => "D",
-            FileType::Unknown => "?",
-        }
-        .to_string()
+    fn from(file_type: FileType) -> Self {
+        file_type.to_string()
     }
 }
 
@@ -584,6 +575,7 @@ mod tests {
     use serde_bser::value::Value;
 
     use super::*;
+    use crate::fields::{FileTypeField, NameField, QueryFieldList, QueryFieldName};
     fn convert_bser_value<T>(input: Value) -> T
     where
         T: serde::de::DeserializeOwned,
@@ -620,5 +612,86 @@ mod tests {
     fn test_content_sha1hex_none() {
         let value: ContentSha1Hex = convert_bser_value(Value::Null);
         assert_eq!(value, ContentSha1Hex::None);
+    }
+
+    #[test]
+    fn file_type_codes_round_trip_and_display() {
+        for (code, expected) in [
+            ("b", "BlockSpecial"),
+            ("c", "CharSpecial"),
+            ("d", "Directory"),
+            ("f", "Regular"),
+            ("p", "Fifo"),
+            ("l", "Symlink"),
+            ("s", "Socket"),
+            ("D", "SolarisDoor"),
+            ("?", "Unknown"),
+        ] {
+            let file_type: FileType = convert_bser_value(code.into());
+            assert_eq!(format!("{file_type:?}"), expected);
+            assert_eq!(file_type.to_string(), code);
+            let encoded = serde_bser::ser::serialize(Vec::new(), file_type).unwrap();
+            let round_trip: String = serde_bser::from_slice(&encoded).unwrap();
+            assert_eq!(round_trip, code);
+        }
+    }
+
+    crate::query_result_type! {
+        struct NameAndType {
+            name: NameField,
+            kind: FileTypeField,
+        }
+    }
+
+    fn file_codes(rows: Vec<NameAndType>) -> Vec<(String, String)> {
+        rows.into_iter()
+            .map(|row| {
+                let name = row.name.into_inner().display().to_string();
+                (name, row.kind.into_inner().to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn file_type_decodes_from_v1_byte_string_objects() {
+        let row = HashMap::from([
+            ("name", Value::ByteString("a".into())),
+            ("type", Value::ByteString("f".into())),
+        ]);
+        let frame = serde_bser::ser::serialize_v1(Vec::new(), vec![row]).unwrap();
+        let rows: Vec<NameAndType> = serde_bser::from_slice(&frame).unwrap();
+        assert_eq!(file_codes(rows), [("a".to_string(), "f".to_string())]);
+    }
+
+    #[test]
+    fn file_type_decodes_from_byte_string_template_rows() {
+        // Template with keys "name" and "type" and two rows of byte strings.
+        let mut payload = b"\x0b\x00\x03\x02\x02\x03\x04name\x02\x03\x04type\x03\x02".to_vec();
+        payload.extend_from_slice(b"\x02\x03\x01a\x02\x03\x01f\x02\x03\x02bc\x02\x03\x01d");
+        let mut frame = b"\x00\x02\x00\x00\x00\x00\x03".to_vec();
+        frame.push(u8::try_from(payload.len()).unwrap());
+        frame.extend_from_slice(&payload);
+
+        let rows: Vec<NameAndType> = serde_bser::from_slice(&frame).unwrap();
+        assert_eq!(
+            file_codes(rows),
+            [
+                ("a".to_string(), "f".to_string()),
+                ("bc".to_string(), "d".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_file_type_is_a_deserialize_error() {
+        let encoded = serde_bser::ser::serialize(Vec::new(), "x").unwrap();
+        assert!(serde_bser::from_slice::<FileType>(&encoded).is_err());
+    }
+
+    #[test]
+    fn sync_timeout_durations_convert_to_saturating_milliseconds() {
+        let millis = |duration| i64::from(SyncTimeout::Duration(duration));
+        assert_eq!(millis(std::time::Duration::from_millis(250)), 250);
+        assert_eq!(millis(std::time::Duration::MAX), i64::MAX);
     }
 }

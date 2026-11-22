@@ -5,51 +5,40 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::error::Error as _;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[cfg(windows)]
 use anyhow::Context;
-use clap::{Args as ClapArgs, Parser, Subcommand};
+use clap::error::{ContextKind, ErrorKind};
+use clap::{ArgAction, Args as ClapArgs, Parser, Subcommand, ValueEnum};
 
 use crate::audit::AuditCmd;
 use crate::diag::DiagCmd;
+use crate::logging::LogLevel;
 use crate::rage::RageCmd;
 
+// The flags `spawn_background` forwards to the re-exec'd daemon. They must
+// name flags of `DaemonArgs`.
 pub const FOREGROUND: &str = "--foreground";
-pub const FOREGROUND_SHORT: &str = "-f";
-pub const INETD: &str = "--inetd";
-pub const NO_SPAWN: &str = "--no-spawn";
-pub const NO_LOCAL: &str = "--no-local";
 pub const NO_SITE_SPAWNER: &str = "--no-site-spawner";
-pub const NO_SITE_SPAWNER_SHORT: &str = "-S";
-pub const SOCKNAME: &str = "--sockname";
-pub const SOCKNAME_SHORT: &str = "-U";
 pub const UNIX_LISTENER_PATH: &str = "--unix-listener-path";
-pub const UNIX_LISTENER_PATH_SHORT: &str = "-u";
 pub const NAMED_PIPE_PATH: &str = "--named-pipe-path";
 pub const LOGFILE: &str = "--logfile";
-pub const LOGFILE_SHORT: &str = "-o";
 pub const STARTUP_LOG_LEVEL: &str = "--log-level";
 pub const VERBOSE: &str = "--verbose";
 pub const STATEFILE: &str = "--statefile";
 pub const PIDFILE: &str = "--pidfile";
 pub const NO_SAVE_STATE: &str = "--no-save-state";
-pub const NO_SAVE_STATE_SHORT: &str = "-n";
 
-const OUTPUT_ENCODING: &str = "--output-encoding";
-const SERVER_ENCODING: &str = "--server-encoding";
-const PRETTY: &str = "--pretty";
-const NO_PRETTY: &str = "--no-pretty";
-const PERSISTENT: &str = "--persistent";
-const PERSISTENT_SHORT: &str = "-p";
-const JSON_COMMAND: &str = "--json-command";
-const JSON_COMMAND_SHORT: &str = "-j";
-
-#[derive(Debug)]
+#[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(about = "Audit Watchman's in-memory database with the filesystem")]
     Audit(AuditCmd),
+    #[command(about = "Collect a diagnostic report from the running Watchman service")]
     Diag(DiagCmd),
+    #[command(about = "Legacy diagnostic command; use `watchman diag` for shareable diagnostics")]
     Rage(RageCmd),
 }
 
@@ -60,20 +49,18 @@ pub enum Invocation {
     Request(RequestCommand),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RequestOutputEncoding {
+/// Wire encoding named by `--server-encoding` and `--output-encoding`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum RequestEncoding {
     Json,
     Bser,
     BserV2,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RequestServerEncoding {
-    Json,
-    Bser,
-    BserV2,
-}
-
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent command-line switch"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestCommand {
     pub command: String,
@@ -82,15 +69,15 @@ pub struct RequestCommand {
     pub sockname: Option<PathBuf>,
     pub named_pipe_path: Option<PathBuf>,
     pub logfile: Option<PathBuf>,
-    pub log_level: Option<crate::logging::LogLevel>,
+    pub log_level: Option<LogLevel>,
     pub verbose: bool,
     pub statefile: Option<PathBuf>,
     pub no_save_state: bool,
     pub pidfile: Option<PathBuf>,
     pub no_site_spawner: bool,
-    pub server_encoding: RequestServerEncoding,
+    pub server_encoding: RequestEncoding,
     pub server_encoding_explicit: bool,
-    pub output_encoding: RequestOutputEncoding,
+    pub output_encoding: RequestEncoding,
     pub output_encoding_explicit: bool,
     pub pretty: bool,
     pub persistent: bool,
@@ -98,6 +85,10 @@ pub struct RequestCommand {
     pub no_local: bool,
 }
 
+/// Daemon flags and the audit/diag/rage subcommands. Client requests
+/// (`watchman [OPTIONS] COMMAND [ARGS...]`) are parsed by
+/// [`parse_compat_invocation`], which callers try when this grammar rejects
+/// the argv.
 #[derive(Parser, Debug)]
 #[command(
     about = "Watchman client, daemon, and diagnostic commands",
@@ -116,32 +107,17 @@ Client options:
 )]
 pub struct Cli {
     #[command(subcommand)]
-    command: Option<CliCommand>,
+    command: Option<Command>,
 
     #[command(flatten)]
     daemon: DaemonArgs,
 }
 
-#[derive(Subcommand, Debug)]
-enum CliCommand {
-    #[command(
-        name = "audit",
-        about = "Audit Watchman's in-memory database with the filesystem"
-    )]
-    Audit(AuditCmd),
-    #[command(
-        name = "diag",
-        about = "Collect a diagnostic report from the running Watchman service"
-    )]
-    Diag(DiagCmd),
-    #[command(
-        name = "rage",
-        about = "Legacy diagnostic command; use `watchman diag` for shareable diagnostics"
-    )]
-    Rage(RageCmd),
-}
-
-#[derive(Clone, Debug, Default, ClapArgs)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent command-line switch"
+)]
+#[derive(Clone, Debug, Default, PartialEq, ClapArgs)]
 struct DaemonArgs {
     #[arg(short = 'f', long = "foreground")]
     foreground: bool,
@@ -167,8 +143,8 @@ struct DaemonArgs {
     #[arg(short = 'o', long = "logfile")]
     logfile: Option<PathBuf>,
 
-    #[arg(long = "log-level")]
-    log_level: Option<u8>,
+    #[arg(long = "log-level", value_parser = parse_startup_log_level)]
+    log_level: Option<LogLevel>,
 
     #[arg(long = "verbose")]
     verbose: bool,
@@ -183,88 +159,124 @@ struct DaemonArgs {
     pidfile: Option<PathBuf>,
 }
 
-impl Cli {
-    pub fn from_iter_safe<I, T>(iter: I) -> Result<Self, clap::Error>
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<std::ffi::OsString> + Clone,
-    {
-        Self::try_parse_from(iter)
-    }
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent command-line switch"
+)]
+/// Client-only flags. The encodings stay as text so an invalid value is
+/// reported as a request error (exit status 64) rather than a clap usage error.
+#[derive(Clone, Debug, Default, PartialEq, ClapArgs)]
+struct ClientArgs {
+    #[arg(short = 'j', long = "json-command")]
+    json_command: bool,
 
+    #[arg(short = 'p', long = "persistent")]
+    persistent: bool,
+
+    #[arg(long = "pretty", overrides_with = "no_pretty")]
+    pretty: bool,
+
+    #[arg(long = "no-pretty", overrides_with = "pretty")]
+    no_pretty: bool,
+
+    #[arg(long = "no-local")]
+    no_local: bool,
+
+    #[arg(long = "server-encoding")]
+    server_encoding: Option<String>,
+
+    #[arg(long = "output-encoding")]
+    output_encoding: Option<String>,
+}
+
+/// A client request. Options may appear before or after the command name.
+#[derive(Parser, Debug)]
+#[command(args_override_self = true)]
+struct RequestCli {
+    #[command(flatten)]
+    daemon: DaemonArgs,
+
+    #[command(flatten)]
+    client: ClientArgs,
+
+    #[arg(action = ArgAction::Append)]
+    request: Vec<OsString>,
+}
+
+impl Cli {
     pub fn into_invocation(self) -> anyhow::Result<Invocation> {
         match self.command {
             Some(command) => {
                 if self.daemon.has_any() {
                     anyhow::bail!("daemon flags cannot be combined with subcommands");
                 }
-
-                Ok(Invocation::Command(match command {
-                    CliCommand::Audit(cmd) => Command::Audit(cmd),
-                    CliCommand::Diag(cmd) => Command::Diag(cmd),
-                    CliCommand::Rage(cmd) => Command::Rage(cmd),
-                }))
+                Ok(Invocation::Command(command))
             }
-            None => {
-                if self.daemon.foreground || self.daemon.inetd {
-                    Ok(Invocation::Daemon(self.daemon.try_into()?))
-                } else {
-                    Ok(Invocation::Request(self.daemon.into_null_request()?))
-                }
+            None if self.daemon.foreground || self.daemon.inetd => {
+                Ok(Invocation::Daemon(self.daemon.try_into()?))
             }
+            None => self
+                .daemon
+                .into_request(&ClientArgs::default(), String::new(), Vec::new())
+                .map(Invocation::Request),
         }
     }
 }
 
 impl DaemonArgs {
     fn has_any(&self) -> bool {
-        self.foreground
-            || self.inetd
-            || self.no_site_spawner
-            || self.no_spawn
-            || self.sockname.is_some()
-            || self.unix_listener_path.is_some()
-            || self.named_pipe_path.is_some()
-            || self.logfile.is_some()
-            || self.log_level.is_some()
-            || self.verbose
-            || self.statefile.is_some()
-            || self.no_save_state
-            || self.pidfile.is_some()
+        *self != Self::default()
     }
 
-    fn into_null_request(self) -> anyhow::Result<RequestCommand> {
-        let sockname = match (self.sockname, self.unix_listener_path) {
+    /// `--sockname` and `--unix-listener-path` are aliases for one path.
+    fn listener_path(&self) -> anyhow::Result<Option<PathBuf>> {
+        match (&self.sockname, &self.unix_listener_path) {
             (Some(sockname), Some(unix_listener_path)) if sockname != unix_listener_path => {
                 anyhow::bail!(
                     "--sockname and --unix-listener-path must point to the same path when both are provided"
                 )
             }
-            (Some(sockname), _) => Some(sockname),
-            (None, unix_listener_path) => unix_listener_path,
-        };
+            (sockname, unix_listener_path) => {
+                Ok(sockname.clone().or_else(|| unix_listener_path.clone()))
+            }
+        }
+    }
+
+    fn into_request(
+        self,
+        client: &ClientArgs,
+        command: String,
+        args: Vec<String>,
+    ) -> anyhow::Result<RequestCommand> {
+        let server_encoding = parse_encoding(client.server_encoding.as_deref())?;
+        let output_encoding = parse_encoding(client.output_encoding.as_deref())?;
+        if client.pretty
+            && output_encoding.is_some_and(|encoding| encoding != RequestEncoding::Json)
+        {
+            anyhow::bail!("--pretty cannot be combined with non-JSON output encoding");
+        }
 
         Ok(RequestCommand {
-            command: String::new(),
-            args: Vec::new(),
-            json_stdin: false,
-            sockname,
+            command,
+            args,
+            json_stdin: client.json_command,
+            sockname: self.listener_path()?,
             named_pipe_path: select_named_pipe_path(self.named_pipe_path)?,
             logfile: self.logfile,
-            log_level: parse_startup_log_level(self.log_level)?,
+            log_level: self.log_level,
             verbose: self.verbose,
             statefile: self.statefile,
             no_save_state: self.no_save_state,
             pidfile: self.pidfile,
             no_site_spawner: self.no_site_spawner,
-            server_encoding: RequestServerEncoding::Bser,
-            server_encoding_explicit: false,
-            output_encoding: RequestOutputEncoding::Json,
-            output_encoding_explicit: false,
-            pretty: false,
-            persistent: false,
+            server_encoding: server_encoding.unwrap_or(RequestEncoding::Bser),
+            server_encoding_explicit: server_encoding.is_some(),
+            output_encoding: output_encoding.unwrap_or(RequestEncoding::Json),
+            output_encoding_explicit: output_encoding.is_some(),
+            pretty: client.pretty,
+            persistent: client.persistent,
             no_spawn: self.no_spawn,
-            no_local: false,
+            no_local: client.no_local,
         })
     }
 }
@@ -273,16 +285,7 @@ impl TryFrom<DaemonArgs> for Args {
     type Error = anyhow::Error;
 
     fn try_from(args: DaemonArgs) -> Result<Self, Self::Error> {
-        let unix_listener_path = match (args.sockname, args.unix_listener_path, args.inetd) {
-            (Some(sockname), Some(unix_listener_path), _) if sockname != unix_listener_path => {
-                anyhow::bail!(
-                    "--sockname and --unix-listener-path must point to the same path when both are provided"
-                )
-            }
-            (Some(sockname), _, _) => sockname,
-            (_, Some(unix_listener_path), _) => unix_listener_path,
-            (None, None, _) => default_socket_path(),
-        };
+        let unix_listener_path = args.listener_path()?.unwrap_or_else(default_socket_path);
 
         Ok(Self {
             foreground: args.foreground,
@@ -291,7 +294,7 @@ impl TryFrom<DaemonArgs> for Args {
             unix_listener_path,
             named_pipe_path: select_named_pipe_path(args.named_pipe_path)?,
             logfile: args.logfile,
-            log_level: parse_startup_log_level(args.log_level)?,
+            log_level: args.log_level,
             verbose: args.verbose,
             statefile: args.statefile,
             no_save_state: args.no_save_state,
@@ -300,6 +303,10 @@ impl TryFrom<DaemonArgs> for Args {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent command-line switch"
+)]
 #[derive(Clone, Debug)]
 pub struct Args {
     pub foreground: bool,
@@ -308,586 +315,161 @@ pub struct Args {
     pub unix_listener_path: PathBuf,
     pub named_pipe_path: Option<PathBuf>,
     pub logfile: Option<PathBuf>,
-    pub log_level: Option<crate::logging::LogLevel>,
+    pub log_level: Option<LogLevel>,
     pub verbose: bool,
     pub statefile: Option<PathBuf>,
     pub no_save_state: bool,
     pub pidfile: Option<PathBuf>,
 }
 
-impl Args {
-    pub fn parse<I>(mut argv: I) -> anyhow::Result<Self>
-    where
-        I: Iterator<Item = String>,
-    {
-        let _bin = argv.next();
-        let mut foreground = false;
-        let mut inetd = false;
-        let mut no_site_spawner = false;
-        let mut no_spawn = false;
-        let mut unix_listener_path = None;
-        let mut named_pipe_path = None;
-        let mut logfile = None;
-        let mut log_level = None;
-        let mut verbose = false;
-        let mut statefile = None;
-        let mut no_save_state = false;
-        let mut pidfile = None;
-
-        while let Some(arg) = argv.next() {
-            if arg == FOREGROUND || arg == FOREGROUND_SHORT {
-                foreground = true;
-                continue;
-            }
-            if arg == INETD {
-                inetd = true;
-                continue;
-            }
-            if arg == NO_SITE_SPAWNER || arg == NO_SITE_SPAWNER_SHORT {
-                no_site_spawner = true;
-                continue;
-            }
-            if arg == NO_SPAWN {
-                no_spawn = true;
-                continue;
-            }
-            if arg == NO_SAVE_STATE || arg == NO_SAVE_STATE_SHORT {
-                no_save_state = true;
-                continue;
-            }
-            if arg == VERBOSE {
-                verbose = true;
-                continue;
-            }
-            if arg == UNIX_LISTENER_PATH || arg == UNIX_LISTENER_PATH_SHORT {
-                let value = argv
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing value for --unix-listener-path"))?;
-                unix_listener_path = Some(PathBuf::from(value));
-            } else if arg == SOCKNAME || arg == SOCKNAME_SHORT {
-                let value = argv
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing value for --sockname"))?;
-                unix_listener_path = Some(PathBuf::from(value));
-            } else if arg == NAMED_PIPE_PATH {
-                let value = argv
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing value for --named-pipe-path"))?;
-                named_pipe_path = Some(PathBuf::from(value));
-            } else if arg == LOGFILE || arg == LOGFILE_SHORT {
-                let value = argv
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing value for --logfile"))?;
-                logfile = Some(PathBuf::from(value));
-            } else if arg == STARTUP_LOG_LEVEL {
-                let value = argv
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing value for --log-level"))?;
-                log_level = Some(parse_startup_log_level_value(&value)?);
-            } else if arg == STATEFILE {
-                let value = argv
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing value for --statefile"))?;
-                statefile = Some(PathBuf::from(value));
-            } else if arg == PIDFILE {
-                let value = argv
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing value for --pidfile"))?;
-                pidfile = Some(PathBuf::from(value));
-            } else if let Some(v) = arg.strip_prefix("--unix-listener-path=") {
-                unix_listener_path = Some(PathBuf::from(v));
-            } else if let Some(v) = arg.strip_prefix("--sockname=") {
-                unix_listener_path = Some(PathBuf::from(v));
-            } else if let Some(v) = arg.strip_prefix("--named-pipe-path=") {
-                named_pipe_path = Some(PathBuf::from(v));
-            } else if let Some(v) = arg.strip_prefix("--logfile=") {
-                logfile = Some(PathBuf::from(v));
-            } else if let Some(v) = arg.strip_prefix("--log-level=") {
-                log_level = Some(parse_startup_log_level_value(v)?);
-            } else if let Some(v) = arg.strip_prefix("--statefile=") {
-                statefile = Some(PathBuf::from(v));
-            } else if let Some(v) = arg.strip_prefix("--pidfile=") {
-                pidfile = Some(PathBuf::from(v));
-            } else {
-                anyhow::bail!("unrecognized argument: {arg}");
-            }
-        }
-
-        let unix_listener_path = match (unix_listener_path, inetd) {
-            (Some(unix_listener_path), _) => unix_listener_path,
-            (None, _) => default_socket_path(),
-        };
-        let named_pipe_path = select_named_pipe_path(named_pipe_path)?;
-        let _ = no_spawn;
-        Ok(Self {
-            foreground,
-            inetd,
-            no_site_spawner,
-            unix_listener_path,
-            named_pipe_path,
-            logfile,
-            log_level,
-            verbose,
-            statefile,
-            no_save_state,
-            pidfile,
-        })
-    }
-}
-
+/// Parses `watchman [OPTIONS] COMMAND [ARGS...]`. Returns `None` when the argv
+/// is not a client request, so the caller can report the [`Cli`] error.
 pub fn parse_compat_invocation<I, T>(iter: I) -> Option<anyhow::Result<Invocation>>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let argv = iter.into_iter().map(Into::into).collect::<Vec<_>>();
+    let mut argv = iter.into_iter().map(Into::into).collect::<Vec<_>>();
     if argv.len() <= 1 {
         return None;
     }
 
-    let mut positionals = Vec::new();
-    let mut saw_daemon_flag = false;
-    let mut server_encoding = RequestServerEncoding::Bser;
-    let mut server_encoding_explicit = false;
-    let mut output_encoding = RequestOutputEncoding::Json;
-    let mut output_encoding_explicit = false;
-    let mut pretty = false;
-    let mut persistent = false;
-    let mut no_spawn = false;
-    let mut no_local = false;
-    let mut json_stdin = false;
-    let mut sockname = None;
-    let mut named_pipe_path = None;
-    let mut logfile = None;
-    let mut log_level = None;
-    let mut verbose = false;
-    let mut statefile = None;
-    let mut no_save_state = false;
-    let mut pidfile = None;
-    let mut no_site_spawner = false;
-    let mut index = 1;
-
-    while index < argv.len() {
-        let arg = argv[index].to_string_lossy().into_owned();
-
-        if arg == "--" {
-            // A legacy `trigger` request uses `--` as part of its daemon
-            // protocol arguments; other requests use it only to end CLI
-            // option parsing.
-            if positionals
-                .first()
-                .is_some_and(|command| command == "trigger")
-            {
-                positionals.push(arg);
-            }
-            positionals.extend(
-                argv[index + 1..]
-                    .iter()
-                    .map(|arg| arg.to_string_lossy().into_owned()),
-            );
-            break;
-        }
-
-        if arg == PRETTY {
-            pretty = true;
-            index += 1;
-            continue;
-        }
-        if arg == NO_PRETTY {
-            pretty = false;
-            index += 1;
-            continue;
-        }
-        if arg == PERSISTENT || arg == PERSISTENT_SHORT {
-            persistent = true;
-            index += 1;
-            continue;
-        }
-        if arg == NO_SPAWN {
-            no_spawn = true;
-            index += 1;
-            continue;
-        }
-        if arg == NO_SITE_SPAWNER || arg == NO_SITE_SPAWNER_SHORT {
-            no_site_spawner = true;
-            index += 1;
-            continue;
-        }
-        if arg == NO_LOCAL {
-            no_local = true;
-            index += 1;
-            continue;
-        }
-        if arg == NO_SAVE_STATE || arg == NO_SAVE_STATE_SHORT {
-            no_save_state = true;
-            index += 1;
-            continue;
-        }
-        if arg == JSON_COMMAND || arg == JSON_COMMAND_SHORT {
-            json_stdin = true;
-            index += 1;
-            continue;
-        }
-        if arg == VERBOSE {
-            verbose = true;
-            index += 1;
-            continue;
-        }
-        if arg == OUTPUT_ENCODING {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!("missing value for --output-encoding")));
-            };
-            match parse_output_encoding(&value.to_string_lossy()) {
-                Ok(parsed) => {
-                    output_encoding = parsed;
-                    output_encoding_explicit = true;
-                }
-                Err(err) => return Some(Err(err)),
-            }
-            index += 2;
-            continue;
-        }
-        if arg == SERVER_ENCODING {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!("missing value for --server-encoding")));
-            };
-            match parse_server_encoding(&value.to_string_lossy()) {
-                Ok(parsed) => {
-                    server_encoding = parsed;
-                    server_encoding_explicit = true;
-                }
-                Err(err) => return Some(Err(err)),
-            }
-            index += 2;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--output-encoding=") {
-            match parse_output_encoding(value) {
-                Ok(parsed) => {
-                    output_encoding = parsed;
-                    output_encoding_explicit = true;
-                }
-                Err(err) => return Some(Err(err)),
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--server-encoding=") {
-            match parse_server_encoding(value) {
-                Ok(parsed) => {
-                    server_encoding = parsed;
-                    server_encoding_explicit = true;
-                }
-                Err(err) => return Some(Err(err)),
-            }
-            index += 1;
-            continue;
-        }
-        if arg == SOCKNAME || arg == SOCKNAME_SHORT {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!("missing value for --sockname")));
-            };
-            sockname = Some(PathBuf::from(value));
-            index += 2;
-            continue;
-        }
-        if arg == NAMED_PIPE_PATH {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!("missing value for --named-pipe-path")));
-            };
-            named_pipe_path = Some(PathBuf::from(value));
-            index += 2;
-            continue;
-        }
-        if arg == UNIX_LISTENER_PATH || arg == UNIX_LISTENER_PATH_SHORT {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!(
-                    "missing value for --unix-listener-path"
-                )));
-            };
-            sockname = Some(PathBuf::from(value));
-            index += 2;
-            continue;
-        }
-        if arg == LOGFILE || arg == LOGFILE_SHORT {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!("missing value for --logfile")));
-            };
-            logfile = Some(PathBuf::from(value));
-            index += 2;
-            continue;
-        }
-        if arg == STARTUP_LOG_LEVEL {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!("missing value for --log-level")));
-            };
-            match parse_startup_log_level_value(&value.to_string_lossy()) {
-                Ok(parsed) => log_level = Some(parsed),
-                Err(err) => return Some(Err(err)),
-            }
-            index += 2;
-            continue;
-        }
-        if arg == STATEFILE {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!("missing value for --statefile")));
-            };
-            statefile = Some(PathBuf::from(value));
-            index += 2;
-            continue;
-        }
-        if arg == PIDFILE {
-            let Some(value) = argv.get(index + 1) else {
-                return Some(Err(anyhow::anyhow!("missing value for --pidfile")));
-            };
-            pidfile = Some(PathBuf::from(value));
-            index += 2;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--sockname=") {
-            sockname = Some(PathBuf::from(value));
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--named-pipe-path=") {
-            named_pipe_path = Some(PathBuf::from(value));
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--unix-listener-path=") {
-            sockname = Some(PathBuf::from(value));
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--logfile=") {
-            logfile = Some(PathBuf::from(value));
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--log-level=") {
-            match parse_startup_log_level_value(value) {
-                Ok(parsed) => log_level = Some(parsed),
-                Err(err) => return Some(Err(err)),
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--statefile=") {
-            statefile = Some(PathBuf::from(value));
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--pidfile=") {
-            pidfile = Some(PathBuf::from(value));
-            index += 1;
-            continue;
-        }
-
-        let daemon_flag_value_arg = match arg.as_str() {
-            FOREGROUND | FOREGROUND_SHORT | INETD | NO_SITE_SPAWNER | NO_SITE_SPAWNER_SHORT => {
-                Some(0)
-            }
-            VERBOSE => Some(0),
-            UNIX_LISTENER_PATH
-            | UNIX_LISTENER_PATH_SHORT
-            | SOCKNAME
-            | SOCKNAME_SHORT
-            | NAMED_PIPE_PATH
-            | LOGFILE
-            | LOGFILE_SHORT
-            | STARTUP_LOG_LEVEL
-            | STATEFILE
-            | PIDFILE => Some(1),
-            _ if arg.starts_with("--unix-listener-path=")
-                || arg.starts_with("--sockname=")
-                || arg.starts_with("--named-pipe-path=")
-                || arg.starts_with("--logfile=")
-                || arg.starts_with("--log-level=")
-                || arg.starts_with("--statefile=")
-                || arg.starts_with("--pidfile=") =>
-            {
-                Some(0)
-            }
-            _ => None,
-        };
-        if let Some(extra_args) = daemon_flag_value_arg {
-            saw_daemon_flag = true;
-            if index + extra_args >= argv.len() {
-                return Some(Err(anyhow::anyhow!("missing value for {arg}")));
-            }
-            index += 1 + extra_args;
-            continue;
-        }
-
-        if arg.starts_with('-') && !saw_daemon_flag {
-            return None;
-        }
-
-        positionals.push(arg);
-        index += 1;
-    }
-
-    let named_pipe_path = match select_named_pipe_path(named_pipe_path) {
-        Ok(path) => path,
-        Err(err) => return Some(Err(err)),
+    // `--` ends option parsing; what follows is request data, never flags.
+    let after_separator = argv
+        .iter()
+        .skip(1)
+        .position(|arg| arg == "--")
+        .map(|index| argv.split_off(index + 1));
+    let RequestCli {
+        daemon,
+        client,
+        request,
+    } = match RequestCli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) if is_flag_value_error(&err) => return Some(Err(flag_value_error(&err))),
+        Err(_) => return None,
     };
 
-    if saw_daemon_flag {
+    let mut positionals = request
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if let Some(after_separator) = after_separator {
+        // A legacy `trigger` request sends `--` to the daemon as one of its own
+        // arguments; any other request uses it only to end option parsing.
+        if positionals
+            .first()
+            .is_some_and(|command| command == "trigger")
+        {
+            positionals.push("--".to_string());
+        }
+        positionals.extend(
+            after_separator
+                .iter()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        );
+    }
+
+    if daemon.foreground || daemon.inetd {
         if !positionals.is_empty() {
             return Some(Err(anyhow::anyhow!(
                 "daemon flags cannot be combined with command requests"
             )));
         }
-
-        let daemon_argv = argv
-            .into_iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        return Some(Args::parse(daemon_argv.into_iter()).map(Invocation::Daemon));
-    }
-
-    if positionals.is_empty() {
-        if json_stdin {
-            if pretty && output_encoding != RequestOutputEncoding::Json {
-                return Some(Err(anyhow::anyhow!(
-                    "--pretty cannot be combined with non-JSON output encoding"
-                )));
-            }
-            return Some(Ok(Invocation::Request(RequestCommand {
-                command: String::new(),
-                args: Vec::new(),
-                json_stdin: true,
-                sockname,
-                named_pipe_path,
-                logfile,
-                log_level,
-                verbose,
-                statefile,
-                no_save_state,
-                pidfile,
-                no_site_spawner,
-                server_encoding,
-                server_encoding_explicit,
-                output_encoding,
-                output_encoding_explicit,
-                pretty,
-                persistent,
-                no_spawn,
-                no_local,
-            })));
+        if client != ClientArgs::default() {
+            return None;
         }
-        return Some(Ok(Invocation::Request(RequestCommand {
-            command: String::new(),
-            args: Vec::new(),
-            json_stdin: false,
-            sockname,
-            named_pipe_path,
-            logfile,
-            log_level,
-            verbose,
-            statefile,
-            no_save_state,
-            pidfile,
-            no_site_spawner,
-            server_encoding,
-            server_encoding_explicit,
-            output_encoding,
-            output_encoding_explicit,
-            pretty,
-            persistent,
-            no_spawn,
-            no_local,
-        })));
+        return Some(Args::try_from(daemon).map(Invocation::Daemon));
     }
-    if matches!(positionals[0].as_str(), "audit" | "rage") {
+
+    // These are subcommands of `Cli`; reaching here means their own flags were
+    // invalid, which `Cli` reports.
+    if matches!(
+        positionals.first().map(String::as_str),
+        Some("audit" | "rage")
+    ) {
         return None;
     }
-    if json_stdin {
+    if client.json_command && !positionals.is_empty() {
         return Some(Err(anyhow::anyhow!(
             "--json-command cannot be combined with positional request arguments"
         )));
     }
-    if pretty && output_encoding != RequestOutputEncoding::Json {
-        return Some(Err(anyhow::anyhow!(
-            "--pretty cannot be combined with non-JSON output encoding"
-        )));
+
+    let mut positionals = positionals.into_iter();
+    let command = positionals.next().unwrap_or_default();
+    Some(
+        daemon
+            .into_request(&client, command, positionals.collect())
+            .map(Invocation::Request),
+    )
+}
+
+/// Errors in a flag's value are request errors (exit status 64). Anything else
+/// is not a request, so the [`Cli`] error describes it better.
+fn is_flag_value_error(err: &clap::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation | ErrorKind::NoEquals
+    )
+}
+
+fn flag_value_error(err: &clap::Error) -> anyhow::Error {
+    if let Some(source) = err.source() {
+        return anyhow::anyhow!("{source}");
     }
-
-    Some(Ok(Invocation::Request(RequestCommand {
-        command: positionals[0].clone(),
-        args: positionals[1..].to_vec(),
-        json_stdin: false,
-        sockname,
-        named_pipe_path,
-        logfile,
-        log_level,
-        verbose,
-        statefile,
-        no_save_state,
-        pidfile,
-        no_site_spawner,
-        server_encoding,
-        server_encoding_explicit,
-        output_encoding,
-        output_encoding_explicit,
-        pretty,
-        persistent,
-        no_spawn,
-        no_local,
-    })))
-}
-
-fn parse_output_encoding(value: &str) -> anyhow::Result<RequestOutputEncoding> {
-    match value {
-        "json" => Ok(RequestOutputEncoding::Json),
-        "bser" => Ok(RequestOutputEncoding::Bser),
-        "bser-v2" => Ok(RequestOutputEncoding::BserV2),
-        _ => anyhow::bail!("Invalid encoding '{value}', use one of json, bser or bser-v2"),
-    }
-}
-
-fn parse_server_encoding(value: &str) -> anyhow::Result<RequestServerEncoding> {
-    match value {
-        "json" => Ok(RequestServerEncoding::Json),
-        "bser" => Ok(RequestServerEncoding::Bser),
-        "bser-v2" => Ok(RequestServerEncoding::BserV2),
-        _ => anyhow::bail!("Invalid encoding '{value}', use one of json, bser or bser-v2"),
-    }
-}
-
-fn parse_startup_log_level(value: Option<u8>) -> anyhow::Result<Option<crate::logging::LogLevel>> {
-    match value {
-        Some(value) => crate::logging::LogLevel::from_startup_value(value)
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("invalid value for --log-level; use one of 0, 1 or 2")),
-        None => Ok(None),
-    }
-}
-
-fn parse_startup_log_level_value(value: &str) -> anyhow::Result<crate::logging::LogLevel> {
-    let parsed = value
-        .parse::<u8>()
-        .map_err(|_| anyhow::anyhow!("invalid value for --log-level; use one of 0, 1 or 2"))?;
-    crate::logging::LogLevel::from_startup_value(parsed)
-        .ok_or_else(|| anyhow::anyhow!("invalid value for --log-level; use one of 0, 1 or 2"))
-}
-
-#[cfg(unix)]
-fn default_socket_path() -> PathBuf {
-    let runtime_dir = if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        path.join("watchman")
+    let flag = err
+        .get(ContextKind::InvalidArg)
+        .and_then(|arg| arg.to_string().split_whitespace().next().map(str::to_owned))
+        .unwrap_or_default();
+    // clap reports a flag given without its value as an empty invalid value.
+    let missing = err
+        .get(ContextKind::InvalidValue)
+        .is_some_and(|value| value.to_string().is_empty());
+    if missing {
+        anyhow::anyhow!("missing value for {flag}")
     } else {
-        std::env::temp_dir().join(format!("watchman-{}", unsafe { libc::geteuid() }))
-    };
-
-    runtime_dir.join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
+        anyhow::anyhow!("invalid value for {flag}")
+    }
 }
 
-#[cfg(not(unix))]
+fn parse_encoding(value: Option<&str>) -> anyhow::Result<Option<RequestEncoding>> {
+    value
+        .map(|value| {
+            RequestEncoding::from_str(value, false).map_err(|_| {
+                anyhow::anyhow!("Invalid encoding '{value}', use one of json, bser or bser-v2")
+            })
+        })
+        .transpose()
+}
+
+fn parse_startup_log_level(value: &str) -> Result<LogLevel, String> {
+    value
+        .parse::<u8>()
+        .ok()
+        .and_then(LogLevel::from_startup_value)
+        .ok_or_else(|| "invalid value for --log-level; use one of 0, 1 or 2".to_string())
+}
+
 fn default_socket_path() -> PathBuf {
-    PathBuf::new()
+    #[cfg(unix)]
+    {
+        crate::daemon::default_socket_path()
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::new()
+    }
 }
 
+#[cfg_attr(
+    not(windows),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only the Windows default pipe lookup can fail"
+    )
+)]
 fn select_named_pipe_path(named_pipe_path: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
     #[cfg(windows)]
     {
@@ -913,10 +495,10 @@ pub fn default_named_pipe_path() -> anyhow::Result<PathBuf> {
     // GetUserNameW returns the local account name, unlike USERNAME which can
     // contain a domain-qualified value. This is the identity upstream uses.
     let mut username = [0_u16; 256];
-    let mut length = username.len() as DWORD;
+    let mut length = DWORD::try_from(username.len()).unwrap_or(DWORD::MAX);
     // SAFETY: `username` is writable for `length` UTF-16 code units, and
     // `length` points to valid initialized storage as required by GetUserNameW.
-    let success = unsafe { GetUserNameW(username.as_mut_ptr(), &mut length) };
+    let success = unsafe { GetUserNameW(username.as_mut_ptr(), &raw mut length) };
     if success == 0 || length == 0 {
         return Err(std::io::Error::last_os_error()).context("getting the Windows user name");
     }
@@ -928,247 +510,121 @@ pub fn default_named_pipe_path() -> anyhow::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
     use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
 
-    use super::Args;
-    use super::Cli;
-    use super::Command;
-    use super::Invocation;
-    use super::RequestOutputEncoding;
-    use super::RequestServerEncoding;
-    use super::parse_compat_invocation;
+    use clap::CommandFactory;
 
-    #[test]
-    fn parse_rejects_unknown_arguments() {
-        let err = Args::parse(
-            [
-                "watchman",
-                "--unix-listener-path=/tmp/watchman.sock",
-                "--bogus",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect_err("unknown args should fail fast");
+    use super::*;
+    #[cfg(unix)]
+    use crate::test_support::{EnvVarGuard, env_lock};
 
-        assert!(err.to_string().contains("unrecognized argument: --bogus"));
+    fn daemon_args<const N: usize>(argv: [&str; N]) -> Args {
+        let cli = Cli::try_parse_from(argv).expect("daemon flags should parse");
+        let Invocation::Daemon(args) = cli
+            .into_invocation()
+            .expect("daemon invocation should work")
+        else {
+            panic!("expected daemon invocation");
+        };
+        args
+    }
+
+    fn compat_request<const N: usize>(argv: [&str; N]) -> RequestCommand {
+        let Some(Ok(Invocation::Request(request))) = parse_compat_invocation(argv) else {
+            panic!("expected request invocation for {argv:?}");
+        };
+        request
     }
 
     #[test]
-    fn parse_accepts_known_daemon_arguments() {
-        let args = Args::parse(
-            [
-                "watchman",
-                "--foreground",
-                "--no-spawn",
-                "--unix-listener-path=/tmp/watchman.sock",
-                "--logfile=/tmp/watchman.log",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("known daemon args should parse");
-
-        assert!(args.foreground);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+    fn spawn_flag_constants_name_daemon_flags() {
+        let command = Cli::command();
+        for flag in [
+            FOREGROUND,
+            NO_SITE_SPAWNER,
+            UNIX_LISTENER_PATH,
+            NAMED_PIPE_PATH,
+            LOGFILE,
+            STARTUP_LOG_LEVEL,
+            VERBOSE,
+            STATEFILE,
+            PIDFILE,
+            NO_SAVE_STATE,
+        ] {
+            assert!(
+                command
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == flag.strip_prefix("--")),
+                "{flag} is not a daemon flag"
+            );
+        }
     }
 
     #[test]
-    fn parse_accepts_upstream_short_daemon_aliases() {
-        let args = Args::parse(
-            [
-                "watchman",
-                "-f",
-                "-u",
-                "/tmp/watchman.sock",
-                "-o",
-                "/tmp/watchman.log",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("short daemon aliases should parse");
-
-        assert!(args.foreground);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
-    }
-
-    #[test]
-    fn parse_accepts_inetd_daemon_argument() {
-        let args = Args::parse(
-            [
-                "watchman",
-                "--foreground",
-                "--inetd",
-                "--unix-listener-path=/tmp/watchman.sock",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("inetd daemon args should parse");
-
-        assert!(args.foreground);
-        assert!(args.inetd);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-    }
-
-    #[test]
-    fn parse_accepts_no_site_spawner_daemon_argument() {
-        let args = Args::parse(
-            [
-                "watchman",
-                "--foreground",
-                "-S",
-                "--unix-listener-path=/tmp/watchman.sock",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("no-site-spawner daemon args should parse");
-
-        assert!(args.foreground);
-        assert!(args.no_site_spawner);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-    }
-
-    #[test]
-    fn parse_accepts_no_save_state_flag_and_short_alias() {
-        let long = Args::parse(
-            [
-                "watchman",
-                "--foreground",
-                "--unix-listener-path=/tmp/watchman.sock",
-                "--no-save-state",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("long no-save-state flag should parse");
-        assert!(long.no_save_state);
-
-        let short = Args::parse(
-            ["watchman", "-n", "--unix-listener-path=/tmp/watchman.sock"]
-                .into_iter()
-                .map(str::to_string),
-        )
-        .expect("short no-save-state flag should parse");
-        assert!(short.no_save_state);
-    }
-
-    #[test]
-    fn parse_accepts_sockname_alias() {
-        let args = Args::parse(
-            ["watchman", "--foreground", "--sockname=/tmp/watchman.sock"]
-                .into_iter()
-                .map(str::to_string),
-        )
-        .expect("sockname alias should parse");
-
-        assert!(args.foreground);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-    }
-
-    #[test]
-    fn parse_accepts_split_style_sockname_alias_and_value_flags() {
-        let args = Args::parse(
-            [
-                "watchman",
-                "--foreground",
-                "--sockname",
-                "/tmp/watchman.sock",
-                "--logfile",
-                "/tmp/watchman.log",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("split-style daemon flags should parse");
-
-        assert!(args.foreground);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
-    }
-
-    #[test]
-    fn parse_accepts_startup_log_level() {
-        let args = Args::parse(
-            [
-                "watchman",
-                "--foreground",
-                "--unix-listener-path=/tmp/watchman.sock",
-                "--log-level=2",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("startup log level should parse");
-
-        assert_eq!(args.log_level, Some(crate::logging::LogLevel::Debug));
-    }
-
-    #[test]
-    fn cli_parses_daemon_flags_without_subcommand() {
-        let cli = Cli::from_iter_safe([
+    fn cli_parses_daemon_flags_and_upstream_aliases() {
+        let args = daemon_args([
             "watchman",
             "--foreground",
             "--no-spawn",
             "--unix-listener-path",
             "/tmp/watchman.sock",
-        ])
-        .expect("daemon flags should parse");
-
-        let Invocation::Daemon(args) = cli
-            .into_invocation()
-            .expect("daemon invocation should work")
-        else {
-            panic!("expected daemon invocation");
-        };
-
-        assert!(args.foreground);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-    }
-
-    #[test]
-    fn cli_without_command_defaults_to_null_request() {
-        let cli = Cli::from_iter_safe(["watchman"]).expect("empty cli should parse");
-
-        let Invocation::Request(request) = cli
-            .into_invocation()
-            .expect("empty cli should become a null request")
-        else {
-            panic!("expected request invocation");
-        };
-
-        assert!(request.command.is_empty());
-        assert!(request.args.is_empty());
-    }
-
-    #[test]
-    fn cli_parses_sockname_alias_without_fallback() {
-        let cli = Cli::from_iter_safe([
-            "watchman",
-            "--foreground",
-            "--sockname",
-            "/tmp/watchman.sock",
-            "--logfile",
-            "/tmp/watchman.log",
-        ])
-        .expect("sockname alias should parse through the primary CLI parser");
-
-        let Invocation::Daemon(args) = cli
-            .into_invocation()
-            .expect("daemon invocation should work")
-        else {
-            panic!("expected daemon invocation");
-        };
-
-        assert!(args.foreground);
+            "--logfile=/tmp/watchman.log",
+            "--log-level=2",
+            "--statefile",
+            "/tmp/watchman.state",
+            "--pidfile=/tmp/watchman.pid",
+            "--verbose",
+            "--no-save-state",
+            "--inetd",
+            "-S",
+        ]);
+        assert!(args.foreground && args.inetd && args.no_site_spawner);
+        assert!(args.verbose && args.no_save_state);
         assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
         assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+        assert_eq!(args.log_level, Some(LogLevel::Debug));
+        assert_eq!(args.statefile, Some(PathBuf::from("/tmp/watchman.state")));
+        assert_eq!(args.pidfile, Some(PathBuf::from("/tmp/watchman.pid")));
+
+        let short = daemon_args([
+            "watchman",
+            "-f",
+            "-u",
+            "/tmp/watchman.sock",
+            "-o",
+            "/tmp/watchman.log",
+            "-n",
+        ]);
+        assert!(short.foreground && short.no_save_state);
+        assert_eq!(
+            short.unix_listener_path,
+            PathBuf::from("/tmp/watchman.sock")
+        );
+        assert_eq!(short.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+
+        let sockname = daemon_args(["watchman", "-f", "--sockname", "/tmp/watchman.sock"]);
+        assert_eq!(
+            sockname.unix_listener_path,
+            PathBuf::from("/tmp/watchman.sock")
+        );
+    }
+
+    #[test]
+    fn cli_rejects_out_of_range_log_level() {
+        let err = Cli::try_parse_from(["watchman", "--foreground", "--log-level=3"])
+            .expect_err("log level 3 is not a startup level");
+        assert!(
+            err.to_string()
+                .contains("invalid value for --log-level; use one of 0, 1 or 2")
+        );
+    }
+
+    #[test]
+    fn cli_rejects_conflicting_socket_aliases() {
+        let cli = Cli::try_parse_from(["watchman", "-f", "-U", "/tmp/a.sock", "-u", "/tmp/b.sock"])
+            .expect("flags parse");
+        let err = cli.into_invocation().expect_err("aliases disagree");
+        assert!(err.to_string().contains("must point to the same path"));
     }
 
     #[cfg(unix)]
@@ -1177,7 +633,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let socket = OsString::from_vec(b"/tmp/watchman-\xff.sock".to_vec());
-        let cli = Cli::from_iter_safe([
+        let cli = Cli::try_parse_from([
             OsString::from("watchman"),
             OsString::from("--foreground"),
             OsString::from("--sockname"),
@@ -1196,10 +652,9 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_bare_sockname_alias_as_null_request() {
-        let cli = Cli::from_iter_safe(["watchman", "--sockname", "/tmp/watchman.sock"])
+    fn cli_without_command_becomes_null_request() {
+        let cli = Cli::try_parse_from(["watchman", "--sockname", "/tmp/watchman.sock"])
             .expect("sockname-only cli should parse");
-
         let Invocation::Request(request) = cli
             .into_invocation()
             .expect("sockname-only cli should become a null request")
@@ -1207,60 +662,26 @@ mod tests {
             panic!("expected request invocation");
         };
 
-        assert!(request.command.is_empty());
+        assert_eq!(request.command, "");
+        assert_eq!(request.args, [] as [std::string::String; 0]);
         assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
     }
 
     #[test]
-    fn cli_parses_upstream_short_daemon_aliases_without_fallback() {
-        let cli = Cli::from_iter_safe([
-            "watchman",
-            "-f",
-            "-u",
-            "/tmp/watchman.sock",
-            "-o",
-            "/tmp/watchman.log",
-        ])
-        .expect("short daemon aliases should parse through the primary CLI parser");
+    fn cli_parses_subcommands() {
+        let cli = Cli::try_parse_from(["watchman", "audit", "/tmp/repo"]).unwrap();
+        assert!(matches!(
+            cli.into_invocation().unwrap(),
+            Invocation::Command(Command::Audit(_))
+        ));
 
-        let Invocation::Daemon(args) = cli
-            .into_invocation()
-            .expect("daemon invocation should work")
-        else {
-            panic!("expected daemon invocation");
-        };
+        let cli = Cli::try_parse_from(["watchman", "diag"]).unwrap();
+        assert!(matches!(
+            cli.into_invocation().unwrap(),
+            Invocation::Command(Command::Diag(_))
+        ));
 
-        assert!(args.foreground);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-        assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
-    }
-
-    #[test]
-    fn cli_parses_audit_subcommand() {
-        let cli = Cli::from_iter_safe(["watchman", "audit", "/tmp/repo"])
-            .expect("audit subcommand should parse");
-
-        let Invocation::Command(Command::Audit(_)) =
-            cli.into_invocation().expect("audit invocation should work")
-        else {
-            panic!("expected audit command invocation");
-        };
-    }
-
-    #[test]
-    fn cli_parses_diag_subcommand() {
-        let cli = Cli::from_iter_safe(["watchman", "diag"]).expect("diag subcommand should parse");
-
-        let Invocation::Command(Command::Diag(_)) =
-            cli.into_invocation().expect("diag invocation should work")
-        else {
-            panic!("expected diag command invocation");
-        };
-    }
-
-    #[test]
-    fn cli_parses_diag_subcommand_overrides() {
-        let cli = Cli::from_iter_safe([
+        let cli = Cli::try_parse_from([
             "watchman",
             "diag",
             "--socket",
@@ -1268,14 +689,10 @@ mod tests {
             "--watchman-cli-path",
             "/tmp/watchman-cli",
         ])
-        .expect("diag overrides should parse");
-
-        let Invocation::Command(Command::Diag(cmd)) =
-            cli.into_invocation().expect("diag invocation should work")
-        else {
+        .unwrap();
+        let Invocation::Command(Command::Diag(cmd)) = cli.into_invocation().unwrap() else {
             panic!("expected diag command invocation");
         };
-
         assert_eq!(
             cmd.socket_override(),
             Some(PathBuf::from("/tmp/watchman.sock")).as_deref()
@@ -1287,16 +704,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_recognizes_diag_help() {
-        let err = Cli::from_iter_safe(["watchman", "diag", "--help"])
-            .expect_err("diag help should be recognized");
-
-        assert!(err.to_string().contains("watchman diag"));
-    }
-
-    #[test]
     fn cli_rejects_mixing_subcommands_and_daemon_flags() {
-        let err = Cli::from_iter_safe(["watchman", "audit", "/tmp/repo", "--foreground"])
+        let err = Cli::try_parse_from(["watchman", "audit", "/tmp/repo", "--foreground"])
             .expect_err("subcommands should not accept daemon flags");
 
         assert!(
@@ -1308,88 +717,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_accepts_named_pipe_path_for_compatibility() {
-        let args = Args::parse(
-            [
-                "watchman",
-                "--unix-listener-path=/tmp/watchman.sock",
-                "--named-pipe-path=\\\\.\\pipe\\watchman",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("named pipe path should be accepted for compatibility");
-
-        assert_eq!(
-            args.named_pipe_path,
-            Some(PathBuf::from("\\\\.\\pipe\\watchman"))
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn parse_preserves_explicit_named_pipe_path_on_windows() {
-        let args = Args::parse(
-            [
-                "watchman",
-                "--foreground",
-                r"--named-pipe-path=\\.\pipe\watchman-explicit-test",
-            ]
-            .into_iter()
-            .map(str::to_string),
-        )
-        .expect("explicit named pipe path should be accepted");
-
-        assert_eq!(
-            args.named_pipe_path,
-            Some(PathBuf::from(r"\\.\pipe\watchman-explicit-test"))
-        );
-    }
-
-    #[test]
     fn compat_parser_recognizes_request_mode() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--output-encoding", "bser-v2", "get-sockname"])
-        else {
-            panic!("expected request invocation");
-        };
+        let request = compat_request(["watchman", "--output-encoding", "bser-v2", "get-sockname"]);
 
         assert_eq!(request.command, "get-sockname");
-        assert_eq!(request.server_encoding, RequestServerEncoding::Bser);
+        assert_eq!(request.server_encoding, RequestEncoding::Bser);
         assert!(!request.server_encoding_explicit);
-        assert_eq!(request.output_encoding, RequestOutputEncoding::BserV2);
+        assert_eq!(request.output_encoding, RequestEncoding::BserV2);
         assert!(request.output_encoding_explicit);
-        assert!(!request.pretty);
-        assert!(!request.persistent);
-        assert!(!request.no_spawn);
-        assert!(!request.no_local);
+        assert!(!request.pretty && !request.persistent && !request.no_spawn && !request.no_local);
     }
 
     #[test]
-    fn compat_parser_accepts_upstream_bser_output_encoding_alias() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--output-encoding", "bser", "get-sockname"])
-        else {
-            panic!("expected request invocation");
-        };
+    fn compat_parser_accepts_encoding_flags_in_both_spellings() {
+        let request = compat_request([
+            "watchman",
+            "--server-encoding=json",
+            "--output-encoding",
+            "bser",
+            "get-sockname",
+        ]);
 
-        assert_eq!(request.command, "get-sockname");
-        assert_eq!(request.server_encoding, RequestServerEncoding::Bser);
-        assert_eq!(request.output_encoding, RequestOutputEncoding::Bser);
-        assert!(request.output_encoding_explicit);
-    }
-
-    #[test]
-    fn compat_parser_accepts_server_encoding_flag() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--server-encoding", "json", "get-sockname"])
-        else {
-            panic!("expected request invocation");
-        };
-
-        assert_eq!(request.command, "get-sockname");
-        assert_eq!(request.server_encoding, RequestServerEncoding::Json);
+        assert_eq!(request.server_encoding, RequestEncoding::Json);
         assert!(request.server_encoding_explicit);
+        assert_eq!(request.output_encoding, RequestEncoding::Bser);
+        assert!(request.output_encoding_explicit);
     }
 
     #[test]
@@ -1407,21 +759,46 @@ mod tests {
     }
 
     #[test]
-    fn compat_parser_treats_no_spawn_as_request_flag() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--no-spawn", "get-sockname"])
-        else {
-            panic!("expected request invocation");
+    fn compat_parser_rejects_pretty_with_binary_output() {
+        let Some(Err(err)) = parse_compat_invocation([
+            "watchman",
+            "--pretty",
+            "--output-encoding=bser",
+            "get-sockname",
+        ]) else {
+            panic!("expected request parse error");
         };
+        assert!(err.to_string().contains("--pretty cannot be combined"));
+    }
 
-        assert_eq!(request.command, "get-sockname");
+    #[test]
+    fn compat_parser_applies_request_flags() {
+        let request = compat_request([
+            "watchman",
+            "--no-spawn",
+            "--no-local",
+            "-p",
+            "--pretty",
+            "get-sockname",
+        ]);
+        assert!(request.no_spawn && request.no_local && request.persistent && request.pretty);
+
+        let request = compat_request(["watchman", "--pretty", "--no-pretty", "get-sockname"]);
+        assert!(!request.pretty, "the later of --pretty/--no-pretty wins");
+    }
+
+    #[test]
+    fn compat_parser_accepts_options_after_the_command() {
+        let request = compat_request(["watchman", "since", "/tmp/root", "c:1:2", "--no-spawn"]);
+
+        assert_eq!(request.command, "since");
+        assert_eq!(request.args, ["/tmp/root", "c:1:2"]);
         assert!(request.no_spawn);
-        assert!(!request.no_local);
     }
 
     #[test]
     fn compat_parser_accepts_spawn_affecting_daemon_flags_for_requests() {
-        let Some(Ok(Invocation::Request(request))) = parse_compat_invocation([
+        let request = compat_request([
             "watchman",
             "-S",
             "-n",
@@ -1429,16 +806,15 @@ mod tests {
             "/tmp/watchman.sock",
             "--named-pipe-path",
             "\\\\.\\pipe\\watchman",
-            "--logfile",
+            "-o",
             "/tmp/watchman.log",
+            "--log-level=2",
             "--statefile",
             "/tmp/watchman.state",
             "--pidfile",
             "/tmp/watchman.pid",
             "get-sockname",
-        ]) else {
-            panic!("expected request invocation");
-        };
+        ]);
 
         assert_eq!(request.command, "get-sockname");
         assert!(request.no_site_spawner);
@@ -1449,6 +825,7 @@ mod tests {
             Some(PathBuf::from("\\\\.\\pipe\\watchman"))
         );
         assert_eq!(request.logfile, Some(PathBuf::from("/tmp/watchman.log")));
+        assert_eq!(request.log_level, Some(LogLevel::Debug));
         assert_eq!(
             request.statefile,
             Some(PathBuf::from("/tmp/watchman.state"))
@@ -1457,104 +834,29 @@ mod tests {
     }
 
     #[test]
-    fn compat_parser_accepts_startup_log_level_for_requests() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--log-level=2", "get-sockname"])
-        else {
-            panic!("expected request invocation");
-        };
-
-        assert_eq!(request.command, "get-sockname");
-        assert_eq!(request.log_level, Some(crate::logging::LogLevel::Debug));
-    }
-
-    #[test]
-    fn compat_parser_accepts_upstream_short_request_aliases() {
-        let Some(Ok(Invocation::Request(request))) = parse_compat_invocation([
-            "watchman",
-            "-U",
-            "/tmp/watchman.sock",
-            "-o",
-            "/tmp/watchman.log",
-            "get-sockname",
-        ]) else {
-            panic!("expected request invocation");
-        };
-
-        assert_eq!(request.command, "get-sockname");
-        assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
-        assert_eq!(request.logfile, Some(PathBuf::from("/tmp/watchman.log")));
-    }
-
-    #[test]
-    fn compat_parser_accepts_no_pretty_flag() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--no-pretty", "get-sockname"])
-        else {
-            panic!("expected request invocation");
-        };
-
-        assert_eq!(request.command, "get-sockname");
-        assert!(!request.pretty);
-    }
-
-    #[test]
-    fn compat_parser_treats_no_local_as_request_flag() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--no-local", "get-sockname"])
-        else {
-            panic!("expected request invocation");
-        };
-
-        assert_eq!(request.command, "get-sockname");
-        assert!(request.no_local);
-    }
-
-    #[test]
-    fn compat_parser_treats_persistent_as_request_flag() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--persistent", "get-sockname"])
-        else {
-            panic!("expected request invocation");
-        };
-
-        assert_eq!(request.command, "get-sockname");
-        assert!(request.persistent);
-    }
-
-    #[test]
-    fn compat_parser_treats_short_persistent_as_request_flag() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "-p", "get-sockname"])
-        else {
-            panic!("expected request invocation");
-        };
-
-        assert_eq!(request.command, "get-sockname");
-        assert!(request.persistent);
-    }
-
-    #[test]
     fn compat_parser_recognizes_json_command_mode() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "-j", "--sockname", "/tmp/watchman.sock"])
-        else {
-            panic!("expected request invocation");
-        };
+        let request = compat_request(["watchman", "-j", "--sockname", "/tmp/watchman.sock"]);
 
         assert!(request.json_stdin);
-        assert!(request.command.is_empty());
-        assert!(request.args.is_empty());
+        assert_eq!(request.command, "");
+        assert_eq!(request.args, [] as [std::string::String; 0]);
         assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
+    }
+
+    #[test]
+    fn compat_parser_rejects_json_command_with_positionals() {
+        let Some(Err(err)) = parse_compat_invocation(["watchman", "-j", "get-sockname"]) else {
+            panic!("expected request parse error");
+        };
+        assert!(
+            err.to_string()
+                .contains("--json-command cannot be combined")
+        );
     }
 
     #[test]
     fn compat_parser_stops_parsing_options_at_end_of_options() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--no-spawn", "get-sockname", "--", "--pretty"])
-        else {
-            panic!("expected request invocation");
-        };
+        let request = compat_request(["watchman", "--no-spawn", "get-sockname", "--", "--pretty"]);
 
         assert!(request.no_spawn);
         assert_eq!(request.command, "get-sockname");
@@ -1564,7 +866,7 @@ mod tests {
 
     #[test]
     fn compat_parser_preserves_legacy_trigger_separator() {
-        let Some(Ok(Invocation::Request(request))) = parse_compat_invocation([
+        let request = compat_request([
             "watchman",
             "trigger",
             "/tmp/root",
@@ -1573,9 +875,7 @@ mod tests {
             "--",
             "echo",
             "ok",
-        ]) else {
-            panic!("expected request invocation");
-        };
+        ]);
 
         assert_eq!(request.command, "trigger");
         assert_eq!(
@@ -1585,36 +885,19 @@ mod tests {
     }
 
     #[test]
-    fn compat_parser_routes_sockname_daemon_startup() {
-        let Some(Ok(Invocation::Daemon(args))) =
-            parse_compat_invocation(["watchman", "--foreground", "--sockname=/tmp/watchman.sock"])
-        else {
-            panic!("expected daemon invocation");
-        };
-
-        assert!(args.foreground);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
+    fn compat_parser_defers_unknown_flags_and_subcommand_errors_to_cli() {
+        assert!(parse_compat_invocation(["watchman", "--bogus", "get-sockname"]).is_none());
+        assert!(parse_compat_invocation(["watchman", "audit", "--pretty"]).is_none());
+        assert!(parse_compat_invocation(["watchman", "-f", "--pretty"]).is_none());
+        assert!(parse_compat_invocation(["watchman"]).is_none());
     }
 
     #[test]
-    fn compat_parser_routes_upstream_short_daemon_aliases() {
-        let Some(Ok(Invocation::Daemon(args))) =
-            parse_compat_invocation(["watchman", "-f", "-u", "/tmp/watchman.sock"])
-        else {
-            panic!("expected daemon invocation");
-        };
-
-        assert!(args.foreground);
-        assert_eq!(args.unix_listener_path, PathBuf::from("/tmp/watchman.sock"));
-    }
-
-    #[test]
-    fn compat_parser_routes_split_style_sockname_daemon_startup() {
+    fn compat_parser_routes_daemon_startup() {
         let Some(Ok(Invocation::Daemon(args))) = parse_compat_invocation([
             "watchman",
-            "--foreground",
-            "--sockname",
-            "/tmp/watchman.sock",
+            "-f",
+            "--sockname=/tmp/watchman.sock",
             "--logfile",
             "/tmp/watchman.log",
         ]) else {
@@ -1627,91 +910,106 @@ mod tests {
     }
 
     #[test]
-    fn compat_parser_routes_bare_sockname_alias_to_null_request() {
-        let Some(Ok(Invocation::Request(request))) =
-            parse_compat_invocation(["watchman", "--sockname=/tmp/watchman.sock"])
-        else {
-            panic!("expected request invocation");
+    fn compat_parser_rejects_daemon_flags_with_requests() {
+        let Some(Err(err)) = parse_compat_invocation(["watchman", "-f", "get-sockname"]) else {
+            panic!("expected request parse error");
         };
-
-        assert!(request.command.is_empty());
-        assert_eq!(request.sockname, Some(PathBuf::from("/tmp/watchman.sock")));
+        assert!(err.to_string().contains("daemon flags cannot be combined"));
     }
 
-    struct EnvVarGuard {
-        key: &'static str,
-        old: Option<OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set<K: AsRef<std::ffi::OsStr>>(key: &'static str, value: K) -> Self {
-            let old = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, old }
+    fn request_error<const N: usize>(argv: [&str; N]) -> String {
+        match parse_compat_invocation(argv) {
+            Some(Err(err)) => err.to_string(),
+            other => panic!("expected a request error, got {other:?}"),
         }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match self.old.as_ref() {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
-    fn parse_foreground_defaults_socket_path_when_omitted() {
-        let _guard = env_test_lock();
-        let runtime_dir = std::env::temp_dir().join("watchman-args-default-sock");
-        std::fs::create_dir_all(&runtime_dir).unwrap();
-        {
-            let _runtime_dir_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
-
-            let args = Args::parse(["watchman", "--foreground"].into_iter().map(str::to_string))
-                .expect("foreground startup should default the socket path");
-
-            assert_eq!(args.unix_listener_path, super::default_socket_path());
+    fn request_flag_without_value_reports_the_flag() {
+        for flag in [
+            "--server-encoding",
+            "--output-encoding",
+            "--sockname",
+            "--logfile",
+            "--statefile",
+        ] {
+            assert_eq!(
+                request_error(["watchman", "--no-spawn", flag]),
+                format!("missing value for {flag}")
+            );
         }
-
-        let _ = std::fs::remove_dir_all(&runtime_dir);
     }
 
     #[test]
-    fn cli_foreground_without_socket_becomes_daemon_with_default_socket() {
-        let _guard = env_test_lock();
-        let runtime_dir = std::env::temp_dir().join("watchman-cli-default-sock");
-        std::fs::create_dir_all(&runtime_dir).unwrap();
-        {
-            let _runtime_dir_guard = EnvVarGuard::set("XDG_RUNTIME_DIR", &runtime_dir);
+    fn request_short_flag_without_value_reports_its_long_name() {
+        assert_eq!(
+            request_error(["watchman", "--no-spawn", "-U"]),
+            "missing value for --sockname"
+        );
+    }
 
-            let cli = Cli::from_iter_safe(["watchman", "--foreground"]).unwrap();
-            let Invocation::Daemon(args) = cli.into_invocation().unwrap() else {
-                panic!("expected daemon invocation");
-            };
+    #[test]
+    fn request_rejects_an_out_of_range_log_level() {
+        assert_eq!(
+            request_error(["watchman", "--no-spawn", "--log-level", "9", "get-sockname"]),
+            "invalid value for --log-level; use one of 0, 1 or 2"
+        );
+    }
 
-            assert_eq!(args.unix_listener_path, super::default_socket_path());
-        }
+    #[test]
+    fn request_rejects_conflicting_listener_aliases() {
+        let message = request_error([
+            "watchman",
+            "--no-spawn",
+            "-U",
+            "/a",
+            "-u",
+            "/b",
+            "get-sockname",
+        ]);
+        assert!(message.contains("must point to the same path"), "{message}");
+    }
 
-        let _ = std::fs::remove_dir_all(&runtime_dir);
+    #[cfg(unix)]
+    #[test]
+    fn foreground_without_socket_uses_the_runtime_dir_default() {
+        let _guard = env_lock();
+        let _runtime_dir = EnvVarGuard::set("XDG_RUNTIME_DIR", "/run/user/watchman-args-test");
+
+        let args = daemon_args(["watchman", "--foreground"]);
+
+        let euid = nix::unistd::geteuid();
+        assert_eq!(
+            args.unix_listener_path,
+            PathBuf::from(format!(
+                "/run/user/watchman-args-test/watchman/watchman-{euid}.sock"
+            ))
+        );
     }
 
     #[cfg(windows)]
     #[test]
-    fn parse_selects_upstream_default_named_pipe_path_on_windows() {
-        let args = Args::parse(["watchman", "--foreground"].into_iter().map(str::to_string))
-            .expect("foreground startup should default the named pipe path");
+    fn foreground_without_named_pipe_selects_the_upstream_default_on_windows() {
+        let args = daemon_args(["watchman", "--foreground"]);
 
         assert_eq!(
             args.named_pipe_path,
-            Some(super::default_named_pipe_path().expect("Windows user name should be available"))
+            Some(default_named_pipe_path().expect("Windows user name should be available"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_named_pipe_path_is_preserved_on_windows() {
+        let args = daemon_args([
+            "watchman",
+            "--foreground",
+            r"--named-pipe-path=\\.\pipe\watchman-explicit-test",
+        ]);
+
+        assert_eq!(
+            args.named_pipe_path,
+            Some(PathBuf::from(r"\\.\pipe\watchman-explicit-test"))
         );
     }
 }

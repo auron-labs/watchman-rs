@@ -157,10 +157,10 @@ watchman rage
 | `--socket=PATH` | unset | Connect to this Unix socket instead of using `WATCHMAN_SOCK` or CLI discovery. |
 | `--watchman-cli-path=PATH` | unset | Use this `watchman` binary for `get-sockname` fallback discovery. |
 
-`rage` is a legacy diagnostic entry point for Facebook builds. In non-Facebook
-builds it does not inspect local state; it prints a short redirect to
-`watchman diag` instead. Use `watchman diag` for the supported shareable
-diagnostic report in all builds.
+`rage` is a legacy diagnostic entry point. It accepts its flags but ignores
+them, does not inspect local state, and prints a short redirect to
+`watchman diag`. Use `watchman diag` for the supported shareable diagnostic
+report.
 
 ## Notes
 

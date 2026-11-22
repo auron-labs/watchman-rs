@@ -10,11 +10,16 @@ use std::path::{Path, PathBuf};
 use super::{command_output, command_output_bytes, output_lines, output_nul_paths};
 
 pub fn merge_base(repo_root: &Path, mergebase_with: &str) -> Result<String, String> {
-    command_output(repo_root, "git", &["merge-base", "HEAD", mergebase_with])
+    command_output(
+        repo_root,
+        "git",
+        &["merge-base", "HEAD", mergebase_with],
+        None,
+    )
 }
 
 pub fn changed_files(repo_root: &Path, mergebase: &str) -> Result<Vec<PathBuf>, String> {
-    Ok(output_nul_paths(command_output_bytes(
+    Ok(output_nul_paths(&command_output_bytes(
         repo_root,
         "git",
         &[
@@ -24,6 +29,7 @@ pub fn changed_files(repo_root: &Path, mergebase: &str) -> Result<Vec<PathBuf>, 
             "--diff-filter=ACMRTD",
             mergebase,
         ],
+        None,
     )?))
 }
 
@@ -33,9 +39,10 @@ pub fn commits_prior_to_and_including(
     max_commits: usize,
 ) -> Result<Vec<String>, String> {
     let count = max_commits.to_string();
-    Ok(output_lines(command_output(
+    Ok(output_lines(&command_output(
         repo_root,
         "git",
         &["rev-list", "--max-count", &count, commit],
+        None,
     )?))
 }

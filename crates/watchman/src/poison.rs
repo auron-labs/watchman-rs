@@ -5,18 +5,15 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use crate::sync;
 use std::io;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-static POISONED_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-
-fn poison_slot() -> &'static Mutex<Option<String>> {
-    POISONED_REASON.get_or_init(|| Mutex::new(None))
-}
+static POISONED_REASON: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn set_poison_state(dir: &str, now: SystemTime, syscall: &str, err: &io::Error) {
-    let mut slot = poison_slot().lock().expect("poison lock poisoned");
+    let mut slot = sync::lock(&POISONED_REASON);
     if slot.is_some() {
         return;
     }
@@ -39,14 +36,14 @@ the underlying problem.  You will find more information on fixing this at\n\
 }
 
 pub fn poisoned_reason() -> Option<String> {
-    poison_slot().lock().expect("poison lock poisoned").clone()
+    sync::lock(&POISONED_REASON).clone()
 }
 
 pub fn clear_poison_state_for_test() {
-    *poison_slot().lock().expect("poison lock poisoned") = None;
+    *sync::lock(&POISONED_REASON) = None;
 }
 
-fn trouble_url() -> String {
+pub(crate) fn trouble_url() -> String {
     std::env::var("WATCHMAN_TROUBLE_URL").unwrap_or_else(|_| {
         "https://facebook.github.io/watchman/docs/troubleshooting.html".to_string()
     })

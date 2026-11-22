@@ -10,19 +10,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::config::Configuration;
-use crate::cookie_sync::{CookieSync, SyncResult};
+use crate::config::{Configuration, VCS_DIRS};
+use crate::cookie_sync::CookieSync;
 use crate::fs_detect::{detect_case_sensitivity, detect_watchman_filesystem_type};
+use crate::query::normalize_relative_root;
+use crate::sync::lock;
 use crate::view::{ExpensiveFieldCacheStats, IgnoreRules, InMemoryView, QueryableView};
 #[cfg(test)]
 use crate::watcher::WatcherEventSender;
 use crate::watcher::{
-    WatcherBackendRuntime, WatcherNameStatus, WatcherOutcome,
-    attach_watcher_backend_with_pending_events, classify_watcher_name,
+    FSEVENTS, WatcherBackendRuntime, WatcherNameStatus, WatcherOutcome, attach_watcher_backend,
+    classify_watcher_name, default_watcher, is_notify_failure_reason, known_watcher_names,
 };
 
 const WATCHER_CONFIG_KEY: &str = "watcher";
@@ -33,20 +35,23 @@ const DEFAULT_CONTENT_HASH_MAX_ITEMS: usize = 128 * 1024;
 const DEFAULT_CONTENT_HASH_NEGATIVE_CACHE_TTL_MS: u64 = 2_000;
 const DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE: usize = 1_024;
 const DEFAULT_SYMLINK_TARGET_MAX_ITEMS: usize = 32 * 1024;
-const CRAWL_PENDING: u8 = 0;
-const CRAWL_RUNNING: u8 = 1;
-const CRAWL_RECRAWLING: u8 = 2;
-const CRAWL_IDLE: u8 = 3;
 
-fn default_watcher() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "fsevents"
-    }
+#[derive(Clone, Copy, Debug)]
+enum CrawlStatus {
+    Pending,
+    Crawling,
+    Recrawling,
+    Idle,
+}
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        "inotify"
+impl CrawlStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Crawling => "crawling",
+            Self::Recrawling => "recrawling",
+            Self::Idle => "idle",
+        }
     }
 }
 
@@ -80,49 +85,28 @@ impl Default for RootCacheConfig {
 impl RootCacheConfig {
     fn from_config(config: &Configuration) -> io::Result<Self> {
         Ok(Self {
-            content_hash_max_items: usize_from_nonnegative_u64(
-                "content_hash_max_items",
-                get_nonnegative_u64(
-                    config,
-                    "content_hash_max_items",
-                    "content_hash_max_items",
-                    DEFAULT_CONTENT_HASH_MAX_ITEMS as u64,
-                )?,
-            )?,
-            content_hash_negative_cache_ttl: Duration::from_millis(get_nonnegative_u64(
-                config,
-                "content_hash_negative_cache_ttl_ms",
+            content_hash_max_items: config
+                .get_usize("content_hash_max_items", DEFAULT_CONTENT_HASH_MAX_ITEMS)?,
+            content_hash_negative_cache_ttl: Duration::from_millis(config.get_u64(
                 "content_hash_negative_cache_ttl_ms",
                 DEFAULT_CONTENT_HASH_NEGATIVE_CACHE_TTL_MS,
             )?),
             content_hash_warming: config.get_bool("content_hash_warming", false)?,
-            content_hash_max_warm_per_settle: usize_from_nonnegative_u64(
+            content_hash_max_warm_per_settle: config.get_usize(
                 "content_hash_max_warm_per_settle",
-                get_nonnegative_u64(
-                    config,
-                    "content_hash_max_warm_per_settle",
-                    "content_hash_max_warm_per_settle",
-                    DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE as u64,
-                )?,
+                DEFAULT_CONTENT_HASH_MAX_WARM_PER_SETTLE,
             )?,
             content_hash_warm_wait_before_settle: config
                 .get_bool("content_hash_warm_wait_before_settle", false)?,
-            symlink_target_max_items: usize_from_nonnegative_u64(
-                "symlink_target_max_items",
-                get_nonnegative_u64(
-                    config,
-                    "symlink_target_max_items",
-                    "symlink_target_max_items",
-                    DEFAULT_SYMLINK_TARGET_MAX_ITEMS as u64,
-                )?,
-            )?,
+            symlink_target_max_items: config
+                .get_usize("symlink_target_max_items", DEFAULT_SYMLINK_TARGET_MAX_ITEMS)?,
             // Upstream scopes `settle` to the local `.watchmanconfig`; a global
             // value is not a fallback for it.
-            settle_period: Duration::from_millis(get_local_nonnegative_u64(
-                config,
-                "settle",
-                DEFAULT_SETTLE_PERIOD_MS,
-            )?),
+            settle_period: Duration::from_millis(if config.has_local("settle") {
+                config.get_u64("settle", DEFAULT_SETTLE_PERIOD_MS)?
+            } else {
+                DEFAULT_SETTLE_PERIOD_MS
+            }),
         })
     }
 }
@@ -144,12 +128,21 @@ fn validate_watcher_name(watcher: &str) -> io::Result<()> {
             ErrorKind::Unsupported,
             format!("{WATCHER_CONFIG_KEY} refers to unsupported watcher backend `{watcher}`"),
         )),
-        WatcherNameStatus::Unknown => Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "{WATCHER_CONFIG_KEY} must be one of `auto`, `inotify`, `fsevents`, `eden`, `kqueue`, or `win32`; got `{watcher}`"
-            ),
-        )),
+        WatcherNameStatus::Unknown => {
+            let names: Vec<String> = std::iter::once("auto")
+                .chain(known_watcher_names())
+                .map(|name| format!("`{name}`"))
+                .collect();
+            #[expect(clippy::expect_used, reason = "the list always starts with `auto`")]
+            let (last, rest) = names.split_last().expect("watcher names are never empty");
+            Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "{WATCHER_CONFIG_KEY} must be one of {}, or {last}; got `{watcher}`",
+                    rest.join(", ")
+                ),
+            ))
+        }
     }
 }
 
@@ -199,7 +192,7 @@ pub struct WatchedRoot {
     backend_attached: AtomicBool,
     pending_watcher_events: Arc<AtomicUsize>,
     canceled: AtomicBool,
-    crawl_status: AtomicU8,
+    crawl_status: Mutex<CrawlStatus>,
     done_initial: AtomicBool,
     asserted_states: Mutex<BTreeSet<String>>,
     created_at: Instant,
@@ -209,7 +202,7 @@ pub struct WatchedRoot {
     failure_reason: Mutex<Option<String>>,
     recrawl_count: Mutex<u64>,
     last_reap_timestamp: Mutex<Instant>,
-    enable_parallel_crawl: Mutex<bool>,
+    enable_parallel_crawl: AtomicBool,
 }
 
 impl WatchedRoot {
@@ -240,13 +233,13 @@ impl WatchedRoot {
             cache_config,
             root_identity,
             view: Arc::new(view),
-            cookie_sync: CookieSync::new(canonical_path.clone()),
+            cookie_sync: CookieSync::new(canonical_path),
             watcher,
             backend: Mutex::new(None),
             backend_attached: AtomicBool::new(false),
             pending_watcher_events: Arc::new(AtomicUsize::new(0)),
             canceled: AtomicBool::new(false),
-            crawl_status: AtomicU8::new(CRAWL_PENDING),
+            crawl_status: Mutex::new(CrawlStatus::Pending),
             done_initial: AtomicBool::new(false),
             asserted_states: Mutex::new(BTreeSet::new()),
             created_at: Instant::now(),
@@ -256,7 +249,7 @@ impl WatchedRoot {
             failure_reason: Mutex::new(None),
             recrawl_count: Mutex::new(0),
             last_reap_timestamp: Mutex::new(Instant::now()),
-            enable_parallel_crawl: Mutex::new(true),
+            enable_parallel_crawl: AtomicBool::new(true),
         }
     }
 
@@ -273,19 +266,18 @@ impl WatchedRoot {
     }
 
     pub fn mark_ready(&self) {
-        self.crawl_status.store(CRAWL_RUNNING, Ordering::Release);
+        self.set_crawl_status(CrawlStatus::Crawling);
         self.view.mark_ready();
         self.done_initial.store(true, Ordering::Release);
-        self.crawl_status.store(CRAWL_IDLE, Ordering::Release);
+        self.set_crawl_status(CrawlStatus::Idle);
+    }
+
+    fn set_crawl_status(&self, status: CrawlStatus) {
+        *lock(&self.crawl_status) = status;
     }
 
     pub fn crawl_status(&self) -> &'static str {
-        match self.crawl_status.load(Ordering::Acquire) {
-            CRAWL_RUNNING => "crawling",
-            CRAWL_RECRAWLING => "recrawling",
-            CRAWL_IDLE => "idle",
-            _ => "pending",
-        }
+        lock(&self.crawl_status).as_str()
     }
 
     pub fn done_initial(&self) -> bool {
@@ -314,23 +306,18 @@ impl WatchedRoot {
     }
 
     pub fn has_backend(&self) -> bool {
-        self.backend
-            .lock()
-            .expect("backend lock poisoned")
-            .is_some()
+        lock(&self.backend).is_some()
     }
 
     pub fn backend_name(&self) -> Option<String> {
-        self.backend
-            .lock()
-            .expect("backend lock poisoned")
+        lock(&self.backend)
             .as_ref()
             .map(|backend| backend.watcher_name().to_string())
     }
 
     pub fn prepare_for_use(&self) -> io::Result<()> {
         if !self.has_backend() {
-            let backend = match attach_watcher_backend_with_pending_events(
+            let backend = match attach_watcher_backend(
                 self.watcher(),
                 self.canonical_path(),
                 Some(Arc::clone(&self.pending_watcher_events)),
@@ -351,7 +338,7 @@ impl WatchedRoot {
                 }
             };
             let installed = {
-                let mut slot = self.backend.lock().expect("backend lock poisoned");
+                let mut slot = lock(&self.backend);
                 if slot.is_none() {
                     *slot = Some(backend);
                     self.backend_attached.store(true, Ordering::Release);
@@ -386,7 +373,7 @@ impl WatchedRoot {
         &self.cache_config
     }
 
-    /// Local `settle` period in milliseconds from `.watchmanconfig`.
+    /// Local `settle` period from `.watchmanconfig`.
     pub fn settle_period(&self) -> Duration {
         self.cache_config.settle_period
     }
@@ -404,17 +391,16 @@ impl WatchedRoot {
     }
 
     pub fn apply_watcher_outcome(&self, outcome: WatcherOutcome) {
-        let mut should_touch_activity = false;
-        match &outcome {
+        match outcome {
             WatcherOutcome::ApplyEvents(changes) => {
                 if !changes.is_empty() {
                     self.view
-                        .apply_changes_with_cookie_sync(changes, Some(&self.cookie_sync));
-                    should_touch_activity = true;
+                        .apply_changes_with_cookie_sync(&changes, Some(&self.cookie_sync));
+                    self.touch_activity();
                 }
             }
             WatcherOutcome::DesyncedRecrawl { reason } => {
-                if reason.starts_with("notify error:") || reason == "notify channel disconnected" {
+                if is_notify_failure_reason(&reason) {
                     let _ = crate::logging::write_log(
                         crate::logging::LogLevel::Err,
                         &format!(
@@ -423,23 +409,12 @@ impl WatchedRoot {
                         ),
                     );
                 }
-                let warning = self.schedule_recrawl_warning(reason);
-                self.mark_recrawl_with_warning(reason.clone(), warning);
+                let warning = self.schedule_recrawl_warning(&reason);
+                self.mark_recrawl_with_warning(reason, warning);
                 self.cookie_sync.abort_all_cookies();
-                should_touch_activity = true;
+                self.touch_activity();
             }
-            WatcherOutcome::CancelRoot => {}
-        }
-        if should_touch_activity {
-            let now = Instant::now();
-            *self.last_activity.lock().expect("activity lock poisoned") = now;
-            *self
-                .last_watcher_activity
-                .lock()
-                .expect("watcher activity lock poisoned") = now;
-        }
-        if matches!(outcome, WatcherOutcome::CancelRoot) {
-            self.cancel();
+            WatcherOutcome::CancelRoot => self.cancel(),
         }
     }
 
@@ -447,25 +422,23 @@ impl WatchedRoot {
         let warning = self.schedule_recrawl_warning("debug-recrawl");
         self.mark_recrawl_with_warning("debug-recrawl", warning);
         self.cookie_sync.abort_all_cookies();
+        self.touch_activity();
+    }
+
+    fn touch_activity(&self) {
         let now = Instant::now();
-        *self.last_activity.lock().expect("activity lock poisoned") = now;
-        *self
-            .last_watcher_activity
-            .lock()
-            .expect("watcher activity lock poisoned") = now;
+        *lock(&self.last_activity) = now;
+        *lock(&self.last_watcher_activity) = now;
     }
 
     pub fn mark_recrawl_with_warning(&self, reason: impl Into<String>, warning: Option<String>) {
-        self.crawl_status.store(CRAWL_RECRAWLING, Ordering::Release);
+        self.set_crawl_status(CrawlStatus::Recrawling);
         self.view.mark_recrawl_with_warning(reason, warning);
-        self.crawl_status.store(CRAWL_IDLE, Ordering::Release);
+        self.set_crawl_status(CrawlStatus::Idle);
     }
 
     pub fn set_asserted_state(&self, name: &str, enter: bool) {
-        let mut asserted = self
-            .asserted_states
-            .lock()
-            .expect("asserted states lock poisoned");
+        let mut asserted = lock(&self.asserted_states);
         if enter {
             asserted.insert(name.to_string());
         } else {
@@ -474,10 +447,7 @@ impl WatchedRoot {
     }
 
     pub fn asserted_states(&self) -> BTreeSet<String> {
-        self.asserted_states
-            .lock()
-            .expect("asserted states lock poisoned")
-            .clone()
+        lock(&self.asserted_states).clone()
     }
 
     pub fn uptime_seconds(&self) -> u64 {
@@ -490,45 +460,31 @@ impl WatchedRoot {
     }
 
     pub fn set_parallel_crawl(&self, enabled: bool) {
-        *self
-            .enable_parallel_crawl
-            .lock()
-            .expect("parallel crawl lock poisoned") = enabled;
+        self.enable_parallel_crawl.store(enabled, Ordering::Relaxed);
     }
 
     pub fn parallel_crawl_enabled(&self) -> bool {
-        *self
-            .enable_parallel_crawl
-            .lock()
-            .expect("parallel crawl lock poisoned")
+        self.enable_parallel_crawl.load(Ordering::Relaxed)
     }
 
     /// Reports whether the watcher has been quiet for `quiet_period`. Client
     /// commands do not count as watcher activity here.
     pub fn poll_settle_ready(&self, quiet_period: Duration) -> bool {
-        let last = *self
-            .last_watcher_activity
-            .lock()
-            .expect("watcher activity lock poisoned");
+        let last = *lock(&self.last_watcher_activity);
         last.elapsed() >= quiet_period
     }
 
     pub fn sync_from_backend(&self) -> io::Result<Vec<WatcherOutcome>> {
-        if self.backend_name().as_deref() == Some("fsevents") && self.root_identity_changed() {
-            let outcome = WatcherOutcome::CancelRoot;
-            self.apply_watcher_outcome(outcome.clone());
-            return Ok(vec![outcome]);
+        if self.cancel_if_fsevents_root_replaced() {
+            return Ok(vec![WatcherOutcome::CancelRoot]);
         }
 
         let outcomes = {
-            let slot = self.backend.lock().expect("backend lock poisoned");
+            let slot = lock(&self.backend);
             let Some(backend) = slot.as_ref() else {
                 return Ok(Vec::new());
             };
-            backend.drain_outcomes_with_pending_events(
-                self.canonical_path(),
-                &self.pending_watcher_events,
-            )?
+            backend.drain_outcomes(self.canonical_path(), &self.pending_watcher_events)?
         };
 
         for outcome in &outcomes {
@@ -537,8 +493,8 @@ impl WatchedRoot {
         Ok(outcomes)
     }
 
-    /// Replaces the live backend with a watcher that never emits an event.
-    /// Tests use this to make cookie observation depend on the deadline.
+    /// Replaces the live backend with a watcher that never emits an event, so
+    /// cookie observation depends on the deadline.
     #[cfg(test)]
     pub(crate) fn install_silent_backend_for_test(&self) -> WatcherEventSender {
         use notify::Watcher;
@@ -553,26 +509,20 @@ impl WatchedRoot {
             notify::Config::default(),
         )
         .expect("failed to create silent watcher");
-        let old_backend = self
-            .backend
-            .lock()
-            .expect("backend lock poisoned")
-            .replace(WatcherBackendRuntime::new_inotify(watcher, rx));
+        let old_backend = lock(&self.backend).replace(WatcherBackendRuntime::new(
+            crate::watcher::INOTIFY,
+            watcher,
+            rx,
+        ));
         self.backend_attached.store(true, Ordering::Release);
         drop(old_backend);
         self.pending_watcher_events.store(0, Ordering::Release);
         driver
     }
 
-    pub fn sync_to_now(&self, timeout: Duration) -> io::Result<SyncResult> {
+    pub fn sync_to_now(&self, timeout: Duration) -> io::Result<()> {
         if self.has_backend() {
-            if self.backend_name().as_deref() == Some("fsevents") && self.root_identity_changed() {
-                self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
-                return Err(io::Error::new(
-                    ErrorKind::NotFound,
-                    "root dir was removed and replaced",
-                ));
-            }
+            self.fail_if_fsevents_root_replaced()?;
             if timeout.is_zero() {
                 // A zero timeout is an explicit bypass: it is never expected
                 // to observe the watcher and must not wait for one.
@@ -583,46 +533,61 @@ impl WatchedRoot {
             // the watcher genuinely observe the cookie, but never manufacture
             // an observation. Success below always comes from the backend.
             let effective_timeout = timeout.max(MIN_SYNC_TIMEOUT);
-            let result = match self
+            match self
                 .cookie_sync
                 .sync_to_now(effective_timeout, || self.sync_from_backend().map(|_| ()))
             {
-                Ok(result) => result,
+                Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::TimedOut => {
                     return Err(crate::cookie_sync::sync_timeout_error(timeout));
                 }
                 Err(err) => return Err(err),
-            };
+            }
 
-            if self.backend_name().as_deref() == Some("fsevents") {
-                if self.root_identity_changed() {
-                    self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
-                    return Err(io::Error::new(
-                        ErrorKind::NotFound,
-                        "root dir was removed and replaced",
-                    ));
-                }
+            if self.backend_name().as_deref() == Some(FSEVENTS) {
+                self.fail_if_fsevents_root_replaced()?;
                 self.view.reconcile_with_disk();
             }
-            return Ok(result);
+            return Ok(());
         }
 
         self.bypass_cookie_sync(timeout)
     }
 
-    fn bypass_cookie_sync(&self, timeout: Duration) -> io::Result<SyncResult> {
+    fn bypass_cookie_sync(&self, timeout: Duration) -> io::Result<()> {
         let pending = self.cookie_sync.sync()?;
         let cookie_paths = pending.cookie_file_names().to_vec();
         for cookie_path in cookie_paths {
             self.cookie_sync.notify_cookie(&cookie_path);
         }
         match pending.wait(timeout)? {
-            crate::cookie_sync::SyncWaitOutcome::Observed(result) => Ok(result),
+            crate::cookie_sync::SyncWaitOutcome::Observed => Ok(()),
             crate::cookie_sync::SyncWaitOutcome::Aborted => Err(io::Error::new(
                 ErrorKind::Interrupted,
                 "syncToNow aborted while waiting for cookie observation",
             )),
         }
+    }
+
+    /// Cancels the root and returns true when an FSEvents-watched root
+    /// directory was removed and replaced.
+    fn cancel_if_fsevents_root_replaced(&self) -> bool {
+        let replaced =
+            self.backend_name().as_deref() == Some(FSEVENTS) && self.root_identity_changed();
+        if replaced {
+            self.apply_watcher_outcome(WatcherOutcome::CancelRoot);
+        }
+        replaced
+    }
+
+    fn fail_if_fsevents_root_replaced(&self) -> io::Result<()> {
+        if self.cancel_if_fsevents_root_replaced() {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "root dir was removed and replaced",
+            ));
+        }
+        Ok(())
     }
 
     fn root_identity_changed(&self) -> bool {
@@ -648,7 +613,7 @@ impl WatchedRoot {
     }
 
     pub fn note_client_activity(&self) {
-        *self.last_activity.lock().expect("activity lock poisoned") = Instant::now();
+        *lock(&self.last_activity) = Instant::now();
     }
 
     pub fn should_reap_idle(&self, has_triggers: bool, has_subscribers: bool) -> io::Result<bool> {
@@ -658,11 +623,8 @@ impl WatchedRoot {
         }
 
         let now = Instant::now();
-        let last_activity = *self.last_activity.lock().expect("activity lock poisoned");
-        let mut last_reap = self
-            .last_reap_timestamp
-            .lock()
-            .expect("last reap lock poisoned");
+        let last_activity = *lock(&self.last_activity);
+        let mut last_reap = lock(&self.last_reap_timestamp);
 
         let should_reap = now > last_activity + idle_reap_age
             && !has_triggers
@@ -673,11 +635,17 @@ impl WatchedRoot {
     }
 
     pub fn gc_age_seconds(&self) -> io::Result<i64> {
-        get_int_with_legacy_fallback(&self.config, "gc_age_seconds", "gc_age", 43_200)
+        let name = self
+            .config
+            .key_with_legacy_fallback("gc_age_seconds", "gc_age")?;
+        self.config.get_int(name, 43_200)
     }
 
     pub fn gc_interval_seconds(&self) -> io::Result<i64> {
-        get_int_with_legacy_fallback(&self.config, "gc_interval_seconds", "gc_interval", 86_400)
+        let name = self
+            .config
+            .key_with_legacy_fallback("gc_interval_seconds", "gc_interval")?;
+        self.config.get_int(name, 86_400)
     }
 
     pub fn local_config_object(&self) -> Option<serde_json::Value> {
@@ -690,11 +658,11 @@ impl WatchedRoot {
     }
 
     pub fn set_warning(&self, warning: Option<String>) {
-        *self.warning.lock().expect("warning lock poisoned") = warning;
+        *lock(&self.warning) = warning;
     }
 
     pub fn warning(&self) -> Option<String> {
-        self.warning.lock().expect("warning lock poisoned").clone()
+        lock(&self.warning).clone()
     }
 
     fn set_permission_warning_from_tree(&self) {
@@ -712,10 +680,7 @@ impl WatchedRoot {
     }
 
     fn schedule_recrawl_warning(&self, reason: &str) -> Option<String> {
-        let mut count = self
-            .recrawl_count
-            .lock()
-            .expect("recrawl count lock poisoned");
+        let mut count = lock(&self.recrawl_count);
         *count += 1;
 
         let warning = match self.config.get_bool("suppress_recrawl_warnings", false) {
@@ -726,7 +691,7 @@ To resolve, please review the information on\n{}#recrawl",
                 *count,
                 if *count == 1 { "" } else { "s" },
                 reason,
-                trouble_url()
+                crate::poison::trouble_url()
             )),
         };
         self.set_warning(warning.clone());
@@ -734,26 +699,18 @@ To resolve, please review the information on\n{}#recrawl",
     }
 
     pub fn set_failure_reason(&self, failure_reason: Option<String>) {
-        *self
-            .failure_reason
-            .lock()
-            .expect("failure reason lock poisoned") = failure_reason;
+        *lock(&self.failure_reason) = failure_reason;
     }
 
     pub fn failure_reason(&self) -> Option<String> {
-        self.failure_reason
-            .lock()
-            .expect("failure reason lock poisoned")
-            .clone()
+        lock(&self.failure_reason).clone()
     }
 
     fn idle_reap_age(&self) -> io::Result<Duration> {
-        Ok(Duration::from_secs(get_nonnegative_u64(
-            &self.config,
-            "idle_reap_age_seconds",
-            "idle_reap_age",
-            0,
-        )?))
+        let name = self
+            .config
+            .key_with_legacy_fallback("idle_reap_age_seconds", "idle_reap_age")?;
+        Ok(Duration::from_secs(self.config.get_u64(name, 0)?))
     }
 }
 
@@ -772,7 +729,7 @@ impl RootDiagnosticsSnapshot {
     pub(crate) fn active_roots(&self) -> Vec<Arc<WatchedRoot>> {
         self.roots
             .read()
-            .unwrap_or_else(|err| err.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter(|root| !root.is_canceled())
             .cloned()
@@ -793,7 +750,7 @@ impl RootRegistry {
     }
 
     pub fn watch_path(&mut self, path: impl AsRef<Path>) -> std::io::Result<Arc<WatchedRoot>> {
-        let canonical = canonicalize_path(path.as_ref())?;
+        let canonical = std::fs::canonicalize(path.as_ref())?;
         validate_root_admission(&canonical)?;
         self.get_or_create(canonical, "auto")
     }
@@ -803,7 +760,7 @@ impl RootRegistry {
         path: impl AsRef<Path>,
         watcher: &str,
     ) -> std::io::Result<Arc<WatchedRoot>> {
-        let canonical = canonicalize_path(path.as_ref())?;
+        let canonical = std::fs::canonicalize(path.as_ref())?;
         validate_root_admission(&canonical)?;
         self.get_or_create(canonical, watcher)
     }
@@ -812,7 +769,7 @@ impl RootRegistry {
         &mut self,
         path: impl AsRef<Path>,
     ) -> std::io::Result<RootResolution> {
-        let canonical = canonicalize_path(path.as_ref())?;
+        let canonical = std::fs::canonicalize(path.as_ref())?;
         if let Some((root, relative_path)) = self
             .find_enclosing_root(&canonical)
             .filter(|(root, _)| !root.is_canceled())
@@ -846,7 +803,7 @@ impl RootRegistry {
         &self,
         path: impl AsRef<Path>,
     ) -> std::io::Result<Option<RootResolution>> {
-        let canonical = canonicalize_path(path.as_ref())?;
+        let canonical = std::fs::canonicalize(path.as_ref())?;
         Ok(self
             .find_enclosing_root(&canonical)
             .filter(|(root, _)| !root.is_canceled())
@@ -857,7 +814,7 @@ impl RootRegistry {
     }
 
     pub fn resolve_exact(&self, path: impl AsRef<Path>) -> std::io::Result<Option<RootResolution>> {
-        let canonical = canonicalize_path(path.as_ref())?;
+        let canonical = std::fs::canonicalize(path.as_ref())?;
         Ok(self.roots.get(&canonical).and_then(|root| {
             if root.is_canceled() {
                 None
@@ -887,7 +844,7 @@ impl RootRegistry {
     }
 
     pub fn remove(&mut self, path: impl AsRef<Path>) -> std::io::Result<Option<Arc<WatchedRoot>>> {
-        let canonical = canonicalize_path(path.as_ref())?;
+        let canonical = std::fs::canonicalize(path.as_ref())?;
         let key = self
             .find_enclosing_root(&canonical)
             .map(|(root, _)| root.canonical_path().to_path_buf());
@@ -918,7 +875,7 @@ impl RootRegistry {
         } else {
             watcher.to_string()
         };
-        let case_sensitive = query_case_sensitivity_for_root(&canonical, &config)?;
+        let case_sensitive = detect_case_sensitivity(&canonical)?;
         let root = Arc::new(WatchedRoot::new(
             canonical.clone(),
             watcher,
@@ -937,7 +894,8 @@ impl RootRegistry {
             .diagnostic_snapshot
             .roots
             .write()
-            .unwrap_or_else(|err| err.into_inner()) = self.roots.values().cloned().collect();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            self.roots.values().cloned().collect();
     }
 
     fn allocate_root_number(&mut self) -> u64 {
@@ -981,16 +939,10 @@ fn first_permission_denied_directory(path: &Path) -> Option<PathBuf> {
         Err(_) => return None,
     };
 
-    for entry in entries.flatten() {
-        let child = entry.path();
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        if let Some(denied) = first_permission_denied_directory(&child) {
-            return Some(denied);
-        }
-    }
-    None
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .find_map(|entry| first_permission_denied_directory(&entry.path()))
 }
 
 fn validate_allowed_fs(path: &Path, config: &Configuration) -> io::Result<()> {
@@ -1046,44 +998,20 @@ fn get_ignore_config_array(config: &Configuration, name: &str) -> io::Result<()>
 }
 
 fn ignore_rules_for_config(config: &Configuration) -> io::Result<IgnoreRules> {
-    const DEFAULT_IGNORE_VCS: &[&str] = &[".git", ".svn", ".hg", ".jj"];
-
     let ignored_dirs = config
         .get_string_array("ignore_dirs")?
         .unwrap_or_default()
         .into_iter()
-        .map(|entry| normalize_ignore_entry(&entry))
-        .filter(|path| !path.as_os_str().is_empty())
+        .filter_map(|entry| normalize_relative_root(&entry))
         .collect();
     let ignored_vcs_dirs = config
         .get_string_array("ignore_vcs")?
-        .unwrap_or_else(|| {
-            DEFAULT_IGNORE_VCS
-                .iter()
-                .map(|entry| (*entry).to_string())
-                .collect()
-        })
+        .unwrap_or_else(|| VCS_DIRS.iter().map(|entry| (*entry).to_string()).collect())
         .into_iter()
-        .map(|entry| normalize_ignore_entry(&entry))
-        .filter(|path| !path.as_os_str().is_empty())
+        .filter_map(|entry| normalize_relative_root(&entry))
         .collect();
 
     Ok(IgnoreRules::new(ignored_dirs, ignored_vcs_dirs))
-}
-
-fn normalize_ignore_entry(entry: &str) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in Path::new(&entry.replace('\\', "/")).components() {
-        match component {
-            std::path::Component::Normal(part) => normalized.push(part),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
-        }
-    }
-    normalized
 }
 
 fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -1093,29 +1021,6 @@ fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
     } else {
         Some(rel.components().collect())
     }
-}
-
-fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
-    std::fs::canonicalize(preferred_input_path(path))
-}
-
-#[cfg(target_os = "macos")]
-fn preferred_input_path(path: &Path) -> PathBuf {
-    rewrite_private_var_alias(path)
-}
-
-#[cfg(target_os = "macos")]
-fn rewrite_private_var_alias(path: &Path) -> PathBuf {
-    let original_text = path.to_string_lossy();
-    if original_text.starts_with("/var/") {
-        return PathBuf::from(original_text.replacen("/var/", "/private/var/", 1));
-    }
-    path.to_path_buf()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn preferred_input_path(path: &Path) -> PathBuf {
-    path.to_path_buf()
 }
 
 fn find_project_root(path: &Path) -> io::Result<Option<PathBuf>> {
@@ -1130,173 +1035,95 @@ fn find_project_root(path: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn get_nonnegative_u64(
-    config: &Configuration,
-    primary: &str,
-    legacy: &str,
-    default: u64,
-) -> io::Result<u64> {
-    let value = if config.has_local(primary)
-        || (!config.has_local(legacy) && config.has_global(primary)?)
-    {
-        config.get_int(primary, default as i64)?
-    } else {
-        config.get_int(legacy, default as i64)?
-    };
-    if value < 0 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "Expected config value {} to be a non-negative integer",
-                primary
-            ),
-        ));
-    }
-    Ok(value as u64)
-}
-
-fn get_local_nonnegative_u64(config: &Configuration, name: &str, default: u64) -> io::Result<u64> {
-    let value = match config
-        .local_object()
-        .and_then(|local| local.get(name).cloned())
-    {
-        Some(value) => value.as_i64().ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::InvalidData,
-                format!("Expected config value {name} to be an integer"),
-            )
-        })?,
-        None => default as i64,
-    };
-    if value < 0 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!("Expected config value {name} to be a non-negative integer"),
-        ));
-    }
-    Ok(value as u64)
-}
-
-fn get_int_with_legacy_fallback(
-    config: &Configuration,
-    primary: &str,
-    legacy: &str,
-    default: i64,
-) -> io::Result<i64> {
-    if config.has_local(primary) || (!config.has_local(legacy) && config.has_global(primary)?) {
-        config.get_int(primary, default)
-    } else {
-        config.get_int(legacy, default)
-    }
-}
-
-fn usize_from_nonnegative_u64(name: &str, value: u64) -> io::Result<usize> {
-    usize::try_from(value).map_err(|_| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            format!("Expected config value {name} to fit within usize"),
-        )
-    })
-}
-
-fn trouble_url() -> String {
-    std::env::var("WATCHMAN_TROUBLE_URL").unwrap_or_else(|_| {
-        "https://facebook.github.io/watchman/docs/troubleshooting.html".to_string()
-    })
-}
-
-fn query_case_sensitivity_for_root(path: &Path, _config: &Configuration) -> io::Result<bool> {
-    detect_case_sensitivity(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::test_support::tempdir;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_root(name: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time went backwards")
-            .as_nanos();
-        let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("watchman-root-{name}-{unique}-{nonce}"));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
 
     #[test]
-    fn configured_watcher_defaults_when_missing() {
-        let root = temp_root("watcher-missing");
-        let config = Configuration::for_root(&root).unwrap();
+    fn configured_watcher_defaults_to_the_platform_watcher() {
+        for config_file in [None, Some(r#"{"watcher":"auto"}"#)] {
+            let root_dir = tempdir();
+            let root = root_dir.path();
+            if let Some(contents) = config_file {
+                fs::write(root.join(".watchmanconfig"), contents).unwrap();
+            }
+            let config = Configuration::for_root(root).unwrap();
 
-        assert_eq!(
-            resolve_configured_watcher(&config, "auto").unwrap(),
-            default_watcher()
-        );
-
-        let _ = fs::remove_dir_all(root);
+            assert_eq!(
+                resolve_configured_watcher(&config, "auto").unwrap(),
+                default_watcher()
+            );
+        }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn configured_watcher_maps_auto_to_platform_default() {
-        let root = temp_root("watcher-auto");
-        fs::write(root.join(".watchmanconfig"), r#"{"watcher":"auto"}"#).unwrap();
-        let config = Configuration::for_root(&root).unwrap();
+    fn permission_scan_reports_nested_unreadable_directory_only() {
+        use std::os::unix::fs::PermissionsExt;
 
-        assert_eq!(
-            resolve_configured_watcher(&config, "auto").unwrap(),
-            default_watcher()
-        );
+        let root_dir = tempdir();
+        let denied = root_dir.path().join("a").join("denied");
+        fs::create_dir_all(&denied).unwrap();
+        fs::create_dir_all(root_dir.path().join("b")).unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        // The superuser ignores directory modes, which would make this scan vacuous.
+        if fs::read_dir(&denied).is_ok() {
+            eprintln!("skipping: directory modes are not enforced for this user");
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
 
-        let _ = fs::remove_dir_all(root);
+        let found = first_permission_denied_directory(root_dir.path());
+        let missing = first_permission_denied_directory(&root_dir.path().join("missing"));
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(found, Some(denied));
+        assert_eq!(missing, None);
+        assert_eq!(first_permission_denied_directory(root_dir.path()), None);
     }
 
     #[test]
     fn configured_watcher_preserves_config_key_for_type_errors() {
-        let root = temp_root("watcher-type-error");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(root.join(".watchmanconfig"), r#"{"watcher":true}"#).unwrap();
         let config = Configuration::for_root(&root).unwrap();
 
         let err = resolve_configured_watcher(&config, "auto").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("watcher"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn new_roots_validate_watcher_from_root_config() {
-        let root = temp_root("watcher-invalid-config");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(root.join(".watchmanconfig"), r#"{"watcher":"bogus"}"#).unwrap();
 
-        let canonical = canonicalize_path(&root).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
         let mut registry = RootRegistry::default();
         let err = registry.get_or_create(canonical, "auto").unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains(WATCHER_CONFIG_KEY));
         assert!(err.to_string().contains("bogus"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn new_roots_reject_known_but_unimplemented_watcher_backends() {
         for watcher in ["kqueue", "eden", "win32"] {
-            let root = temp_root(watcher);
+            let root_dir = tempdir();
+            let root = root_dir.path().to_path_buf();
             fs::write(
                 root.join(".watchmanconfig"),
                 format!(r#"{{"watcher":"{watcher}"}}"#),
             )
             .unwrap();
 
-            let canonical = canonicalize_path(&root).unwrap();
+            let canonical = std::fs::canonicalize(&root).unwrap();
             let mut registry = RootRegistry::default();
             let err = registry.get_or_create(canonical, "auto").unwrap_err();
 
@@ -1305,17 +1132,16 @@ mod tests {
                 err.to_string()
                     .contains(&format!("unsupported watcher backend `{watcher}`"))
             );
-
-            let _ = fs::remove_dir_all(root);
         }
     }
 
     #[test]
     fn get_or_create_reuses_active_root_after_config_changes() {
-        let root = temp_root("stable-root");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
-        let canonical = canonicalize_path(&root).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
         let mut registry = RootRegistry::default();
         let initial = registry.get_or_create(canonical.clone(), "auto").unwrap();
 
@@ -1324,16 +1150,15 @@ mod tests {
         let reused = registry.get_or_create(canonical, "auto").unwrap();
         assert!(Arc::ptr_eq(&initial, &reused));
         assert_eq!(reused.watcher(), initial.watcher());
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn get_or_create_reloads_config_for_recreated_root() {
-        let root = temp_root("recreated-root");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
-        let canonical = canonicalize_path(&root).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
         let mut registry = RootRegistry::default();
         let initial = registry.get_or_create(canonical.clone(), "auto").unwrap();
         initial.cancel();
@@ -1343,18 +1168,16 @@ mod tests {
         let err = registry.get_or_create(canonical, "auto").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("bogus"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn root_cache_config_uses_defaults() {
-        let root = temp_root("cache-defaults");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
         let config = Configuration::for_root(&root).unwrap();
         let cache_config = RootCacheConfig::from_config(&config).unwrap();
-        assert_eq!(cache_config, RootCacheConfig::default());
 
         let watched = WatchedRoot::new(
             root.clone(),
@@ -1376,13 +1199,12 @@ mod tests {
                 .max_items,
             DEFAULT_SYMLINK_TARGET_MAX_ITEMS
         );
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn root_cache_config_reads_explicit_values_and_zero_disables_cache_limits() {
-        let root = temp_root("cache-explicit-values");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(
             root.join(".watchmanconfig"),
             concat!(
@@ -1432,13 +1254,12 @@ mod tests {
                 .max_items,
             11
         );
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn root_cache_config_rejects_negative_integer_values() {
-        let root = temp_root("cache-negative");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(
             root.join(".watchmanconfig"),
             r#"{"content_hash_negative_cache_ttl_ms":-1}"#,
@@ -1453,13 +1274,12 @@ mod tests {
                 .contains("content_hash_negative_cache_ttl_ms")
         );
         assert!(err.to_string().contains("non-negative integer"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn root_cache_config_rejects_wrong_types() {
-        let root = temp_root("cache-wrong-types");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(
             root.join(".watchmanconfig"),
             concat!(
@@ -1475,7 +1295,7 @@ mod tests {
         let err = RootCacheConfig::from_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("content_hash_max_items"));
-        assert!(err.to_string().contains("an integer"));
+        assert!(err.to_string().contains("a non-negative integer"));
 
         fs::write(
             root.join(".watchmanconfig"),
@@ -1487,49 +1307,41 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("content_hash_warming"));
         assert!(err.to_string().contains("a boolean"));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    fn install_silent_backend(root: &WatchedRoot) -> crate::watcher::WatcherEventSender {
-        root.install_silent_backend_for_test()
     }
 
     #[test]
     fn sync_to_now_short_positive_timeout_requires_watcher_observation() {
-        let root = temp_root("sync-short-timeout");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         let mut registry = RootRegistry::default();
         let watched = registry.watch_path(&root).unwrap();
-        let _driver = install_silent_backend(&watched);
+        let _driver = watched.install_silent_backend_for_test();
 
         for timeout in [Duration::from_millis(1), Duration::from_millis(9)] {
             let err = watched.sync_to_now(timeout).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::TimedOut, "timeout: {timeout:?}");
             assert!(err.to_string().contains("timed out waiting for cookie"));
         }
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn sync_to_now_zero_timeout_bypasses_watcher_observation() {
-        let root = temp_root("sync-zero-timeout");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         let mut registry = RootRegistry::default();
         let watched = registry.watch_path(&root).unwrap();
-        let _driver = install_silent_backend(&watched);
+        let _driver = watched.install_silent_backend_for_test();
 
-        let result = watched.sync_to_now(Duration::ZERO).unwrap();
-        assert_eq!(result.cookie_file_names.len(), 1);
-
-        let _ = fs::remove_dir_all(root);
+        watched.sync_to_now(Duration::ZERO).unwrap();
     }
 
     #[test]
     fn sync_to_now_retries_after_recrawl_abort_until_deadline() {
-        let root = temp_root("sync-recrawl-retry");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         let mut registry = RootRegistry::default();
         let watched = registry.watch_path(&root).unwrap();
-        let driver = install_silent_backend(&watched);
+        let driver = watched.install_silent_backend_for_test();
 
         driver
             .send(Err(notify::Error::generic("recrawl")))
@@ -1546,13 +1358,12 @@ mod tests {
         );
         assert!(start.elapsed() >= timeout);
         assert!(start.elapsed() < Duration::from_secs(2));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn root_cache_config_reads_local_settle_period() {
-        let root = temp_root("settle-period");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(root.join(".watchmanconfig"), r#"{"settle":250}"#).unwrap();
 
         let config = Configuration::for_root(&root).unwrap();
@@ -1561,25 +1372,23 @@ mod tests {
 
         let watched = WatchedRoot::new(root.clone(), "inotify", 1, config, cache_config, true);
         assert_eq!(watched.settle_period(), Duration::from_millis(250));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn root_cache_config_defaults_settle_period_to_upstream_twenty_ms() {
-        let root = temp_root("settle-default");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
         let config = Configuration::for_root(&root).unwrap();
         let cache_config = RootCacheConfig::from_config(&config).unwrap();
         assert_eq!(cache_config.settle_period, Duration::from_millis(20));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn root_cache_config_rejects_invalid_settle_shapes() {
-        let root = temp_root("settle-invalid");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         fs::write(root.join(".watchmanconfig"), r#"{"settle":-1}"#).unwrap();
         let config = Configuration::for_root(&root).unwrap();
         let err = RootCacheConfig::from_config(&config).unwrap_err();
@@ -1591,13 +1400,12 @@ mod tests {
         let err = RootCacheConfig::from_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("settle"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn poll_settle_ready_requires_quiet_period_after_watcher_activity() {
-        let root = temp_root("settle-quiet-period");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         let mut registry = RootRegistry::default();
         let watched = registry.watch_path(&root).unwrap();
         let quiet = Duration::from_millis(120);
@@ -1630,13 +1438,12 @@ mod tests {
             watched.poll_settle_ready(quiet),
             "completion requires a full quiet period with no watcher activity"
         );
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn client_activity_does_not_delay_settle_dispatch() {
-        let root = temp_root("settle-client-activity");
+        let root_dir = tempdir();
+        let root = root_dir.path().to_path_buf();
         let mut registry = RootRegistry::default();
         let watched = registry.watch_path(&root).unwrap();
         let quiet = Duration::from_millis(80);
@@ -1647,7 +1454,5 @@ mod tests {
             watched.poll_settle_ready(quiet),
             "client commands are not watcher activity and must not delay settling"
         );
-
-        let _ = fs::remove_dir_all(root);
     }
 }

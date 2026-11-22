@@ -4,6 +4,7 @@
  * This source code is licensed under the MIT license found in the
  * LICENSE file in the root directory of this source tree.
  */
+#![expect(clippy::print_stdout, reason = "examples report to the terminal")]
 
 use std::path::PathBuf;
 
@@ -19,27 +20,17 @@ struct Cli {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if let Err(err) = run().await {
-        // Print a prettier error than the default
-        eprintln!("{}", err);
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> anyhow::Result<()> {
     let opt = Cli::parse();
     let client = Connector::new().connect().await?;
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(opt.path)?)
         .await?;
 
-    println!("resolved watch to {:?}", resolved);
+    println!("resolved watch to {resolved:?}");
 
-    // Basic globs -> names
     let files = client.glob(&resolved, &["**/*.rs"]).await?;
-    println!("files: {:#?}", files);
+    println!("files: {files:#?}");
 
     query_result_type! {
         struct NameAndHash {
@@ -58,7 +49,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
-    println!("response: {:#?}", response);
+    println!("response: {response:#?}");
 
     Ok(())
 }

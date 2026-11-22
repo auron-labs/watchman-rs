@@ -6,7 +6,7 @@
  */
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -81,9 +81,21 @@ pub fn save_statefile(
     if let Some(parent) = statefile.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = temporary_path(statefile);
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, statefile)?;
+    write_file_atomically(statefile, &data)
+}
+
+/// Replaces `path` so readers see either the old or the new contents, never a
+/// partial write. The temporary file lives beside `path` so the final rename
+/// stays on one filesystem; it is removed if any step fails.
+pub(crate) fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(contents)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -149,11 +161,7 @@ pub fn restore_statefile(
         }
 
         for trigger in root.triggers {
-            if let Err(err) = triggers.register(
-                restored.canonical_path(),
-                trigger,
-                restored.current_clock_string(),
-            ) {
+            if let Err(err) = triggers.register(restored.canonical_path(), trigger) {
                 report.prevent_persisting(format!(
                     "failed to restore trigger for {}: {}",
                     restored.canonical_path().display(),
@@ -166,10 +174,33 @@ pub fn restore_statefile(
     Ok(report)
 }
 
-fn temporary_path(statefile: &Path) -> PathBuf {
-    let file_name = statefile
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    statefile.with_file_name(format!("{}.tmp", file_name))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_contents_and_leaves_no_temporary_file() {
+        let dir = crate::test_support::tempdir();
+        let target = dir.path().join("state.json");
+
+        write_file_atomically(&target, b"first").unwrap();
+        write_file_atomically(&target, b"second").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries, vec![target]);
+    }
+
+    #[test]
+    fn atomic_write_fails_without_creating_a_missing_directory() {
+        let dir = crate::test_support::tempdir();
+        let target = dir.path().join("missing").join("state.json");
+
+        let err = write_file_atomically(&target, b"data").unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
 }

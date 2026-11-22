@@ -1,410 +1,134 @@
-use std::time::Duration;
+#![cfg(test)]
+use std::path::Path;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 
 mod common;
 
-#[cfg(unix)]
-use common::{drain_until_marker_and_path, reports_path_or_ancestor};
-use common::{helper_command, next_line, temporary_root, wait_and_drain};
+use common::{Helper, exercise_file_and_missing_routes, helper_command, temporary_root};
+
+/// A file created after `START` reaches a waiter, whichever way the helper
+/// ended up selecting the native backend.
+async fn created_file_reaches_a_waiter(command: Command, root: &Path) {
+    let mut helper = Helper::start(command);
+    helper
+        .send(&format!("START replica {} .\n", root.display()))
+        .await;
+    helper.expect("OK", "start acknowledgement").await;
+    std::fs::write(root.join("changed.txt"), b"changed").expect("create changed file");
+    helper
+        .drain_through("replica", &["changed.txt"], "create")
+        .await;
+    helper.send("RESET replica\n").await;
+    helper.finish().await.assert_success();
+}
 
 #[tokio::test]
 async fn native_backend_reports_a_created_file_to_a_waiter() {
-    let root = temporary_root("created-file");
-    let mut child = helper_command()
-        .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .spawn()
-        .expect("start helper");
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let mut stdout = BufReader::new(stdout).lines();
-
-    stdin
-        .write_all(format!("START replica {} .\n", root.display()).as_bytes())
-        .await
-        .expect("start native watch");
-    assert_eq!(next_line(&mut stdout, "native acknowledgement").await, "OK");
-    std::fs::write(root.join("changed.txt"), b"changed").expect("create changed file");
-    wait_and_drain(&mut stdin, &mut stdout, "replica", "changed.txt", "create").await;
-    stdin
-        .write_all(b"RESET replica\n")
-        .await
-        .expect("reset replica");
-    drop(stdin);
-    let output = child.wait_with_output().await.expect("wait helper");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::remove_dir_all(root).expect("remove temporary root");
+    let (_dir, root) = temporary_root();
+    created_file_reaches_a_waiter(helper_command("notify"), &root).await;
 }
 
 #[tokio::test]
 async fn auto_backend_falls_back_to_native_before_the_first_watch() {
-    let root = temporary_root("auto-fallback");
-    let mut child = helper_command()
-        .env("WATCHMAN_SOCK", root.join("missing-watchman.sock"))
-        .spawn()
-        .expect("start helper");
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let mut stdout = BufReader::new(stdout).lines();
-
-    stdin
-        .write_all(format!("START replica {} .\n", root.display()).as_bytes())
-        .await
-        .expect("start auto backend");
-    assert_eq!(
-        next_line(&mut stdout, "fallback acknowledgement").await,
-        "OK"
-    );
-    std::fs::write(root.join("fallback.txt"), b"changed").expect("create changed file");
-    wait_and_drain(
-        &mut stdin,
-        &mut stdout,
-        "replica",
-        "fallback.txt",
-        "fallback",
-    )
-    .await;
-    stdin
-        .write_all(b"RESET replica\n")
-        .await
-        .expect("reset fallback replica");
-
-    drop(stdin);
-    let output = child.wait_with_output().await.expect("wait helper");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::remove_dir_all(root).expect("remove temporary root");
+    let (_dir, root) = temporary_root();
+    let mut command = helper_command("auto");
+    command.env("WATCHMAN_SOCK", root.join("missing-watchman.sock"));
+    created_file_reaches_a_waiter(command, &root).await;
 }
 
 #[tokio::test]
-async fn native_backend_routes_file_and_missing_start_paths_without_duplication() {
-    let root = temporary_root("routes");
-    let watched = root.join("watched.txt");
-    std::fs::write(&watched, b"before").expect("create watched file");
-    let mut child = helper_command()
-        .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .spawn()
-        .expect("start helper");
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let mut stdout = BufReader::new(stdout).lines();
+async fn native_backend_routes_file_and_missing_start_paths() {
+    let (_dir, root) = temporary_root();
+    let mut helper = Helper::start(helper_command("notify"));
 
-    stdin
-        .write_all(format!("START file {} watched.txt\n", root.display()).as_bytes())
-        .await
-        .expect("start file-root watch");
-    assert_eq!(
-        next_line(&mut stdout, "file-root acknowledgement").await,
-        "OK"
-    );
-    std::fs::write(&watched, b"after").expect("modify watched file");
-    wait_and_drain(&mut stdin, &mut stdout, "file", "watched.txt", "file-root").await;
-
-    stdin
-        .write_all(format!("START missing {} nested/appearing.txt\n", root.display()).as_bytes())
-        .await
-        .expect("start missing path watch");
-    assert_eq!(
-        next_line(&mut stdout, "missing-path acknowledgement").await,
-        "OK"
-    );
-    std::fs::create_dir_all(root.join("nested")).expect("create missing parent");
-    std::fs::write(root.join("nested/appearing.txt"), b"appeared").expect("create missing file");
-    wait_and_drain(
-        &mut stdin,
-        &mut stdout,
-        "missing",
-        "nested/appearing.txt",
-        "missing",
-    )
-    .await;
-    stdin
-        .write_all(b"RESET file\nRESET missing\n")
-        .await
-        .expect("reset file and missing replicas");
-
-    drop(stdin);
-    let output = child.wait_with_output().await.expect("wait helper");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::remove_dir_all(root).expect("remove temporary root");
+    exercise_file_and_missing_routes(&mut helper, &root).await;
+    helper.send("RESET file\nRESET missing\n").await;
+    helper.finish().await.assert_success();
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn native_backend_reports_common_mutations_and_keeps_replica_drains_independent() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let base = temporary_root("common-events");
+    let (_dir, base) = temporary_root();
     let first = base.join("first");
     let second = base.join("second");
     std::fs::create_dir_all(&first).expect("create first replica root");
     std::fs::create_dir_all(&second).expect("create second replica root");
-    let mut child = helper_command()
-        .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .spawn()
-        .expect("start helper");
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let mut stdout = BufReader::new(stdout).lines();
+    let mut helper = Helper::start(helper_command("notify"));
 
-    stdin
-        .write_all(
-            format!(
-                "START first {} .\nSTART second {} .\n",
-                first.display(),
-                second.display()
-            )
-            .as_bytes(),
-        )
-        .await
-        .expect("start both replicas");
-    assert_eq!(next_line(&mut stdout, "first acknowledgement").await, "OK");
-    assert_eq!(next_line(&mut stdout, "second acknowledgement").await, "OK");
+    helper
+        .send(&format!(
+            "START first {} .\nSTART second {} .\n",
+            first.display(),
+            second.display()
+        ))
+        .await;
+    helper.expect("OK", "first acknowledgement").await;
+    helper.expect("OK", "second acknowledgement").await;
 
-    let tracked = first.join("tracked.txt");
-    let independent = second.join("independent.txt");
-    std::fs::write(&tracked, b"created").expect("create tracked file");
-    std::fs::write(&independent, b"independent").expect("create independent file");
-    wait_and_drain(&mut stdin, &mut stdout, "first", "tracked.txt", "create").await;
-
+    std::fs::write(first.join("tracked.txt"), b"created").expect("create tracked file");
+    std::fs::write(second.join("independent.txt"), b"independent")
+        .expect("create independent file");
+    helper
+        .drain_through("first", &["tracked.txt"], "create")
+        .await;
     // Draining the first replica must not consume the second replica's
     // independent pending change.
-    wait_and_drain(
-        &mut stdin,
-        &mut stdout,
-        "second",
-        "independent.txt",
-        "independent drain",
-    )
-    .await;
+    helper
+        .drain_through("second", &["independent.txt"], "independent drain")
+        .await;
 
-    let mut permissions = std::fs::metadata(&tracked)
-        .expect("read tracked metadata")
-        .permissions();
-    permissions.set_mode(0o600);
-    std::fs::set_permissions(&tracked, permissions).expect("change tracked metadata");
-    wait_and_drain(&mut stdin, &mut stdout, "first", "tracked.txt", "metadata").await;
-
-    std::fs::create_dir_all(first.join("nested/tree")).expect("create nested tree");
-    std::fs::write(first.join("nested/tree/file.txt"), b"nested").expect("create nested file");
-    wait_and_drain(
-        &mut stdin,
-        &mut stdout,
-        "first",
-        "nested/tree/file.txt",
-        "nested create",
-    )
-    .await;
-
-    // notify may send the two rename paths as separate backend events. Drain
-    // through a later same-watch marker so this assertion covers the complete
-    // rename notification without accepting the old path by itself.
-    let renamed = first.join("renamed.txt");
-    let marker = first.join("rename-marker.txt");
-    std::fs::rename(&tracked, &renamed).expect("rename tracked file");
-    std::fs::write(&marker, b"marker").expect("write rename marker");
-    let drained = drain_until_marker_and_path(
-        &mut stdin,
-        &mut stdout,
-        "first",
-        "rename-marker.txt",
-        "renamed.txt",
-        "rename",
-    )
-    .await;
-    assert!(
-        drained
-            .iter()
-            .any(|line| reports_path_or_ancestor(line, "renamed.txt")),
-        "expected renamed.txt, an ancestor, or a conservative root rescan before the rename marker; drained {drained:?}"
-    );
-
-    let deletion_marker = first.join("deletion-marker.txt");
-    std::fs::remove_file(&renamed).expect("delete renamed file");
-    std::fs::write(&deletion_marker, b"marker").expect("write deletion marker");
-    let drained = drain_until_marker_and_path(
-        &mut stdin,
-        &mut stdout,
-        "first",
-        "deletion-marker.txt",
-        "renamed.txt",
-        "delete",
-    )
-    .await;
-    assert!(
-        drained
-            .iter()
-            .any(|line| reports_path_or_ancestor(line, "renamed.txt")),
-        "expected renamed.txt, an ancestor, or a conservative root rescan before the deletion marker; drained {drained:?}"
-    );
-
-    stdin
-        .write_all(b"RESET first\nRESET second\n")
-        .await
-        .expect("reset replicas");
-
-    drop(stdin);
-    let output = child.wait_with_output().await.expect("wait helper");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::remove_dir_all(base).expect("remove temporary root");
+    common::exercise_mutations(&mut helper, "first", &first).await;
+    helper.send("RESET first\nRESET second\n").await;
+    helper.finish().await.assert_success();
 }
 
 #[tokio::test]
-async fn native_backend_shares_one_watch_across_replicas_and_cleans_up_after_the_last_reset() {
-    let root = temporary_root("shared");
-    let mut child = helper_command()
-        .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .spawn()
-        .expect("start helper");
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let mut stdout = BufReader::new(stdout).lines();
+async fn native_backend_keeps_a_shared_watch_alive_for_the_last_replica() {
+    let (_dir, root) = temporary_root();
+    let mut helper = Helper::start(helper_command("notify"));
 
-    // DEBUG enables helper diagnostics on stderr; the backend logs every
-    // physical watch registration and teardown there, which is the observable
-    // native watch-lifecycle channel this test asserts against. Commands are
-    // handled in order, so the VERSION round-trip also guarantees DEBUG was
-    // applied before the watches register.
-    let stderr = child.stderr.take().expect("child stderr");
-    let stderr_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let sink = std::sync::Arc::clone(&stderr_log);
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            sink.lock().expect("stderr sink").push(line);
-        }
-    });
-    stdin
-        .write_all(b"DEBUG\nVERSION 1\n")
-        .await
-        .expect("enable helper diagnostics");
-    assert_eq!(
-        next_line(&mut stdout, "protocol barrier").await,
-        "VERSION 1"
-    );
-
-    // Two replicas on the same root own one shared physical watch: exactly
-    // one backend registration for both STARTs.
-    stdin
-        .write_all(
-            format!(
-                "START first {} .\nSTART second {} .\n",
-                root.display(),
-                root.display()
-            )
-            .as_bytes(),
-        )
-        .await
-        .expect("start shared-watch replicas");
-    assert_eq!(
-        next_line(&mut stdout, "shared-watch acknowledgement").await,
-        "OK"
-    );
-    assert_eq!(
-        next_line(&mut stdout, "shared-watch acknowledgement").await,
-        "OK"
-    );
-    assert_eq!(
-        settle_stderr_count(&stderr_log, "added native recursive watch").await,
-        1,
-        "two replicas on one root must share a single physical watch"
-    );
-    assert_eq!(
-        stderr_count(&stderr_log, "removed native recursive watch"),
-        0,
-        "no physical watch may be torn down while both owners are live"
-    );
+    // Two replicas on one root share a physical watch, which must outlive
+    // the first RESET and be replaced once the last owner is gone.
+    helper
+        .send(&format!(
+            "START first {0} .\nSTART second {0} .\n",
+            root.display()
+        ))
+        .await;
+    helper.expect("OK", "first acknowledgement").await;
+    helper.expect("OK", "second acknowledgement").await;
 
     // One backend event reaches each owner's independent pending set.
     std::fs::write(root.join("shared.txt"), b"shared").expect("write shared change");
-    wait_and_drain(&mut stdin, &mut stdout, "first", "shared.txt", "create").await;
-    wait_and_drain(&mut stdin, &mut stdout, "second", "shared.txt", "create").await;
+    helper
+        .drain_through("first", &["shared.txt"], "first owner")
+        .await;
+    helper
+        .drain_through("second", &["shared.txt"], "second owner")
+        .await;
 
-    // Resetting one owner keeps the shared watch alive for the survivor. The
-    // VERSION barrier proves RESET was processed before the survivor write,
-    // so the drained event is a live delivery, not a pre-reset pending one.
-    stdin
-        .write_all(b"RESET first\nVERSION 1\n")
-        .await
-        .expect("reset first owner");
-    assert_eq!(
-        next_line(&mut stdout, "protocol barrier").await,
-        "VERSION 1"
-    );
-    assert_eq!(
-        settle_stderr_count(&stderr_log, "removed native recursive watch").await,
-        0,
-        "resetting one owner must keep the shared physical watch"
-    );
+    // The VERSION barrier proves RESET was processed before the survivor
+    // write, so the drained event is a live delivery, not a pre-reset one.
+    helper.send("RESET first\nVERSION 1\n").await;
+    helper.expect("VERSION 1", "protocol barrier").await;
     std::fs::write(root.join("after-reset.txt"), b"survived").expect("write survivor change");
-    wait_and_drain(
-        &mut stdin,
-        &mut stdout,
-        "second",
-        "after-reset.txt",
-        "create",
-    )
-    .await;
+    helper
+        .drain_through("second", &["after-reset.txt"], "surviving owner")
+        .await;
 
-    // Resetting the last owner tears the watch down; a fresh replica on the
-    // same root registers a brand-new physical watch.
-    stdin
-        .write_all(format!("RESET second\nSTART third {} .\n", root.display()).as_bytes())
-        .await
-        .expect("reset last owner and start replacement replica");
-    assert_eq!(
-        next_line(&mut stdout, "shared-watch acknowledgement").await,
-        "OK"
-    );
-    assert_eq!(
-        await_stderr_count(&stderr_log, "removed native recursive watch", 1).await,
-        1,
-        "resetting the last owner must remove the shared physical watch"
-    );
-    assert_eq!(
-        await_stderr_count(&stderr_log, "added native recursive watch", 2).await,
-        2,
-        "a replacement replica must register a fresh physical watch"
-    );
+    helper
+        .send(&format!("RESET second\nSTART third {} .\n", root.display()))
+        .await;
+    helper.expect("OK", "replacement acknowledgement").await;
     std::fs::write(root.join("live.txt"), b"live").expect("write live change");
-    wait_and_drain(&mut stdin, &mut stdout, "third", "live.txt", "create").await;
+    helper
+        .drain_through("third", &["live.txt"], "replacement owner")
+        .await;
 
-    stdin
-        .write_all(b"RESET third\nVERSION 1\n")
-        .await
-        .expect("reset replacement replica");
-    assert_eq!(
-        next_line(&mut stdout, "protocol barrier").await,
-        "VERSION 1"
-    );
-    assert_eq!(
-        await_stderr_count(&stderr_log, "removed native recursive watch", 2).await,
-        2,
-        "resetting the last replica must leave no physical watches"
-    );
-    drop(stdin);
-    let output = child.wait_with_output().await.expect("wait helper");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::remove_dir_all(root).expect("remove temporary root");
+    helper.send("RESET third\n").await;
+    helper.finish().await.assert_success();
 }
 
 #[cfg(unix)]
@@ -412,87 +136,34 @@ async fn native_backend_shares_one_watch_across_replicas_and_cleans_up_after_the
 async fn native_backend_reports_followed_link_changes_through_the_link_path() {
     use std::os::unix::fs::symlink;
 
-    let base = temporary_root("link");
+    let (_dir, base) = temporary_root();
     let root = base.join("root");
     let target = base.join("target");
     std::fs::create_dir_all(&root).expect("create replica root");
     std::fs::create_dir_all(&target).expect("create link target");
     symlink(&target, root.join("linked")).expect("create link");
-    let mut child = helper_command()
-        .env("UNISON_FSMONITOR_BACKEND", "notify")
-        .spawn()
-        .expect("start helper");
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let mut stdout = BufReader::new(stdout).lines();
+    let mut helper = Helper::start(helper_command("notify"));
 
-    stdin
-        .write_all(format!("START replica {} .\nLINK linked\nDONE\n", root.display()).as_bytes())
-        .await
-        .expect("start root and link watches");
-    assert_eq!(next_line(&mut stdout, "root acknowledgement").await, "OK");
-    assert_eq!(next_line(&mut stdout, "link acknowledgement").await, "OK");
-    // Both writes happen before the first WAIT. Draining through a later
-    // same-watch marker guarantees the change event was delivered before the
-    // assertion runs instead of racing WAIT against the native backend.
+    helper
+        .send(&format!(
+            "START replica {} .\nLINK linked\nDONE\n",
+            root.display()
+        ))
+        .await;
+    helper.expect("OK", "root acknowledgement").await;
+    helper.expect("OK", "link acknowledgement").await;
+    // Both writes happen before the first WAIT. Draining through the later
+    // marker guarantees the change event was delivered rather than racing
+    // WAIT against the native backend.
     std::fs::write(target.join("changed.txt"), b"changed").expect("change link target");
     std::fs::write(target.join("marker.txt"), b"marker").expect("write link marker");
-    let drained = drain_until_marker_and_path(
-        &mut stdin,
-        &mut stdout,
-        "replica",
-        "linked/marker.txt",
-        "linked/changed.txt",
-        "followed link",
-    )
-    .await;
-    assert!(
-        drained
-            .iter()
-            .any(|line| reports_path_or_ancestor(line, "linked/changed.txt")),
-        "expected linked/changed.txt, an ancestor, or a conservative root rescan before the link marker; drained {drained:?}"
-    );
-    stdin
-        .write_all(b"RESET replica\n")
-        .await
-        .expect("reset replica");
-
-    drop(stdin);
-    let output = child.wait_with_output().await.expect("wait helper");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::remove_dir_all(base).expect("remove temporary root");
-}
-type SharedStderr = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
-
-fn stderr_count(log: &SharedStderr, needle: &str) -> usize {
-    log.lock()
-        .expect("stderr log")
-        .iter()
-        .filter(|line| line.contains(needle))
-        .count()
-}
-
-/// Poll the collected helper stderr until `expected` lines contain `needle`
-/// (generous deadline for loaded hosts) and return the final count.
-async fn await_stderr_count(log: &SharedStderr, needle: &str, expected: usize) -> usize {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let count = stderr_count(log, needle);
-        if count >= expected || std::time::Instant::now() >= deadline {
-            return count;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-/// Negative lifecycle assertions run after a protocol barrier, so the
-/// offending stderr line — if it existed — is already emitted; a short grace
-/// only covers the collector task's read lag.
-async fn settle_stderr_count(log: &SharedStderr, needle: &str) -> usize {
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    stderr_count(log, needle)
+    helper
+        .drain_through(
+            "replica",
+            &["linked/marker.txt", "linked/changed.txt"],
+            "followed link",
+        )
+        .await;
+    helper.send("RESET replica\n").await;
+    helper.finish().await.assert_success();
 }

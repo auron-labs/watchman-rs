@@ -19,25 +19,48 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::Connector;
-use crate::diag::connector_from_cli_overrides;
+use crate::config::VCS_DIRS;
 use crate::prelude::*;
-use crate::{Client, ResolvedRoot};
+use crate::{Client, Connector, Endpoint, ResolvedRoot};
 use ahash::AHashMap;
 use clap::Args;
 use jwalk::WalkDir;
 use serde::Deserialize;
+
+const DEFAULT_SYNC_TIMEOUT_SECS: u64 = 120;
+
+/// The `--socket` and `--watchman-cli-path` flags shared by the audit,
+/// diagnostic and legacy rage commands.
+#[derive(Args, Debug)]
+pub struct ConnectorArgs {
+    #[arg(long = "socket")]
+    pub(crate) socket: Option<PathBuf>,
+
+    #[arg(long = "watchman-cli-path")]
+    pub(crate) watchman_cli_path: Option<PathBuf>,
+}
+
+impl ConnectorArgs {
+    pub(crate) fn connector(&self) -> Connector {
+        let mut connector = if let Some(socket) = self.socket.as_deref() {
+            Connector::default().endpoint(Endpoint::from_path(socket))
+        } else {
+            Connector::new()
+        };
+        if let Some(path) = self.watchman_cli_path.as_deref() {
+            connector = connector.watchman_cli_path(path);
+        }
+        connector
+    }
+}
 
 #[derive(Args, Debug)]
 pub struct AuditCmd {
     #[arg(value_name = "path")]
     path: PathBuf,
 
-    #[arg(long = "socket")]
-    socket: Option<PathBuf>,
-
-    #[arg(long = "watchman-cli-path")]
-    watchman_cli_path: Option<PathBuf>,
+    #[command(flatten)]
+    connector_args: ConnectorArgs,
 
     #[arg(
         long = "settle_period",
@@ -54,7 +77,7 @@ pub struct AuditCmd {
     #[arg(
         long = "sync_timeout",
         help = "seconds to wait for Watchman query result",
-        default_value = "120"
+        default_value_t = DEFAULT_SYNC_TIMEOUT_SECS
     )]
     sync_timeout_secs: u64,
 }
@@ -70,20 +93,19 @@ query_result_type! {
     }
 }
 
-// Skip cookies when diffing.
 fn is_cookie<T: AsRef<Path>>(name: T) -> bool {
     name.as_ref()
         .file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|s| s.starts_with(".watchman-cookie-"))
+        .is_some_and(|s| s.starts_with(crate::cookie_sync::COOKIE_NAME_PREFIX))
 }
 
 #[cfg(windows)]
 /// Windows epoch starts at 1601-01-01 00:00:00 UTC. This function converts
-/// Windows epoch time to Unix epoch time. 0x019DB1DED53E8000 is Windows epoch
-/// fo 1970-01-01 00:00:00 UTC.
+/// Windows epoch time to Unix epoch time. 0x019D_B1DE_D53E_8000 is Windows epoch
+/// for 1970-01-01 00:00:00 UTC.
 fn from_windows_epoch(epoch: i64) -> i64 {
-    (epoch - 0x019DB1DED53E8000) / 10_000_000
+    (epoch - 0x019D_B1DE_D53E_8000) / 10_000_000
 }
 
 #[derive(Debug)]
@@ -100,7 +122,7 @@ impl Default for AuditOption {
         AuditOption {
             settle_period_ms: None,
             settle_timeout_ms: None,
-            sync_timeout_secs: 120,
+            sync_timeout_secs: DEFAULT_SYNC_TIMEOUT_SECS,
             crawl_limit: None,
             silent: false,
         }
@@ -116,10 +138,6 @@ pub(crate) struct PreparedAuditRepo {
 impl PreparedAuditRepo {
     pub(crate) fn resolved(&self) -> &ResolvedRoot {
         self.resolved.as_ref()
-    }
-
-    pub(crate) fn ignore_dirs(&self) -> &[PathBuf] {
-        &self.ignore_dirs
     }
 }
 
@@ -140,7 +158,6 @@ pub(crate) struct AuditSanityCheckReport {
     pub(crate) is_fresh_instance: bool,
     pub(crate) clock: String,
     pub(crate) version: String,
-    pub(crate) cookie_files: Vec<PathBuf>,
     pub(crate) filesystem_entries: usize,
     pub(crate) watchman_entries: usize,
     pub(crate) phantoms: Vec<PathBuf>,
@@ -166,11 +183,7 @@ pub(crate) async fn prepare_audit_repo(
 
     let config = client.get_config(&resolved).await?;
     let mut ignore_dirs = config.ignore_dirs.unwrap_or_default().clone();
-
-    // TODO: This list is duplicated in the Watchman query below.
-    ignore_dirs.push(".hg".into());
-    ignore_dirs.push(".git".into());
-    ignore_dirs.push(".svn".into());
+    ignore_dirs.extend(VCS_DIRS.map(PathBuf::from));
 
     Ok(PreparedAuditRepo {
         resolved,
@@ -183,28 +196,13 @@ pub(crate) async fn run_audit_sanity_check(
     prepared: &PreparedAuditRepo,
     option: &AuditOption,
 ) -> anyhow::Result<AuditSanityCheckReport> {
-    let filesystem_state_handle = option.crawl_limit.is_none().then(|| {
-        let resolved = prepared.resolved.clone();
-        let ignore_dirs = prepared.ignore_dirs.clone();
-        let crawl_limit = option.crawl_limit;
-        let silent = option.silent;
-        tokio::spawn(async move {
-            crawl_filesystem_state(&resolved.path(), &ignore_dirs, crawl_limit, silent)
-        })
-    });
-
-    let crawled_filesystem_state = match option.crawl_limit {
-        Some(limit) => crawl_filesystem_state(
-            &prepared.resolved().path(),
-            prepared.ignore_dirs(),
-            Some(limit),
-            option.silent,
-        ),
-        None => filesystem_state_handle
-            .expect("unbounded crawl should spawn a task")
-            .await
-            .unwrap(),
-    };
+    let crawl_root = prepared.resolved().path();
+    let ignore_dirs = prepared.ignore_dirs.clone();
+    let (crawl_limit, silent) = (option.crawl_limit, option.silent);
+    let crawled_filesystem_state = tokio::task::spawn_blocking(move || {
+        crawl_filesystem_state(&crawl_root, &ignore_dirs, crawl_limit, silent)
+    })
+    .await?;
 
     let start_query = Instant::now();
 
@@ -266,18 +264,15 @@ pub(crate) async fn run_audit_sanity_check(
         }
         watchman_state.insert(filename, watchman_file);
 
-        let metadata = match filesystem_state.get(filename) {
-            Some(metadata) => metadata,
-            None => {
-                phantoms.push(filename.to_path_buf());
-                continue;
-            }
+        let Some(metadata) = filesystem_state.get(filename) else {
+            phantoms.push(filename.clone());
+            continue;
         };
 
         let diffs = diff_against_metadata(watchman_file, metadata);
         if !diffs.is_empty() {
             mismatches.push(AuditEntryMismatch {
-                path: filename.to_path_buf(),
+                path: filename.clone(),
                 diffs,
                 oclock: format!("{:?}", *watchman_file.oclock),
             });
@@ -306,10 +301,6 @@ pub(crate) async fn run_audit_sanity_check(
         is_fresh_instance: result.is_fresh_instance,
         clock: format!("{:?}", result.clock),
         version: result.version,
-        cookie_files: result
-            .debug
-            .and_then(|debug| debug.cookie_files)
-            .unwrap_or_default(),
         filesystem_entries,
         watchman_entries,
         phantoms,
@@ -387,6 +378,10 @@ fn diff_against_metadata(
     diffs
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "audit reports traversal errors on stderr"
+)]
 fn crawl_filesystem_state(
     resolved_path: &Path,
     ignore_dirs: &[PathBuf],
@@ -397,18 +392,13 @@ fn crawl_filesystem_state(
     let mut truncated = false;
     let start_crawl = Instant::now();
 
-    let resolved_path = Arc::new(resolved_path.to_path_buf());
     let ignore_dirs = ignore_dirs.to_vec();
-    let resolved_path_copy = resolved_path.clone();
-    let walk_dir = WalkDir::new(&*resolved_path)
+    let walk_root = resolved_path.to_path_buf();
+    let walk_dir = WalkDir::new(resolved_path)
         .skip_hidden(false)
         .process_read_dir(move |_depth, path, _read_dir_state, children| {
-            let resolved_path: &Path = resolved_path_copy.as_ref();
-            let from_root = match path.strip_prefix(resolved_path) {
-                Ok(from_root) => from_root,
-                Err(_) => {
-                    return;
-                }
+            let Ok(from_root) = path.strip_prefix(&walk_root) else {
+                return;
             };
 
             if from_root == Path::new("") {
@@ -424,14 +414,14 @@ fn crawl_filesystem_state(
             Ok(entry) => entry,
             Err(err) => {
                 if !silent {
-                    eprintln!("error while traversing directory: {}", err);
+                    eprintln!("error while traversing directory: {err}");
                 }
                 continue;
             }
         };
 
         let entry_path = entry.path();
-        let relpath = match entry_path.strip_prefix(&*resolved_path) {
+        let relpath = match entry_path.strip_prefix(resolved_path) {
             Ok(relpath) => relpath,
             Err(err) => {
                 if !silent {
@@ -458,7 +448,10 @@ fn crawl_filesystem_state(
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(err) => {
-                if err.io_error().map(|e| e.kind() == ErrorKind::NotFound) != Some(true) && !silent
+                if err
+                    .io_error()
+                    .is_none_or(|e| e.kind() != ErrorKind::NotFound)
+                    && !silent
                 {
                     eprintln!(
                         "error fetching metadata for {}: {}",
@@ -483,7 +476,7 @@ fn audit_query_expression<'a>(
     crawled_paths: impl Iterator<Item = &'a PathBuf>,
     bounded: bool,
 ) -> Expr {
-    use Expr::*;
+    use Expr::{All, Any, DirName, Exists, False, Name, Not};
 
     let mut terms = vec![Exists];
     if bounded {
@@ -498,42 +491,51 @@ fn audit_query_expression<'a>(
         });
     }
 
-    terms.push(Not(Box::new(Any(vec![
-        DirName(DirNameTerm {
-            path: ".git".into(),
-            depth: None,
-        }),
-        DirName(DirNameTerm {
-            path: ".hg".into(),
-            depth: None,
-        }),
-        DirName(DirNameTerm {
-            path: ".svn".into(),
-            depth: None,
-        }),
-        Name(NameTerm {
-            paths: vec![".git".into()],
-            wholename: true,
-        }),
-        Name(NameTerm {
-            paths: vec![".svn".into()],
-            wholename: true,
-        }),
-        Name(NameTerm {
-            paths: vec![".hg".into()],
-            wholename: true,
-        }),
-    ]))));
+    let vcs_terms = VCS_DIRS.iter().flat_map(|dir| {
+        [
+            DirName(DirNameTerm {
+                path: (*dir).into(),
+                depth: None,
+            }),
+            Name(NameTerm {
+                paths: vec![(*dir).into()],
+                wholename: true,
+            }),
+        ]
+    });
+    terms.push(Not(Box::new(Any(vcs_terms.collect()))));
 
     All(terms)
 }
 
+/// How an audit ended. The command-line tool reports it as the exit status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditOutcome {
+    Clean,
+    /// The filesystem and Watchman's view disagree.
+    Differences,
+    /// The Watchman query failed, including by timing out. It has its own exit
+    /// status so audit logging can tell it apart from a genuine difference.
+    QueryFailed,
+}
+
+impl AuditOutcome {
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Clean => 0,
+            Self::Differences => 1,
+            Self::QueryFailed => 2,
+        }
+    }
+}
+
+#[expect(clippy::print_stderr, reason = "audit reports crawl timing on stderr")]
 pub async fn audit_repo(
     out: &mut (dyn Write + Send + Sync),
     client: &Client,
     repo: &Path,
     option: AuditOption,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<AuditOutcome> {
     let prepared = prepare_audit_repo(client, repo).await?;
     let resolved = prepared.resolved();
 
@@ -552,9 +554,8 @@ pub async fn audit_repo(
     let report = match run_audit_sanity_check(client, &prepared, &option).await {
         Ok(report) => report,
         Err(err) => {
-            writeln!(out, "Error during Watchman query: {}", err)?;
-            // Use a different error code for Watchman query errors, including timeouts, so they can be differentiated by audit logging.
-            std::process::exit(2);
+            writeln!(out, "Error during Watchman query: {err}")?;
+            return Ok(AuditOutcome::QueryFailed);
         }
     };
 
@@ -563,9 +564,6 @@ pub async fn audit_repo(
         "Queried Watchman in {:?} (is_fresh_instance = {}, clock = {}, version = {})",
         report.query_duration, report.is_fresh_instance, report.clock, report.version
     )?;
-    if !report.cookie_files.is_empty() {
-        writeln!(out, "    cookie files: {:?}", report.cookie_files)?;
-    }
     if !option.silent {
         eprintln!("Crawled filesystem in {:?}", report.crawl_duration);
     }
@@ -592,7 +590,7 @@ pub async fn audit_repo(
             mismatch.path.display()
         )?;
         for diff in &mismatch.diffs {
-            writeln!(out, "  {}", diff)?;
+            writeln!(out, "  {diff}")?;
         }
         writeln!(out, "  oclock is {}", mismatch.oclock)?;
     }
@@ -620,21 +618,15 @@ pub async fn audit_repo(
     }
 
     if any_differences {
-        // This is dumb, but Rust doesn't have a standard way to return
-        // nonzero exit codes yet.
-        std::process::exit(1);
+        return Ok(AuditOutcome::Differences);
     }
 
     writeln!(out, "Diffed in {:#?}", report.diff_duration)?;
 
-    Ok(())
+    Ok(AuditOutcome::Clean)
 }
 
 impl AuditCmd {
-    fn connector(&self) -> Connector {
-        connector_from_cli_overrides(self.socket.as_deref(), self.watchman_cli_path.as_deref())
-    }
-
     fn to_audit_option(&self) -> AuditOption {
         AuditOption {
             settle_period_ms: self.settle_period_ms,
@@ -645,140 +637,135 @@ impl AuditCmd {
         }
     }
 
-    pub async fn run(&self) -> anyhow::Result<()> {
-        let client = self.connector().connect().await?;
+    pub async fn run(&self) -> anyhow::Result<AuditOutcome> {
+        let client = self.connector_args.connector().connect().await?;
         let mut out = std::io::stdout();
 
         audit_repo(&mut out, &client, &self.path, self.to_audit_option()).await
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
 
-    use std::ffi::OsString;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Read;
     use std::os::unix::net::UnixListener;
-    use std::os::unix::net::UnixStream as StdUnixStream;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::thread;
 
-    use crate::protocol::Encoding;
+    use crate::test_support::{
+        EnvVarGuard, FakeDebugStatus, env_lock, query_file_entry, request_command,
+        spawn_fake_daemon, tempdir, write_envelope, write_fake_watchman_cli,
+    };
 
-    struct EnvVarGuard {
-        key: &'static str,
-        old: Option<OsString>,
+    /// A root holding exactly the files the fake daemon reports.
+    fn audited_root(parent: &Path) -> PathBuf {
+        let root = parent.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+        fs::write(root.join("hello.txt"), b"hello\n").unwrap();
+        root
     }
 
-    impl EnvVarGuard {
-        fn set<K: AsRef<std::ffi::OsStr>>(key: &'static str, value: K) -> Self {
-            let old = std::env::var_os(key);
-            // Test-local PATH mutation is required to force connector discovery.
-            unsafe { std::env::set_var(key, value) };
-            Self { key, old }
-        }
-
-        fn unset(key: &'static str) -> Self {
-            let old = std::env::var_os(key);
-            // Test-local env clearing keeps discovery on the public CLI path.
-            unsafe { std::env::remove_var(key) };
-            Self { key, old }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match self.old.as_ref() {
-                Some(value) => unsafe { std::env::set_var(self.key, value) },
-                None => unsafe { std::env::remove_var(self.key) },
-            }
+    fn audit_cmd(root: PathBuf, socket: Option<PathBuf>, cli: Option<PathBuf>) -> AuditCmd {
+        AuditCmd {
+            path: root,
+            connector_args: ConnectorArgs {
+                socket,
+                watchman_cli_path: cli,
+            },
+            settle_period_ms: None,
+            settle_timeout_ms: None,
+            sync_timeout_secs: DEFAULT_SYNC_TIMEOUT_SECS,
         }
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn audit_run_uses_connector_get_sockname_discovery() {
-        let _lock = crate::test_support::env_lock().lock().unwrap();
-        let root = temp_path("audit-root");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-        fs::write(root.join("hello.txt"), b"hello\n").unwrap();
-
-        let sock = temp_path("audit.sock");
-        let _ = fs::remove_file(&sock);
-        let server = spawn_server(&sock, &root, 3);
-        wait_for_socket(&sock);
-
-        let bin_dir = temp_path("audit-bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let args_log = temp_path("audit.args");
-        write_watchman_cli(&bin_dir.join("watchman"), &sock, &args_log);
-
+    #[expect(clippy::await_holding_lock)]
+    async fn audit_run_discovers_the_socket_through_the_cli() {
+        let _lock = env_lock();
+        let dir = tempdir();
+        let root = audited_root(dir.path());
+        let sock = dir.path().join("audit.sock");
+        let server = spawn_fake_daemon(&sock, &root, "inotify", 3);
+        let (cli, _args_log) =
+            write_fake_watchman_cli(dir.path(), &sock, &FakeDebugStatus::default());
         let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
-        let _path_guard = EnvVarGuard::set("PATH", prepend_path(&temp_path("audit-empty-bin")));
 
-        let cmd = AuditCmd {
-            path: root,
-            socket: None,
-            watchman_cli_path: Some(bin_dir.join("watchman")),
-            settle_period_ms: None,
-            settle_timeout_ms: None,
-            sync_timeout_secs: 120,
-        };
-        cmd.run().await.unwrap();
+        let outcome = audit_cmd(root, None, Some(cli)).run().await.unwrap();
 
-        let logged_args = fs::read_to_string(&args_log).unwrap();
-        assert_eq!(logged_args.trim(), "--output-encoding bser-v2 get-sockname");
-
+        assert_eq!(outcome, AuditOutcome::Clean);
         server.join().unwrap();
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(clippy::await_holding_lock)]
     async fn audit_run_explicit_socket_overrides_watchman_sock() {
-        let _lock = crate::test_support::env_lock().lock().unwrap();
-        let root = temp_path("audit-explicit-socket-root");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-        fs::write(root.join("hello.txt"), b"hello\n").unwrap();
+        let _lock = env_lock();
+        let dir = tempdir();
+        let root = audited_root(dir.path());
+        let sock = dir.path().join("audit.sock");
+        let server = spawn_fake_daemon(&sock, &root, "inotify", 3);
+        let _sock_guard = EnvVarGuard::set("WATCHMAN_SOCK", dir.path().join("bogus.sock"));
 
-        let sock = temp_path("audit-explicit.sock");
-        let _ = fs::remove_file(&sock);
-        let server = spawn_server(&sock, &root, 3);
-        wait_for_socket(&sock);
+        let outcome = audit_cmd(root, Some(sock), None).run().await.unwrap();
 
-        let _sock_guard = EnvVarGuard::set("WATCHMAN_SOCK", temp_path("bogus.sock"));
+        assert_eq!(outcome, AuditOutcome::Clean);
+        server.join().unwrap();
+    }
 
-        let cmd = AuditCmd {
-            path: root,
-            socket: Some(sock.clone()),
-            watchman_cli_path: None,
-            settle_period_ms: None,
-            settle_timeout_ms: None,
-            sync_timeout_secs: 120,
-        };
-        cmd.run().await.unwrap();
+    #[tokio::test]
+    async fn audit_reports_files_watchman_does_not_know_about() {
+        let dir = tempdir();
+        let root = audited_root(dir.path());
+        fs::write(root.join("unreported.txt"), b"x").unwrap();
+        let sock = dir.path().join("audit.sock");
+        let server = spawn_fake_daemon(&sock, &root, "inotify", 3);
+        let client = Connector::default()
+            .unix_domain_socket(&sock)
+            .connect()
+            .await
+            .unwrap();
 
+        let mut out = Vec::new();
+        let outcome = audit_repo(
+            &mut out,
+            &client,
+            &root,
+            AuditOption {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, AuditOutcome::Differences);
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(
+                "There are 1 items on the filesystem not reported by watchman:\n  unreported.txt"
+            ),
+            "{out}"
+        );
         server.join().unwrap();
     }
 
     #[tokio::test]
     async fn run_audit_sanity_check_bounded_crawl_limits_filesystem_and_query() {
-        let root = temp_path("audit-bounded-root");
+        let dir = tempdir();
+        let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-        fs::write(root.join("alpha.txt"), b"alpha\n").unwrap();
-        fs::write(root.join("beta.txt"), b"beta\n").unwrap();
-        fs::write(root.join("gamma.txt"), b"gamma\n").unwrap();
+        for name in [".watchmanconfig", "alpha.txt", "beta.txt", "gamma.txt"] {
+            fs::write(root.join(name), name).unwrap();
+        }
 
-        let sock = temp_path("audit-bounded.sock");
-        let _ = fs::remove_file(&sock);
+        let sock = dir.path().join("audit.sock");
         let queried_paths = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let server = spawn_bounded_server(&sock, &root, queried_paths.clone());
-        wait_for_socket(&sock);
 
         let client = Connector::default()
             .unix_domain_socket(&sock)
@@ -813,83 +800,25 @@ mod tests {
         server.join().unwrap();
     }
 
-    fn write_watchman_cli(cli: &Path, sock: &Path, args_log: &Path) {
-        let payload = serde_bser::ser::serialize(
-            Vec::new(),
-            serde_json::json!({"version":"<version>","sockname": sock}),
-        )
-        .unwrap();
-        fs::write(
-            cli,
-            format!(
-                "#!/bin/sh\nprintf '%s\n' \"$*\" > \"{}\"\nif [ \"$1\" = \"--output-encoding\" ] && [ \"$2\" = \"bser-v2\" ] && [ \"$3\" = \"get-sockname\" ]; then\npython3 - <<'PY'\nimport sys\nsys.stdout.buffer.write(bytes.fromhex('{}'))\nPY\nexit 0\nfi\nprintf 'unexpected args: %s\\n' \"$*\" >&2\nexit 1\n",
-                args_log.display(),
-                bytes_to_hex(&payload),
-            ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(cli).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(cli, perms).unwrap();
-    }
-
-    fn spawn_server(sock: &Path, root: &Path, expected_requests: usize) -> thread::JoinHandle<()> {
-        let sock = sock.to_path_buf();
-        let root = root.to_path_buf();
-        thread::spawn(move || {
-            let listener = UnixListener::bind(&sock).unwrap();
-            let (mut stream, _) = listener.accept().unwrap();
-            for index in 0..expected_requests {
-                let mut buf = vec![0; 64 * 1024];
-                let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                let envelopes = match index {
-                    0 => vec![serde_json::json!({
-                        "version": "<version>",
-                        "watch": root,
-                        "watcher": "inotify",
-                    })],
-                    1 => vec![serde_json::json!({
-                        "version": "<version>",
-                        "config": {},
-                    })],
-                    _ => vec![audit_query_result(&root)],
-                };
-                for envelope in envelopes {
-                    write_envelope(&mut stream, Encoding::BserV2, &envelope);
-                }
-            }
-        })
-    }
-
+    /// Serves the watch/config/query requests of a bounded audit, answering the
+    /// query with exactly the paths it names and recording them.
     fn spawn_bounded_server(
         sock: &Path,
         root: &Path,
         queried_paths: Arc<Mutex<Vec<Vec<String>>>>,
     ) -> thread::JoinHandle<()> {
-        let sock = sock.to_path_buf();
+        let listener = UnixListener::bind(sock).unwrap();
         let root = root.to_path_buf();
         thread::spawn(move || {
-            let listener = UnixListener::bind(&sock).unwrap();
             let (mut stream, _) = listener.accept().unwrap();
             for _ in 0..3 {
                 let mut buf = vec![0; 64 * 1024];
-                let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+                let n = stream.read(&mut buf).unwrap();
                 if n == 0 {
                     break;
                 }
                 buf.truncate(n);
-                let request: Vec<serde_bser::value::Value> = serde_bser::from_slice(&buf).unwrap();
-                let command = match request.first() {
-                    Some(serde_bser::value::Value::ByteString(command)) => {
-                        std::str::from_utf8(command.as_ref()).unwrap()
-                    }
-                    Some(serde_bser::value::Value::Utf8String(command)) => command.as_str(),
-                    other => panic!("unexpected request command: {other:?}"),
-                };
-                let response = match command {
+                let response = match request_command(&buf).as_str() {
                     "watch-project" => serde_json::json!({
                         "version": "<version>",
                         "watch": root,
@@ -900,6 +829,8 @@ mod tests {
                         "config": {},
                     }),
                     "query" => {
+                        let request: Vec<serde_bser::value::Value> =
+                            serde_bser::from_slice(&buf).unwrap();
                         let mut paths = extract_bounded_query_paths(
                             request.get(2).expect("query should include params"),
                         );
@@ -917,7 +848,7 @@ mod tests {
                     }
                     other => panic!("unexpected request: {other}"),
                 };
-                write_envelope(&mut stream, Encoding::BserV2, &response);
+                write_envelope(&mut stream, &response);
             }
         })
     }
@@ -955,8 +886,7 @@ mod tests {
                 .collect(),
             serde_bser::value::Value::Object(values) => values
                 .get("expression")
-                .map(extract_bounded_query_paths)
-                .unwrap_or_default(),
+                .map_or_default(extract_bounded_query_paths),
             _ => Vec::new(),
         }
     }
@@ -969,98 +899,5 @@ mod tests {
                 .map(ToOwned::to_owned),
             _ => None,
         }
-    }
-
-    fn audit_query_result(root: &Path) -> serde_json::Value {
-        let hello = query_file_entry(root, "hello.txt");
-        let config = query_file_entry(root, ".watchmanconfig");
-
-        serde_json::json!({
-            "version": "<version>",
-            "is_fresh_instance": true,
-            "clock": "c:0:1",
-            "files": [hello, config],
-        })
-    }
-
-    fn query_file_entry(root: &Path, name: &str) -> serde_json::Value {
-        let metadata = fs::metadata(root.join(name)).unwrap();
-        #[cfg(unix)]
-        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
-        #[cfg(not(unix))]
-        let inode = 0;
-        #[cfg(unix)]
-        let mode = std::os::unix::fs::MetadataExt::mode(&metadata) as u64;
-        #[cfg(not(unix))]
-        let mode = 0;
-        #[cfg(unix)]
-        let mtime = std::os::unix::fs::MetadataExt::mtime(&metadata);
-        #[cfg(not(unix))]
-        let mtime = 0;
-
-        serde_json::json!({
-            "name": name,
-            "mode": mode,
-            "size": metadata.len(),
-            "mtime": mtime,
-            "oclock": "c:0:1",
-            "ino": inode,
-        })
-    }
-
-    fn write_envelope(
-        stream: &mut StdUnixStream,
-        encoding: Encoding,
-        envelope: &serde_json::Value,
-    ) {
-        match encoding {
-            Encoding::Json => {
-                let mut text = serde_json::to_vec(envelope).unwrap();
-                text.push(b'\n');
-                std::io::Write::write_all(stream, &text).unwrap();
-            }
-            Encoding::BserV1 | Encoding::BserV2 => {
-                let bytes = serde_bser::ser::serialize(Vec::new(), envelope).unwrap();
-                std::io::Write::write_all(stream, &bytes).unwrap();
-            }
-        }
-    }
-
-    fn wait_for_socket(sock: &Path) {
-        for _ in 0..50 {
-            if sock.exists() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("socket was not created: {}", sock.display());
-    }
-
-    fn temp_path(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "watchman-audit-test-{}-{}",
-            std::process::id(),
-            name
-        ));
-        let _ = fs::remove_dir_all(&path);
-        let _ = fs::remove_file(&path);
-        path
-    }
-
-    fn prepend_path(bin_dir: &Path) -> OsString {
-        let mut paths = vec![bin_dir.to_path_buf()];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        std::env::join_paths(paths).unwrap()
-    }
-
-    fn bytes_to_hex(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{:02x}", b);
-        }
-        out
     }
 }

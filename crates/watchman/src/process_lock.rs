@@ -8,16 +8,16 @@
 #[cfg(unix)]
 use anyhow::Context;
 #[cfg(unix)]
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions, TryLockError};
 #[cfg(unix)]
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::path::Path;
 
 #[cfg(unix)]
 pub struct ProcessLock {
-    lock_file: std::fs::File,
+    lock_file: File,
 }
 
 #[cfg(not(unix))]
@@ -26,30 +26,29 @@ pub struct ProcessLock;
 #[cfg(unix)]
 impl ProcessLock {
     pub fn try_acquire(pidfile: &Path) -> anyhow::Result<Self> {
-        let lock_file = OpenOptions::new()
+        let mut lock_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(pidfile)?;
 
-        let result = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            let mut owner = String::new();
-            let mut file_for_read = lock_file;
-            file_for_read.seek(SeekFrom::Start(0))?;
-            let _ = file_for_read.read_to_string(&mut owner);
-            let errno = std::io::Error::last_os_error();
-            anyhow::bail!(
-                "failed to lock pidfile {}: process {} owns it: {}, and my pid = {}",
-                pidfile.display(),
-                owner.trim(),
-                errno,
-                std::process::id()
-            );
+        match lock_file.try_lock() {
+            Ok(()) => Ok(Self { lock_file }),
+            Err(TryLockError::WouldBlock) => {
+                let mut owner = String::new();
+                let _ = lock_file.read_to_string(&mut owner);
+                anyhow::bail!(
+                    "failed to lock pidfile {}: process {} owns it, and my pid = {}",
+                    pidfile.display(),
+                    owner.trim(),
+                    std::process::id()
+                );
+            }
+            Err(TryLockError::Error(err)) => {
+                Err(err).with_context(|| format!("locking pidfile {}", pidfile.display()))
+            }
         }
-
-        Ok(Self { lock_file })
     }
 
     pub fn write_pid(&self) -> anyhow::Result<()> {
@@ -62,36 +61,31 @@ impl ProcessLock {
     /// Clear close-on-exec so a re-exec'd background daemon inherits this
     /// descriptor and therefore keeps the pidfile lock held across `exec`.
     pub(crate) fn make_inheritable(&self) -> anyhow::Result<RawFd> {
-        set_close_on_exec(self.lock_file.as_raw_fd(), false)?;
+        set_close_on_exec(&self.lock_file, false)?;
         Ok(self.lock_file.as_raw_fd())
     }
 
     /// Adopt a lock descriptor inherited from the spawning process. The
     /// descriptor is marked close-on-exec so daemon-spawned children cannot
     /// keep the pidfile locked after the daemon exits.
-    pub(crate) fn from_inherited_fd(fd: RawFd) -> anyhow::Result<Self> {
-        let lock_file = unsafe { std::fs::File::from_raw_fd(fd) };
-        set_close_on_exec(fd, true)?;
+    pub(crate) fn from_inherited_fd(fd: OwnedFd) -> anyhow::Result<Self> {
+        let lock_file = File::from(fd);
+        set_close_on_exec(&lock_file, true)?;
         Ok(Self { lock_file })
     }
 }
 
+/// Sets or clears `FD_CLOEXEC`, which decides whether a descriptor survives
+/// the `exec` of the background daemon.
 #[cfg(unix)]
-fn set_close_on_exec(fd: RawFd, enabled: bool) -> anyhow::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags == -1 {
-        return Err(std::io::Error::last_os_error())
-            .context("reading pidfile lock descriptor flags");
-    }
-    let updated = if enabled {
-        flags | libc::FD_CLOEXEC
-    } else {
-        flags & !libc::FD_CLOEXEC
-    };
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, updated) } == -1 {
-        return Err(std::io::Error::last_os_error())
-            .context("updating pidfile lock descriptor flags");
-    }
+pub(crate) fn set_close_on_exec(fd: impl AsFd, enabled: bool) -> anyhow::Result<()> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+
+    let mut flags = FdFlag::from_bits_retain(
+        fcntl(&fd, FcntlArg::F_GETFD).context("reading descriptor flags")?,
+    );
+    flags.set(FdFlag::FD_CLOEXEC, enabled);
+    fcntl(&fd, FcntlArg::F_SETFD(flags)).context("updating descriptor flags")?;
     Ok(())
 }
 
@@ -106,6 +100,31 @@ impl ProcessLock {
     }
 }
 
-pub fn read_pidfile(path: &PathBuf) -> anyhow::Result<String> {
+pub fn read_pidfile(path: &Path) -> anyhow::Result<String> {
     Ok(std::fs::read_to_string(path)?)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_lock_reports_the_owning_pid() {
+        let dir = crate::test_support::tempdir();
+        let pidfile = dir.path().join("watchman.pid");
+        let first = ProcessLock::try_acquire(&pidfile).unwrap();
+        first.write_pid().unwrap();
+
+        let err = ProcessLock::try_acquire(&pidfile)
+            .err()
+            .expect("a held pidfile must not be lockable again");
+
+        assert!(
+            err.to_string()
+                .contains(&format!("process {} owns it", std::process::id())),
+            "{err}"
+        );
+        drop(first);
+        ProcessLock::try_acquire(&pidfile).expect("the lock is released when its owner drops");
+    }
 }

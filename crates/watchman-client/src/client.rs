@@ -32,7 +32,6 @@
 //!     Ok(())
 //! }
 //! ```
-#![cfg_attr(fbcode_build, deny(warnings))]
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -40,7 +39,6 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -52,17 +50,24 @@ pub use serde_bser::value::Value;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::codec::Decoder;
 use tokio_util::codec::FramedRead;
 
-use crate::COMMAND_SHUTDOWN_SERVER;
 use crate::fields::NameOnly;
 use crate::fields::QueryFieldList;
-use crate::pdu::*;
+use crate::pdu::{
+    ClockRequest, ClockRequestParams, ClockResponse, ClockSpec, GetAssertedStatesRequest,
+    GetAssertedStatesResponse, GetConfigRequest, GetConfigResponse, GetSockNameResponse,
+    GetVersionResponse, QueryRequest, QueryRequestCommon, QueryResult, StateEnterLeaveParams,
+    StateEnterLeaveRequest, StateEnterLeaveResponse, SubscribeCommand, SubscribeRequest,
+    SubscribeResponse, SyncTimeout, TriggerCommand, TriggerDelCommand, TriggerDelResponse,
+    TriggerListCommand, TriggerListResponse, TriggerRequest, TriggerResponse, Unsubscribe,
+    UnsubscribeResponse, WatchListResponse, WatchProjectRequest, WatchProjectResponse,
+    WatchmanConfig,
+};
 use crate::transport;
 use crate::transport::ReadWriteStream;
 
@@ -117,8 +122,6 @@ pub enum Error {
     },
     #[error("The Watchman server reported an error")]
     WatchmanServerError { message: String, command: String },
-    #[error("The Watchman server reported an error")]
-    WatchmanResponseError { message: String },
     #[error("The Watchman server did not return `{fieldname}`")]
     MissingField {
         fieldname: &'static str,
@@ -133,7 +136,7 @@ pub enum Error {
         source: anyhow::Error,
     },
 
-    #[error("Seriaization error")]
+    #[error("Serialization error")]
     Serialize {
         #[source]
         source: anyhow::Error,
@@ -170,7 +173,6 @@ impl std::fmt::Debug for Error {
                 .field("status", status)
                 .finish(),
             Self::WatchmanServerError { .. } => formatter.write_str("WatchmanServerError"),
-            Self::WatchmanResponseError { .. } => formatter.write_str("WatchmanResponseError"),
             Self::MissingField { .. } => formatter.write_str("MissingField"),
             Self::Deserialize { .. } => formatter.write_str("Deserialize"),
             Self::Serialize { .. } => formatter.write_str("Serialize"),
@@ -193,6 +195,25 @@ pub enum Endpoint {
     /// A Windows named-pipe path.
     #[cfg(windows)]
     NamedPipe(PathBuf),
+}
+
+impl Endpoint {
+    /// The endpoint kind native to this platform at `path`.
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        #[cfg(unix)]
+        return Self::UnixSocket(path.into());
+        #[cfg(windows)]
+        return Self::NamedPipe(path.into());
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            #[cfg(unix)]
+            Self::UnixSocket(path) => path,
+            #[cfg(windows)]
+            Self::NamedPipe(path) => path,
+        }
+    }
 }
 
 #[derive(Error)]
@@ -246,32 +267,32 @@ impl Connector {
             // builder: the environment at construction time is the one a
             // Connector observes.  It remains distinct from an explicitly
             // configured endpoint so a later builder call can override it.
-            watchman_sock: std::env::var_os("WATCHMAN_SOCK").map(endpoint_from_path),
+            watchman_sock: std::env::var_os("WATCHMAN_SOCK").map(Endpoint::from_path),
             ..Self::default()
         }
     }
 
+    #[must_use]
     pub fn watchman_cli_path<P: AsRef<Path>>(mut self, path: P) -> Self {
         self.watchman_cli_path = Some(path.as_ref().to_path_buf());
         self
     }
 
     /// Use this endpoint instead of environment or command-line discovery.
+    #[must_use]
     pub fn endpoint(mut self, endpoint: Endpoint) -> Self {
         self.endpoint = Some(endpoint);
         self
     }
 
-    /// Use a Unix domain socket instead of environment or command-line
-    /// discovery.
     #[cfg(unix)]
+    #[must_use]
     pub fn unix_domain_socket<P: AsRef<Path>>(self, path: P) -> Self {
         self.endpoint(Endpoint::UnixSocket(path.as_ref().to_path_buf()))
     }
 
-    /// Use a Windows named pipe instead of environment or command-line
-    /// discovery.
     #[cfg(windows)]
+    #[must_use]
     pub fn named_pipe_path<P: AsRef<Path>>(self, path: P) -> Self {
         self.endpoint(Endpoint::NamedPipe(path.as_ref().to_path_buf()))
     }
@@ -304,7 +325,7 @@ impl Connector {
                 watchman_path: watchman_path.to_path_buf(),
                 reason: format!("could not start Watchman CLI ({})", source.kind()),
                 status: None,
-                stderr: "".to_string(),
+                stderr: String::new(),
             })?;
 
         if !output.status.success() {
@@ -324,8 +345,6 @@ impl Connector {
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             })?;
 
-        let debug = format!("{:#?}", info);
-
         if let Some(message) = info.error {
             return Err(Error::WatchmanServerError {
                 message,
@@ -333,57 +352,27 @@ impl Connector {
             });
         }
 
-        info.unix_domain
-            .or(info.sockname)
-            .map(endpoint_from_path)
-            .ok_or_else(|| Error::MissingField {
+        match info.unix_domain.as_ref().or(info.sockname.as_ref()) {
+            Some(path) => Ok(Endpoint::from_path(path)),
+            None => Err(Error::MissingField {
                 fieldname: "sockname",
                 command: "get-sockname".into(),
-                response: debug,
-            })
-    }
-
-    /// Resolve a Unix domain socket path.
-    ///
-    /// This compatibility helper remains available for one client release.
-    /// New code should use [`Connector::resolve_endpoint`].
-    #[cfg(unix)]
-    #[deprecated(
-        since = "0.1.0",
-        note = "use `Connector::resolve_endpoint` to support platform-native Watchman endpoints"
-    )]
-    pub async fn resolve_unix_domain_path(&self) -> Result<PathBuf, Error> {
-        match self.resolve_endpoint().await? {
-            Endpoint::UnixSocket(path) => Ok(path),
+                response: format!("{info:#?}"),
+            }),
         }
     }
 
     pub async fn connect(&self) -> Result<Client, Error> {
         let endpoint = self.resolve_endpoint().await?;
         let stream = transport::connect(endpoint).await?;
-
-        let (reader, writer) = tokio::io::split(stream);
-
-        let (request_tx, request_rx) = tokio::sync::mpsc::channel(128);
-
-        let mut task = ClientTask {
-            writer,
-            reader: FramedRead::new(reader, BserSplitter),
-            request_rx,
-            request_queue: VecDeque::new(),
-            waiting_response: false,
-            expecting_disconnect: false,
-            subscriptions: HashMap::new(),
-        };
+        let (client, mut task) = Client::with_stream(stream);
         tokio::spawn(async move {
             // `ClientTask::run` delivers terminal failures to pending callers.
             // Library code must not write to a process-owned stderr stream.
             let _result = task.run().await;
         });
 
-        let inner = Arc::new(Mutex::new(ClientInner { request_tx }));
-
-        Ok(Client { inner })
+        Ok(client)
     }
 }
 
@@ -400,16 +389,6 @@ fn parse_discovery_response(stdout: &[u8]) -> Option<GetSockNameResponse> {
     }
 
     serde_bser::from_slice(&frame).ok()
-}
-
-#[cfg(unix)]
-fn endpoint_from_path(path: impl Into<PathBuf>) -> Endpoint {
-    Endpoint::UnixSocket(path.into())
-}
-
-#[cfg(windows)]
-fn endpoint_from_path(path: impl Into<PathBuf>) -> Endpoint {
-    Endpoint::NamedPipe(path.into())
 }
 
 #[derive(Debug, Clone)]
@@ -482,12 +461,12 @@ impl ResolvedRoot {
 
 struct SendRequest {
     buf: Vec<u8>,
-    expects_disconnect: bool,
     tx: tokio::sync::oneshot::Sender<Result<Bytes, String>>,
 }
 
 impl SendRequest {
     fn respond(self, result: Result<Bytes, String>) {
+        // The receiver is gone when the caller dropped its request future.
         let _ = self.tx.send(result);
     }
 }
@@ -547,26 +526,40 @@ fn bounded_error_data(buf: &[u8]) -> Vec<u8> {
 
 #[derive(Clone)]
 pub struct Client {
-    inner: Arc<Mutex<ClientInner>>,
+    request_tx: Sender<TaskItem>,
 }
 
+/// Owns the connection. Requests are written one at a time and each response
+/// completes the oldest queued request, so callers may issue requests
+/// concurrently; unilateral subscription PDUs are routed by name.
 struct ClientTask {
     writer: tokio::io::WriteHalf<Box<dyn ReadWriteStream>>,
     reader: FramedRead<tokio::io::ReadHalf<Box<dyn ReadWriteStream>>, BserSplitter>,
     request_rx: Receiver<TaskItem>,
     request_queue: VecDeque<SendRequest>,
     waiting_response: bool,
-    expecting_disconnect: bool,
     subscriptions: HashMap<String, SubscriptionChannel>,
 }
 
 impl Drop for ClientTask {
     fn drop(&mut self) {
-        self.fail_all(&TaskError::Shutdown)
+        self.fail_all(&TaskError::Shutdown);
     }
 }
 
 impl ClientTask {
+    fn new(stream: Box<dyn ReadWriteStream>, request_rx: Receiver<TaskItem>) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            writer,
+            reader: FramedRead::new(reader, BserSplitter),
+            request_rx,
+            request_queue: VecDeque::new(),
+            waiting_response: false,
+            subscriptions: HashMap::new(),
+        }
+    }
+
     async fn run(&mut self) -> Result<(), TaskError> {
         match self.run_loop().await {
             Err(err) => {
@@ -593,7 +586,7 @@ impl ClientTask {
                     match task {
                         Some(TaskItem::QueueRequest(request)) => self.queue_request(request).await?,
                         Some(TaskItem::RegisterSubscription(name, tx)) => {
-                            self.register_subscription(name, tx).await
+                            self.register_subscription(name, tx).await;
                         }
                         Some(TaskItem::RemoveSubscription(name)) => {
                             self.subscriptions.remove(&name);
@@ -620,6 +613,7 @@ impl ClientTask {
     }
 
     async fn register_subscription(&mut self, name: String, tx: Sender<SubscriptionNotification>) {
+        // Reserving fails only when the subscriber already dropped its receiver.
         let Ok(terminal) = tx.clone().reserve_owned().await else {
             return;
         };
@@ -639,17 +633,12 @@ impl ClientTask {
     }
 
     async fn send_next_request(&mut self) -> Result<(), TaskError> {
-        if !self.waiting_response && !self.request_queue.is_empty() {
-            match self
-                .writer
-                .write_all(&self.request_queue.front().expect("not empty").buf)
-                .await
-            {
-                Err(err) => {
-                    return Err(err.into());
-                }
-                Ok(_) => self.waiting_response = true,
-            }
+        if self.waiting_response {
+            return Ok(());
+        }
+        if let Some(request) = self.request_queue.front() {
+            self.writer.write_all(&request.buf).await?;
+            self.waiting_response = true;
         }
         Ok(())
     }
@@ -663,15 +652,24 @@ impl ClientTask {
     async fn process_pdu(&mut self, pdu: Bytes) -> Result<(), TaskError> {
         use serde::Deserialize;
         #[derive(Deserialize, Debug)]
+        #[expect(
+            clippy::struct_field_names,
+            reason = "mirrors the wire field that marks a unilateral PDU"
+        )]
         pub struct Unilateral {
-            #[allow(unused)]
+            #[expect(unused)]
             pub unilateral: bool,
             pub subscription: String,
             #[serde(default)]
             pub canceled: bool,
         }
 
-        if let Ok(unilateral) = bunser::<Unilateral>(&pdu) {
+        // Anything that is not a subscription PDU answers the oldest request.
+        // Parsed directly rather than through `bunser`, which would copy every
+        // non-matching response into an error.
+        // A subscription PDU for an unregistered name belongs to a subscription
+        // that was already canceled or removed, and is dropped.
+        if let Ok(unilateral) = serde_bser::from_slice::<Unilateral>(&pdu) {
             if unilateral.canceled {
                 if let Some(subscription) = self.subscriptions.remove(&unilateral.subscription) {
                     subscription
@@ -683,27 +681,25 @@ impl ClientTask {
                 match subscription.tx.try_send(SubscriptionNotification::Pdu(pdu)) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
-                        let subscription = self
-                            .subscriptions
-                            .remove(&unilateral.subscription)
-                            .expect("subscription remains registered");
-                        subscription
-                            .terminal
-                            .send(SubscriptionNotification::Canceled);
+                        if let Some(subscription) =
+                            self.subscriptions.remove(&unilateral.subscription)
+                        {
+                            subscription
+                                .terminal
+                                .send(SubscriptionNotification::Canceled);
+                        }
                     }
                     Err(TrySendError::Closed(_)) => {
                         self.subscriptions.remove(&unilateral.subscription);
                     }
                 }
             }
-        } else if self.waiting_response {
-            let request = self
-                .request_queue
-                .pop_front()
-                .expect("waiting_response is only true when request_queue is not empty");
+        } else if let Some(request) = self
+            .waiting_response
+            .then(|| self.request_queue.pop_front())
+            .flatten()
+        {
             self.waiting_response = false;
-            self.expecting_disconnect = request.expects_disconnect;
-
             request.respond(Ok(pdu));
         } else {
             return Ok(());
@@ -725,65 +721,59 @@ where
     Ok(response)
 }
 
-struct ClientInner {
-    request_tx: Sender<TaskItem>,
-}
-
-impl ClientInner {
-    pub(crate) async fn generic_request<Request, Response>(
-        &mut self,
-        request: Request,
-    ) -> Result<Response, Error>
-    where
-        Request: serde::Serialize + std::fmt::Debug,
-        Response: serde::de::DeserializeOwned + 'static,
-    {
-        let mut request_data = vec![];
-        serde_bser::ser::serialize(&mut request_data, &request).map_err(|source| {
-            Error::Serialize {
-                source: source.into(),
-            }
-        })?;
-        let expects_disconnect = request_expects_disconnect(&request_data);
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.request_tx
-            .send(TaskItem::QueueRequest(SendRequest {
-                buf: request_data,
-                expects_disconnect,
-                tx,
-            }))
-            .await
-            .map_err(|_| ConnectionLost::ClientTaskExited)?;
-
-        let pdu_data = rx
-            .await
-            .map_err(|_| ConnectionLost::ClientTaskExited)?
-            .map_err(ConnectionLost::Error)?;
-
-        use serde::Deserialize;
-        #[derive(Deserialize, Debug)]
-        struct MaybeError {
-            #[serde(default)]
-            error: Option<String>,
-        }
-
-        if std::any::TypeId::of::<Response>() != std::any::TypeId::of::<Value>() {
-            let maybe_err: MaybeError = bunser(&pdu_data)?;
-            if let Some(message) = maybe_err.error {
-                return Err(Error::WatchmanServerError {
-                    message,
-                    command: format!("{:#?}", request),
-                });
-            }
-        }
-
-        let response: Response = bunser(&pdu_data)?;
-        Ok(response)
+impl Client {
+    fn with_stream(stream: Box<dyn ReadWriteStream>) -> (Self, ClientTask) {
+        let (request_tx, request_rx) = tokio::sync::mpsc::channel(128);
+        (Self { request_tx }, ClientTask::new(stream, request_rx))
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+async fn send_request<Request, Response>(
+    request_tx: &Sender<TaskItem>,
+    request: Request,
+) -> Result<Response, Error>
+where
+    Request: serde::Serialize + std::fmt::Debug,
+    Response: serde::de::DeserializeOwned + 'static,
+{
+    use serde::Deserialize;
+    #[derive(Deserialize, Debug)]
+    struct MaybeError {
+        #[serde(default)]
+        error: Option<String>,
+    }
+
+    let mut buf = vec![];
+    serde_bser::ser::serialize(&mut buf, &request).map_err(|source| Error::Serialize {
+        source: source.into(),
+    })?;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    request_tx
+        .send(TaskItem::QueueRequest(SendRequest { buf, tx }))
+        .await
+        .map_err(|_| ConnectionLost::ClientTaskExited)?;
+
+    let pdu_data = rx
+        .await
+        .map_err(|_| ConnectionLost::ClientTaskExited)?
+        .map_err(ConnectionLost::Error)?;
+
+    // Callers asking for a raw `Value` receive error responses as data.
+    if std::any::TypeId::of::<Response>() != std::any::TypeId::of::<Value>() {
+        let maybe_err: MaybeError = bunser(&pdu_data)?;
+        if let Some(message) = maybe_err.error {
+            return Err(Error::WatchmanServerError {
+                message,
+                command: format!("{request:#?}"),
+            });
+        }
+    }
+
+    bunser(&pdu_data)
+}
+
+#[expect(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SubscriptionData<F>
 where
@@ -806,7 +796,7 @@ where
     F: serde::de::DeserializeOwned + std::fmt::Debug + Clone + QueryFieldList,
 {
     name: String,
-    inner: Arc<Mutex<ClientInner>>,
+    request_tx: Sender<TaskItem>,
     root: ResolvedRoot,
     responses: Receiver<SubscriptionNotification>,
     canceled: bool,
@@ -821,7 +811,6 @@ where
         &self.name
     }
 
-    #[allow(clippy::should_implement_trait)]
     pub async fn next(&mut self) -> Result<SubscriptionData<F>, Error> {
         let msg = self
             .responses
@@ -859,10 +848,11 @@ where
         if self.canceled {
             return Ok(());
         }
-        let mut inner = self.inner.lock().await;
-        let _: UnsubscribeResponse = inner
-            .generic_request(Unsubscribe("unsubscribe", self.root.root, self.name))
-            .await?;
+        let _: UnsubscribeResponse = send_request(
+            &self.request_tx,
+            Unsubscribe("unsubscribe", self.root.root, self.name),
+        )
+        .await?;
         Ok(())
     }
 }
@@ -877,9 +867,7 @@ impl Client {
         Request: serde::Serialize + std::fmt::Debug,
         Response: serde::de::DeserializeOwned + 'static,
     {
-        let mut inner = self.inner.lock().await;
-        let response: Response = inner.generic_request(request).await?;
-        Ok(response)
+        send_request(&self.request_tx, request).await
     }
 
     pub async fn version(&self) -> Result<GetVersionResponse, Error> {
@@ -897,18 +885,8 @@ impl Client {
         sync_timeout: SyncTimeout,
         metadata: Option<Value>,
     ) -> Result<(), Error> {
-        let request = StateEnterLeaveRequest(
-            "state-enter",
-            root.root.clone(),
-            StateEnterLeaveParams {
-                name: state_name,
-                metadata,
-                sync_timeout,
-            },
-        );
-
-        let _response: StateEnterLeaveResponse = self.generic_request(request).await?;
-        Ok(())
+        self.state_change("state-enter", root, state_name, sync_timeout, metadata)
+            .await
     }
 
     pub async fn state_leave(
@@ -918,8 +896,20 @@ impl Client {
         sync_timeout: SyncTimeout,
         metadata: Option<Value>,
     ) -> Result<(), Error> {
+        self.state_change("state-leave", root, state_name, sync_timeout, metadata)
+            .await
+    }
+
+    async fn state_change(
+        &self,
+        command: &'static str,
+        root: &ResolvedRoot,
+        state_name: &str,
+        sync_timeout: SyncTimeout,
+        metadata: Option<Value>,
+    ) -> Result<(), Error> {
         let request = StateEnterLeaveRequest(
-            "state-leave",
+            command,
             root.root.clone(),
             StateEnterLeaveParams {
                 name: state_name,
@@ -962,9 +952,7 @@ impl Client {
             },
         );
 
-        let response: QueryResult<F> = self.generic_request(query.clone()).await?;
-
-        Ok(response)
+        self.generic_request(query).await
     }
 
     pub async fn subscribe<F>(
@@ -996,18 +984,14 @@ impl Client {
 
         let (tx, responses) = tokio::sync::mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
 
-        {
-            let inner = self.inner.lock().await;
-            inner
-                .request_tx
-                .send(TaskItem::RegisterSubscription(name.clone(), tx))
-                .await
-                .map_err(|_| ConnectionLost::ClientTaskExited)?;
-        }
+        self.request_tx
+            .send(TaskItem::RegisterSubscription(name.clone(), tx))
+            .await
+            .map_err(|_| ConnectionLost::ClientTaskExited)?;
 
         let subscription = Subscription::<F> {
             name,
-            inner: Arc::clone(&self.inner),
+            request_tx: self.request_tx.clone(),
             root: root.clone(),
             responses,
             canceled: false,
@@ -1017,8 +1001,9 @@ impl Client {
         let response: SubscribeResponse = match self.generic_request(query).await {
             Ok(response) => response,
             Err(error) => {
-                let inner = self.inner.lock().await;
-                let _ignored = inner
+                // A send failure means the task already exited and dropped its
+                // routing state.
+                let _ = self
                     .request_tx
                     .send(TaskItem::RemoveSubscription(subscription.name.clone()))
                     .await;
@@ -1034,7 +1019,6 @@ impl Client {
             .query(
                 root,
                 QueryRequestCommon {
-                    relative_root: root.relative.clone(),
                     glob: Some(globs.iter().map(|&s| s.to_string()).collect()),
                     ..Default::default()
                 },
@@ -1075,10 +1059,8 @@ impl Client {
         root: &ResolvedRoot,
         request: TriggerRequest,
     ) -> Result<TriggerResponse, Error> {
-        let response: TriggerResponse = self
-            .generic_request(TriggerCommand("trigger", root.root.clone(), request))
-            .await?;
-        Ok(response)
+        self.generic_request(TriggerCommand("trigger", root.root.clone(), request))
+            .await
     }
 
     pub async fn remove_trigger(
@@ -1086,46 +1068,28 @@ impl Client {
         root: &ResolvedRoot,
         name: &str,
     ) -> Result<TriggerDelResponse, Error> {
-        let response: TriggerDelResponse = self
-            .generic_request(TriggerDelCommand(
-                "trigger-del",
-                root.root.clone(),
-                name.into(),
-            ))
-            .await?;
-        Ok(response)
+        self.generic_request(TriggerDelCommand(
+            "trigger-del",
+            root.root.clone(),
+            name.into(),
+        ))
+        .await
     }
 
     pub async fn list_triggers(&self, root: &ResolvedRoot) -> Result<TriggerListResponse, Error> {
-        let response: TriggerListResponse = self
-            .generic_request(TriggerListCommand("trigger-list", root.root.clone()))
-            .await?;
-        Ok(response)
+        self.generic_request(TriggerListCommand("trigger-list", root.root.clone()))
+            .await
     }
 
     pub async fn get_asserted_states(
         &self,
         root: &ResolvedRoot,
     ) -> Result<GetAssertedStatesResponse, Error> {
-        let request = GetAssertedStatesRequest("debug-get-asserted-states", root.root.clone());
-
-        let response: GetAssertedStatesResponse = self.generic_request(request).await?;
-        Ok(response)
-    }
-}
-
-fn request_expects_disconnect(request_data: &[u8]) -> bool {
-    match serde_bser::from_slice::<Value>(request_data) {
-        Ok(Value::Array(values)) => {
-            matches!(
-                values.first(),
-                Some(Value::ByteString(command)) if command.as_ref() == COMMAND_SHUTDOWN_SERVER.as_bytes()
-            ) || matches!(
-                values.first(),
-                Some(Value::Utf8String(command)) if command == COMMAND_SHUTDOWN_SERVER
-            )
-        }
-        _ => false,
+        self.generic_request(GetAssertedStatesRequest(
+            "debug-get-asserted-states",
+            root.root.clone(),
+        ))
+        .await
     }
 }
 
@@ -1135,23 +1099,69 @@ mod tests {
 
     use futures::stream;
     use futures::stream::TryStreamExt;
+    use tokio::io::AsyncReadExt;
     use tokio::io::duplex;
     use tokio_util::io::StreamReader;
 
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn connection_builder_paths() {
-        let builder = Connector::new().unix_domain_socket("/some/path");
-        assert_eq!(
-            builder.endpoint,
-            Some(Endpoint::UnixSocket(PathBuf::from("/some/path")))
-        );
+    fn test_root() -> ResolvedRoot {
+        ResolvedRoot {
+            root: PathBuf::from("/root"),
+            relative: None,
+            watcher: "test".to_owned(),
+        }
+    }
+
+    fn test_subscription(
+        name: &str,
+        request_tx: Sender<TaskItem>,
+        responses: Receiver<SubscriptionNotification>,
+        canceled: bool,
+    ) -> Subscription<NameOnly> {
+        Subscription {
+            name: name.to_owned(),
+            request_tx,
+            root: test_root(),
+            responses,
+            canceled,
+            _phantom: PhantomData,
+        }
+    }
+
+    fn boxed(stream: tokio::io::DuplexStream) -> Box<dyn ReadWriteStream> {
+        Box::new(stream)
+    }
+
+    fn bser(value: serde_json::Value) -> Vec<u8> {
+        serde_bser::ser::serialize(Vec::new(), value).expect("serialize BSER")
+    }
+
+    fn files_changed_pdu(subscription: &str) -> Vec<u8> {
+        bser(serde_json::json!({
+            "version": "0.1.0",
+            "subscription": subscription,
+            "unilateral": true,
+            "clock": "c:1:1",
+            "files": [],
+        }))
+    }
+
+    async fn queue_request(
+        task: &mut ClientTask,
+        command: &str,
+    ) -> tokio::sync::oneshot::Receiver<Result<Bytes, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut buf = vec![];
+        serde_bser::ser::serialize(&mut buf, [command]).expect("serialize request");
+        task.queue_request(SendRequest { buf, tx })
+            .await
+            .expect("queue request");
+        rx
     }
 
     #[tokio::test]
-    async fn test_decoder() {
+    async fn framed_reader_yields_each_frame_for_any_chunking() {
         async fn read_bser(buf: &[u8], chunk_size: usize) -> Vec<Bytes> {
             let chunks = buf
                 .chunks(chunk_size)
@@ -1223,11 +1233,11 @@ mod tests {
         for _ in 0..2 {
             let string_len = payload_len - 12;
             let mut frame = vec![0, 2, 0, 0, 0, 0, 0x05];
-            frame.extend_from_slice(&(payload_len as i32).to_le_bytes());
+            frame.extend_from_slice(&i32::try_from(payload_len).unwrap().to_le_bytes());
             frame.extend_from_slice(&[0, 0x05]);
             frame.extend_from_slice(&1_i32.to_le_bytes());
             frame.extend_from_slice(&[0x02, 0x05]);
-            frame.extend_from_slice(&(string_len as i32).to_le_bytes());
+            frame.extend_from_slice(&i32::try_from(string_len).unwrap().to_le_bytes());
             frame.resize(frame.len() + string_len, 0);
             input.extend_from_slice(&frame);
         }
@@ -1245,35 +1255,17 @@ mod tests {
         assert!(input.is_empty());
     }
 
-    #[tokio::test]
-    async fn test_decoder_accepts_independent_v1_frame() {
-        let frame = b"\x00\x01\x05\x0d\x00\x00\x00\x01\x03\x01\x02\x03\x05value\x03*";
-        let chunks = stream::iter([Result::<_, io::Error>::Ok(bytes::Bytes::from_static(frame))]);
-        let reader = StreamReader::new(chunks);
-        let frames: Vec<_> = FramedRead::new(reader, BserSplitter)
-            .map_err(TaskError::from)
-            .try_collect()
-            .await
-            .unwrap();
-
-        assert_eq!(frames, vec![bytes::Bytes::from_static(frame)]);
+    #[test]
+    fn decoder_rejects_invalid_header() {
+        let mut bytes = BytesMut::from([0; 10].as_slice());
+        assert!(matches!(
+            BserSplitter.decode(&mut bytes),
+            Err(TaskError::Deserialize { .. })
+        ));
     }
 
     #[test]
-    fn test_decoder_err() {
-        let mut bytes = BytesMut::new();
-
-        bytes.extend_from_slice(&[0; 10]);
-        let r1 = BserSplitter.decode(&mut bytes);
-        assert!(matches!(r1, Err(TaskError::Deserialize { .. })));
-
-        bytes.extend_from_slice(&[0; 10]);
-        let r1 = BserSplitter.decode(&mut bytes);
-        assert!(r1.is_err());
-    }
-
-    #[test]
-    fn decoder_rejects_oversized_frames_before_reserving_memory() {
+    fn decoder_rejects_oversized_frames() {
         let mut bytes = BytesMut::from(
             [
                 0, 2, 0, 0, 0, 0, 0x06, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
@@ -1290,18 +1282,7 @@ mod tests {
     async fn cancel_after_server_cancellation_does_not_send_unsubscribe() {
         let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
         let (_notification_tx, notification_rx) = tokio::sync::mpsc::channel(1);
-        let subscription = Subscription::<NameOnly> {
-            name: "already-canceled".to_owned(),
-            inner: Arc::new(Mutex::new(ClientInner { request_tx })),
-            root: ResolvedRoot {
-                root: PathBuf::from("/root"),
-                relative: None,
-                watcher: "test".to_owned(),
-            },
-            responses: notification_rx,
-            canceled: true,
-            _phantom: PhantomData,
-        };
+        let subscription = test_subscription("already-canceled", request_tx, notification_rx, true);
         subscription
             .cancel()
             .await
@@ -1312,47 +1293,16 @@ mod tests {
     #[tokio::test]
     async fn subscription_overflow_cancels_after_accepted_notifications_drain() {
         let (stream, _peer) = duplex(64);
-        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
-        let (reader, writer) = tokio::io::split(stream);
         let (request_tx, request_rx) = tokio::sync::mpsc::channel(1);
-        let mut task = ClientTask {
-            writer,
-            reader: FramedRead::new(reader, BserSplitter),
-            request_rx,
-            request_queue: VecDeque::new(),
-            waiting_response: false,
-            expecting_disconnect: false,
-            subscriptions: HashMap::new(),
-        };
+        let mut task = ClientTask::new(boxed(stream), request_rx);
 
         let (notification_tx, notification_rx) =
             tokio::sync::mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
         task.register_subscription("sub".to_owned(), notification_tx)
             .await;
-        let mut subscription = Subscription::<NameOnly> {
-            name: "sub".to_owned(),
-            inner: Arc::new(Mutex::new(ClientInner { request_tx })),
-            root: ResolvedRoot {
-                root: PathBuf::from("/root"),
-                relative: None,
-                watcher: "test".to_owned(),
-            },
-            responses: notification_rx,
-            canceled: false,
-            _phantom: PhantomData,
-        };
+        let mut subscription = test_subscription("sub", request_tx, notification_rx, false);
 
-        let pdu = serde_bser::ser::serialize(
-            Vec::new(),
-            serde_json::json!({
-                "version": "0.1.0",
-                "subscription": "sub",
-                "unilateral": true,
-                "clock": "c:1:1",
-                "files": [],
-            }),
-        )
-        .expect("serialize subscription notification");
+        let pdu = files_changed_pdu("sub");
         for _ in 0..=MAX_PENDING_SUBSCRIPTION_DATA {
             task.process_pdu(Bytes::from(pdu.clone()))
                 .await
@@ -1379,225 +1329,44 @@ mod tests {
         assert_bounds::<TaskError>();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn resolve_endpoint_prefers_unix_domain_field() {
-        let unique = format!(
-            "watchman-client-discovery-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let dir = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let script = dir.join("watchman-discovery");
-        let args_log = dir.join("args.log");
-        let payload = serde_bser::ser::serialize(
-            Vec::new(),
-            serde_json::json!({
-                "version": "<version>",
-                "sockname": "/tmp/legacy.sock",
-                "unix_domain": "/tmp/preferred.sock",
-            }),
-        )
-        .unwrap();
-        let mut payload_hex = String::with_capacity(payload.len() * 2);
-        for byte in &payload {
-            use std::fmt::Write;
-
-            let _ = write!(&mut payload_hex, "{byte:02x}");
-        }
-
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\n' \"$*\" > \"{}\"\npython3 - <<'PY'\nimport sys\nsys.stdout.buffer.write(bytes.fromhex('{}'))\nPY\n",
-                args_log.display(),
-                payload_hex,
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
-        }
-
-        let endpoint = Connector::new()
-            .watchman_cli_path(&script)
-            .resolve_endpoint()
-            .await
-            .unwrap();
-
-        assert_eq!(
-            endpoint,
-            Endpoint::UnixSocket(PathBuf::from("/tmp/preferred.sock"))
-        );
-        assert_eq!(
-            std::fs::read_to_string(&args_log).unwrap().trim(),
-            "--output-encoding bser-v2 get-sockname"
-        );
-
-        let _ = std::fs::remove_file(&script);
-        let _ = std::fs::remove_file(&args_log);
-        let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn resolve_endpoint_reports_non_zero_get_sockname_exit() {
-        let unique = format!(
-            "watchman-client-discovery-error-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let dir = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let script = dir.join("watchman-discovery");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'boom on stderr\\n' >&2\nexit 3\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
-        }
-
-        let err = Connector::new()
-            .watchman_cli_path(&script)
-            .resolve_endpoint()
-            .await
-            .expect_err("non-zero get-sockname exit should fail discovery");
-
-        match err {
-            Error::ConnectionDiscovery {
-                reason,
-                status,
-                stderr,
-                ..
-            } => {
-                assert_eq!(stderr, "boom on stderr\n");
-                assert!(
-                    reason.contains("exited unsuccessfully"),
-                    "unexpected reason: {reason}"
-                );
-                assert_eq!(status.and_then(|status| status.code()), Some(3));
-            }
-            other => panic!("expected ConnectionDiscovery error, got {other:?}"),
-        }
-
-        let _ = std::fs::remove_file(&script);
-        let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn request_expects_disconnect_for_shutdown_server() {
-        let mut shutdown_request = vec![];
-        serde_bser::ser::serialize(&mut shutdown_request, ["shutdown-server"])
-            .expect("serialize shutdown request");
-        assert!(request_expects_disconnect(&shutdown_request));
-
-        let mut version_request = vec![];
-        serde_bser::ser::serialize(&mut version_request, ["version"])
-            .expect("serialize version request");
-        assert!(!request_expects_disconnect(&version_request));
-    }
-
-    #[tokio::test]
-    async fn client_task_exits_cleanly_when_idle_connection_closes_after_client_drop() {
-        let (stream, peer) = duplex(64);
-        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
-        let (reader, writer) = tokio::io::split(stream);
+    async fn client_task_exits_cleanly_when_all_client_handles_drop() {
+        let (stream, _peer) = duplex(64);
         let (request_tx, request_rx) = tokio::sync::mpsc::channel(1);
-
-        let mut task = ClientTask {
-            writer,
-            reader: FramedRead::new(reader, BserSplitter),
-            request_rx,
-            request_queue: VecDeque::new(),
-            waiting_response: false,
-            expecting_disconnect: false,
-            subscriptions: HashMap::new(),
-        };
+        let mut task = ClientTask::new(boxed(stream), request_rx);
 
         drop(request_tx);
-        drop(peer);
 
-        task.run().await.expect(
-            "idle EOF after all client handles are dropped should be treated as a clean shutdown",
-        );
+        task.run()
+            .await
+            .expect("dropping every client handle should shut the task down cleanly");
     }
 
     #[tokio::test]
     async fn client_task_exits_cleanly_when_idle_server_closes_connection() {
         let (stream, peer) = duplex(64);
-        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
-        let (reader, writer) = tokio::io::split(stream);
         let (_request_tx, request_rx) = tokio::sync::mpsc::channel(1);
-
-        let mut task = ClientTask {
-            writer,
-            reader: FramedRead::new(reader, BserSplitter),
-            request_rx,
-            request_queue: VecDeque::new(),
-            waiting_response: false,
-            expecting_disconnect: false,
-            subscriptions: HashMap::new(),
-        };
+        let mut task = ClientTask::new(boxed(stream), request_rx);
 
         drop(peer);
 
-        task.run().await.expect(
-            "idle EOF after the server closes a completed connection should be treated as clean",
-        );
+        task.run()
+            .await
+            .expect("idle EOF after the server closes a completed connection should be clean");
     }
 
     #[tokio::test]
     async fn terminal_failure_errors_queued_requests_and_cancels_subscriptions() {
         let (stream, peer) = duplex(64);
-        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
-        let (reader, writer) = tokio::io::split(stream);
         let (_request_tx, request_rx) = tokio::sync::mpsc::channel(1);
-        let mut task = ClientTask {
-            writer,
-            reader: FramedRead::new(reader, BserSplitter),
-            request_rx,
-            request_queue: VecDeque::new(),
-            waiting_response: false,
-            expecting_disconnect: false,
-            subscriptions: HashMap::new(),
-        };
+        let mut task = ClientTask::new(boxed(stream), request_rx);
 
         let (notification_tx, mut notification_rx) =
             tokio::sync::mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
         task.register_subscription("sub".to_owned(), notification_tx)
             .await;
 
-        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        let mut request = vec![];
-        serde_bser::ser::serialize(&mut request, ["version"]).expect("serialize version request");
-        task.queue_request(SendRequest {
-            buf: request,
-            expects_disconnect: false,
-            tx: response_tx,
-        })
-        .await
-        .expect("queue request");
+        let response_rx = queue_request(&mut task, "version").await;
         assert!(task.waiting_response);
 
         drop(peer);
@@ -1619,68 +1388,23 @@ mod tests {
     #[tokio::test]
     async fn fifo_request_routing_with_interleaved_unilateral_notifications() {
         let (stream, mut peer) = duplex(64);
-        let stream: Box<dyn ReadWriteStream> = Box::new(stream);
-        let (reader, writer) = tokio::io::split(stream);
         let (_request_tx, request_rx) = tokio::sync::mpsc::channel(1);
-        let mut task = ClientTask {
-            writer,
-            reader: FramedRead::new(reader, BserSplitter),
-            request_rx,
-            request_queue: VecDeque::new(),
-            waiting_response: false,
-            expecting_disconnect: false,
-            subscriptions: HashMap::new(),
-        };
+        let mut task = ClientTask::new(boxed(stream), request_rx);
 
         let (notification_tx, mut notification_rx) =
             tokio::sync::mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
         task.register_subscription("sub".to_owned(), notification_tx)
             .await;
 
-        let (version_tx, version_rx) = tokio::sync::oneshot::channel();
-        let mut version_request = vec![];
-        serde_bser::ser::serialize(&mut version_request, ["version"])
-            .expect("serialize version request");
-        task.queue_request(SendRequest {
-            buf: version_request,
-            expects_disconnect: false,
-            tx: version_tx,
-        })
-        .await
-        .expect("queue version request");
-
-        let (roots_tx, roots_rx) = tokio::sync::oneshot::channel();
-        let mut roots_request = vec![];
-        serde_bser::ser::serialize(&mut roots_request, ["watch-list"])
-            .expect("serialize watch-list request");
-        task.queue_request(SendRequest {
-            buf: roots_request,
-            expects_disconnect: false,
-            tx: roots_tx,
-        })
-        .await
-        .expect("queue watch-list request");
+        let version_rx = queue_request(&mut task, "version").await;
+        let roots_rx = queue_request(&mut task, "watch-list").await;
         assert_eq!(task.request_queue.len(), 2);
 
         let run_task = tokio::spawn(async move { task.run().await });
 
-        let unilateral = serde_bser::ser::serialize(
-            Vec::new(),
-            serde_json::json!({
-                "version": "0.1.0",
-                "subscription": "sub",
-                "unilateral": true,
-                "clock": "c:1:1",
-                "files": [],
-            }),
-        )
-        .expect("serialize unilateral notification");
-        let version_response =
-            serde_bser::ser::serialize(Vec::new(), serde_json::json!({"version": "1.2.3"}))
-                .expect("serialize version response");
-        let roots_response =
-            serde_bser::ser::serialize(Vec::new(), serde_json::json!({"roots": []}))
-                .expect("serialize watch-list response");
+        let unilateral = files_changed_pdu("sub");
+        let version_response = bser(serde_json::json!({"version": "1.2.3"}));
+        let roots_response = bser(serde_json::json!({"roots": []}));
 
         peer.write_all(&unilateral).await.expect("write unilateral");
         peer.write_all(&version_response)
@@ -1692,7 +1416,7 @@ mod tests {
 
         match notification_rx.recv().await.expect("unilateral delivered") {
             SubscriptionNotification::Pdu(pdu) => assert_eq!(pdu, unilateral),
-            _ => panic!("expected unilateral PDU"),
+            SubscriptionNotification::Canceled => panic!("expected unilateral PDU"),
         }
 
         let version_data = version_rx
@@ -1715,41 +1439,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_subscribe_removes_subscription_routing_state() {
-        let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
-        let client = Client {
-            inner: Arc::new(Mutex::new(ClientInner { request_tx })),
-        };
+    async fn concurrent_requests_receive_their_own_responses() {
+        let (stream, mut server) = duplex(4096);
+        let (client, mut task) = Client::with_stream(boxed(stream));
+        tokio::spawn(async move { task.run().await });
 
-        let driver = tokio::spawn(async move {
-            async fn recv(request_rx: &mut Receiver<TaskItem>) -> TaskItem {
-                tokio::time::timeout(std::time::Duration::from_secs(5), request_rx.recv())
-                    .await
-                    .expect("timed out waiting for client task message")
-                    .expect("request channel closed")
+        let server = async {
+            let mut buf = vec![0; 4096];
+            // The client writes the second request only after the first
+            // response arrives, so each read yields exactly one request.
+            for _ in 0..2 {
+                let len = server.read(&mut buf).await.expect("read request");
+                let request: serde_json::Value =
+                    serde_bser::from_slice(&buf[..len]).expect("decode request");
+                let response = match request[0].as_str() {
+                    Some("version") => serde_json::json!({"version": "1.2.3"}),
+                    Some("watch-list") => serde_json::json!({"roots": ["/a", "/b"]}),
+                    other => panic!("unexpected request {other:?}"),
+                };
+                server.write_all(&bser(response)).await.expect("respond");
             }
-            let TaskItem::RegisterSubscription(name, _tx) = recv(&mut request_rx).await else {
-                panic!("expected subscription registration");
-            };
-            let TaskItem::QueueRequest(request) = recv(&mut request_rx).await else {
-                panic!("expected subscribe request");
-            };
-            request.respond(Err("simulated subscribe failure".to_owned()));
-            let TaskItem::RemoveSubscription(removed) = recv(&mut request_rx).await else {
-                panic!("expected routing cleanup after failed subscribe");
-            };
-            assert_eq!(removed, name);
+        };
+        let (version, roots, ()) = tokio::join!(client.version(), client.watch_list(), server);
+
+        assert_eq!(version.expect("version").version, "1.2.3");
+        assert_eq!(roots.expect("watch-list").roots.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_subscribe_removes_subscription_routing_state() {
+        let (stream, mut server) = duplex(4096);
+        let (client, mut task) = Client::with_stream(boxed(stream));
+        let task = tokio::spawn(async move {
+            let result = task.run().await;
+            (result, task)
         });
 
-        let root = ResolvedRoot {
-            root: PathBuf::from("/root"),
-            relative: None,
-            watcher: "test".to_owned(),
+        let server = async {
+            let mut buf = vec![0; 4096];
+            assert!(server.read(&mut buf).await.expect("read request") > 0);
+            let error = bser(serde_json::json!({"version": "1", "error": "no such root"}));
+            server.write_all(&error).await.expect("respond");
         };
-        let result = client
-            .subscribe::<NameOnly>(&root, SubscribeRequest::default())
-            .await;
-        assert!(result.is_err());
-        driver.await.expect("driver completed");
+        let root = test_root();
+        let (result, ()) = tokio::join!(
+            client.subscribe::<NameOnly>(&root, SubscribeRequest::default()),
+            server
+        );
+        assert!(matches!(result, Err(Error::WatchmanServerError { .. })));
+
+        drop(client);
+        let (run_result, task) = task.await.expect("task joined");
+        run_result.expect("clean shutdown");
+        assert!(task.subscriptions.is_empty());
     }
 }

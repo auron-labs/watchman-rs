@@ -9,9 +9,14 @@ use std::ffi::OsString;
 use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{LazyLock, RwLock};
 
+use crate::sync;
 use serde_json::{Map, Value};
+
+/// VCS metadata directories: the default `ignore_vcs`, and the directories
+/// `audit` excludes from its comparison.
+pub const VCS_DIRS: [&str; 4] = [".git", ".svn", ".hg", ".jj"];
 
 pub const DEFAULT_ROOT_FILES: &[&str] = &[".watchmanconfig", ".hg", ".git", ".svn"];
 
@@ -26,6 +31,8 @@ struct GlobalConfigState {
     config_file_path: Option<PathBuf>,
     config: Map<String, Value>,
 }
+
+static GLOBAL_CONFIG: LazyLock<RwLock<GlobalConfigState>> = LazyLock::new(Default::default);
 
 #[derive(Clone, Debug)]
 pub struct ComputedRootFiles {
@@ -53,11 +60,7 @@ impl Configuration {
 
     pub fn global_config_file_path(&self) -> io::Result<Option<PathBuf>> {
         ensure_global_config_loaded()?;
-        Ok(global_state()
-            .read()
-            .expect("global config lock poisoned")
-            .config_file_path
-            .clone())
+        Ok(sync::read(&GLOBAL_CONFIG).config_file_path.clone())
     }
 
     pub fn get(&self, name: &str) -> io::Result<Option<Value>> {
@@ -65,12 +68,7 @@ impl Configuration {
         if let Some(local) = self.local.as_ref().and_then(|local| local.get(name)) {
             return Ok(Some(local.clone()));
         }
-        Ok(global_state()
-            .read()
-            .expect("global config lock poisoned")
-            .config
-            .get(name)
-            .cloned())
+        Ok(sync::read(&GLOBAL_CONFIG).config.get(name).cloned())
     }
 
     pub fn has_local(&self, name: &str) -> bool {
@@ -81,11 +79,7 @@ impl Configuration {
 
     pub fn has_global(&self, name: &str) -> io::Result<bool> {
         ensure_global_config_loaded()?;
-        Ok(global_state()
-            .read()
-            .expect("global config lock poisoned")
-            .config
-            .contains_key(name))
+        Ok(sync::read(&GLOBAL_CONFIG).config.contains_key(name))
     }
 
     pub fn local_object(&self) -> Option<Value> {
@@ -94,62 +88,87 @@ impl Configuration {
             .map(|local| Value::Object(local.clone()))
     }
 
+    /// Reads `name` through `extract`, which returns `None` when the stored
+    /// value is not of the `expected` JSON type.
+    fn get_typed<T>(
+        &self,
+        name: &str,
+        expected: &str,
+        extract: impl FnOnce(&Value) -> Option<T>,
+    ) -> io::Result<Option<T>> {
+        self.get(name)?
+            .map(|value| extract(&value).ok_or_else(|| type_error(name, expected)))
+            .transpose()
+    }
+
     pub fn get_string(&self, name: &str, default: &str) -> io::Result<String> {
-        match self.get(name)? {
-            Some(value) => value
-                .as_str()
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| type_error(name, "a string")),
-            None => Ok(default.to_string()),
-        }
+        Ok(self
+            .get_typed(name, "a string", |value| {
+                value.as_str().map(ToOwned::to_owned)
+            })?
+            .unwrap_or_else(|| default.to_string()))
     }
 
     pub fn get_int(&self, name: &str, default: i64) -> io::Result<i64> {
-        match self.get(name)? {
-            Some(value) => value.as_i64().ok_or_else(|| type_error(name, "an integer")),
-            None => Ok(default),
+        Ok(self
+            .get_typed(name, "an integer", Value::as_i64)?
+            .unwrap_or(default))
+    }
+
+    pub fn get_u64(&self, name: &str, default: u64) -> io::Result<u64> {
+        Ok(self
+            .get_typed(name, "a non-negative integer", Value::as_u64)?
+            .unwrap_or(default))
+    }
+
+    pub fn get_usize(&self, name: &str, default: usize) -> io::Result<usize> {
+        Ok(self
+            .get_typed(name, "a non-negative integer", |value| {
+                usize::try_from(value.as_u64()?).ok()
+            })?
+            .unwrap_or(default))
+    }
+
+    /// Picks the key to read for a setting that has a legacy spelling. The
+    /// primary key wins when set locally, or when set globally and the root
+    /// does not set the legacy key. Reading the returned key keeps type errors
+    /// naming the key the user actually set.
+    pub fn key_with_legacy_fallback<'a>(
+        &self,
+        primary: &'a str,
+        legacy: &'a str,
+    ) -> io::Result<&'a str> {
+        if self.has_local(primary) || (!self.has_local(legacy) && self.has_global(primary)?) {
+            Ok(primary)
+        } else {
+            Ok(legacy)
         }
     }
 
     pub fn get_bool(&self, name: &str, default: bool) -> io::Result<bool> {
-        match self.get(name)? {
-            Some(value) => value.as_bool().ok_or_else(|| type_error(name, "a boolean")),
-            None => Ok(default),
-        }
+        Ok(self
+            .get_typed(name, "a boolean", Value::as_bool)?
+            .unwrap_or(default))
     }
 
     pub fn get_object(&self, name: &str) -> io::Result<Option<Map<String, Value>>> {
-        let Some(value) = self.get(name)? else {
-            return Ok(None);
-        };
-        let Some(object) = value.as_object() else {
-            return Err(type_error(name, "an object"));
-        };
-        Ok(Some(object.clone()))
+        self.get_typed(name, "an object", |value| value.as_object().cloned())
     }
 
     pub fn get_double(&self, name: &str, default: f64) -> io::Result<f64> {
-        match self.get(name)? {
-            Some(value) => value.as_f64().ok_or_else(|| type_error(name, "a number")),
-            None => Ok(default),
-        }
+        Ok(self
+            .get_typed(name, "a number", Value::as_f64)?
+            .unwrap_or(default))
     }
 
     pub fn get_string_array(&self, name: &str) -> io::Result<Option<Vec<String>>> {
-        let Some(value) = self.get(name)? else {
-            return Ok(None);
-        };
-        let Some(values) = value.as_array() else {
-            return Err(type_error(name, "an array of strings"));
-        };
-        let mut result = Vec::with_capacity(values.len());
-        for value in values {
-            let Some(value) = value.as_str() else {
-                return Err(type_error(name, "an array of strings"));
-            };
-            result.push(value.to_string());
-        }
-        Ok(Some(result))
+        self.get_typed(name, "an array of strings", |value| {
+            value
+                .as_array()?
+                .iter()
+                .map(|item| item.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
     }
 
     pub fn compute_root_files(&self) -> io::Result<ComputedRootFiles> {
@@ -184,11 +203,11 @@ impl Configuration {
 
 pub fn reload_global_config() -> io::Result<()> {
     let signature = current_signature();
-    let (config_file_path, config) = load_global_config_files()?;
-    let mut state = global_state().write().expect("global config lock poisoned");
-    state.signature = Some(signature);
-    state.config_file_path = config_file_path;
-    state.config = config;
+    let loaded = load_system_config()?;
+    *sync::write(&GLOBAL_CONFIG) = GlobalConfigState {
+        signature: Some(signature),
+        ..loaded
+    };
     Ok(())
 }
 
@@ -201,7 +220,7 @@ pub fn initialize_global_config_for_daemon() -> io::Result<Option<io::Error>> {
     match ensure_global_config_loaded() {
         Ok(()) => Ok(None),
         Err(err) if err.kind() == ErrorKind::InvalidData => {
-            let mut state = global_state().write().expect("global config lock poisoned");
+            let mut state = sync::write(&GLOBAL_CONFIG);
             state.signature = Some(current_signature());
             state.config_file_path = None;
             state.config = Map::new();
@@ -211,7 +230,7 @@ pub fn initialize_global_config_for_daemon() -> io::Result<Option<io::Error>> {
     }
 }
 
-pub fn default_global_config_path() -> PathBuf {
+fn default_global_config_path() -> PathBuf {
     #[cfg(windows)]
     {
         PathBuf::from("C:/ProgramData/facebook/watchman.json")
@@ -226,7 +245,7 @@ pub fn default_global_config_path() -> PathBuf {
 fn ensure_global_config_loaded() -> io::Result<()> {
     let signature = current_signature();
     let reload_needed = {
-        let state = global_state().read().expect("global config lock poisoned");
+        let state = sync::read(&GLOBAL_CONFIG);
         state.signature.as_ref() != Some(&signature)
     };
     if reload_needed {
@@ -235,33 +254,28 @@ fn ensure_global_config_loaded() -> io::Result<()> {
     Ok(())
 }
 
-fn global_state() -> &'static RwLock<GlobalConfigState> {
-    static GLOBAL_CONFIG: OnceLock<RwLock<GlobalConfigState>> = OnceLock::new();
-    GLOBAL_CONFIG.get_or_init(|| RwLock::new(GlobalConfigState::default()))
-}
-
 fn current_signature() -> EnvSignature {
     EnvSignature {
         watchman_config_file: std::env::var_os("WATCHMAN_CONFIG_FILE"),
     }
 }
 
-type LoadedGlobalConfig = (Option<PathBuf>, Map<String, Value>);
-
-fn load_global_config_files() -> io::Result<LoadedGlobalConfig> {
-    load_system_config()
-}
-
-fn load_system_config() -> io::Result<LoadedGlobalConfig> {
+/// Reads the selected global config file. The result carries no signature.
+fn load_system_config() -> io::Result<GlobalConfigState> {
     let config_path = std::env::var_os("WATCHMAN_CONFIG_FILE")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_global_config_path);
+        .map_or_else(default_global_config_path, PathBuf::from);
 
-    match load_optional_config_object(&config_path, &config_path.display().to_string())? {
-        Some(config) => Ok((Some(config_path), config)),
-        None => Ok((None, Map::new())),
-    }
+    Ok(
+        match load_optional_config_object(&config_path, &config_path.display().to_string())? {
+            Some(config) => GlobalConfigState {
+                config_file_path: Some(config_path),
+                config,
+                ..Default::default()
+            },
+            None => GlobalConfigState::default(),
+        },
+    )
 }
 
 fn load_optional_config_object(path: &Path, label: &str) -> io::Result<Option<Map<String, Value>>> {
@@ -277,9 +291,11 @@ fn load_optional_root_config_object(path: &Path) -> io::Result<Option<Map<String
         return Ok(None);
     };
 
-    let parsed: Value = match serde_json::from_str(&raw) {
-        Ok(parsed) => parsed,
-        Err(_) => return Ok(None),
+    // The pinned Watchman 4.9 accepts a root whose `.watchmanconfig` is not
+    // valid JSON (for example trailing commas) and applies no local settings,
+    // so a syntax error is ignored here while a valid non-object is rejected.
+    let Ok(parsed) = serde_json::from_str(&raw) else {
+        return Ok(None);
     };
     config_object(parsed, ".watchmanconfig").map(Some)
 }
@@ -306,13 +322,13 @@ fn parse_config_object(raw: &str, label: &str) -> io::Result<Map<String, Value>>
 }
 
 fn config_object(parsed: Value, label: &str) -> io::Result<Map<String, Value>> {
-    let Some(object) = parsed.as_object() else {
-        return Err(io::Error::new(
+    match parsed {
+        Value::Object(object) => Ok(object),
+        _ => Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("config {label} must be a JSON object"),
-        ));
-    };
-    Ok(object.clone())
+        )),
+    }
 }
 
 fn prepend_watchmanconfig(root_files: &mut Vec<String>) {
@@ -327,7 +343,7 @@ fn prepend_watchmanconfig(root_files: &mut Vec<String>) {
     root_files.insert(0, ".watchmanconfig".to_string());
 }
 
-fn type_error(name: &str, expected: &str) -> io::Error {
+pub(crate) fn type_error(name: &str, expected: &str) -> io::Error {
     io::Error::new(
         ErrorKind::InvalidData,
         format!("Expected config value {name} to be {expected}"),
@@ -338,5 +354,63 @@ fn type_error(name: &str, expected: &str) -> io::Error {
 impl Configuration {
     pub(crate) fn from_local(local: Map<String, Value>) -> Self {
         Self { local: Some(local) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{EnvVarGuard, env_lock, tempdir};
+
+    fn root_config(contents: &str) -> (tempfile::TempDir, Configuration) {
+        let dir = tempdir();
+        std::fs::write(dir.path().join(".watchmanconfig"), contents).unwrap();
+        let config = Configuration::for_root(dir.path()).unwrap();
+        (dir, config)
+    }
+
+    #[test]
+    fn unsigned_getters_reject_negative_and_fractional_values_and_keep_large_ones() {
+        let _env = env_lock();
+        let _no_global = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", "/nonexistent/watchman.json");
+        let (_dir, config) = root_config(
+            r#"{"negative": -1, "fraction": 1.5, "huge": 18446744073709551615, "ok": 7}"#,
+        );
+
+        for name in ["negative", "fraction"] {
+            for err in [
+                config.get_u64(name, 0).unwrap_err(),
+                config.get_usize(name, 0).unwrap_err(),
+            ] {
+                assert_eq!(
+                    err.to_string(),
+                    format!("Expected config value {name} to be a non-negative integer")
+                );
+            }
+        }
+        assert_eq!(config.get_u64("huge", 0).unwrap(), u64::MAX);
+        assert_eq!(config.get_usize("ok", 0).unwrap(), 7);
+        assert_eq!(config.get_u64("missing", 3).unwrap(), 3);
+    }
+
+    #[test]
+    fn legacy_spelling_is_read_only_when_the_root_sets_just_it() {
+        let _env = env_lock();
+        let _no_global = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", "/nonexistent/watchman.json");
+
+        let (_dir, legacy_only) = root_config(r#"{"gc_age": 10}"#);
+        assert_eq!(
+            legacy_only
+                .key_with_legacy_fallback("gc_age_seconds", "gc_age")
+                .unwrap(),
+            "gc_age"
+        );
+
+        let (_dir, both) = root_config(r#"{"gc_age": 10, "gc_age_seconds": 20}"#);
+        assert_eq!(
+            both.key_with_legacy_fallback("gc_age_seconds", "gc_age")
+                .unwrap(),
+            "gc_age_seconds"
+        );
     }
 }

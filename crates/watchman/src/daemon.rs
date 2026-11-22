@@ -13,31 +13,32 @@ use crate::logging;
 #[cfg(windows)]
 use crate::named_pipe::NamedPipeServer;
 use crate::process_lock::ProcessLock;
-use crate::protocol::{Encoding, ProtocolState, RequestSync};
+#[cfg(unix)]
+use crate::process_lock::set_close_on_exec;
+use crate::protocol::{Encoding, ProtocolState, RequestSync, command_validation_error};
 use crate::protocol_value;
 use crate::root::RootDiagnosticsSnapshot;
 use crate::session::ClientSession;
 use crate::signals;
 #[cfg(unix)]
 use crate::socket_perms::{
-    DirectoryHandle, SockAccess, apply_mode, apply_mode_to_directory, directory_mode,
-    ensure_runtime_directory, owner_only_access, socket_mode, validate_directory_handle,
-    validate_socket_fd, validate_socket_stat, validate_socket_with_display,
+    DirectoryHandle, apply_mode, apply_mode_to_directory, ensure_runtime_directory,
+    require_owner_only_access, validate_directory_handle, validate_socket_fd, validate_socket_stat,
+    validate_socket_with_display,
 };
 use anyhow::Context;
 use anyhow::anyhow;
 #[cfg(unix)]
 use nix::unistd::Uid;
+use serde_bser::{BSER_MAGIC, BSER_VERSION_1, BSER_VERSION_2};
 use serde_json::json;
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::ops::{Deref, DerefMut};
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
 use std::os::fd::FromRawFd;
 #[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsFd, AsRawFd};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
@@ -45,17 +46,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
-
-#[cfg(test)]
-const BSER_INT8: u8 = 0x03;
-#[cfg(test)]
-const BSER_INT16: u8 = 0x04;
-#[cfg(test)]
-const BSER_INT32: u8 = 0x05;
-#[cfg(test)]
-const BSER_INT64: u8 = 0x06;
-#[cfg(unix)]
-const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -90,14 +80,6 @@ pub fn set_unix_stream_read_timeout(
     apply_socket_timeout(stream.set_read_timeout(duration))
 }
 
-#[cfg(unix)]
-pub fn set_unix_stream_write_timeout(
-    stream: &std::os::unix::net::UnixStream,
-    duration: Option<std::time::Duration>,
-) -> anyhow::Result<()> {
-    apply_socket_timeout(stream.set_write_timeout(duration))
-}
-
 struct SessionCleanup {
     state: Arc<Mutex<ProtocolState>>,
     diagnostics: Arc<DaemonDiagnostics>,
@@ -115,6 +97,7 @@ struct ProtocolStateGuard<'a> {
 impl Deref for ProtocolStateGuard<'_> {
     type Target = ProtocolState;
 
+    #[expect(clippy::expect_used, reason = "only `Drop` takes the guard")]
     fn deref(&self) -> &Self::Target {
         self.guard
             .as_deref()
@@ -123,6 +106,7 @@ impl Deref for ProtocolStateGuard<'_> {
 }
 
 impl DerefMut for ProtocolStateGuard<'_> {
+    #[expect(clippy::expect_used, reason = "only `Drop` takes the guard")]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.guard
             .as_deref_mut()
@@ -148,7 +132,9 @@ fn lock_protocol_state<'a>(
     state: &'a Mutex<ProtocolState>,
     diagnostics: &'a DaemonDiagnostics,
 ) -> ProtocolStateGuard<'a> {
-    let guard = state.lock().unwrap_or_else(|err| err.into_inner());
+    let guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     track_protocol_state_guard(guard, diagnostics)
 }
 
@@ -229,6 +215,13 @@ impl Drop for SessionCleanup {
     }
 }
 
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::needless_pass_by_value,
+        reason = "the unix implementation consumes `args`"
+    )
+)]
 pub fn run_foreground(args: Args) -> anyhow::Result<()> {
     // A background daemon re-execs this same binary in `--foreground` mode and
     // hands over the inherited startup-status and pidfile-lock descriptors
@@ -240,12 +233,16 @@ pub fn run_foreground(args: Args) -> anyhow::Result<()> {
         return run_background_daemon(args, startup);
     }
 
-    let _process_lock = acquire_lock(&args)?;
-    publish_pid(&args, _process_lock.as_ref())?;
-    serve(args, None)
+    let process_lock = acquire_lock(&args)?;
+    publish_pid(&args, process_lock.as_ref())?;
+    serve(&args, None)
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "shares its signature with the other platforms' variants, which consume `args`"
+)]
 pub fn spawn_background(args: Args) -> anyhow::Result<()> {
     // Acquire the lock in the launcher so a competing instance fails before a
     // daemon is started, then hand the still-locked descriptor to the child.
@@ -255,8 +252,12 @@ pub fn spawn_background(args: Args) -> anyhow::Result<()> {
         .map(ProcessLock::make_inheritable)
         .transpose()?;
 
-    let (mut parent_pipe, child_fd) = startup_status_pipe()?;
-    let mut command = background_daemon_command(&args)?;
+    let (parent_pipe, child_fd) = startup_status_pipe()?;
+    let mut command = background_daemon_command(
+        &args,
+        crate::args::UNIX_LISTENER_PATH,
+        &args.unix_listener_path,
+    )?;
     command.env(
         BACKGROUND_STARTUP_STATUS_FD_ENV,
         child_fd.as_raw_fd().to_string(),
@@ -271,7 +272,7 @@ pub fn spawn_background(args: Args) -> anyhow::Result<()> {
     drop(child_fd);
     drop(process_lock);
 
-    let status = read_startup_status(&mut parent_pipe);
+    let status = read_startup_status(parent_pipe);
     // The daemon is long-lived, so only reap it when it already exited (for
     // example, the exit-after-bind test hook); otherwise the launcher exits and
     // the daemon is reparented while still holding the inherited lock.
@@ -281,20 +282,25 @@ pub fn spawn_background(args: Args) -> anyhow::Result<()> {
 
 /// Builds the `--foreground` re-exec of this binary that becomes the background
 /// daemon. Every daemon argument travels through the existing CLI parser so the
-/// child reconstructs exactly the same `Args` as the launcher.
-#[cfg(unix)]
-fn background_daemon_command(args: &Args) -> anyhow::Result<std::process::Command> {
+/// child reconstructs exactly the same `Args` as the launcher. Only the
+/// listener flag differs by platform.
+#[cfg(any(unix, windows))]
+fn background_daemon_command(
+    args: &Args,
+    listener_flag: &str,
+    listener_path: &std::path::Path,
+) -> anyhow::Result<std::process::Command> {
     use crate::args::{
         FOREGROUND, LOGFILE, NO_SAVE_STATE, NO_SITE_SPAWNER, PIDFILE, STARTUP_LOG_LEVEL, STATEFILE,
-        UNIX_LISTENER_PATH, VERBOSE,
+        VERBOSE,
     };
 
     let executable = std::env::current_exe().context("resolving the watchman executable path")?;
     let mut command = std::process::Command::new(executable);
     command
         .arg(FOREGROUND)
-        .arg(UNIX_LISTENER_PATH)
-        .arg(&args.unix_listener_path);
+        .arg(listener_flag)
+        .arg(listener_path);
     if let Some(logfile) = args.logfile.as_ref() {
         command.arg(LOGFILE).arg(logfile);
     }
@@ -329,7 +335,7 @@ const BACKGROUND_LOCK_FD_ENV: &str = "WATCHMAN_RUST_BACKGROUND_LOCK_FD";
 /// Startup descriptors handed to a re-exec'd background daemon.
 #[cfg(unix)]
 struct BackgroundStartup {
-    status: std::fs::File,
+    status: std::io::PipeWriter,
     lock: Option<ProcessLock>,
 }
 
@@ -339,8 +345,8 @@ impl BackgroundStartup {
         let Some(status_fd) = take_inherited_fd(BACKGROUND_STARTUP_STATUS_FD_ENV)? else {
             return Ok(None);
         };
-        let status = unsafe { std::fs::File::from_raw_fd(status_fd) };
-        set_close_on_exec(status_fd, true)?;
+        let status = std::io::PipeWriter::from(status_fd);
+        set_close_on_exec(&status, true)?;
         let lock = match take_inherited_fd(BACKGROUND_LOCK_FD_ENV)? {
             Some(fd) => Some(ProcessLock::from_inherited_fd(fd)?),
             None => None,
@@ -350,7 +356,7 @@ impl BackgroundStartup {
 }
 
 #[cfg(unix)]
-fn take_inherited_fd(key: &str) -> anyhow::Result<Option<std::os::fd::RawFd>> {
+fn take_inherited_fd(key: &str) -> anyhow::Result<Option<std::os::fd::OwnedFd>> {
     let Some(value) = std::env::var_os(key) else {
         return Ok(None);
     };
@@ -363,7 +369,9 @@ fn take_inherited_fd(key: &str) -> anyhow::Result<Option<std::os::fd::RawFd>> {
     let fd = text
         .parse::<std::os::fd::RawFd>()
         .with_context(|| format!("parsing {key}"))?;
-    Ok(Some(fd))
+    // SAFETY: the launcher advertised this descriptor for this process alone
+    // and it is removed from the environment above, so it is adopted once.
+    Ok(Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
 }
 
 #[cfg(unix)]
@@ -377,7 +385,7 @@ fn run_background_daemon(mut args: Args, mut startup: BackgroundStartup) -> anyh
             }
         }
         publish_pid(&args, startup.lock.as_ref())?;
-        serve(args, Some(&mut startup.status))
+        serve(&args, Some(&mut startup.status))
     })();
     if let Err(err) = &result {
         let _ = write_startup_status(&mut startup.status, Err(anyhow!(err.to_string())));
@@ -387,41 +395,22 @@ fn run_background_daemon(mut args: Args, mut startup: BackgroundStartup) -> anyh
 
 #[cfg(unix)]
 fn detach_background_daemon(keep_stderr: bool) -> anyhow::Result<()> {
-    if unsafe { libc::setsid() } == -1 {
-        return Err(std::io::Error::last_os_error()).context("setsid failed");
-    }
+    nix::unistd::setsid().context("setsid failed")?;
     std::env::set_current_dir("/").context("failed to chdir to root")?;
     detach_stdio_to_dev_null(keep_stderr)
 }
 
 #[cfg(windows)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "shares its signature with the fallback variant, which hands `args` to `run_foreground`"
+)]
 pub fn spawn_background(args: Args) -> anyhow::Result<()> {
     let pipe_path = args
         .named_pipe_path
         .as_deref()
         .context("Windows daemon requires --named-pipe-path")?;
-    let executable = std::env::current_exe().context("resolving the watchman executable path")?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--foreground")
-        .arg("--named-pipe-path")
-        .arg(pipe_path);
-    if let Some(logfile) = args.logfile {
-        command.arg("--logfile").arg(logfile);
-    }
-    if let Some(log_level) = args.log_level {
-        command.arg("--log-level").arg(log_level.as_str());
-    }
-    if let Some(statefile) = args.statefile {
-        command.arg("--statefile").arg(statefile);
-    }
-    if args.no_save_state {
-        command.arg("--no-save-state");
-    }
-    if let Some(pidfile) = args.pidfile {
-        command.arg("--pidfile").arg(pidfile);
-    }
-    command
+    background_daemon_command(&args, crate::args::NAMED_PIPE_PATH, pipe_path)?
         .spawn()
         .context("spawning the Windows watchman daemon")?;
     Ok(())
@@ -452,12 +441,12 @@ fn publish_pid(args: &Args, process_lock: Option<&ProcessLock>) -> anyhow::Resul
 #[cfg(unix)]
 pub fn discovery_file_path() -> std::path::PathBuf {
     let base = runtime_dir();
-    base.join(format!("watchman-{}.sockname", unsafe { libc::geteuid() }))
+    base.join(format!("watchman-{}.sockname", Uid::effective()))
 }
 
 #[cfg(unix)]
 pub fn default_socket_path() -> std::path::PathBuf {
-    runtime_dir().join(format!("watchman-{}.sock", unsafe { libc::geteuid() }))
+    runtime_dir().join(format!("watchman-{}.sock", Uid::effective()))
 }
 
 #[cfg(unix)]
@@ -511,12 +500,19 @@ fn log_path_conflicts_with(logfile: &std::path::Path, protected_path: &std::path
 }
 
 #[cfg(unix)]
-fn runtime_dir() -> std::path::PathBuf {
+pub(crate) fn runtime_dir() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from) {
         return path.join("watchman");
     }
 
-    std::env::temp_dir().join(format!("watchman-{}", unsafe { libc::geteuid() }))
+    temp_runtime_dir()
+}
+
+/// The per-user runtime directory under the temp dir, used when
+/// `XDG_RUNTIME_DIR` is unset.
+#[cfg(unix)]
+pub(crate) fn temp_runtime_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("watchman-{}", Uid::effective()))
 }
 
 #[cfg(unix)]
@@ -530,18 +526,11 @@ fn ensure_discovery_runtime_dir() -> anyhow::Result<DirectoryHandle> {
 pub fn read_discovery_socket_path() -> anyhow::Result<std::path::PathBuf> {
     let _runtime_dir = ensure_discovery_runtime_dir()?;
     let discovery_path = discovery_file_path();
-    let path_cstr = std::ffi::CString::new(discovery_path.as_os_str().as_bytes())?;
-    let fd = unsafe {
-        libc::open(
-            path_cstr.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd == -1 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("opening discovery file {}", discovery_path.display()));
-    }
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&discovery_path)
+        .with_context(|| format!("opening discovery file {}", discovery_path.display()))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         anyhow::bail!(
@@ -549,24 +538,19 @@ pub fn read_discovery_socket_path() -> anyhow::Result<std::path::PathBuf> {
             discovery_path.display()
         );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            anyhow::bail!(
-                "watchman discovery file {} is owned by uid {}, expected {}",
-                discovery_path.display(),
-                metadata.uid(),
-                unsafe { libc::geteuid() }
-            );
-        }
-        if metadata.mode() & 0o077 != 0 {
-            anyhow::bail!(
-                "watchman discovery file {} must not be accessible by group or others",
-                discovery_path.display()
-            );
-        }
+    if metadata.uid() != Uid::effective().as_raw() {
+        anyhow::bail!(
+            "watchman discovery file {} is owned by uid {}, expected {}",
+            discovery_path.display(),
+            metadata.uid(),
+            Uid::effective()
+        );
+    }
+    if metadata.mode() & 0o077 != 0 {
+        anyhow::bail!(
+            "watchman discovery file {} must not be accessible by group or others",
+            discovery_path.display()
+        );
     }
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
@@ -577,17 +561,15 @@ pub fn read_discovery_socket_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(sockname))
 }
 
+/// Mode of the runtime socket directory: owner-only, with the setgid bit so
+/// entries inherit the directory's group.
 #[cfg(unix)]
-struct SocketPermissions {
-    access: SockAccess,
-    directory: DirectoryHandle,
-}
+const DIRECTORY_MODE: u32 = 0o2700;
+#[cfg(unix)]
+const SOCKET_MODE: u32 = 0o600;
 
 #[cfg(unix)]
-fn prepare_socket_path(
-    socket_path: &std::path::Path,
-    access: SockAccess,
-) -> anyhow::Result<SocketPermissions> {
+fn prepare_socket_path(socket_path: &std::path::Path) -> anyhow::Result<DirectoryHandle> {
     let directory_path = socket_path.parent().ok_or_else(|| {
         anyhow!(
             "socket path '{}' must include a parent directory",
@@ -603,39 +585,38 @@ fn prepare_socket_path(
             )
         })?;
 
-    apply_mode_to_directory(&directory, directory_mode(access)).with_context(|| {
+    apply_mode_to_directory(&directory, DIRECTORY_MODE).with_context(|| {
         format!(
             "setting permissions on socket directory {}",
             directory.path().display()
         )
     })?;
 
-    Ok(SocketPermissions { access, directory })
+    Ok(directory)
 }
 
 #[cfg(unix)]
 fn configure_socket_file(
     socket_path: &std::path::Path,
     display_path: &std::path::Path,
-    permissions: &SocketPermissions,
 ) -> anyhow::Result<()> {
-    apply_mode(socket_path, socket_mode(permissions.access))
+    apply_mode(socket_path, SOCKET_MODE)
         .with_context(|| format!("setting permissions on socket {}", display_path.display()))?;
     validate_socket_with_display(socket_path, display_path, Uid::effective())
         .with_context(|| format!("validating owner-only socket {}", display_path.display()))
 }
 
 #[cfg(unix)]
-fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
+fn serve(args: &Args, startup_status: Option<&mut std::io::PipeWriter>) -> anyhow::Result<()> {
     signals::install_signal_handlers();
     let owns_socket_path = !args.inetd;
     let config_warning =
         initialize_global_config_for_daemon().context("loading global watchman config")?;
-    let config = Configuration::global().expect("daemon global config was initialized");
-    let access =
-        owner_only_access(&config).context("validating owner-only runtime socket configuration")?;
-    let socket_permissions = if owns_socket_path {
-        Some(prepare_socket_path(&args.unix_listener_path, access)?)
+    let config = Configuration::global().context("loading global watchman config")?;
+    require_owner_only_access(&config)
+        .context("validating owner-only runtime socket configuration")?;
+    let socket_directory = if owns_socket_path {
+        Some(prepare_socket_path(&args.unix_listener_path)?)
     } else {
         None
     };
@@ -651,18 +632,12 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
             &format!("failed to load global watchman config: {err}"),
         );
     }
-    let listener = if args.inetd {
-        inherited_inetd_listener(&args.unix_listener_path)?
-    } else {
-        bind_owned_socket(
-            &args.unix_listener_path,
-            socket_permissions
-                .as_ref()
-                .expect("owned socket path should have prepared permissions"),
-        )?
+    let listener = match socket_directory.as_ref() {
+        Some(directory) => bind_owned_socket(&args.unix_listener_path, directory)?,
+        None => inherited_inetd_listener(&args.unix_listener_path)?,
     };
     listener.set_nonblocking(true)?;
-    let statefile = select_statefile(&args);
+    let statefile = select_statefile(args);
     let (initial_state, warnings) = ProtocolState::restore_from_statefile(statefile)?;
     let diagnostics = initial_state.daemon_diagnostics();
     let root_diagnostics = initial_state.root_diagnostics_snapshot();
@@ -712,10 +687,10 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
                 set_unix_stream_read_timeout(&stream, Some(std::time::Duration::from_millis(50)))?;
                 handle_client(
                     stream,
-                    state,
+                    &state,
                     &sockname,
-                    client_diagnostics,
-                    client_root_diagnostics,
+                    &client_diagnostics,
+                    &client_root_diagnostics,
                     move |stream, state, request_bytes, request| {
                         let should_proxy = {
                             let state = lock_protocol_state(state, &proxy_diagnostics);
@@ -753,12 +728,12 @@ fn serve(args: Args, startup_status: Option<&mut std::fs::File>) -> anyhow::Resu
 }
 
 #[cfg(windows)]
-fn serve(args: Args, _startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
+fn serve(args: &Args, _startup_status: Option<&mut std::io::PipeWriter>) -> anyhow::Result<()> {
     serve_named_pipe(args)
 }
 
 #[cfg(windows)]
-fn serve_named_pipe(args: Args) -> anyhow::Result<()> {
+fn serve_named_pipe(args: &Args) -> anyhow::Result<()> {
     signals::install_signal_handlers();
     logging::initialize_with_stderr(
         args.logfile.as_deref(),
@@ -811,10 +786,10 @@ fn serve_named_pipe(args: Args) -> anyhow::Result<()> {
         thread::spawn(move || {
             if let Err(err) = handle_client(
                 stream,
-                state,
+                &state,
                 &sockname,
-                diagnostics,
-                root_diagnostics,
+                &diagnostics,
+                &root_diagnostics,
                 |_stream, _state, _, _| Ok(false),
             ) {
                 let _ = logging::write_log(
@@ -830,7 +805,7 @@ fn serve_named_pipe(args: Args) -> anyhow::Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn serve(_args: Args, _startup_status: Option<&mut std::fs::File>) -> anyhow::Result<()> {
+fn serve(_args: &Args, _startup_status: Option<&mut std::io::PipeWriter>) -> anyhow::Result<()> {
     anyhow::bail!("watchman-rs daemon does not support this platform")
 }
 
@@ -941,7 +916,7 @@ fn validate_inherited_listener_path(
 #[cfg(all(unix, not(target_os = "macos")))]
 fn bind_owned_socket(
     socket_path: &std::path::Path,
-    permissions: &SocketPermissions,
+    directory: &DirectoryHandle,
 ) -> anyhow::Result<UnixListener> {
     let socket_name = socket_path.file_name().ok_or_else(|| {
         anyhow!(
@@ -950,11 +925,12 @@ fn bind_owned_socket(
         )
     })?;
     let socket_name = std::path::Path::new(socket_name);
-    let bind_path = descriptor_relative_socket_path(
-        permissions.directory.as_raw_fd(),
-        socket_path,
-        socket_name,
-    );
+    #[cfg(target_os = "linux")]
+    let bind_path = std::path::PathBuf::from("/proc/self/fd")
+        .join(directory.as_fd().as_raw_fd().to_string())
+        .join(socket_name);
+    #[cfg(not(target_os = "linux"))]
+    let bind_path = socket_path.to_path_buf();
 
     // Unix has no bindat(2). Resolve the bind path through the open, validated
     // directory descriptor so an untrusted user cannot redirect it between the
@@ -962,13 +938,13 @@ fn bind_owned_socket(
     // interval is fail-closed: group/other users cannot create a replacement,
     // while the trusted owner racing itself can only make bind fail with
     // address-in-use.
-    replace_owned_socket(&bind_path, socket_name, socket_path, permissions)
+    replace_owned_socket(&bind_path, socket_name, socket_path, directory)
 }
 
 #[cfg(target_os = "macos")]
 fn bind_owned_socket(
     socket_path: &std::path::Path,
-    permissions: &SocketPermissions,
+    directory: &DirectoryHandle,
 ) -> anyhow::Result<UnixListener> {
     let socket_name = socket_path.file_name().ok_or_else(|| {
         anyhow!(
@@ -979,10 +955,8 @@ fn bind_owned_socket(
     let socket_name = std::path::Path::new(socket_name);
     let current_directory = DirectoryHandle::open(std::path::Path::new("."))
         .context("opening current directory before binding socket")?;
-    if unsafe { libc::fchdir(permissions.directory.as_raw_fd()) } == -1 {
-        return Err(std::io::Error::last_os_error())
-            .context("entering validated socket directory before binding socket");
-    }
+    nix::unistd::fchdir(directory)
+        .context("entering validated socket directory before binding socket")?;
 
     // macOS does not guarantee that /dev/fd/<dirfd>/<name> is traversable.
     // Unix has no bindat(2), so bind the basename while the validated directory
@@ -990,12 +964,9 @@ fn bind_owned_socket(
     // The remaining unlink-to-bind interval is fail-closed: group/other users
     // cannot create a replacement, while the trusted owner racing itself can
     // only make bind fail with address-in-use.
-    let result = replace_owned_socket(socket_name, socket_name, socket_path, permissions);
-    let restore_result = unsafe { libc::fchdir(current_directory.as_raw_fd()) };
-    if restore_result == -1 {
-        return Err(std::io::Error::last_os_error())
-            .context("restoring current directory after binding socket");
-    }
+    let result = replace_owned_socket(socket_name, socket_name, socket_path, directory);
+    nix::unistd::fchdir(&current_directory)
+        .context("restoring current directory after binding socket")?;
     result
 }
 
@@ -1004,10 +975,10 @@ fn replace_owned_socket(
     bind_path: &std::path::Path,
     socket_name: &std::path::Path,
     display_path: &std::path::Path,
-    permissions: &SocketPermissions,
+    directory: &DirectoryHandle,
 ) -> anyhow::Result<UnixListener> {
     validate_existing_socket_path(bind_path, display_path)?;
-    match permissions.directory.remove_entry(socket_name) {
+    match directory.remove_entry(socket_name) {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
@@ -1018,37 +989,18 @@ fn replace_owned_socket(
 
     let listener = UnixListener::bind(bind_path)
         .with_context(|| format!("binding socket {}", display_path.display()))?;
-    configure_socket_file(bind_path, display_path, permissions)?;
+    configure_socket_file(bind_path, display_path)?;
     Ok(listener)
-}
-
-#[cfg(target_os = "linux")]
-fn descriptor_relative_socket_path(
-    directory_fd: std::os::fd::RawFd,
-    _socket_path: &std::path::Path,
-    socket_name: &std::path::Path,
-) -> std::path::PathBuf {
-    std::path::PathBuf::from("/proc/self/fd")
-        .join(directory_fd.to_string())
-        .join(socket_name)
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn descriptor_relative_socket_path(
-    _directory_fd: std::os::fd::RawFd,
-    socket_path: &std::path::Path,
-    _socket_name: &std::path::Path,
-) -> std::path::PathBuf {
-    socket_path.to_path_buf()
 }
 
 #[cfg(unix)]
 fn inherited_inetd_listener(socket_path: &std::path::Path) -> anyhow::Result<UnixListener> {
-    let fd = unsafe { libc::dup(libc::STDIN_FILENO) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error()).context("failed to dup inetd listener fd");
-    }
-    let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    let listener = UnixListener::from(
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .context("failed to dup inetd listener fd")?,
+    );
     validate_inherited_listener(&listener, socket_path).with_context(|| {
         format!(
             "refusing to use inherited listener for socket {}",
@@ -1063,49 +1015,21 @@ fn validate_inherited_listener(
     listener: &UnixListener,
     socket_path: &std::path::Path,
 ) -> anyhow::Result<()> {
-    validate_socket_fd(listener.as_raw_fd(), socket_path, Uid::effective())?;
+    validate_socket_fd(listener, socket_path, Uid::effective())?;
     validate_inherited_listener_path(listener, socket_path)
 }
 
+/// Creates the startup status pipe. Only the write end crosses `exec` into the
+/// re-exec'd daemon; the read end stays in the launcher.
 #[cfg(unix)]
-fn startup_status_pipe() -> anyhow::Result<(std::fs::File, std::fs::File)> {
-    let mut fds = [0; 2];
-    unsafe {
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            return Err(std::io::Error::last_os_error()).context("pipe failed");
-        }
-    }
-    let read_pipe = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    let write_pipe = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    // Only the write end crosses `exec` into the re-exec'd daemon; the read end
-    // stays in the launcher.
-    set_close_on_exec(fds[0], true)?;
-    set_close_on_exec(fds[1], false)?;
-    Ok((read_pipe, write_pipe))
+fn startup_status_pipe() -> anyhow::Result<(std::io::PipeReader, std::io::PipeWriter)> {
+    let (reader, writer) = std::io::pipe().context("pipe failed")?;
+    set_close_on_exec(&writer, false)?;
+    Ok((reader, writer))
 }
 
 #[cfg(unix)]
-fn set_close_on_exec(fd: std::os::fd::RawFd, enabled: bool) -> anyhow::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags == -1 {
-        return Err(std::io::Error::last_os_error()).context("reading descriptor flags");
-    }
-    let updated = if enabled {
-        flags | libc::FD_CLOEXEC
-    } else {
-        flags & !libc::FD_CLOEXEC
-    };
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, updated) } == -1 {
-        return Err(std::io::Error::last_os_error()).context("updating descriptor flags");
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_startup_status(
-    pipe: &mut std::fs::File,
-    result: anyhow::Result<()>,
-) -> anyhow::Result<()> {
+fn write_startup_status(pipe: &mut impl Write, result: anyhow::Result<()>) -> anyhow::Result<()> {
     match result {
         Ok(()) => pipe.write_all(b"ok\n")?,
         Err(err) => pipe.write_all(format!("err:{err}\n").as_bytes())?,
@@ -1115,7 +1039,7 @@ fn write_startup_status(
 }
 
 #[cfg(unix)]
-fn read_startup_status(pipe: &mut std::fs::File) -> anyhow::Result<()> {
+fn read_startup_status(pipe: impl Read) -> anyhow::Result<()> {
     let mut status = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(pipe), &mut status)?;
     match status.trim() {
@@ -1135,41 +1059,21 @@ fn read_startup_status(pipe: &mut std::fs::File) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn publish_discovery_socket_path(socket_path: &std::path::Path) -> anyhow::Result<()> {
-    let runtime_dir = ensure_discovery_runtime_dir()?;
+    let _runtime_dir = ensure_discovery_runtime_dir()?;
     let discovery_path = discovery_file_path();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let temp_path = runtime_dir.path().join(format!(
-        ".watchman-{}-{nonce}.sockname.tmp",
-        std::process::id()
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temp_path)
-        .with_context(|| format!("creating discovery temp file {}", temp_path.display()))?;
-    let result = (|| -> anyhow::Result<()> {
-        file.write_all(format!("{}\n", socket_path.display()).as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temp_path, &discovery_path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
-    }
-    result?;
-    Ok(())
+    crate::persistence::write_file_atomically(
+        &discovery_path,
+        format!("{}\n", socket_path.display()).as_bytes(),
+    )
+    .with_context(|| format!("writing discovery file {}", discovery_path.display()))
 }
 
 fn handle_client<S, P>(
     mut stream: S,
-    state: Arc<Mutex<ProtocolState>>,
+    state: &Arc<Mutex<ProtocolState>>,
     sockname: &str,
-    diagnostics: Arc<DaemonDiagnostics>,
-    root_diagnostics: Arc<RootDiagnosticsSnapshot>,
+    diagnostics: &Arc<DaemonDiagnostics>,
+    root_diagnostics: &Arc<RootDiagnosticsSnapshot>,
     mut proxy_request: P,
 ) -> anyhow::Result<()>
 where
@@ -1183,8 +1087,8 @@ where
 {
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let _cleanup = SessionCleanup {
-        state: Arc::clone(&state),
-        diagnostics: Arc::clone(&diagnostics),
+        state: Arc::clone(state),
+        diagnostics: Arc::clone(diagnostics),
         session_id,
     };
     let _connection = diagnostics.connection_opened();
@@ -1198,24 +1102,15 @@ where
         let buf = match read_request(&mut stream, &mut pending)? {
             ReadRequestResult::Request(buf) => buf,
             ReadRequestResult::Idle => {
-                let overloaded =
-                    if let Some(mut state) = try_lock_protocol_state(&state, &diagnostics) {
-                        for error in state.poll_runtime_activity() {
-                            let _ = logging::write_log(logging::LogLevel::Err, &error);
-                        }
-                        state.drain_daemon_session_unilateral(session_id, &mut session)
-                    } else {
-                        false
-                    };
-                if overloaded {
-                    let _ = logging::write_log(
-                        logging::LogLevel::Err,
-                        "client disconnected: session output limit reached",
-                    );
+                let within_limit = flush_session_output(
+                    try_lock_protocol_state(state, diagnostics),
+                    session_id,
+                    &mut session,
+                    &mut stream,
+                    session_encoding,
+                )?;
+                if !within_limit {
                     break;
-                }
-                for envelope in session.poll_unilateral() {
-                    write_envelope(&mut stream, session_encoding, &envelope)?;
                 }
                 continue;
             }
@@ -1227,17 +1122,17 @@ where
                 break;
             }
         };
-        // hint: Logic changed on both sides. Requires understanding intent of each change.
         let (encoding, request) = match decode_and_validate_request(&buf) {
             Ok(decoded) => decoded,
             Err((encoding, envelope)) => {
-                // ponytail: C++ closes without response for malformed BSER; just close for BSER.
+                // C++ closes a BSER connection without a response on a malformed
+                // request, but answers a malformed JSON request with an error.
                 let _ = logging::write_log(
                     logging::LogLevel::Err,
                     "client disconnected: malformed request",
                 );
                 if !encoding.is_bser() {
-                    write_envelope(&mut stream, encoding, &envelope)?;
+                    write_envelope(&mut stream, encoding, envelope)?;
                 }
                 break;
             }
@@ -1248,30 +1143,21 @@ where
         {
             let roots = root_diagnostics.active_roots();
             let response =
-                crate::protocol::debug_status_response(&request, &roots, &session, &diagnostics);
-            write_envelope(&mut stream, encoding, &response)?;
-            let overloaded = if let Some(mut state) = try_lock_protocol_state(&state, &diagnostics)
-            {
-                for error in state.poll_runtime_activity() {
-                    let _ = logging::write_log(logging::LogLevel::Err, &error);
-                }
-                state.drain_daemon_session_unilateral(session_id, &mut session)
-            } else {
-                false
-            };
-            if overloaded {
-                let _ = logging::write_log(
-                    logging::LogLevel::Err,
-                    "client disconnected: session output limit reached",
-                );
+                crate::protocol::debug_status_response(&request, &roots, &session, diagnostics);
+            write_envelope(&mut stream, encoding, response)?;
+            let within_limit = flush_session_output(
+                try_lock_protocol_state(state, diagnostics),
+                session_id,
+                &mut session,
+                &mut stream,
+                encoding,
+            )?;
+            if !within_limit {
                 break;
-            }
-            for envelope in session.poll_unilateral() {
-                write_envelope(&mut stream, encoding, &envelope)?;
             }
             continue;
         }
-        if proxy_request(&mut stream, &state, &buf, &request)? {
+        if proxy_request(&mut stream, state, &buf, &request)? {
             break;
         }
         // A cookie synchronization can wait for a stalled watcher up to the
@@ -1279,7 +1165,7 @@ where
         // releasing the daemon-wide state lock so an unrelated healthy client
         // can still make progress.
         let prepared_sync = {
-            let state = lock_protocol_state(&state, &diagnostics);
+            let state = lock_protocol_state(state, diagnostics);
             state.plan_request_sync(&request)
         };
         let prepared_sync = prepared_sync.map(|sync| {
@@ -1288,7 +1174,7 @@ where
             (root, timeout, result)
         });
         let response = {
-            let mut state = lock_protocol_state(&state, &diagnostics);
+            let mut state = lock_protocol_state(state, diagnostics);
             // Install and consume the prepared observation inside one critical
             // section so another session cannot steal it and force this one to
             // synchronize inline while holding the daemon-wide lock.
@@ -1302,27 +1188,53 @@ where
         };
         let envelopes = response.envelopes();
         for envelope in envelopes {
-            write_envelope(&mut stream, encoding, &envelope)?;
+            write_envelope(&mut stream, encoding, envelope)?;
         }
-        let overloaded = {
-            let mut state = lock_protocol_state(&state, &diagnostics);
-            for error in state.poll_runtime_activity() {
-                let _ = logging::write_log(logging::LogLevel::Err, &error);
-            }
-            state.drain_daemon_session_unilateral(session_id, &mut session)
-        };
-        if overloaded {
-            let _ = logging::write_log(
-                logging::LogLevel::Err,
-                "client disconnected: session output limit reached",
-            );
+        let within_limit = flush_session_output(
+            Some(lock_protocol_state(state, diagnostics)),
+            session_id,
+            &mut session,
+            &mut stream,
+            encoding,
+        )?;
+        if !within_limit {
             break;
-        }
-        for envelope in session.poll_unilateral() {
-            write_envelope(&mut stream, encoding, &envelope)?;
         }
     }
     Ok(())
+}
+
+/// Polls runtime activity, moves this session's pending unilateral output into
+/// its queue, and writes the queue to the client. `state` is `None` when the
+/// daemon-wide lock was busy; output already queued is still written. Returns
+/// `false` when the session exceeded its output limit and must disconnect.
+fn flush_session_output<S: Write>(
+    state: Option<ProtocolStateGuard<'_>>,
+    session_id: u64,
+    session: &mut ClientSession,
+    stream: &mut S,
+    encoding: NegotiatedEncoding,
+) -> anyhow::Result<bool> {
+    let overloaded = match state {
+        Some(mut state) => {
+            for error in state.poll_runtime_activity() {
+                let _ = logging::write_log(logging::LogLevel::Err, &error);
+            }
+            state.drain_daemon_session_unilateral(session_id, session)
+        }
+        None => false,
+    };
+    if overloaded {
+        let _ = logging::write_log(
+            logging::LogLevel::Err,
+            "client disconnected: session output limit reached",
+        );
+        return Ok(false);
+    }
+    for envelope in session.poll_unilateral() {
+        write_envelope(stream, encoding, envelope)?;
+    }
+    Ok(true)
 }
 
 fn read_request(
@@ -1358,37 +1270,39 @@ fn read_request(
     }
 }
 
+/// Relays bytes between a client and the delegated daemon until either side
+/// closes. Closing one direction shuts the whole connection, which also
+/// unblocks the other direction's pending read.
 #[cfg(unix)]
 fn proxy_connection(client: UnixStream, delegated: UnixStream) -> anyhow::Result<()> {
-    set_unix_stream_read_timeout(&client, Some(PROXY_IO_TIMEOUT))?;
-    set_unix_stream_write_timeout(&client, Some(PROXY_IO_TIMEOUT))?;
-    set_unix_stream_read_timeout(&delegated, Some(PROXY_IO_TIMEOUT))?;
-    set_unix_stream_write_timeout(&delegated, Some(PROXY_IO_TIMEOUT))?;
-    client.set_nonblocking(true)?;
-    delegated.set_nonblocking(true)?;
+    // The accept path leaves a short read timeout on the client for polling.
+    // A relay must block until data or close instead.
+    set_unix_stream_read_timeout(&client, None)?;
+    set_unix_stream_read_timeout(&delegated, None)?;
 
     let mut client_reader = client.try_clone()?;
     let mut client_writer = client;
     let mut delegated_reader = delegated.try_clone()?;
     let mut delegated_writer = delegated;
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    let bridge_done = std::sync::Arc::clone(&done);
-    let bridge = thread::spawn(move || -> std::io::Result<()> {
-        let result = proxy_stream(&mut delegated_reader, &mut client_writer, &bridge_done);
-        bridge_done.store(true, Ordering::Relaxed);
+    let bridge = thread::spawn(move || {
+        let result = std::io::copy(&mut delegated_reader, &mut client_writer);
         let _ = delegated_reader.shutdown(std::net::Shutdown::Both);
         let _ = client_writer.shutdown(std::net::Shutdown::Both);
         result
     });
-    let result = proxy_stream(&mut client_reader, &mut delegated_writer, &done);
-    done.store(true, Ordering::Relaxed);
+    let result = std::io::copy(&mut client_reader, &mut delegated_writer);
     let _ = client_reader.shutdown(std::net::Shutdown::Both);
     let _ = delegated_writer.shutdown(std::net::Shutdown::Both);
-    bridge
+    let bridge_result = bridge
         .join()
-        .map_err(|_| anyhow::anyhow!("delegate proxy thread panicked"))??;
-    result?;
+        .map_err(|_| anyhow!("delegate proxy thread panicked"))?;
+    for result in [result, bridge_result] {
+        match result {
+            Err(err) if !is_graceful_proxy_disconnect(&err) => return Err(err.into()),
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -1404,71 +1318,10 @@ fn is_graceful_proxy_disconnect(err: &std::io::Error) -> bool {
     )
 }
 
-#[cfg(unix)]
-fn proxy_stream(
-    reader: &mut UnixStream,
-    writer: &mut UnixStream,
-    done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<()> {
-    let mut buffer = [0; 4096];
-    loop {
-        if signals::should_stop() || done.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        match reader.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(read) => write_proxy_chunk(writer, &buffer[..read], done)?,
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                continue;
-            }
-            Err(err) if is_graceful_proxy_disconnect(&err) => return Ok(()),
-            Err(_err) if done.load(Ordering::Relaxed) => return Ok(()),
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn write_proxy_chunk(
-    writer: &mut UnixStream,
-    mut buffer: &[u8],
-    done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<()> {
-    while !buffer.is_empty() {
-        if signals::should_stop() || done.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        match writer.write(buffer) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    ErrorKind::WriteZero,
-                    "delegate proxy write returned zero bytes",
-                ));
-            }
-            Ok(written) => buffer = &buffer[written..],
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                continue;
-            }
-            Err(err) if is_graceful_proxy_disconnect(&err) => return Ok(()),
-            Err(_err) if done.load(Ordering::Relaxed) => return Ok(()),
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-// hint: Structural and logic conflict. Both design and behavior differ.
 fn decode_request(
     data: &[u8],
 ) -> Result<(NegotiatedEncoding, serde_json::Value), DecodeRequestError> {
-    if data.starts_with(&[0, 1]) {
-        let (encoding, value) =
-            decode_bser_value_with_encoding(data).map_err(DecodeRequestError::Decode)?;
-        return validate_request_value(encoding, value);
-    }
-    if data.starts_with(&[0, 2]) {
+    if matches!(data, [BSER_MAGIC, BSER_VERSION_1 | BSER_VERSION_2, ..]) {
         let (encoding, value) =
             decode_bser_value_with_encoding(data).map_err(DecodeRequestError::Decode)?;
         return validate_request_value(encoding, value);
@@ -1486,13 +1339,12 @@ fn decode_request(
 
 fn response_encoding_for_request_bytes(data: &[u8]) -> NegotiatedEncoding {
     match data.get(..2) {
-        Some([0, 1]) => NegotiatedEncoding::from(Encoding::BserV1),
-        Some([0, 2]) => {
+        Some([BSER_MAGIC, BSER_VERSION_1]) => NegotiatedEncoding::from(Encoding::BserV1),
+        Some([BSER_MAGIC, BSER_VERSION_2]) => {
             let capabilities = data
                 .get(2..6)
                 .and_then(|bytes| bytes.try_into().ok())
-                .map(u32::from_le_bytes)
-                .unwrap_or(0);
+                .map_or(0, u32::from_le_bytes);
             NegotiatedEncoding {
                 format: Encoding::BserV2,
                 capabilities,
@@ -1503,14 +1355,10 @@ fn response_encoding_for_request_bytes(data: &[u8]) -> NegotiatedEncoding {
 }
 
 fn malformed_request_error(data: &[u8], err: &DecodeRequestError) -> serde_json::Value {
-    if let DecodeRequestError::Validation { message } = err {
-        return command_error_response(message);
+    match err {
+        DecodeRequestError::Validation { message } => command_validation_error(message),
+        DecodeRequestError::Decode(err) => malformed_request_decode_error(data, err),
     }
-
-    let DecodeRequestError::Decode(err) = err else {
-        unreachable!();
-    };
-    malformed_request_decode_error(data, err)
 }
 
 fn malformed_request_decode_error(data: &[u8], err: &anyhow::Error) -> serde_json::Value {
@@ -1617,7 +1465,7 @@ fn decode_bser_value_with_encoding(
     let request: serde_bser::value::Value = serde::Deserialize::deserialize(&mut deserializer)?;
     let encoding = NegotiatedEncoding::bser(deserializer.version(), deserializer.capabilities())?;
     deserializer.end()?;
-    let mut request = bser_value_to_json(request)?;
+    let mut request = protocol_value::from_bser_value(request);
     protocol_value::normalize_request_text(&mut request);
     Ok((encoding, request))
 }
@@ -1640,10 +1488,6 @@ fn validate_request_value(
         });
     }
     Ok((encoding, value))
-}
-
-fn bser_value_to_json(value: serde_bser::value::Value) -> anyhow::Result<serde_json::Value> {
-    Ok(protocol_value::from_bser_value(value))
 }
 
 fn try_split_request(buffer: &[u8]) -> anyhow::Result<Option<usize>> {
@@ -1690,14 +1534,10 @@ fn detach_stdio_to_dev_null(keep_stderr: bool) -> anyhow::Result<()> {
         .read(true)
         .write(true)
         .open("/dev/null")?;
-    let fd = dev_null.as_raw_fd();
-    unsafe {
-        if libc::dup2(fd, libc::STDIN_FILENO) == -1 || libc::dup2(fd, libc::STDOUT_FILENO) == -1 {
-            return Err(std::io::Error::last_os_error()).context("failed to detach stdio");
-        }
-        if !keep_stderr && libc::dup2(fd, libc::STDERR_FILENO) == -1 {
-            return Err(std::io::Error::last_os_error()).context("failed to detach stdio");
-        }
+    nix::unistd::dup2_stdin(&dev_null).context("failed to detach stdio")?;
+    nix::unistd::dup2_stdout(&dev_null).context("failed to detach stdio")?;
+    if !keep_stderr {
+        nix::unistd::dup2_stderr(&dev_null).context("failed to detach stdio")?;
     }
     Ok(())
 }
@@ -1705,21 +1545,19 @@ fn detach_stdio_to_dev_null(keep_stderr: bool) -> anyhow::Result<()> {
 fn write_envelope(
     stream: &mut impl Write,
     encoding: impl Into<NegotiatedEncoding>,
-    envelope: &serde_json::Value,
+    mut envelope: serde_json::Value,
 ) -> anyhow::Result<()> {
     let encoding = encoding.into();
-    let mut envelope = envelope.clone();
     normalize_wire_error(&mut envelope);
     match encoding.format {
         Encoding::Json => {
-            let mut restored = envelope;
-            protocol_value::restore_reserved_keys(&mut restored);
-            let mut text = serde_json::to_vec(&restored)?;
+            protocol_value::restore_reserved_keys(&mut envelope);
+            let mut text = serde_json::to_vec(&envelope)?;
             text.push(b'\n');
             stream.write_all(&text)?;
         }
         Encoding::BserV1 => {
-            let envelope = bser_response_with_byte_sockname(&envelope);
+            use_byte_sockname(&mut envelope);
             let bytes = serde_bser::ser::serialize_with_options(
                 Vec::new(),
                 protocol_value::ByteAware(&envelope),
@@ -1728,7 +1566,7 @@ fn write_envelope(
             stream.write_all(&bytes)?;
         }
         Encoding::BserV2 => {
-            let envelope = bser_response_with_byte_sockname(&envelope);
+            use_byte_sockname(&mut envelope);
             let options = if envelope.get("error").is_some() {
                 serde_bser::ser::SerializerOptions::v2_error(encoding.capabilities)
             } else {
@@ -1803,29 +1641,13 @@ fn pinned_wire_error_message(error: &str) -> Option<String> {
 
 /// Watchman's BSER `get-sockname` response carries the socket path as a byte
 /// string even when that path is valid UTF-8. JSON responses retain text.
-fn bser_response_with_byte_sockname(envelope: &serde_json::Value) -> serde_json::Value {
-    let mut envelope = envelope.clone();
-    let Some(sockname) = envelope
-        .get("sockname")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-    else {
-        return envelope;
+fn use_byte_sockname(envelope: &mut serde_json::Value) {
+    let Some(sockname) = envelope.get_mut("sockname") else {
+        return;
     };
-    if let Some(object) = envelope.as_object_mut() {
-        object.insert(
-            "sockname".to_string(),
-            protocol_value::byte_string_value(sockname.as_bytes()),
-        );
+    if let Some(text) = sockname.as_str() {
+        *sockname = protocol_value::byte_string_value(text.as_bytes());
     }
-    envelope
-}
-
-fn command_error_response(message: &str) -> serde_json::Value {
-    json!({
-        "version": crate::PROTOCOL_VERSION,
-        "error": format!("watchman::CommandValidationError: failed to validate command: {message}")
-    })
 }
 
 #[derive(Debug)]
@@ -1834,9 +1656,32 @@ enum DecodeRequestError {
     Decode(anyhow::Error),
 }
 
+#[cfg(unix)]
+pub(crate) fn cleanup_runtime_artifacts(
+    socket_path: &std::path::Path,
+    pidfile_path: Option<&std::path::Path>,
+    remove_socket_path: bool,
+) {
+    if remove_socket_path {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let discovery_path = discovery_file_path();
+    if discovery_path.is_file() {
+        if let Ok(published) = read_discovery_socket_path() {
+            if published == socket_path {
+                let _ = std::fs::remove_file(discovery_path);
+            }
+        }
+    }
+    if let Some(pidfile) = pidfile_path {
+        let _ = std::fs::remove_file(pidfile);
+    }
+}
+
 #[cfg(test)]
-#[allow(clippy::items_after_test_module)]
 mod tests {
+    #[cfg(unix)]
+    use std::io::Write;
     use std::io::{Cursor, Error, ErrorKind, Read};
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1850,34 +1695,123 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    #[cfg(unix)]
-    use super::{
-        Args, PROXY_IO_TIMEOUT, SocketPermissions, configure_socket_file, default_logfile_path,
-        proxy_connection, select_statefile, set_unix_stream_read_timeout,
-        set_unix_stream_write_timeout,
-    };
+    use super::Args;
     use super::{
         DaemonDiagnostics, Encoding, NegotiatedEncoding, RootDiagnosticsSnapshot, SessionCleanup,
-        bser_value_to_json, decode_and_validate_request, decode_request, handle_client,
-        malformed_request_error, parse_bser_request_len, read_request, try_split_request,
-        write_envelope,
+        decode_and_validate_request, decode_request, handle_client, parse_bser_request_len,
+        read_request, try_split_request, write_envelope,
+    };
+    #[cfg(unix)]
+    use super::{
+        configure_socket_file, default_logfile_path, proxy_connection, select_statefile,
+        set_unix_stream_read_timeout,
     };
     use crate::protocol::ProtocolState;
     use crate::session::ClientSession;
-    #[cfg(unix)]
-    use crate::socket_perms::{DirectoryHandle, SockAccess};
     use crate::test_support::decode_hex_fixture;
     use serde_bser::frame::MAX_FRAME_BYTES;
+    use serde_bser::{
+        BSER_ARRAY, BSER_BYTESTRING, BSER_FALSE, BSER_INT8, BSER_INT16, BSER_INT32, BSER_INT64,
+        BSER_NULL, BSER_OBJECT, BSER_REAL, BSER_TEMPLATE, BSER_TRUE, BSER_UTF8STRING,
+    };
     use serde_json::json;
+
+    #[cfg(unix)]
+    fn test_args(
+        unix_listener_path: PathBuf,
+        statefile: Option<PathBuf>,
+        no_save_state: bool,
+    ) -> Args {
+        Args {
+            foreground: false,
+            inetd: false,
+            no_site_spawner: false,
+            unix_listener_path,
+            named_pipe_path: None,
+            logfile: None,
+            log_level: None,
+            verbose: false,
+            statefile,
+            no_save_state,
+            pidfile: None,
+        }
+    }
+
+    /// A reader whose every read times out, like an idle socket with a read timeout.
+    struct TimeoutReader;
+
+    impl Read for TimeoutReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(Error::new(ErrorKind::TimedOut, "timed out"))
+        }
+    }
 
     fn diagnostics_for(
         state: &Arc<Mutex<ProtocolState>>,
     ) -> (Arc<DaemonDiagnostics>, Arc<RootDiagnosticsSnapshot>) {
-        let state = state.lock().unwrap_or_else(|err| err.into_inner());
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             state.daemon_diagnostics(),
             state.root_diagnostics_snapshot(),
         )
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn background_daemon_argv_reproduces_args_through_the_cli_parser() {
+        use crate::args::{Cli, Invocation, NAMED_PIPE_PATH, UNIX_LISTENER_PATH};
+        use clap::Parser;
+        use std::path::Path;
+
+        let args = Args {
+            foreground: false,
+            inetd: false,
+            no_site_spawner: true,
+            unix_listener_path: "/run/wm.sock".into(),
+            named_pipe_path: None,
+            logfile: Some("/var/wm.log".into()),
+            log_level: Some(crate::logging::LogLevel::Debug),
+            verbose: true,
+            statefile: Some("/var/wm.state".into()),
+            no_save_state: true,
+            pidfile: Some("/run/wm.pid".into()),
+        };
+
+        for (flag, listener) in [
+            (UNIX_LISTENER_PATH, args.unix_listener_path.clone()),
+            (NAMED_PIPE_PATH, Path::new(r"\\.\pipe\wm").to_path_buf()),
+        ] {
+            let command = super::background_daemon_command(&args, flag, &listener).unwrap();
+            let argv = std::iter::once("watchman".into())
+                .chain(command.get_args().map(ToOwned::to_owned))
+                .collect::<Vec<std::ffi::OsString>>();
+            let Invocation::Daemon(parsed) = Cli::try_parse_from(argv)
+                .unwrap()
+                .into_invocation()
+                .unwrap()
+            else {
+                panic!("daemon argv must parse as a daemon invocation");
+            };
+
+            assert!(parsed.foreground);
+            assert!(parsed.no_site_spawner && parsed.verbose && parsed.no_save_state);
+            assert_eq!(parsed.logfile, args.logfile);
+            assert_eq!(
+                parsed
+                    .log_level
+                    .map(crate::logging::LogLevel::startup_value),
+                args.log_level.map(crate::logging::LogLevel::startup_value)
+            );
+            assert_eq!(parsed.statefile, args.statefile);
+            assert_eq!(parsed.pidfile, args.pidfile);
+            if flag == UNIX_LISTENER_PATH {
+                assert_eq!(parsed.unix_listener_path, listener);
+            } else {
+                assert_eq!(parsed.named_pipe_path, Some(listener));
+            }
+        }
     }
 
     #[test]
@@ -1892,19 +1826,7 @@ mod tests {
         let custom_listener = PathBuf::from("/tmp/watchman-tests/custom.sock");
         let explicit_statefile = PathBuf::from("/tmp/watchman-tests/explicit.state");
 
-        let args = |unix_listener_path, statefile, no_save_state| Args {
-            foreground: true,
-            inetd: false,
-            no_site_spawner: false,
-            unix_listener_path,
-            named_pipe_path: None,
-            logfile: None,
-            log_level: None,
-            verbose: false,
-            statefile,
-            no_save_state,
-            pidfile: None,
-        };
+        let args = test_args;
 
         assert_eq!(
             select_statefile(&args(default_listener.clone(), None, false)),
@@ -1935,19 +1857,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn default_logfile_avoids_statefile_and_listener_rotation_collisions() {
-        let args = |unix_listener_path, statefile, no_save_state| Args {
-            foreground: false,
-            inetd: false,
-            no_site_spawner: false,
-            unix_listener_path,
-            named_pipe_path: None,
-            logfile: None,
-            log_level: None,
-            verbose: false,
-            statefile,
-            no_save_state,
-            pidfile: None,
-        };
+        let args = test_args;
         let listener = PathBuf::from("/tmp/watchman-tests/listener.sock");
 
         assert_eq!(
@@ -2042,20 +1952,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_array_json_requests_with_upstream_validation_message() {
-        let (encoding, response) =
-            decode_and_validate_request(br#"{"command":"version"}"#).unwrap_err();
-
-        assert!(matches!(encoding.format, Encoding::Json));
-        assert_eq!(
-            response["error"],
-            "watchman::CommandValidationError: failed to validate command: invalid command (expected an array with some elements!)"
-        );
-    }
-
-    #[test]
     fn rejects_empty_array_requests_with_upstream_validation_message() {
-        let err = decode_request(br#"[]"#).unwrap_err();
+        let err = decode_request(br"[]").unwrap_err();
 
         match err {
             super::DecodeRequestError::Validation { message } => {
@@ -2101,7 +1999,7 @@ mod tests {
 
     #[test]
     fn parses_bser_lengths_as_little_endian() {
-        let frame = [0, 2, 0, 0, 0, 0, super::BSER_INT32, 1, 0, 0, 0, b'x'];
+        let frame = [0, 2, 0, 0, 0, 0, BSER_INT32, 1, 0, 0, 0, b'x'];
         assert_eq!(parse_bser_request_len(&frame).unwrap(), Some(frame.len()));
     }
 
@@ -2123,7 +2021,7 @@ mod tests {
 
     #[test]
     fn accepts_exactly_maximum_sized_bser_v1_frame() {
-        let mut frame = bser_frame_prefix(1, (MAX_FRAME_BYTES - 7) as i32);
+        let mut frame = bser_frame_prefix(1, i32::try_from(MAX_FRAME_BYTES - 7).unwrap());
         frame.resize(MAX_FRAME_BYTES, 0);
 
         assert_eq!(parse_bser_request_len(&frame).unwrap(), Some(frame.len()));
@@ -2131,14 +2029,14 @@ mod tests {
 
     #[test]
     fn rejects_oversized_bser_v1_declaration() {
-        let frame = bser_frame_prefix(1, (MAX_FRAME_BYTES - 7 + 1) as i32);
+        let frame = bser_frame_prefix(1, i32::try_from(MAX_FRAME_BYTES - 7 + 1).unwrap());
 
         assert!(parse_bser_request_len(&frame).is_err());
     }
 
     #[test]
     fn accepts_exactly_maximum_sized_bser_v2_frame() {
-        let mut frame = bser_frame_prefix(2, (MAX_FRAME_BYTES - 11) as i32);
+        let mut frame = bser_frame_prefix(2, i32::try_from(MAX_FRAME_BYTES - 11).unwrap());
         frame.resize(MAX_FRAME_BYTES, 0);
 
         assert_eq!(parse_bser_request_len(&frame).unwrap(), Some(frame.len()));
@@ -2146,7 +2044,7 @@ mod tests {
 
     #[test]
     fn rejects_oversized_bser_v2_declaration() {
-        let frame = bser_frame_prefix(2, (MAX_FRAME_BYTES - 11 + 1) as i32);
+        let frame = bser_frame_prefix(2, i32::try_from(MAX_FRAME_BYTES - 11 + 1).unwrap());
 
         assert!(parse_bser_request_len(&frame).is_err());
     }
@@ -2160,38 +2058,16 @@ mod tests {
 
     #[test]
     fn rejects_overflowing_bser_length_declaration() {
-        let mut frame = vec![0, 2, 0, 0, 0, 0, super::BSER_INT64];
+        let mut frame = vec![0, 2, 0, 0, 0, 0, BSER_INT64];
         frame.extend_from_slice(&i64::MAX.to_le_bytes());
 
         assert!(parse_bser_request_len(&frame).is_err());
     }
 
-    #[test]
-    fn rejects_oversized_incomplete_bser_frame() {
-        let frame = [
-            0,
-            2,
-            0,
-            0,
-            0,
-            0,
-            super::BSER_INT64,
-            0xff,
-            0xff,
-            0xff,
-            0xff,
-            0xff,
-            0xff,
-            0xff,
-            0x7f,
-        ];
-        assert!(parse_bser_request_len(&frame).is_err());
-    }
-
     fn bser_frame_prefix(version: u8, payload_len: i32) -> Vec<u8> {
         let mut frame = match version {
-            1 => vec![0, 1, super::BSER_INT32],
-            2 => vec![0, 2, 0, 0, 0, 0, super::BSER_INT32],
+            1 => vec![0, 1, BSER_INT32],
+            2 => vec![0, 2, 0, 0, 0, 0, BSER_INT32],
             _ => panic!("unsupported BSER version: {version}"),
         };
         frame.extend_from_slice(&payload_len.to_le_bytes());
@@ -2204,14 +2080,6 @@ mod tests {
         let closed = read_request(&mut Cursor::new(Vec::<u8>::new()), &mut pending).unwrap();
         assert!(matches!(closed, super::ReadRequestResult::Closed));
 
-        struct TimeoutReader;
-
-        impl Read for TimeoutReader {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                Err(Error::new(ErrorKind::TimedOut, "timed out"))
-            }
-        }
-
         let idle = read_request(&mut TimeoutReader, &mut pending).unwrap();
         assert!(matches!(idle, super::ReadRequestResult::Idle));
     }
@@ -2219,14 +2087,6 @@ mod tests {
     #[test]
     fn read_request_stops_when_a_partial_peer_makes_no_progress() {
         let mut pending = vec![0, 1];
-
-        struct TimeoutReader;
-
-        impl Read for TimeoutReader {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                Err(Error::new(ErrorKind::TimedOut, "timed out"))
-            }
-        }
 
         let error = read_request(&mut TimeoutReader, &mut pending).unwrap_err();
         assert!(
@@ -2240,14 +2100,14 @@ mod tests {
     fn malformed_peer_does_not_poison_the_daemon_state() {
         let state = Arc::new(Mutex::new(ProtocolState::default()));
         let (diagnostics, root_diagnostics) = diagnostics_for(&state);
-        let mut malformed = vec![0, 1, super::BSER_INT64];
+        let mut malformed = vec![0, 1, BSER_INT64];
         malformed.extend_from_slice(&i64::MAX.to_le_bytes());
         let error = handle_client(
             Cursor::new(malformed),
-            Arc::clone(&state),
+            &state,
             "/tmp/sock",
-            Arc::clone(&diagnostics),
-            Arc::clone(&root_diagnostics),
+            &diagnostics,
+            &root_diagnostics,
             |_stream, _state, _request_bytes, _request| Ok(false),
         )
         .unwrap_err();
@@ -2256,39 +2116,31 @@ mod tests {
         let mut valid = Cursor::new(b"[\"get-pid\"]\n".to_vec());
         handle_client(
             &mut valid,
-            state,
+            &state,
             "/tmp/sock",
-            diagnostics,
-            root_diagnostics,
+            &diagnostics,
+            &root_diagnostics,
             |_stream, _state, _request_bytes, _request| Ok(false),
         )
         .expect("a later client should still be served");
-        assert!(!valid.into_inner().is_empty());
+        assert_ne!(valid.into_inner(), [] as [u8; 0]);
     }
 
     #[test]
     fn stalled_synchronization_does_not_block_an_independent_client() {
-        let root = std::env::temp_dir().join(format!(
-            "watchman-stalled-sync-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time after epoch")
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create root");
+        let root_dir = crate::test_support::tempdir();
+        let root = root_dir.path().to_path_buf();
         std::fs::write(root.join(".watchmanconfig"), b"{}\n").expect("write root marker");
 
         let state = Arc::new(Mutex::new(ProtocolState::default()));
         state
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
         let (diagnostics, root_diagnostics) = diagnostics_for(&state);
         let watched = state
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .roots_for_test()
             .resolve_exact(&root)
             .expect("resolve watched root")
@@ -2313,10 +2165,10 @@ mod tests {
             let mut stream = Cursor::new(payload);
             handle_client(
                 &mut stream,
-                stalled_state,
+                &stalled_state,
                 "/tmp/sock",
-                stalled_diagnostics,
-                stalled_root_diagnostics,
+                &stalled_diagnostics,
+                &stalled_root_diagnostics,
                 |_stream, _state, _bytes, _request| Ok(false),
             )
             .expect("stalled client request should finish");
@@ -2327,16 +2179,14 @@ mod tests {
         // so the healthy request below races the synchronization wait rather
         // than the stalled client's startup.
         let saw_cookie = (0..400).any(|_| {
-            let found = std::fs::read_dir(&root)
-                .map(|entries| {
-                    entries.flatten().any(|entry| {
-                        entry
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with(".watchman-cookie-")
-                    })
+            let found = std::fs::read_dir(&root).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".watchman-cookie-")
                 })
-                .unwrap_or(false);
+            });
             if !found {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -2348,10 +2198,10 @@ mod tests {
         let mut healthy = Cursor::new(b"[\"get-pid\"]\n".to_vec());
         handle_client(
             &mut healthy,
-            Arc::clone(&state),
+            &state,
             "/tmp/sock",
-            Arc::clone(&diagnostics),
-            Arc::clone(&root_diagnostics),
+            &diagnostics,
+            &root_diagnostics,
             |_stream, _state, _bytes, _request| Ok(false),
         )
         .expect("healthy client should be served");
@@ -2368,18 +2218,17 @@ mod tests {
             stalled_response.contains("timed out waiting for cookie"),
             "stalled synchronization must report its timeout: {stalled_response}"
         );
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn writes_bser_v1_responses_with_v1_header() {
         let mut output = Vec::new();
         let expected = json!({"version": crate::PROTOCOL_VERSION, "pid": 1});
-        write_envelope(&mut output, Encoding::BserV1, &expected).unwrap();
-        assert_eq!(&output[..3], &[0, 1, super::BSER_INT32]);
+        write_envelope(&mut output, Encoding::BserV1, expected).unwrap();
+        assert_eq!(&output[..3], &[0, 1, BSER_INT32]);
 
         let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
-        let decoded = bser_value_to_json(decoded).unwrap();
+        let decoded = crate::protocol_value::from_bser_value(decoded);
         assert_eq!(decoded["pid"], json!(1));
         assert_eq!(
             crate::protocol_value::as_byte_string(&decoded["version"]),
@@ -2393,7 +2242,7 @@ mod tests {
         let mut output = Vec::new();
         let expected =
             json!({"version": crate::PROTOCOL_VERSION, "config": {"ignore_dirs": ["build"]}});
-        write_envelope(&mut output, Encoding::BserV2, &expected).unwrap();
+        write_envelope(&mut output, Encoding::BserV2, expected).unwrap();
 
         let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
         let serde_bser::value::Value::Object(decoded) = decoded else {
@@ -2411,47 +2260,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn writes_bser_v2_query_clock_as_text() {
-        let mut output = Vec::new();
-        let expected = json!({"clock": "c:1:2:3", "files": ["file"]});
-        write_envelope(&mut output, Encoding::BserV2, &expected).unwrap();
-
-        let decoded: serde_bser::value::Value = serde_bser::from_slice(&output).unwrap();
-        let serde_bser::value::Value::Object(decoded) = decoded else {
-            panic!("expected object response");
-        };
-        let serde_bser::value::Value::Array(files) = &decoded["files"] else {
-            panic!("expected files array");
-        };
-        assert_eq!(
-            files[0],
-            serde_bser::value::Value::Utf8String("file".into())
-        );
-    }
-
     fn read_wire_int(data: &[u8], cursor: &mut usize) -> i64 {
         let opcode = data[*cursor];
         *cursor += 1;
         match opcode {
-            super::BSER_INT8 => {
-                let value = data[*cursor] as i8 as i64;
+            BSER_INT8 => {
+                let value = i64::from(data[*cursor].cast_signed());
                 *cursor += 1;
                 value
             }
-            super::BSER_INT16 => {
+            BSER_INT16 => {
                 let end = *cursor + 2;
-                let value = i16::from_le_bytes(data[*cursor..end].try_into().unwrap()) as i64;
+                let value = i64::from(i16::from_le_bytes(data[*cursor..end].try_into().unwrap()));
                 *cursor = end;
                 value
             }
-            super::BSER_INT32 => {
+            BSER_INT32 => {
                 let end = *cursor + 4;
-                let value = i32::from_le_bytes(data[*cursor..end].try_into().unwrap()) as i64;
+                let value = i64::from(i32::from_le_bytes(data[*cursor..end].try_into().unwrap()));
                 *cursor = end;
                 value
             }
-            super::BSER_INT64 => {
+            BSER_INT64 => {
                 let end = *cursor + 8;
                 let value = i64::from_le_bytes(data[*cursor..end].try_into().unwrap());
                 *cursor = end;
@@ -2466,39 +2296,39 @@ mod tests {
             let opcode = data[*cursor];
             *cursor += 1;
             match opcode {
-                0x00 => {
+                BSER_ARRAY => {
                     let count = read_wire_int(data, cursor);
                     for _ in 0..count {
                         visit(data, cursor, strings);
                     }
                 }
-                0x01 => {
+                BSER_OBJECT => {
                     let count = read_wire_int(data, cursor);
                     for _ in 0..count {
                         visit_string(data, cursor, strings);
                         visit(data, cursor, strings);
                     }
                 }
-                0x02 | 0x0d => {
+                BSER_BYTESTRING | BSER_UTF8STRING => {
                     *cursor -= 1;
                     visit_string(data, cursor, strings);
                 }
-                0x03 => *cursor += 1,
-                0x04 => *cursor += 2,
-                0x05 => *cursor += 4,
-                0x06 | 0x07 => *cursor += 8,
-                0x08..=0x0a => {}
-                0x0b => panic!("templates are not used by this envelope fixture"),
+                BSER_INT8 => *cursor += 1,
+                BSER_INT16 => *cursor += 2,
+                BSER_INT32 => *cursor += 4,
+                BSER_INT64 | BSER_REAL => *cursor += 8,
+                BSER_TRUE | BSER_FALSE | BSER_NULL => {}
+                BSER_TEMPLATE => panic!("templates are not used by this envelope fixture"),
                 opcode => panic!("unexpected BSER opcode {opcode:#x}"),
             }
         }
 
         fn visit_string(data: &[u8], cursor: &mut usize, strings: &mut Vec<u8>) {
             let opcode = data[*cursor];
-            assert!(matches!(opcode, 0x02 | 0x0d));
+            assert!(matches!(opcode, BSER_BYTESTRING | BSER_UTF8STRING));
             strings.push(opcode);
             *cursor += 1;
-            let len = read_wire_int(data, cursor) as usize;
+            let len = usize::try_from(read_wire_int(data, cursor)).unwrap();
             *cursor += len;
         }
 
@@ -2525,12 +2355,12 @@ mod tests {
 
         for envelope in envelopes {
             let mut output = Vec::new();
-            write_envelope(&mut output, Encoding::BserV1, &envelope).unwrap();
+            write_envelope(&mut output, Encoding::BserV1, envelope).unwrap();
             assert_eq!(&output[..2], &[0, 1]);
             assert!(
                 collect_string_opcodes(&output)
                     .into_iter()
-                    .all(|opcode| opcode == 0x02),
+                    .all(|opcode| opcode == BSER_BYTESTRING),
                 "v1 envelope used a non-byte string opcode: {output:?}"
             );
         }
@@ -2539,30 +2369,39 @@ mod tests {
         write_envelope(
             &mut success,
             NegotiatedEncoding::bser(2, 2).unwrap(),
-            &json!({"version": "0.1.0"}),
+            json!({"version": "0.1.0"}),
         )
         .unwrap();
         assert_eq!(&success[..6], &[0, 2, 2, 0, 0, 0]);
-        assert_eq!(collect_string_opcodes(&success), vec![0x02, 0x0d]);
+        assert_eq!(
+            collect_string_opcodes(&success),
+            vec![BSER_BYTESTRING, BSER_UTF8STRING]
+        );
 
         let mut error = Vec::new();
         write_envelope(
             &mut error,
             NegotiatedEncoding::bser(2, 2).unwrap(),
-            &json!({"error": "bad request"}),
+            json!({"error": "bad request"}),
         )
         .unwrap();
         assert_eq!(&error[..6], &[0, 2, 2, 0, 0, 0]);
-        assert_eq!(collect_string_opcodes(&error), vec![0x02, 0x02]);
+        assert_eq!(
+            collect_string_opcodes(&error),
+            vec![BSER_BYTESTRING, BSER_BYTESTRING]
+        );
 
         let mut unilateral = Vec::new();
         write_envelope(
             &mut unilateral,
             NegotiatedEncoding::bser(2, 2).unwrap(),
-            &json!({"subscription": "sub", "unilateral": true}),
+            json!({"subscription": "sub", "unilateral": true}),
         )
         .unwrap();
-        assert_eq!(collect_string_opcodes(&unilateral), vec![0x02, 0x0d, 0x02]);
+        assert_eq!(
+            collect_string_opcodes(&unilateral),
+            vec![BSER_BYTESTRING, BSER_UTF8STRING, BSER_BYTESTRING]
+        );
     }
 
     #[test]
@@ -2589,7 +2428,7 @@ mod tests {
 
         for (internal, expected) in cases {
             let mut output = Vec::new();
-            write_envelope(&mut output, Encoding::Json, &json!({"error": internal})).unwrap();
+            write_envelope(&mut output, Encoding::Json, json!({"error": internal})).unwrap();
             let response: serde_json::Value = serde_json::from_slice(&output).unwrap();
             assert_eq!(response["error"], expected);
         }
@@ -2597,7 +2436,7 @@ mod tests {
 
     #[test]
     fn response_encoding_reads_v2_capabilities_from_request_header() {
-        let request = [0, 2, 3, 0, 0, 0, super::BSER_INT8, 0];
+        let request = [0, 2, 3, 0, 0, 0, BSER_INT8, 0];
         let encoding = super::response_encoding_for_request_bytes(&request);
         assert_eq!(encoding.format, Encoding::BserV2);
         assert_eq!(encoding.capabilities, 3);
@@ -2611,20 +2450,11 @@ mod tests {
 
     #[test]
     fn session_cleanup_clears_daemon_subscription_tracking_on_drop() {
-        let root = std::env::temp_dir().join(format!(
-            "watchman-daemon-cleanup-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+        let root_dir = crate::test_support::tempdir();
+        std::fs::write(root_dir.path().join(".watchmanconfig"), b"{}\n").unwrap();
         // Daemon registration canonicalizes roots, so compare against the
         // canonical fixture path on platforms where the temp dir is a symlink.
-        let root = std::fs::canonicalize(&root).unwrap();
+        let root = std::fs::canonicalize(root_dir.path()).unwrap();
 
         let state = Arc::new(Mutex::new(ProtocolState::default()));
         let mut session = ClientSession::default();
@@ -2667,16 +2497,8 @@ mod tests {
 
     #[test]
     fn session_cleanup_clears_daemon_asserted_states_on_drop() {
-        let root = std::env::temp_dir().join(format!(
-            "watchman-daemon-asserted-state-cleanup-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root_dir = crate::test_support::tempdir();
+        let root = root_dir.path().to_path_buf();
         std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
         let state = Arc::new(Mutex::new(ProtocolState::default()));
@@ -2717,52 +2539,86 @@ mod tests {
         assert_eq!(asserted[0]["states"], json!([]));
     }
 
+    /// Runs `proxy_connection` on its own thread and returns the peers of the
+    /// client and delegated connections it relays between.
     #[cfg(unix)]
-    #[test]
-    fn proxy_connection_exits_when_one_side_closes() {
-        crate::signals::reset_stop_state_for_test();
+    fn start_proxy() -> (
+        UnixStream,
+        UnixStream,
+        mpsc::Receiver<anyhow::Result<()>>,
+        std::thread::JoinHandle<()>,
+    ) {
         let (client_handler, client_peer) = UnixStream::pair().unwrap();
         let (delegated_handler, delegated_peer) = UnixStream::pair().unwrap();
+        // The accept loop leaves a short read timeout on the client stream.
+        set_unix_stream_read_timeout(&client_handler, Some(Duration::from_millis(50))).unwrap();
         let (tx, rx) = mpsc::channel();
-
         let thread = std::thread::spawn(move || {
-            let result = proxy_connection(client_handler, delegated_handler);
-            tx.send(result.map(|_| ())).unwrap();
+            tx.send(proxy_connection(client_handler, delegated_handler))
+                .unwrap();
         });
-
-        drop(client_peer);
-        let result = rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("proxy connection should exit after peer close");
-        assert!(result.is_ok(), "{result:?}");
-
-        drop(delegated_peer);
-        thread.join().unwrap();
-        crate::signals::reset_stop_state_for_test();
+        (client_peer, delegated_peer, rx, thread)
     }
 
     #[cfg(unix)]
     #[test]
-    fn proxy_connection_exits_when_delegated_side_closes() {
-        crate::signals::reset_stop_state_for_test();
-        let (client_handler, client_peer) = UnixStream::pair().unwrap();
-        let (delegated_handler, delegated_peer) = UnixStream::pair().unwrap();
-        let (tx, rx) = mpsc::channel();
+    fn proxy_connection_exits_when_either_side_closes() {
+        for close_client in [true, false] {
+            let (client_peer, delegated_peer, result, thread) = start_proxy();
+            let survivor = if close_client {
+                drop(client_peer);
+                delegated_peer
+            } else {
+                drop(delegated_peer);
+                client_peer
+            };
 
-        let thread = std::thread::spawn(move || {
-            let result = proxy_connection(client_handler, delegated_handler);
-            tx.send(result.map(|_| ())).unwrap();
-        });
+            let result = result
+                .recv_timeout(Duration::from_secs(1))
+                .expect("proxy connection should exit after peer close");
+            assert!(result.is_ok(), "{result:?}");
 
-        drop(delegated_peer);
-        let result = rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("proxy connection should exit after delegated peer close");
-        assert!(result.is_ok(), "{result:?}");
+            drop(survivor);
+            thread.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_connection_relays_idle_connections_and_large_payloads_both_ways() {
+        let (mut client_peer, mut delegated_peer, result, thread) = start_proxy();
+        // Idle for longer than the client's read timeout before any data moves.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let payload: Vec<u8> = (0..1 << 20)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let upstream = {
+            let payload = payload.clone();
+            let mut writer = client_peer.try_clone().unwrap();
+            std::thread::spawn(move || writer.write_all(&payload).unwrap())
+        };
+        let downstream = {
+            let payload = payload.clone();
+            let mut writer = delegated_peer.try_clone().unwrap();
+            std::thread::spawn(move || writer.write_all(&payload).unwrap())
+        };
+
+        let mut at_delegated = vec![0; payload.len()];
+        delegated_peer.read_exact(&mut at_delegated).unwrap();
+        let mut at_client = vec![0; payload.len()];
+        client_peer.read_exact(&mut at_client).unwrap();
+        upstream.join().unwrap();
+        downstream.join().unwrap();
+        assert!(at_delegated == payload && at_client == payload);
 
         drop(client_peer);
+        let result = result
+            .recv_timeout(Duration::from_secs(1))
+            .expect("proxy connection should exit after peer close");
+        assert!(result.is_ok(), "{result:?}");
+        drop(delegated_peer);
         thread.join().unwrap();
-        crate::signals::reset_stop_state_for_test();
     }
 
     #[cfg(unix)]
@@ -2770,10 +2626,8 @@ mod tests {
     fn socket_timeout_setup_tolerates_closed_peer_but_rejects_zero_duration() {
         let (stream, peer) = UnixStream::pair().unwrap();
         drop(peer);
-        set_unix_stream_read_timeout(&stream, Some(PROXY_IO_TIMEOUT))
+        set_unix_stream_read_timeout(&stream, Some(Duration::from_millis(250)))
             .expect("a closed peer should not fail read timeout setup");
-        set_unix_stream_write_timeout(&stream, None)
-            .expect("a closed peer should not fail write timeout setup");
 
         let (stream, _peer) = UnixStream::pair().unwrap();
         let err = set_unix_stream_read_timeout(&stream, Some(Duration::ZERO))
@@ -2784,25 +2638,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn configure_socket_file_enforces_owner_only_permissions() {
-        // Abbreviated name keeps the path under Darwin's SUN_LEN.
-        let socket_path = std::env::temp_dir().join(format!(
-            "wm-cfg-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_file(&socket_path);
+        let socket_dir = crate::test_support::tempdir();
+        let socket_path = socket_dir.path().join("cfg.sock");
 
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).unwrap();
-        let permissions = SocketPermissions {
-            access: SockAccess::default(),
-            directory: DirectoryHandle::open(socket_path.parent().unwrap()).unwrap(),
-        };
 
-        configure_socket_file(&socket_path, &socket_path, &permissions)
+        configure_socket_file(&socket_path, &socket_path)
             .expect("socket configuration should restore owner-only permissions");
         assert_eq!(
             std::fs::metadata(&socket_path).unwrap().mode() & 0o777,
@@ -2810,7 +2652,6 @@ mod tests {
         );
 
         drop(listener);
-        let _ = std::fs::remove_file(&socket_path);
     }
 
     #[test]
@@ -2826,19 +2667,8 @@ mod tests {
     }
 
     #[test]
-    fn malformed_request_error_uses_structured_json_shape() {
-        let err = decode_request(br#"{"#).unwrap_err();
-        let response = malformed_request_error(br#"{"#, &err);
-        assert_eq!(response["version"], crate::PROTOCOL_VERSION);
-        assert_eq!(
-            response["error"],
-            "invalid json at position 1: EOF while parsing an object"
-        );
-    }
-
-    #[test]
     fn decode_and_validate_request_returns_error_envelope_for_malformed_json() {
-        let (encoding, response) = decode_and_validate_request(br#"{"#).unwrap_err();
+        let (encoding, response) = decode_and_validate_request(br"{").unwrap_err();
         assert!(matches!(encoding.format, Encoding::Json));
         assert_eq!(response["version"], crate::PROTOCOL_VERSION);
         assert_eq!(
@@ -2849,7 +2679,7 @@ mod tests {
 
     #[test]
     fn decode_and_validate_request_returns_error_envelope_for_malformed_bser() {
-        let bad_bser = [0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff];
+        let bad_bser = [0, 2, 0, 0, 0, 0, BSER_INT8, 1, 0xff];
         let (encoding, response) = decode_and_validate_request(&bad_bser).unwrap_err();
         assert!(matches!(encoding.format, Encoding::BserV2));
         assert_eq!(response["version"], crate::PROTOCOL_VERSION);
@@ -2859,72 +2689,50 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    /// Serves one request through `handle_client` and returns what the daemon
+    /// wrote back.
+    fn serve_one_request(request: &[u8]) -> Vec<u8> {
+        let state = Arc::new(Mutex::new(ProtocolState::default()));
+        let (diagnostics, root_diagnostics) = diagnostics_for(&state);
+        let mut stream = Cursor::new(request.to_vec());
+        handle_client(
+            &mut stream,
+            &state,
+            "/tmp/sock",
+            &diagnostics,
+            &root_diagnostics,
+            |_stream, _state, _request_bytes, _request| Ok(false),
+        )
+        .unwrap();
+        stream.into_inner().split_off(request.len())
+    }
+
     #[test]
-    fn malformed_bser_v1_closes_without_response() {
-        let response = daemon_response_bytes(&[0, 1, super::BSER_INT8, 1, 0xff]);
-        assert!(
-            response.is_empty(),
-            "malformed BSER v1 should produce no response, got {} bytes",
-            response.len()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn malformed_bser_v2_closes_without_response() {
-        let response = daemon_response_bytes(&[0, 2, 0, 0, 0, 0, super::BSER_INT8, 1, 0xff]);
-        assert!(
-            response.is_empty(),
-            "malformed BSER v2 should produce no response, got {} bytes",
-            response.len()
-        );
-    }
-
-    #[cfg(unix)]
-    fn daemon_response_bytes(request: &[u8]) -> Vec<u8> {
-        let mut output = Vec::new();
-        let (encoding, envelope) = match decode_and_validate_request(request) {
-            Ok((encoding, request)) => {
-                let mut state = ProtocolState::default();
-                let envelope = state
-                    .handle_request(&request, "/tmp/sock")
-                    .into_iter()
-                    .next()
-                    .expect("request should produce a response");
-                (encoding, envelope)
-            }
-            Err((encoding, error)) => {
-                // Malformed BSER: close without response (matches C++ behavior).
-                if matches!(encoding.format, Encoding::BserV1 | Encoding::BserV2) {
-                    return output;
-                }
-                (encoding, error)
-            }
-        };
-        write_envelope(&mut output, encoding, &envelope).unwrap();
-        output
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn cleanup_runtime_artifacts(
-    socket_path: &std::path::Path,
-    pidfile_path: Option<&std::path::Path>,
-    remove_socket_path: bool,
-) {
-    if remove_socket_path {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    let discovery_path = discovery_file_path();
-    if discovery_path.is_file() {
-        if let Ok(published) = read_discovery_socket_path() {
-            if published == socket_path {
-                let _ = std::fs::remove_file(discovery_path);
-            }
+    fn malformed_bser_requests_close_without_response() {
+        for request in [
+            vec![0, 1, BSER_INT8, 1, 0xff],
+            vec![0, 2, 0, 0, 0, 0, BSER_INT8, 1, 0xff],
+        ] {
+            let response = serve_one_request(&request);
+            assert!(
+                response.is_empty(),
+                "malformed BSER v{} should produce no response, got {} bytes",
+                request[1],
+                response.len()
+            );
         }
     }
-    if let Some(pidfile) = pidfile_path {
-        let _ = std::fs::remove_file(pidfile);
+
+    #[test]
+    fn malformed_json_request_is_answered_with_an_error() {
+        let response = serve_one_request(b"{\n");
+
+        let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("invalid json at position")),
+            "{response}"
+        );
     }
 }

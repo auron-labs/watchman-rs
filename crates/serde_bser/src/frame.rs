@@ -9,7 +9,7 @@
 
 use thiserror::Error;
 
-use crate::header::*;
+use crate::header::{BSER_MAGIC, BSER_VERSION_1, BSER_VERSION_2, decode_int, int_width};
 
 /// Maximum size of one BSER frame, including its wire header.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -32,6 +32,24 @@ pub enum FrameError {
     FrameTooLarge { length: usize },
 }
 
+/// Total frame size for a payload of `payload_len` bytes that starts
+/// `header_len` bytes into the frame, checked against [`MAX_FRAME_BYTES`].
+pub(crate) fn checked_frame_len(header_len: usize, payload_len: i64) -> Result<usize, FrameError> {
+    if payload_len < 0 {
+        return Err(FrameError::NegativeLength {
+            length: payload_len,
+        });
+    }
+    let total_len = usize::try_from(payload_len)
+        .ok()
+        .and_then(|payload_len| header_len.checked_add(payload_len))
+        .ok_or(FrameError::LengthOverflow)?;
+    if total_len > MAX_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge { length: total_len });
+    }
+    Ok(total_len)
+}
+
 /// Parse the first BSER frame length from a possibly incomplete buffer.
 ///
 /// `Ok(None)` means that more header or length bytes are needed. Once the
@@ -45,59 +63,23 @@ pub fn parse_frame_length(buf: &[u8]) -> Result<Option<usize>, FrameError> {
         return Err(FrameError::InvalidHeader);
     }
 
-    let length_offset = if version == BSER_VERSION_1 { 2 } else { 6 };
-    let Some((payload_len, payload_offset)) = parse_length_integer(buf, length_offset)? else {
+    // The length integer follows the magic and version, plus the 32-bit
+    // capability mask in v2.
+    let offset = if version == BSER_VERSION_1 { 2 } else { 6 };
+    let Some(&opcode) = buf.get(offset) else {
         return Ok(None);
     };
-    if payload_len < 0 {
-        return Err(FrameError::NegativeLength {
-            length: payload_len,
-        });
-    }
-    let payload_len = usize::try_from(payload_len).map_err(|_| FrameError::LengthOverflow)?;
-    let total_len = payload_offset
-        .checked_add(payload_len)
-        .ok_or(FrameError::LengthOverflow)?;
-    if total_len > MAX_FRAME_BYTES {
-        return Err(FrameError::FrameTooLarge { length: total_len });
-    }
-    Ok(Some(total_len))
-}
-
-fn parse_length_integer(buf: &[u8], offset: usize) -> Result<Option<(i64, usize)>, FrameError> {
-    let Some(opcode) = buf.get(offset).copied() else {
+    let width = int_width(opcode).ok_or(FrameError::InvalidLengthOpcode { opcode })?;
+    let payload_offset = offset + 1 + width;
+    let Some(bytes) = buf.get(offset + 1..payload_offset) else {
         return Ok(None);
     };
-    let width = match opcode {
-        BSER_INT8 => 1,
-        BSER_INT16 => 2,
-        BSER_INT32 => 4,
-        BSER_INT64 => 8,
-        _ => return Err(FrameError::InvalidLengthOpcode { opcode }),
-    };
-    let Some(end) = offset.checked_add(width + 1) else {
-        return Err(FrameError::LengthOverflow);
-    };
-    let Some(bytes) = buf.get(offset + 1..end) else {
-        return Ok(None);
-    };
-    let value = match opcode {
-        BSER_INT8 => i8::from_le_bytes([bytes[0]]) as i64,
-        BSER_INT16 => {
-            i16::from_le_bytes(bytes.try_into().map_err(|_| FrameError::LengthOverflow)?) as i64
-        }
-        BSER_INT32 => {
-            i32::from_le_bytes(bytes.try_into().map_err(|_| FrameError::LengthOverflow)?) as i64
-        }
-        BSER_INT64 => i64::from_le_bytes(bytes.try_into().map_err(|_| FrameError::LengthOverflow)?),
-        _ => return Err(FrameError::InvalidLengthOpcode { opcode }),
-    };
-    Ok(Some((value, end)))
+    checked_frame_len(payload_offset, decode_int(bytes)).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameError, parse_frame_length};
+    use super::{FrameError, MAX_FRAME_BYTES, parse_frame_length};
 
     #[test]
     fn parses_split_and_bounded_frame_lengths() {
@@ -111,11 +93,35 @@ mod tests {
         assert_eq!(parse_frame_length(&frame[..11]).unwrap(), Some(frame.len()));
         assert_eq!(parse_frame_length(&frame).unwrap(), Some(frame.len()));
 
-        let mut oversized = vec![0, 1, 0x06];
-        oversized.extend_from_slice(&i64::MAX.to_le_bytes());
-        assert!(matches!(
-            parse_frame_length(&oversized),
-            Err(FrameError::LengthOverflow | FrameError::FrameTooLarge { .. })
-        ));
+        // v1 has no capability field: the length follows the two-byte magic.
+        assert_eq!(
+            parse_frame_length(&[0, 1, 0x03, 0x05]).unwrap(),
+            Some(4 + 5)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_and_oversized_frame_headers() {
+        assert_eq!(parse_frame_length(&[1, 2]), Err(FrameError::InvalidHeader));
+        assert_eq!(parse_frame_length(&[0, 3]), Err(FrameError::InvalidHeader));
+        assert_eq!(
+            parse_frame_length(&[0, 1, 0x02]),
+            Err(FrameError::InvalidLengthOpcode { opcode: 0x02 })
+        );
+        assert_eq!(
+            parse_frame_length(&[0, 1, 0x03, 0xff]),
+            Err(FrameError::NegativeLength { length: -1 })
+        );
+
+        let mut limit = vec![0, 1, 0x05];
+        limit.extend_from_slice(&i32::try_from(MAX_FRAME_BYTES - 7).unwrap().to_le_bytes());
+        assert_eq!(parse_frame_length(&limit), Ok(Some(MAX_FRAME_BYTES)));
+        limit[3..].copy_from_slice(&i32::try_from(MAX_FRAME_BYTES - 6).unwrap().to_le_bytes());
+        assert_eq!(
+            parse_frame_length(&limit),
+            Err(FrameError::FrameTooLarge {
+                length: MAX_FRAME_BYTES + 1
+            })
+        );
     }
 }

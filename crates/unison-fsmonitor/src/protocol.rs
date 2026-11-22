@@ -1,4 +1,5 @@
 use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 use crate::path_codec::{decode, encode};
 
@@ -7,7 +8,7 @@ pub const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
-    Version(u8),
+    Version,
     Debug,
     Start {
         replica: Vec<u8>,
@@ -67,15 +68,48 @@ pub enum ProtocolError {
     Backend,
 }
 
-/// Parse exactly one newline-stripped V1 protocol line.
-pub fn parse(line: &[u8]) -> Result<Command, ProtocolError> {
-    if line.len() > MAX_LINE_BYTES {
-        return Err(ProtocolError::LineTooLong);
+#[derive(Debug, Error)]
+pub enum ReadLineError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+}
+
+/// Read one newline-terminated line without its newline, buffering at most
+/// `MAX_LINE_BYTES` before failing. An unterminated final line is returned
+/// as a line; `None` means end of input.
+///
+/// `line` carries a partially read line across calls, so a caller may drop
+/// this future (for example in `select!`) and call again without losing input.
+pub async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, ReadLineError> {
+    loop {
+        // Room for the remaining line bytes plus the delimiter.
+        let budget = (MAX_LINE_BYTES + 1 - line.len()) as u64;
+        let read = (&mut *reader).take(budget).read_until(b'\n', line).await?;
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            return Ok(Some(std::mem::take(line)));
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err(ProtocolError::LineTooLong.into());
+        }
+        if read == 0 {
+            return Ok((!line.is_empty()).then(|| std::mem::take(line)));
+        }
     }
-    let words: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
-    let (command, arguments) = words.split_first().ok_or(ProtocolError::UnknownCommand)?;
-    let arguments = arguments
-        .iter()
+}
+
+/// Parse exactly one newline-stripped V1 protocol line.
+///
+/// `read_line` bounds `line` to `MAX_LINE_BYTES`.
+pub fn parse(line: &[u8]) -> Result<Command, ProtocolError> {
+    let mut words = line.split(|byte| *byte == b' ');
+    let command = words.next().unwrap_or_default();
+    let arguments = words
         .map(|value| {
             let decoded = decode(value)?;
             if decoded.len() > MAX_ARGUMENT_BYTES {
@@ -84,8 +118,12 @@ pub fn parse(line: &[u8]) -> Result<Command, ProtocolError> {
             Ok(decoded)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    match (*command, arguments.as_slice()) {
-        (b"VERSION", [version]) if version.as_slice() == b"1" => Ok(Command::Version(1)),
+    #[expect(
+        clippy::match_same_arms,
+        reason = "each command keeps its arity error beside its accepted form"
+    )]
+    match (command, arguments.as_slice()) {
+        (b"VERSION", [version]) if version.as_slice() == b"1" => Ok(Command::Version),
         (b"VERSION", [_]) => Err(ProtocolError::UnsupportedVersion),
         (b"VERSION", _) => Err(ProtocolError::BadArity),
         (b"DEBUG", []) => Ok(Command::Debug),
@@ -133,16 +171,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_command_shapes() {
-        assert_eq!(parse(b"DIR"), Err(ProtocolError::BadArity));
-        assert_eq!(parse(b"VERSION 2"), Err(ProtocolError::UnsupportedVersion));
-        assert_eq!(parse(b"BOGUS"), Err(ProtocolError::UnknownCommand));
-    }
-
-    #[test]
     fn parses_every_v1_command_and_rejects_each_wrong_arity() {
         for line in [
+            b"VERSION 1".as_slice(),
             b"DEBUG".as_slice(),
+            b"START replica /root .".as_slice(),
             b"DIR source".as_slice(),
             b"LINK linked".as_slice(),
             b"DONE".as_slice(),
@@ -153,8 +186,13 @@ mod tests {
             assert!(parse(line).is_ok(), "{line:?}");
         }
         for line in [
+            b"VERSION".as_slice(),
+            b"VERSION 1 1".as_slice(),
             b"DEBUG extra".as_slice(),
+            b"START replica /root".as_slice(),
+            b"DIR".as_slice(),
             b"DIR one two".as_slice(),
+            b"LINK".as_slice(),
             b"LINK one two".as_slice(),
             b"DONE extra".as_slice(),
             b"WAIT".as_slice(),
@@ -163,5 +201,64 @@ mod tests {
         ] {
             assert_eq!(parse(line), Err(ProtocolError::BadArity), "{line:?}");
         }
+    }
+
+    #[test]
+    fn rejects_unsupported_versions_and_unknown_commands() {
+        assert_eq!(parse(b"VERSION 2"), Err(ProtocolError::UnsupportedVersion));
+        assert_eq!(parse(b"BOGUS"), Err(ProtocolError::UnknownCommand));
+        assert_eq!(parse(b""), Err(ProtocolError::UnknownCommand));
+    }
+
+    #[test]
+    fn rejects_arguments_over_their_limit() {
+        let argument = "x".repeat(MAX_ARGUMENT_BYTES + 1);
+        assert_eq!(
+            parse(format!("DIR {argument}").as_bytes()),
+            Err(ProtocolError::ArgumentTooLong)
+        );
+    }
+
+    async fn read_all(mut input: &[u8]) -> Result<Vec<Vec<u8>>, ReadLineError> {
+        let mut line = Vec::new();
+        let mut lines = Vec::new();
+        while let Some(next) = read_line(&mut input, &mut line).await? {
+            lines.push(next);
+        }
+        Ok(lines)
+    }
+
+    #[tokio::test]
+    async fn read_line_splits_on_newlines_and_returns_an_unterminated_tail() {
+        assert_eq!(
+            read_all(b"VERSION 1\n\nDONE").await.unwrap(),
+            [b"VERSION 1".to_vec(), Vec::new(), b"DONE".to_vec()]
+        );
+        assert_eq!(read_all(b"").await.unwrap(), [] as [std::vec::Vec<u8>; 0]);
+    }
+
+    #[tokio::test]
+    async fn read_line_accepts_exactly_the_maximum_and_rejects_one_more() {
+        let longest = vec![b'x'; MAX_LINE_BYTES];
+        let mut input = longest.clone();
+        input.push(b'\n');
+        assert_eq!(
+            read_all(&input).await.unwrap(),
+            std::slice::from_ref(&longest)
+        );
+        // An unterminated final line at the limit is still a line.
+        assert_eq!(read_all(&longest).await.unwrap(), [longest]);
+
+        let too_long = vec![b'x'; MAX_LINE_BYTES + 1];
+        assert!(matches!(
+            read_all(&too_long).await,
+            Err(ReadLineError::Protocol(ProtocolError::LineTooLong))
+        ));
+        let mut terminated = too_long;
+        terminated.push(b'\n');
+        assert!(matches!(
+            read_all(&terminated).await,
+            Err(ReadLineError::Protocol(ProtocolError::LineTooLong))
+        ));
     }
 }

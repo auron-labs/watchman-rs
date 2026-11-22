@@ -54,9 +54,6 @@ pub use client::{
 #[cfg(unix)]
 pub use transport::connect_unix_socket;
 
-#[doc(hidden)]
-pub const COMMAND_SHUTDOWN_SERVER: &str = "shutdown-server";
-
 /// `use watchman_client::prelude::*` for convenient access to the typed query
 /// API provided by this crate.
 pub mod prelude {

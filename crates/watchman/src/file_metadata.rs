@@ -64,7 +64,6 @@ mod imp {
     use std::fs::{FileType, Metadata};
     use std::os::windows::fs::MetadataExt;
 
-    // FILE_ATTRIBUTE_READONLY / FILE_ATTRIBUTE_DIRECTORY from the Windows SDK.
     const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
@@ -74,28 +73,29 @@ mod imp {
     const NANOS_PER_TICK: u64 = 100;
 
     fn ticks_to_unix_seconds(ticks: u64) -> i64 {
-        (ticks / TICKS_PER_SECOND).saturating_sub(TICK_TO_UNIX_EPOCH_SECONDS) as i64
+        i64::try_from((ticks / TICKS_PER_SECOND).saturating_sub(TICK_TO_UNIX_EPOCH_SECONDS))
+            .unwrap_or(i64::MAX)
     }
 
     fn ticks_to_unix_nanos(ticks: u64) -> i64 {
-        ((ticks % TICKS_PER_SECOND) * NANOS_PER_TICK) as i64
+        ((ticks % TICKS_PER_SECOND) * NANOS_PER_TICK).cast_signed()
     }
 
     impl PlatformMetadataExt for Metadata {
         fn mode(&self) -> u32 {
             let attributes = self.file_attributes();
             let kind = if self.file_type().is_symlink() {
-                0o120000
+                0o120_000
             } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                0o040000
+                0o040_000
             } else {
-                0o100000
+                0o100_000
             };
             let mut mode = kind | 0o444;
             if attributes & FILE_ATTRIBUTE_READONLY == 0 {
                 mode |= 0o222;
             }
-            if kind == 0o040000 {
+            if kind == 0o040_000 {
                 mode |= 0o111;
             }
             mode
@@ -158,6 +158,13 @@ mod imp {
 mod imp {
     use super::{PlatformFileTypeExt, PlatformMetadataExt};
     use std::fs::{FileType, Metadata};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn since_epoch(time: std::io::Result<SystemTime>) -> Duration {
+        time.ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default()
+    }
 
     impl PlatformMetadataExt for Metadata {
         fn mode(&self) -> u32 {
@@ -179,28 +186,16 @@ mod imp {
             1
         }
         fn atime(&self) -> i64 {
-            self.accessed()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_secs() as i64)
+            since_epoch(self.accessed()).as_secs() as i64
         }
         fn atime_nsec(&self) -> i64 {
-            self.accessed()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |duration| i64::from(duration.subsec_nanos()))
+            i64::from(since_epoch(self.accessed()).subsec_nanos())
         }
         fn mtime(&self) -> i64 {
-            self.modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_secs() as i64)
+            since_epoch(self.modified()).as_secs() as i64
         }
         fn mtime_nsec(&self) -> i64 {
-            self.modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |duration| i64::from(duration.subsec_nanos()))
+            i64::from(since_epoch(self.modified()).subsec_nanos())
         }
         fn ctime(&self) -> i64 {
             self.mtime()

@@ -58,8 +58,6 @@ macro_rules! define_field {(
                 $tyname { val }
             }
 
-            /// Consumes the field and returns the underlying
-            /// value storage
             pub fn into_inner(self) -> $ty {
                 self.val
             }
@@ -430,7 +428,7 @@ pub struct NameOnly {
 
 impl QueryFieldList for NameOnly {
     fn field_list() -> Vec<&'static str> {
-        vec!["name"]
+        vec![NameField::field_name()]
     }
 }
 
@@ -442,58 +440,51 @@ impl From<PathBuf> for NameOnly {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
-pub struct NoField {}
-
-impl QueryFieldList for NoField {
-    fn field_list() -> Vec<&'static str> {
-        vec![]
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    #![allow(dead_code)]
-
     use super::*;
 
-    query_result_type! {
-        struct TimestampFields {
-            atime: ATimeField,
-            atime_ms: ATimeInMillisecondsField,
-            atime_us: ATimeInMicrosecondsField,
-            atime_ns: ATimeInNanosecondsField,
-            mtime_ms: MTimeInMillisecondsField,
-            mtime_us: MTimeInMicrosecondsField,
-            mtime_ns: MTimeInNanosecondsField,
-            ctime_ms: CTimeInMillisecondsField,
-            ctime_us: CTimeInMicrosecondsField,
-            ctime_ns: CTimeInNanosecondsField,
+    /// Every typed field must name a field the daemon advertises.
+    #[test]
+    fn field_names_are_advertised_by_the_compatibility_profile() {
+        let profile = include_str!("../../../docs/compatibility-profile.json");
+        let names = [
+            NameField::field_name(),
+            BytesNameField::field_name(),
+            ExistsField::field_name(),
+            CreatedClockField::field_name(),
+            ObservedClockField::field_name(),
+            ContentSha1HexField::field_name(),
+            CTimeField::field_name(),
+            CTimeAsFloatField::field_name(),
+            CTimeInMillisecondsField::field_name(),
+            CTimeInMicrosecondsField::field_name(),
+            CTimeInNanosecondsField::field_name(),
+            MTimeField::field_name(),
+            MTimeAsFloatField::field_name(),
+            MTimeInMillisecondsField::field_name(),
+            MTimeInMicrosecondsField::field_name(),
+            MTimeInNanosecondsField::field_name(),
+            ATimeField::field_name(),
+            ATimeInMillisecondsField::field_name(),
+            ATimeInMicrosecondsField::field_name(),
+            ATimeInNanosecondsField::field_name(),
+            SizeField::field_name(),
+            ModeAndPermissionsField::field_name(),
+            OwnerUidField::field_name(),
+            OwnerGidField::field_name(),
+            InodeNumberField::field_name(),
+            DeviceNumberField::field_name(),
+            NumberOfLinksField::field_name(),
+            FileTypeField::field_name(),
+            SymlinkTargetField::field_name(),
+            NewField::field_name(),
+        ];
+        for name in names {
+            assert!(
+                profile.contains(&format!("\"field-{name}\"")),
+                "profile does not advertise field {name}"
+            );
         }
-    }
-
-    #[test]
-    fn timestamp_field_names_match_watchman_protocol() {
-        assert_eq!(ATimeField::field_name(), "atime");
-        assert_eq!(ATimeInMillisecondsField::field_name(), "atime_ms");
-        assert_eq!(ATimeInMicrosecondsField::field_name(), "atime_us");
-        assert_eq!(ATimeInNanosecondsField::field_name(), "atime_ns");
-        assert_eq!(MTimeInMillisecondsField::field_name(), "mtime_ms");
-        assert_eq!(MTimeInMicrosecondsField::field_name(), "mtime_us");
-        assert_eq!(MTimeInNanosecondsField::field_name(), "mtime_ns");
-        assert_eq!(CTimeInMillisecondsField::field_name(), "ctime_ms");
-        assert_eq!(CTimeInMicrosecondsField::field_name(), "ctime_us");
-        assert_eq!(CTimeInNanosecondsField::field_name(), "ctime_ns");
-    }
-
-    #[test]
-    fn query_result_type_uses_field_names_for_timestamp_fields() {
-        assert_eq!(
-            TimestampFields::field_list(),
-            vec![
-                "atime", "atime_ms", "atime_us", "atime_ns", "mtime_ms", "mtime_us", "mtime_ns",
-                "ctime_ms", "ctime_us", "ctime_ns",
-            ]
-        );
     }
 }

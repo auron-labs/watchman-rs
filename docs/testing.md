@@ -70,8 +70,7 @@ From the source tree, tests are concentrated around:
 - global/local configuration loading,
 - root admission rules,
 - client discovery and protocol behavior,
-- CLI diagnostics such as `audit` and `diag`, including the non-Facebook
-  `rage` redirect,
+- CLI diagnostics such as `audit` and `diag`, including the `rage` redirect,
 - and a parity smoke test against an upstream C++ Watchman binary.
 
 ## Practical tips
