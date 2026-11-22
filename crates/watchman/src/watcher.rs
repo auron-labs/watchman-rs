@@ -17,7 +17,7 @@ use notify::{
     RecursiveMode, Watcher,
 };
 
-use crate::watcher_fsevents::translate_fsevents_notify_event;
+use crate::watcher_fsevents::{DirectoryCaseCache, translate_fsevents_notify_event_cached};
 use crate::watcher_linux::translate_notify_event;
 
 pub const INOTIFY: &str = "inotify";
@@ -146,7 +146,8 @@ impl WatcherEventSender {
     }
 }
 
-type EventTranslator = fn(&Path, NotifyEvent) -> io::Result<WatcherOutcome>;
+type EventTranslator =
+    fn(&Path, NotifyEvent, &mut DirectoryCaseCache) -> io::Result<WatcherOutcome>;
 
 #[derive(Debug)]
 pub struct WatcherBackendRuntime {
@@ -165,9 +166,13 @@ impl WatcherBackendRuntime {
         receiver: Receiver<Result<NotifyEvent, NotifyError>>,
     ) -> Self {
         let translate: EventTranslator = if name == FSEVENTS {
-            translate_fsevents_notify_event
+            |root_path, event, case_cache| {
+                Ok(translate_fsevents_notify_event_cached(
+                    root_path, event, case_cache,
+                ))
+            }
         } else {
-            translate_notify_event
+            |root_path, event, _| translate_notify_event(root_path, event)
         };
         Self {
             name,
@@ -187,12 +192,13 @@ impl WatcherBackendRuntime {
         pending_events: &AtomicUsize,
     ) -> io::Result<Vec<WatcherOutcome>> {
         let mut outcomes = Vec::new();
+        let mut case_cache = DirectoryCaseCache::default();
 
         loop {
             match self.receiver.try_recv() {
                 Ok(Ok(event)) => {
                     decrement_pending_events(pending_events);
-                    outcomes.push((self.translate)(root_path, event)?);
+                    outcomes.push((self.translate)(root_path, event, &mut case_cache)?);
                 }
                 Ok(Err(err)) => {
                     decrement_pending_events(pending_events);

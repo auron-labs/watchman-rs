@@ -6,7 +6,7 @@
  */
 
 use crate::file_metadata::PlatformMetadataExt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
@@ -658,6 +658,7 @@ impl InMemoryView {
         let mut state = lock(&self.state);
         let tick = state.clock.advance_tick();
         let mut observed_cookies = Vec::new();
+        let mut case_index = CaseInsensitiveIndex::default();
         for change in changes {
             if cookie_sync.is_some_and(|sync| sync.is_cookie_path(&change.path)) {
                 observed_cookies.push(change.path.clone());
@@ -673,7 +674,7 @@ impl InMemoryView {
 
             let observed_timestamp = now_unix_seconds();
             if !self.case_sensitive {
-                if let Some(existing_path) = find_case_insensitive_existing(&state.files, &path) {
+                if let Some(existing_path) = case_index.find_existing(&state.files, &path) {
                     match change.kind {
                         FileChangeKind::Delete => {
                             path = existing_path;
@@ -699,6 +700,10 @@ impl InMemoryView {
             }
 
             let should_materialize_descendants = {
+                let files_len_before = state.files.len();
+                if !state.files.contains_key(&path) {
+                    case_index.note_inserted(files_len_before, &path);
+                }
                 let entry = state.files.entry(path.clone()).or_insert_with(|| {
                     FileRecord::first_seen(path.clone(), false, tick, observed_timestamp)
                 });
@@ -747,14 +752,65 @@ impl InMemoryView {
     }
 }
 
-fn find_case_insensitive_existing(
-    files: &BTreeMap<PathBuf, FileRecord>,
-    path: &Path,
-) -> Option<PathBuf> {
-    files
-        .iter()
-        .find(|(candidate, record)| record.exists && path_eq_ignore_ascii_case(candidate, path))
-        .map(|(candidate, _)| candidate.clone())
+/// Case-folded lookup over the keys of `files`, built at most once per batch
+/// of watcher changes instead of scanning every record for each change.
+#[derive(Default)]
+struct CaseInsensitiveIndex {
+    paths: HashMap<Vec<u8>, Vec<PathBuf>>,
+    covered_len: Option<usize>,
+}
+
+impl CaseInsensitiveIndex {
+    fn find_existing(
+        &mut self,
+        files: &BTreeMap<PathBuf, FileRecord>,
+        path: &Path,
+    ) -> Option<PathBuf> {
+        if self.covered_len != Some(files.len()) {
+            self.paths.clear();
+            for candidate in files.keys() {
+                self.paths
+                    .entry(case_fold_key(candidate))
+                    .or_default()
+                    .push(candidate.clone());
+            }
+            self.covered_len = Some(files.len());
+        }
+        self.paths
+            .get(&case_fold_key(path))?
+            .iter()
+            .filter(|candidate| {
+                path_eq_ignore_ascii_case(candidate, path)
+                    && files
+                        .get(candidate.as_path())
+                        .is_some_and(|record| record.exists)
+            })
+            .min()
+            .cloned()
+    }
+
+    /// Records a key just added to `files`, keeping a built index current.
+    fn note_inserted(&mut self, files_len_before: usize, path: &Path) {
+        if self.covered_len == Some(files_len_before) {
+            self.paths
+                .entry(case_fold_key(path))
+                .or_default()
+                .push(path.to_path_buf());
+            self.covered_len = Some(files_len_before + 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn case_fold_key(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    path.as_os_str().as_bytes().to_ascii_lowercase()
+}
+
+#[cfg(not(unix))]
+fn case_fold_key(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().to_ascii_lowercase().into_bytes()
 }
 
 #[cfg(unix)]
