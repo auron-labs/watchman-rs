@@ -1089,14 +1089,8 @@ fn watch_del_purges_daemon_subscription_tracking_for_rewatched_root() {
     let _ = state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
 
     std::thread::sleep(Duration::from_secs(2));
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors: {errors:?}");
     assert!(
-        state
-            .roots_for_test()
-            .resolve_existing(&root)
-            .unwrap()
-            .is_none(),
+        poll_until_root_reaped(&mut state, &root),
         "re-watched root should be reaped once watch-del purges stale daemon subscriptions"
     );
 }
@@ -1552,11 +1546,33 @@ fn poll_runtime_activity_reaps_idle_roots_without_triggers_or_subscribers() {
     assert_eq!(watch.len(), 1);
 
     std::thread::sleep(Duration::from_secs(2));
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors: {errors:?}");
+    assert!(poll_until_root_reaped(&mut state, &root));
 
     let watch_list = state.handle_request(&[json!("watch-list")], "/tmp/sock");
     assert_eq!(watch_list[0]["roots"], json!([]));
+}
+
+/// Polls until the idle root is reaped. Native watchers such as FSEvents can
+/// deliver events for setup writes made just before the watch started; applying
+/// them counts as root activity, so the first poll may find the root busy.
+fn poll_until_root_reaped(state: &mut ProtocolState, root: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let errors = state.poll_runtime_activity();
+        assert!(errors.is_empty(), "poll errors: {errors:?}");
+        if state
+            .roots_for_test()
+            .resolve_existing(root)
+            .unwrap()
+            .is_none()
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 #[test]
