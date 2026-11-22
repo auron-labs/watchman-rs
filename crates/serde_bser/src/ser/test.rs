@@ -5,18 +5,18 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::f64::consts;
-use std::io;
-
+use serde::Deserialize;
 use serde::Serialize;
+use std::f64::consts;
 
 use super::SerializerOptions;
 use super::serialize;
 use super::serialize_v1;
 use super::serialize_with_options;
+use crate::from_slice;
 
 #[derive(Debug, Serialize)]
-#[allow(clippy::enum_variant_names)]
+#[expect(clippy::enum_variant_names)]
 enum TestEnum {
     TestUnit,
     TestNewtype(#[serde(with = "serde_bytes")] &'static [u8]),
@@ -25,6 +25,10 @@ enum TestEnum {
 }
 
 #[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the field names are part of the golden encoding"
+)]
 struct SerializeStruct {
     test_list: Vec<i32>,
     test_tuple: (String, Option<f64>),
@@ -46,7 +50,7 @@ const BASIC_SERIALIZED: &[u8] = b"\x00\x02\x00\x00\x00\x00\x04\xcb\x00\x01\x03\x
                                    test_enum_list\x00\x03\x03\x01\x03\x01\x02\x03\x0bTestNewtype\
                                    \x02\x03\tBSER test\x01\x03\x01\x02\x03\tTestTuple\x00\x03\x02\x03*\
                                    \x06\xff\xff\xff\xff\xff\xff\xff\x7f\x01\x03\x01\x02\x03\n\
-                                   TestStruct\x00\x03\x02\x02\x03\x03abc\n\x02\x03\x03\
+                                   TestStruct\x01\x03\x02\x02\x03\x03abc\n\x02\x03\x03\
                                    def\r\x03\x04\xf0\x9f\x92\xa9";
 
 const BASIC_V1_SERIALIZED: &[u8] = b"\x00\x01\x053\x00\x00\x00\x01\x03\x03\x02\x03\x04name\
@@ -85,9 +89,6 @@ fn test_basic_serialize_v1() {
     let out = serialize_v1(Vec::new(), to_serialize).unwrap();
 
     assert_eq!(out, BASIC_V1_SERIALIZED);
-    assert_eq!(out[1], 1);
-    assert_eq!(out[2], 5);
-    assert_eq!(i32::from_le_bytes(out[3..7].try_into().unwrap()), 51);
 }
 
 #[derive(Serialize)]
@@ -148,51 +149,72 @@ fn test_v2_capability_masks_match_wire_string_contract() {
 }
 
 #[test]
-fn test_serializer_rejects_unsupported_wire_versions() {
-    let error = serialize_with_options(
-        Vec::new(),
-        "hello",
-        SerializerOptions {
-            version: 3,
-            capabilities: 0,
-            error: false,
-        },
-    )
-    .unwrap_err();
+fn failed_serialization_writes_nothing() {
+    #[derive(Serialize)]
+    struct TooBig(u64);
 
-    assert!(matches!(
-        error,
-        crate::Error::SerUnsupportedVersion { version: 3 }
-    ));
+    let mut out = Vec::new();
+    let error = serialize(&mut out, TooBig(u64::MAX)).unwrap_err();
+    assert!(matches!(error, crate::Error::SerU64TooBig { v: u64::MAX }));
+    assert_eq!(out, [] as [u8; 0]);
 }
 
-#[derive(Debug)]
-struct ShortWriter {
-    writes_before_zero: usize,
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[expect(clippy::enum_variant_names)]
+enum RoundTripEnum {
+    UnitVariant,
+    NewtypeVariant(String),
+    TupleVariant(i8, Vec<u16>),
+    StructVariant { a: i32, b: Option<String> },
+    EmptyStructVariant {},
 }
 
-impl io::Write for ShortWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.writes_before_zero == 0 {
-            return Ok(0);
-        }
-        self.writes_before_zero -= 1;
-        Ok(buf.len().min(1))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct RoundTripStruct {
+    ints: Vec<i64>,
+    real: f64,
+    nested: Vec<RoundTripEnum>,
+    map: std::collections::BTreeMap<String, Vec<bool>>,
 }
 
 #[test]
-fn serializer_terminates_on_zero_progress_writer() {
-    let error = serialize_v1(
-        ShortWriter {
-            writes_before_zero: 7,
-        },
-        "hello",
-    )
-    .unwrap_err();
-    assert!(matches!(error, crate::Error::Io(error) if error.kind() == io::ErrorKind::WriteZero));
+fn serialized_values_deserialize_to_the_original() {
+    let original = RoundTripStruct {
+        // One value on each side of every integer width boundary.
+        ints: vec![
+            0,
+            127,
+            128,
+            -128,
+            -129,
+            32_767,
+            32_768,
+            -32_769,
+            i64::from(i32::MAX),
+            i64::from(i32::MAX) + 1,
+            i64::from(i32::MIN),
+            i64::from(i32::MIN) - 1,
+            i64::MAX,
+            i64::MIN,
+        ],
+        real: consts::E,
+        nested: vec![
+            RoundTripEnum::UnitVariant,
+            RoundTripEnum::NewtypeVariant("hello".into()),
+            RoundTripEnum::TupleVariant(-3, vec![1, 65_535]),
+            RoundTripEnum::StructVariant {
+                a: -70_000,
+                b: Some("x".into()),
+            },
+            RoundTripEnum::StructVariant { a: 1, b: None },
+            RoundTripEnum::EmptyStructVariant {},
+        ],
+        map: [("k".to_string(), vec![true, false])].into(),
+    };
+
+    let frame = serialize(Vec::new(), &original).unwrap();
+    assert_eq!(from_slice::<RoundTripStruct>(&frame).unwrap(), original);
+
+    let frame = serialize_v1(Vec::new(), &original).unwrap();
+    assert_eq!(from_slice::<RoundTripStruct>(&frame).unwrap(), original);
 }

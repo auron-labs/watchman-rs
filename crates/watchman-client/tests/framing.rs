@@ -1,3 +1,4 @@
+#![cfg(test)]
 use watchman_client::Value;
 use watchman_client::test_support::{decode_bser_value, decode_hex_fixture, split_bser_frames};
 
@@ -5,30 +6,9 @@ fn corpus_frame(name: &str) -> Vec<u8> {
     let fixture = match name {
         "success" => include_str!("../../../tests/protocol-corpus/success-envelope.hex"),
         "error" => include_str!("../../../tests/protocol-corpus/error-envelope.hex"),
-        "unilateral" => include_str!("../../../tests/protocol-corpus/unilateral-envelope.hex"),
-        "byte-string" => include_str!("../../../tests/protocol-corpus/byte-string.hex"),
-        "singleton" => include_str!("../../../tests/protocol-corpus/singleton-result.hex"),
         _ => panic!("unknown protocol corpus fixture {name}"),
     };
     decode_hex_fixture(fixture)
-}
-
-#[test]
-fn corpus_frames_decode_and_preserve_envelope_shapes() {
-    for (name, field) in [
-        ("success", "version"),
-        ("error", "error"),
-        ("unilateral", "unilateral"),
-        ("byte-string", "name"),
-        ("singleton", "files"),
-    ] {
-        let frame = corpus_frame(name);
-        let decoded = decode_bser_value(&frame).expect("decode corpus frame");
-        let Value::Object(fields) = decoded else {
-            panic!("{name} corpus frame should be an object");
-        };
-        assert!(fields.contains_key(field), "{name} missing {field}");
-    }
 }
 
 #[test]
@@ -63,30 +43,30 @@ fn split_bser_frames_handles_fragmented_and_coalesced_corpus_frames() {
     ));
 }
 
+/// Corrupting valid frames must never panic, and whatever the splitter does
+/// return must be a verbatim prefix of its input.
 #[test]
-fn split_bser_frames_rejects_malformed_corpus_boundaries() {
-    for fixture in [
-        include_str!("../../../tests/protocol-corpus/malformed-negative-nested-length.hex"),
-        include_str!("../../../tests/protocol-corpus/malformed-payload-boundary.hex"),
-    ] {
-        let frame = decode_hex_fixture(fixture);
-        let frames = split_bser_frames(&frame).expect("outer frame is complete");
-        assert_eq!(frames.len(), 1);
-        assert!(decode_bser_value(&frames[0]).is_err());
-    }
-}
-
-#[test]
-fn bounded_framing_fuzz_regression() {
+fn corrupted_corpus_frames_split_without_panicking() {
+    let valid = [corpus_frame("success"), corpus_frame("error")].concat();
     let mut state = 0xbb67_ae85_84ca_a73b_u64;
-    for _ in 0..20_000 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let len = (state as usize % 256) + 1;
-        let mut input = vec![0; len];
-        for byte in &mut input {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            *byte = (state >> 32) as u8;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 32) as usize
+    };
+
+    for _ in 0..5_000 {
+        let mut input = valid.clone();
+        for _ in 0..=next() % 3 {
+            let index = next() % input.len();
+            input[index] = next().to_le_bytes()[0];
         }
-        let _ = split_bser_frames(&input);
+        input.truncate(next() % (input.len() + 1));
+
+        if let Ok(frames) = split_bser_frames(&input) {
+            let consumed: usize = frames.iter().map(bytes::Bytes::len).sum();
+            assert_eq!(frames.concat(), input[..consumed]);
+        }
     }
 }

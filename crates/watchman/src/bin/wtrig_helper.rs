@@ -14,6 +14,13 @@
 //! one script so the trigger pipeline — spawn, environment contract, stdin
 //! delivery, exit status — is exercised identically.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test helper fails loudly instead of propagating errors"
+)]
+
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 
 fn append(path: &str, bytes: &[u8]) {
@@ -39,10 +46,7 @@ fn read_stdin() -> Vec<u8> {
 /// any stdin payload verbatim (`cat >>`).
 fn record(output: &str, args: &[String]) {
     let mut record = String::new();
-    record.push_str(&format!(
-        "cwd={}\n",
-        std::env::current_dir().unwrap().display()
-    ));
+    writeln!(record, "cwd={}", std::env::current_dir().unwrap().display()).unwrap();
     for var in [
         "WATCHMAN_ROOT",
         "WATCHMAN_SOCK",
@@ -52,17 +56,19 @@ fn record(output: &str, args: &[String]) {
         "WATCHMAN_CLOCK",
         "WATCHMAN_SINCE",
     ] {
-        record.push_str(&format!("{var}={}\n", env_or_empty(var)));
+        writeln!(record, "{var}={}", env_or_empty(var)).unwrap();
     }
-    record.push_str(&format!(
-        "WATCHMAN_SINCE_IS_SET={}\n",
+    writeln!(
+        record,
+        "WATCHMAN_SINCE_IS_SET={}",
         if std::env::var_os("WATCHMAN_SINCE").is_some() {
             "true"
         } else {
             ""
         }
-    ));
-    record.push_str(&format!("args={}\n", args.join(" ")));
+    )
+    .unwrap();
+    writeln!(record, "args={}", args.join(" ")).unwrap();
     append(output, record.as_bytes());
 
     let stdin = read_stdin();

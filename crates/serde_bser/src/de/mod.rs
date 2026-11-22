@@ -8,44 +8,36 @@
 mod bunser;
 mod map;
 mod read;
-mod reentrant;
 mod seq;
 mod template;
 #[cfg(test)]
 mod test;
 mod variant;
 
+use std::fmt;
 use std::io;
 use std::str;
 
 use serde::de;
 use serde::forward_to_deserialize_any;
 
-pub use self::bunser::Bunser;
-pub use self::bunser::PduInfo;
+use self::bunser::Bunser;
+use self::bunser::PduInfo;
 pub use self::read::DeRead;
 pub use self::read::Reference;
 pub use self::read::SliceRead;
-use self::reentrant::ReentrantLimit;
-use crate::errors::*;
-use crate::header::*;
+use crate::errors::{Error, Result};
+use crate::header::{
+    BSER_ARRAY, BSER_BYTESTRING, BSER_FALSE, BSER_INT8, BSER_INT16, BSER_INT32, BSER_INT64,
+    BSER_NULL, BSER_OBJECT, BSER_REAL, BSER_TEMPLATE, BSER_TRUE, BSER_UTF8STRING,
+};
+
+const MAX_DEPTH: usize = 128;
 
 pub struct Deserializer<R> {
     bunser: Bunser<R>,
     pdu_info: PduInfo,
-    remaining_depth: ReentrantLimit,
-}
-
-macro_rules! make_visit_num {
-    ($fn:ident, $next:ident) => {
-        #[inline]
-        fn $fn<V>(&mut self, visitor: V) -> Result<V::Value>
-        where
-            V: de::Visitor<'de>,
-        {
-            visitor.$fn(self.bunser.$next()?)
-        }
-    };
+    remaining_depth: usize,
 }
 
 fn from_trait<'de, R, T>(read: R) -> Result<T>
@@ -55,8 +47,6 @@ where
 {
     let mut d = Deserializer::new(read)?;
     let value = de::Deserialize::deserialize(&mut d)?;
-
-    // Make sure we saw the expected length.
     d.end()?;
     Ok(value)
 }
@@ -81,18 +71,18 @@ where
     R: DeRead<'de>,
 {
     pub fn new(read: R) -> Result<Self> {
-        let mut bunser = Bunser::new(read);
-        let pdu_info = bunser.read_pdu()?;
+        let (bunser, pdu_info) = Bunser::new(read)?;
         Ok(Deserializer {
             bunser,
             pdu_info,
-            remaining_depth: ReentrantLimit::new(128),
+            remaining_depth: MAX_DEPTH,
         })
     }
 
-    /// This method must be called after a value has been fully deserialized.
+    /// Check that the value consumed the whole payload. Callers must invoke
+    /// this after deserializing a value.
     pub fn end(&self) -> Result<()> {
-        self.bunser.end(&self.pdu_info)
+        self.bunser.end()
     }
 
     #[inline]
@@ -106,48 +96,68 @@ where
         self.pdu_info.bser_version
     }
 
+    /// Run `f` one nesting level deeper, failing once `MAX_DEPTH` is exceeded.
+    fn recurse<T>(
+        &mut self,
+        kind: fmt::Arguments<'_>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.remaining_depth == 0 {
+            return Err(Error::DeRecursionLimitExceeded {
+                kind: kind.to_string(),
+            });
+        }
+        self.remaining_depth -= 1;
+        let result = f(self);
+        self.remaining_depth += 1;
+        result
+    }
+
     fn parse_value<V>(&mut self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
     {
         match self.bunser.peek()? {
-            BSER_ARRAY => {
-                let guard = self.remaining_depth.acquire("array")?;
-                self.bunser.discard();
-                let nitems = self.check_count("array item count")?;
-
-                visitor.visit_seq(seq::SeqAccess::new(self, nitems, &guard))
-            }
-            BSER_OBJECT => {
-                let guard = self.remaining_depth.acquire("object")?;
-                self.bunser.discard();
-                let nitems = self.check_count("object item count")?;
-
-                visitor.visit_map(map::MapAccess::new(self, nitems, &guard))
-            }
+            BSER_ARRAY => self.recurse(format_args!("array"), |de| {
+                de.bunser.discard();
+                let nitems = de.check_count("array item count")?;
+                visitor.visit_seq(seq::SeqAccess::new(de, nitems))
+            }),
+            BSER_OBJECT => self.recurse(format_args!("object"), |de| {
+                de.bunser.discard();
+                let nitems = de.check_count("object item count")?;
+                visitor.visit_map(map::MapAccess::new(de, nitems))
+            }),
             BSER_TRUE => self.visit_bool(visitor, true),
             BSER_FALSE => self.visit_bool(visitor, false),
             BSER_NULL => self.visit_unit(visitor),
             BSER_BYTESTRING => self.visit_bytestring(visitor),
             BSER_UTF8STRING => self.visit_utf8string(visitor),
-            BSER_TEMPLATE => {
-                let guard = self.remaining_depth.acquire("template")?;
-                self.bunser.discard();
+            BSER_TEMPLATE => self.recurse(format_args!("template"), |de| {
+                de.bunser.discard();
 
-                // TODO: handle possible IO interruption better here -- will
-                // probably need some intermediate states.
-                let keys = self.template_keys()?;
+                let keys = de.template_keys()?;
                 template::validate_keys(&keys)?;
-                let nitems = self.check_count("template item count")?;
-                self.bunser.check_template_expansion(keys.len(), nitems)?;
-                let template = template::Template::new(self, keys, nitems, &guard);
-                visitor.visit_seq(template)
+                let nitems = de.check_count("template item count")?;
+                de.bunser.check_template_expansion(keys.len(), nitems)?;
+                visitor.visit_seq(template::Template::new(de, keys, nitems))
+            }),
+            BSER_REAL => visitor.visit_f64(self.bunser.next_f64()?),
+            // The visitor is told the wire width, which serde's primitive
+            // visitors and untagged-enum buffering both observe.
+            opcode @ (BSER_INT8 | BSER_INT16 | BSER_INT32 | BSER_INT64) => {
+                let value = self.bunser.check_next_int()?;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "the value was decoded at this opcode's width"
+                )]
+                match opcode {
+                    BSER_INT8 => visitor.visit_i8(value as i8),
+                    BSER_INT16 => visitor.visit_i16(value as i16),
+                    BSER_INT32 => visitor.visit_i32(value as i32),
+                    _ => visitor.visit_i64(value),
+                }
             }
-            BSER_REAL => self.visit_f64(visitor),
-            BSER_INT8 => self.visit_i8(visitor),
-            BSER_INT16 => self.visit_i16(visitor),
-            BSER_INT32 => self.visit_i32(visitor),
-            BSER_INT64 => self.visit_i64(visitor),
             ch => Err(Error::DeInvalidStartByte {
                 kind: "next item".into(),
                 byte: ch,
@@ -155,15 +165,8 @@ where
         }
     }
 
-    make_visit_num!(visit_i8, next_i8);
-    make_visit_num!(visit_i16, next_i16);
-    make_visit_num!(visit_i32, next_i32);
-    make_visit_num!(visit_i64, next_i64);
-    make_visit_num!(visit_f64, next_f64);
-
     fn template_keys(&mut self) -> Result<Vec<template::Key<'de>>> {
-        // The list of keys is actually an array, so just use the deserializer
-        // to process it.
+        // The list of keys is an ordinary BSER array.
         de::Deserialize::deserialize(self)
     }
 
@@ -190,14 +193,13 @@ where
     {
         self.bunser.discard();
         let len = self.bunser.check_next_int()?;
-        match self
-            .bunser
-            .read_bytes(len)?
-            .map_result(str::from_utf8)
-            .map_err(Error::de_reader_error)?
-        {
-            Reference::Borrowed(s) => visitor.visit_borrowed_str(s),
-            Reference::Copied(s) => visitor.visit_str(s),
+        let invalid_utf8 =
+            |error| Error::de_reader_error(io::Error::new(io::ErrorKind::InvalidData, error));
+        match self.bunser.read_bytes(len)? {
+            Reference::Borrowed(s) => {
+                visitor.visit_borrowed_str(str::from_utf8(s).map_err(invalid_utf8)?)
+            }
+            Reference::Copied(s) => visitor.visit_str(str::from_utf8(s).map_err(invalid_utf8)?),
         }
     }
 
@@ -234,7 +236,6 @@ where
         self.parse_value(visitor)
     }
 
-    /// Parse a `null` as a None, and anything else as a `Some(...)`.
     #[inline]
     fn deserialize_option<V>(self, visitor: V) -> Result<V::Value>
     where
@@ -254,7 +255,6 @@ where
     where
         V: de::Visitor<'de>,
     {
-        // This is e.g. E(T). Ignore the E.
         visitor.visit_newtype_struct(self)
     }
 
@@ -274,24 +274,21 @@ where
             BSER_BYTESTRING | BSER_UTF8STRING => {
                 visitor.visit_enum(variant::UnitVariantAccess::new(self))
             }
-            BSER_OBJECT => {
-                let guard = self
-                    .remaining_depth
-                    .acquire(format!("object-like enum '{}'", name))?;
-                self.bunser.discard();
+            BSER_OBJECT => self.recurse(format_args!("object-like enum '{name}'"), |de| {
+                de.bunser.discard();
                 // For enum variants the object must have exactly one entry
                 // (named the variant, but serde will perform that check).
-                let nitems = self.check_count("enum object item count")?;
+                let nitems = de.check_count("enum object item count")?;
                 if nitems != 1 {
                     return Err(de::Error::invalid_value(
                         de::Unexpected::Unsigned(nitems as u64),
                         &"integer `1`",
                     ));
                 }
-                visitor.visit_enum(variant::VariantAccess::new(self, &guard))
-            }
+                visitor.visit_enum(variant::VariantAccess::new(de))
+            }),
             ch => Err(Error::DeInvalidStartByte {
-                kind: format!("enum '{}'", name),
+                kind: format!("enum '{name}'"),
                 byte: ch,
             }),
         }

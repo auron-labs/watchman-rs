@@ -5,165 +5,154 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::process::Command;
+#![cfg(test)]
+use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use watchman::protocol::ProtocolState;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
-pub mod byte_paths;
+mod common;
+
+#[cfg(unix)]
+use common::rendered_path;
+use common::{git, git_output, init_git_repo, temp_root};
+
+/// A state that watches `root`.
+fn watching(root: &Path) -> ProtocolState {
+    let mut state = ProtocolState::default();
+    let _ = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+    state
+}
+
+fn query(state: &mut ProtocolState, root: &Path, query: Value) -> Value {
+    state.handle_request(&[json!("query"), json!(root), query], "/tmp/sock")[0].clone()
+}
+
+fn commit_all(root: &Path, message: &str) {
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", message]);
+}
+
+/// Writes `name` and commits it.
+fn commit_file(root: &Path, name: &str, contents: &str, message: &str) {
+    std::fs::write(root.join(name), contents).unwrap();
+    commit_all(root, message);
+}
+
+fn since_mergebase_with_main() -> Value {
+    json!({"scm": {"mergebase-with": "main"}})
+}
+
+/// A repository on `feature` whose only difference from `main` is `changed.txt`.
+fn feature_branch_with_changed_file(root: &Path) {
+    init_git_repo(root);
+    git(root, &["checkout", "-b", "feature"]);
+    commit_file(root, "changed.txt", "changed\n", "changed");
+}
+
+fn saved_state_since(storage: &Path, project: &str) -> Value {
+    json!({"scm": {"mergebase-with": "main", "saved-state": {
+        "storage": "local",
+        "config": {"project": project, "local-storage-path": storage},
+    }}})
+}
+
+/// A repository whose `main` commit has a saved state in `storage/demo`, plus
+/// `state.txt` and `after.txt` committed on `feature`. Returns the saved
+/// state's commit id.
+fn repo_with_saved_state_on_main(root: &Path, storage: &Path) -> String {
+    init_git_repo(root);
+    let state_commit = git_output(root, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(storage.join("demo")).unwrap();
+    std::fs::write(storage.join("demo").join(&state_commit), b"saved\n").unwrap();
+    git(root, &["checkout", "-b", "feature"]);
+    commit_file(root, "state.txt", "state\n", "state");
+    commit_file(root, "after.txt", "after\n", "after");
+    state_commit
+}
 
 #[test]
 fn git_scm_query_returns_changed_files_and_scm_clock() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-query");
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
+    let (_dir, root) = temp_root();
+    feature_branch_with_changed_file(&root);
+
+    let mut state = watching(&root);
+    let response = query(
+        &mut state,
         &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    run(&root, "git", &["checkout", "-b", "feature"]);
-    std::fs::write(root.join("changed.txt"), b"changed\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "changed"]);
-
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({"fields": ["name"], "since": {"scm": {"mergebase-with": "main"}}}),
-        ],
-        "/tmp/sock",
+        json!({"fields": ["name"], "since": since_mergebase_with_main()}),
     );
 
-    assert_eq!(response[0]["files"], json!(["changed.txt"]));
-    assert_eq!(response[0]["clock"]["scm"]["mergebase-with"], "main");
-    assert!(response[0]["clock"]["scm"]["mergebase"].as_str().is_some());
+    assert_eq!(response["files"], json!(["changed.txt"]));
+    assert_eq!(response["clock"]["scm"]["mergebase-with"], "main");
+    assert!(response["clock"]["scm"]["mergebase"].as_str().is_some());
 }
 
 #[test]
 fn git_scm_query_includes_working_copy_changes() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-working-copy");
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
-        &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    run(&root, "git", &["checkout", "-b", "feature"]);
+    let (_dir, root) = temp_root();
+    init_git_repo(&root);
+    git(&root, &["checkout", "-b", "feature"]);
     std::fs::write(root.join("base.txt"), b"working\n").unwrap();
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({"fields": ["name"], "since": {"scm": {"mergebase-with": "main"}}}),
-        ],
-        "/tmp/sock",
+    let mut state = watching(&root);
+    let response = query(
+        &mut state,
+        &root,
+        json!({"fields": ["name"], "since": since_mergebase_with_main()}),
     );
 
-    assert_eq!(response[0]["files"], json!(["base.txt"]));
+    assert_eq!(response["files"], json!(["base.txt"]));
 }
 
 #[test]
 fn git_scm_query_does_not_expand_directories_for_always_include_directories() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-query-always-include-directories");
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
-        &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    run(&root, "git", &["checkout", "-b", "feature"]);
+    let (_dir, root) = temp_root();
+    init_git_repo(&root);
+    git(&root, &["checkout", "-b", "feature"]);
     std::fs::create_dir_all(root.join("adir")).unwrap();
-    std::fs::write(root.join("adir/file"), b"changed\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "add nested file"]);
+    commit_file(&root, "adir/file", "changed\n", "add nested file");
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "expression": [
-                    "anyof",
-                    ["match", "adir", "basename"],
-                    ["dirname", "adir"],
-                ],
-                "fields": ["name", "type"],
-                "since": {"scm": {"mergebase-with": "main"}},
-                "always_include_directories": true,
-            }),
-        ],
-        "/tmp/sock",
+    let mut state = watching(&root);
+    let response = query(
+        &mut state,
+        &root,
+        json!({
+            "expression": [
+                "anyof",
+                ["match", "adir", "basename"],
+                ["dirname", "adir"],
+            ],
+            "fields": ["name", "type"],
+            "since": since_mergebase_with_main(),
+            "always_include_directories": true,
+        }),
     );
 
     assert_eq!(
-        response[0]["files"],
+        response["files"],
         json!([{"name": "adir/file", "type": "f"}])
     );
 }
 
+/// Excludes the repository's own metadata from follow-up results.
+fn outside_dot_git() -> Value {
+    json!(["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]])
+}
+
 #[test]
 fn git_scm_query_uses_prior_fat_clock_for_incremental_followups_when_mergebase_is_unchanged() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-fat-clock-followup");
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
-        &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    run(&root, "git", &["checkout", "-b", "feature"]);
-    std::fs::write(root.join("changed.txt"), b"changed\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "changed"]);
+    let (_dir, root) = temp_root();
+    feature_branch_with_changed_file(&root);
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let initial = state.handle_request(
-        &[
-            json!("query"),
-            json!(root.clone()),
-            json!({"fields": ["name"], "since": {"scm": {"mergebase-with": "main"}}}),
-        ],
-        "/tmp/sock",
+    let mut state = watching(&root);
+    let initial = query(
+        &mut state,
+        &root,
+        json!({"fields": ["name"], "since": since_mergebase_with_main()}),
     );
-    let clock = initial[0]["clock"].clone();
+    let clock = initial["clock"].clone();
 
     std::fs::write(root.join("working.txt"), b"working\n").unwrap();
     assert!(state.apply_watcher_outcome_for_test(
@@ -174,149 +163,93 @@ fn git_scm_query_uses_prior_fat_clock_for_incremental_followups_when_mergebase_i
         }]),
     ));
 
-    let followup = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "fields": ["name"],
-                "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
-                "since": clock,
-            }),
-        ],
-        "/tmp/sock",
+    let followup = query(
+        &mut state,
+        &root,
+        json!({"fields": ["name"], "expression": outside_dot_git(), "since": clock}),
     );
 
-    assert_eq!(followup[0]["files"], json!(["working.txt"]));
+    assert_eq!(followup["files"], json!(["working.txt"]));
     assert_eq!(
-        followup[0]["clock"]["scm"]["mergebase-with"],
-        initial[0]["clock"]["scm"]["mergebase-with"]
+        followup["clock"]["scm"]["mergebase-with"],
+        initial["clock"]["scm"]["mergebase-with"]
     );
     assert_eq!(
-        followup[0]["clock"]["scm"]["mergebase"],
-        initial[0]["clock"]["scm"]["mergebase"]
+        followup["clock"]["scm"]["mergebase"],
+        initial["clock"]["scm"]["mergebase"]
     );
 }
 
 #[test]
 fn git_scm_query_resets_to_new_mergebase_diff_when_fat_clock_mergebase_changes() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-fat-clock-mergebase-change");
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
-        &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
+    let (_dir, root) = temp_root();
+    init_git_repo(&root);
 
-    run(&root, "git", &["checkout", "-b", "feature1"]);
+    git(&root, &["checkout", "-b", "feature1"]);
     std::fs::create_dir_all(root.join("a/b/c")).unwrap();
-    std::fs::write(root.join("a/b/c/f1"), b"f1\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "feature1"]);
+    commit_file(&root, "a/b/c/f1", "f1\n", "feature1");
 
-    run(&root, "git", &["checkout", "main"]);
-    std::fs::write(root.join("m1"), b"m1\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "main-progress"]);
-    run(&root, "git", &["checkout", "-b", "feature2"]);
-    std::fs::write(root.join("m2"), b"m2\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "feature2"]);
+    git(&root, &["checkout", "main"]);
+    commit_file(&root, "m1", "m1\n", "main-progress");
+    git(&root, &["checkout", "-b", "feature2"]);
+    commit_file(&root, "m2", "m2\n", "feature2");
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let initial = state.handle_request(
-        &[
-            json!("query"),
-            json!(root.clone()),
-            json!({
-                "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
-                "fields": ["name"],
-                "since": {"scm": {"mergebase-with": "main"}},
-            }),
-        ],
-        "/tmp/sock",
+    let mut state = watching(&root);
+    let initial = query(
+        &mut state,
+        &root,
+        json!({
+            "expression": outside_dot_git(),
+            "fields": ["name"],
+            "since": since_mergebase_with_main(),
+        }),
     );
-    let clock = initial[0]["clock"].clone();
+    let clock = initial["clock"].clone();
 
-    run(&root, "git", &["checkout", "-f", "feature1"]);
+    git(&root, &["checkout", "-f", "feature1"]);
+    let change = |path: &str, kind| FileChange {
+        path: root.join(path),
+        kind,
+    };
     assert!(state.apply_watcher_outcome_for_test(
         &root,
         WatcherOutcome::ApplyEvents(vec![
-            FileChange {
-                path: root.join("m2"),
-                kind: FileChangeKind::Delete,
-            },
-            FileChange {
-                path: root.join("a"),
-                kind: FileChangeKind::Create,
-            },
-            FileChange {
-                path: root.join("a/b"),
-                kind: FileChangeKind::Create,
-            },
-            FileChange {
-                path: root.join("a/b/c"),
-                kind: FileChangeKind::Create,
-            },
-            FileChange {
-                path: root.join("a/b/c/f1"),
-                kind: FileChangeKind::Create,
-            },
+            change("m2", FileChangeKind::Delete),
+            change("a", FileChangeKind::Create),
+            change("a/b", FileChangeKind::Create),
+            change("a/b/c", FileChangeKind::Create),
+            change("a/b/c/f1", FileChangeKind::Create),
         ]),
     ));
 
-    let followup = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
-                "fields": ["name"],
-                "since": clock,
-            }),
-        ],
-        "/tmp/sock",
+    let followup = query(
+        &mut state,
+        &root,
+        json!({"expression": outside_dot_git(), "fields": ["name"], "since": clock}),
     );
 
     assert_ne!(
-        followup[0]["clock"]["scm"]["mergebase"],
-        initial[0]["clock"]["scm"]["mergebase"]
+        followup["clock"]["scm"]["mergebase"],
+        initial["clock"]["scm"]["mergebase"]
     );
-    assert_eq!(followup[0]["files"], json!(["a/b/c/f1"]));
+    assert_eq!(followup["files"], json!(["a/b/c/f1"]));
 }
 
 #[test]
 fn git_scm_query_preserves_paths_with_surrounding_spaces() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-space-paths");
+    let (_dir, root) = temp_root();
     init_git_repo(&root);
-    run(&root, "git", &["checkout", "-b", "feature"]);
-    std::fs::write(root.join(" spaced.txt "), b"changed\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "changed"]);
+    git(&root, &["checkout", "-b", "feature"]);
+    commit_file(&root, " spaced.txt ", "changed\n", "changed");
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({"fields": ["name"], "since": {"scm": {"mergebase-with": "main"}}}),
-        ],
-        "/tmp/sock",
+    let mut state = watching(&root);
+    let response = query(
+        &mut state,
+        &root,
+        json!({"fields": ["name"], "since": since_mergebase_with_main()}),
     );
 
-    assert_eq!(response[0]["files"], json!([" spaced.txt "]));
+    assert_eq!(response["files"], json!([" spaced.txt "]));
 }
 
 // SCM command output is NUL-separated raw path bytes. Distinct non-UTF-8 names
@@ -324,53 +257,34 @@ fn git_scm_query_preserves_paths_with_surrounding_spaces() {
 // filename character rather than a directory separator.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS rejects non-UTF-8 file names")]
 fn git_scm_query_preserves_distinct_invalid_utf8_names_and_backslashes() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-byte-paths");
-    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
-    // product code runs, so this scenario only applies where they exist.
-    if !byte_paths::supported(&root) {
-        return;
-    }
+    let (_dir, root) = temp_root();
     init_git_repo(&root);
-    run(&root, "git", &["checkout", "-b", "feature"]);
+    git(&root, &["checkout", "-b", "feature"]);
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff\n").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe\n").unwrap();
     std::fs::write(root.join("back\\slash"), b"bs\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "byte paths"]);
+    commit_all(&root, "byte paths");
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({"fields": ["name"], "since": {"scm": {"mergebase-with": "main"}}}),
-        ],
-        "/tmp/sock",
+    let mut state = watching(&root);
+    let response = query(
+        &mut state,
+        &root,
+        json!({"fields": ["name"], "since": since_mergebase_with_main()}),
     );
     assert!(
-        response[0].get("error").is_none(),
-        "scm query failed: {}",
-        response[0]
+        response.get("error").is_none(),
+        "scm query failed: {response}"
     );
-    let mut names: Vec<Vec<u8>> = response[0]["files"]
+    let mut names: Vec<Vec<u8>> = response["files"]
         .as_array()
         .expect("scm query should return files")
         .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(|text| text.as_bytes().to_vec())
-                .or_else(|| watchman::protocol_value::as_byte_string(value))
-                .expect("rendered scm path")
-        })
+        .map(|value| rendered_path(value).expect("rendered scm path"))
         .collect();
     names.sort();
     assert_eq!(
@@ -386,241 +300,125 @@ fn git_scm_query_preserves_distinct_invalid_utf8_names_and_backslashes() {
 
 #[test]
 fn git_scm_query_applies_generators_to_deleted_files() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-deleted-generator");
+    let (_dir, root) = temp_root();
     init_git_repo(&root);
-    std::fs::write(root.join("deleted.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "add deleted"]);
-    run(&root, "git", &["checkout", "-b", "feature"]);
+    commit_file(&root, "deleted.txt", "base\n", "add deleted");
+    git(&root, &["checkout", "-b", "feature"]);
     std::fs::remove_file(root.join("deleted.txt")).unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "delete"]);
+    commit_all(&root, "delete");
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "fields": ["name"],
-                "path": ["unmatched"],
-                "since": {"scm": {"mergebase-with": "main"}},
-            }),
-        ],
-        "/tmp/sock",
+    let mut state = watching(&root);
+    let response = query(
+        &mut state,
+        &root,
+        json!({
+            "fields": ["name"],
+            "path": ["unmatched"],
+            "since": since_mergebase_with_main(),
+        }),
     );
 
-    assert_eq!(response[0]["files"], json!(["deleted.txt"]));
+    assert_eq!(response["files"], json!(["deleted.txt"]));
 }
 
 #[test]
 fn local_saved_state_hit_returns_metadata_and_filters_from_state_commit() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-saved-state");
-    let storage = temp_root("git-saved-state-storage");
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
+    let (_dir, root) = temp_root();
+    let (_storage_dir, storage) = temp_root();
+    let state_commit = repo_with_saved_state_on_main(&root, &storage);
+
+    let mut state = watching(&root);
+    let response = query(
+        &mut state,
         &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    let state_commit = run_output(&root, "git", &["rev-parse", "HEAD"]);
-    std::fs::create_dir_all(storage.join("demo")).unwrap();
-    std::fs::write(storage.join("demo").join(&state_commit), b"saved\n").unwrap();
-    run(&root, "git", &["checkout", "-b", "feature"]);
-    std::fs::write(root.join("state.txt"), b"state\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "state"]);
-    std::fs::write(root.join("after.txt"), b"after\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "after"]);
-
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "fields": ["name"],
-                "since": {"scm": {"mergebase-with": "main", "saved-state": {
-                    "storage": "local",
-                    "config": {"project": "demo", "local-storage-path": storage},
-                }}}
-            }),
-        ],
-        "/tmp/sock",
+        json!({"fields": ["name"], "since": saved_state_since(&storage, "demo")}),
     );
 
-    assert_eq!(response[0]["files"], json!(["after.txt", "state.txt"]));
-    assert_eq!(response[0]["saved-state-info"]["commit-id"], state_commit);
+    assert_eq!(response["files"], json!(["after.txt", "state.txt"]));
+    assert_eq!(response["saved-state-info"]["commit-id"], state_commit);
     assert_eq!(
-        response[0]["clock"]["scm"]["saved-state"]["commit-id"],
+        response["clock"]["scm"]["saved-state"]["commit-id"],
         state_commit
     );
 }
 
+/// The direct witness for a saved-state miss: the query falls back to the
+/// normal result set, reports the miss, and the clock records the storage.
 #[test]
 fn missing_saved_state_falls_back_to_normal_query_results() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-saved-state-miss");
-    let storage = temp_root("git-saved-state-miss-storage");
+    let (_dir, root) = temp_root();
+    let (_storage_dir, storage) = temp_root();
     std::fs::create_dir_all(storage.join("demo")).unwrap();
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
+    feature_branch_with_changed_file(&root);
+
+    let mut state = watching(&root);
+    let response = query(
+        &mut state,
         &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    run(&root, "git", &["checkout", "-b", "feature"]);
-    std::fs::write(root.join("changed.txt"), b"changed\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "changed"]);
-
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "fields": ["name"],
-                "expression": ["name", "base.txt", "wholename"],
-                "since": {"scm": {"mergebase-with": "main", "saved-state": {
-                    "storage": "local",
-                    "config": {"project": "demo", "local-storage-path": storage},
-                }}}
-            }),
-        ],
-        "/tmp/sock",
+        json!({
+            "fields": ["name"],
+            "expression": ["name", "base.txt", "wholename"],
+            "since": saved_state_since(&storage, "demo"),
+        }),
     );
 
-    assert_eq!(response[0]["files"], json!(["base.txt"]));
+    assert_eq!(response["files"], json!(["base.txt"]));
     assert_eq!(
-        response[0]["saved-state-info"]["error"],
+        response["saved-state-info"]["error"],
         "No suitable saved state found"
     );
+    assert_eq!(response["clock"]["scm"]["saved-state"]["storage"], "local");
 }
 
 #[test]
 fn saved_state_query_omit_changed_files_returns_empty_files_on_hit_and_miss() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-saved-state-omit-changed-files");
-    let storage = temp_root("git-saved-state-omit-changed-files-storage");
-    std::fs::create_dir_all(storage.join("demo")).unwrap();
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
+    let (_dir, root) = temp_root();
+    let (_storage_dir, storage) = temp_root();
+    let state_commit = repo_with_saved_state_on_main(&root, &storage);
+
+    let mut state = watching(&root);
+    let hit = query(
+        &mut state,
         &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
+        json!({
+            "fields": ["name"],
+            "omit_changed_files": true,
+            "since": saved_state_since(&storage, "demo"),
+        }),
     );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    let state_commit = run_output(&root, "git", &["rev-parse", "HEAD"]);
-    std::fs::write(storage.join("demo").join(&state_commit), b"saved\n").unwrap();
-    run(&root, "git", &["checkout", "-b", "feature"]);
-    std::fs::write(root.join("state.txt"), b"state\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "state"]);
-    std::fs::write(root.join("after.txt"), b"after\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "after"]);
-
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-
-    let hit = state.handle_request(
-        &[
-            json!("query"),
-            json!(root.clone()),
-            json!({
-                "fields": ["name"],
-                "omit_changed_files": true,
-                "since": {"scm": {"mergebase-with": "main", "saved-state": {
-                    "storage": "local",
-                    "config": {"project": "demo", "local-storage-path": storage},
-                }}}
-            }),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(hit[0]["files"], json!([]));
-    assert_eq!(hit[0]["saved-state-info"]["commit-id"], state_commit);
+    assert_eq!(hit["files"], json!([]));
+    assert_eq!(hit["saved-state-info"]["commit-id"], state_commit);
     assert_eq!(
-        hit[0]["clock"]["scm"]["saved-state"]["commit-id"],
+        hit["clock"]["scm"]["saved-state"]["commit-id"],
         state_commit
     );
 
-    let miss = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "fields": ["name"],
-                "omit_changed_files": true,
-                "since": {"scm": {"mergebase-with": "main", "saved-state": {
-                    "storage": "local",
-                    "config": {"project": "missing", "local-storage-path": storage},
-                }}}
-            }),
-        ],
-        "/tmp/sock",
+    let miss = query(
+        &mut state,
+        &root,
+        json!({
+            "fields": ["name"],
+            "omit_changed_files": true,
+            "since": saved_state_since(&storage, "missing"),
+        }),
     );
-    assert_eq!(miss[0]["files"], json!([]));
+    assert_eq!(miss["files"], json!([]));
     assert_eq!(
-        miss[0]["saved-state-info"]["error"],
+        miss["saved-state-info"]["error"],
         "No suitable saved state found"
     );
 }
 
 #[test]
 fn local_saved_state_honors_project_metadata_and_max_commits_limit() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-saved-state-metadata");
-    let storage = temp_root("git-saved-state-metadata-storage");
+    let (_dir, root) = temp_root();
+    let (_storage_dir, storage) = temp_root();
     let metadata = "linux-x86_64";
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
-        &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    let mergebase_commit = run_output(&root, "git", &["rev-parse", "HEAD"]);
-
-    run(&root, "git", &["checkout", "-b", "feature"]);
-    std::fs::write(root.join("state.txt"), b"state\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "state"]);
-
-    std::fs::write(root.join("after.txt"), b"after\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "after"]);
+    init_git_repo(&root);
+    let mergebase_commit = git_output(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["checkout", "-b", "feature"]);
+    commit_file(&root, "state.txt", "state\n", "state");
+    commit_file(&root, "after.txt", "after\n", "after");
 
     std::fs::create_dir_all(storage.join("demo")).unwrap();
     std::fs::write(
@@ -631,158 +429,49 @@ fn local_saved_state_honors_project_metadata_and_max_commits_limit() {
     )
     .unwrap();
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let mut state = watching(&root);
+    let with_max_commits = |max_commits: u64| {
+        json!({
+            "fields": ["name"],
+            "since": {"scm": {"mergebase-with": "main", "saved-state": {
+                "storage": "local",
+                "config": {
+                    "project": "demo",
+                    "local-storage-path": storage,
+                    "project-metadata": metadata,
+                    "max-commits": max_commits,
+                },
+            }}}
+        })
+    };
 
-    let limited = state.handle_request(
-        &[
-            json!("query"),
-            json!(root.clone()),
-            json!({
-                "fields": ["name"],
-                "since": {"scm": {"mergebase-with": "main", "saved-state": {
-                    "storage": "local",
-                    "config": {
-                        "project": "demo",
-                        "local-storage-path": storage,
-                        "project-metadata": metadata,
-                        "max-commits": 1,
-                    },
-                }}}
-            }),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(limited[0]["files"], json!(["after.txt", "state.txt"]));
-    assert_eq!(
-        limited[0]["saved-state-info"]["commit-id"],
-        mergebase_commit
-    );
+    let limited = query(&mut state, &root, with_max_commits(1));
+    assert_eq!(limited["files"], json!(["after.txt", "state.txt"]));
+    assert_eq!(limited["saved-state-info"]["commit-id"], mergebase_commit);
 
-    let missing_due_to_limit = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "fields": ["name"],
-                "expression": ["name", "base.txt", "wholename"],
-                "since": {"scm": {"mergebase-with": "main", "saved-state": {
-                    "storage": "local",
-                    "config": {
-                        "project": "demo",
-                        "local-storage-path": storage,
-                        "project-metadata": metadata,
-                        "max-commits": 0,
-                    },
-                }}}
-            }),
-        ],
-        "/tmp/sock",
-    );
+    let invalid_limit = query(&mut state, &root, with_max_commits(0));
     assert_eq!(
-        missing_due_to_limit[0]["error"],
+        invalid_limit["error"],
         "'max-commits' must be a positive integer"
     );
 }
 
 #[test]
 fn scm_subscribe_initial_unilateral_includes_changed_files() {
-    if !tool_available("git") {
-        return;
-    }
-    let root = temp_root("git-scm-subscribe");
-    run(&root, "git", &["init", "-b", "main"]);
-    run(
-        &root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(&root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "base"]);
-    run(&root, "git", &["checkout", "-b", "feature"]);
-    std::fs::write(root.join("changed.txt"), b"changed\n").unwrap();
-    run(&root, "git", &["add", "."]);
-    run(&root, "git", &["commit", "-m", "changed"]);
+    let (_dir, root) = temp_root();
+    feature_branch_with_changed_file(&root);
 
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let mut state = watching(&root);
     let response = state.handle_request(
         &[
             json!("subscribe"),
             json!(root),
             json!("scm-sub"),
-            json!({"fields": ["name"], "since": {"scm": {"mergebase-with": "main"}}}),
+            json!({"fields": ["name"], "since": since_mergebase_with_main()}),
         ],
         "/tmp/sock",
     );
 
     assert_eq!(response[0]["subscribe"], "scm-sub");
     assert_eq!(response[1]["files"], json!(["changed.txt"]));
-}
-
-fn tool_available(program: &str) -> bool {
-    scm_command(program, std::env::temp_dir().as_path())
-        .arg("--version")
-        .output()
-        .is_ok()
-}
-
-fn init_git_repo(root: &std::path::Path) {
-    run(root, "git", &["init", "-b", "main"]);
-    run(
-        root,
-        "git",
-        &["config", "user.email", "watchman@example.com"],
-    );
-    run(root, "git", &["config", "user.name", "Watchman Test"]);
-    std::fs::write(root.join("base.txt"), b"base\n").unwrap();
-    run(root, "git", &["add", "."]);
-    run(root, "git", &["commit", "-m", "base"]);
-}
-
-fn run(cwd: &std::path::Path, program: &str, args: &[&str]) {
-    let output = scm_command(program, cwd).args(args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{program} {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn run_output(cwd: &std::path::Path, program: &str, args: &[&str]) -> String {
-    let output = scm_command(program, cwd).args(args).output().unwrap();
-    assert!(output.status.success());
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn scm_command(program: &str, cwd: &std::path::Path) -> Command {
-    let mut command = if program == "git" {
-        Command::new("/usr/bin/git")
-    } else {
-        Command::new(program)
-    };
-    command.current_dir(cwd);
-    if program == "git" {
-        command.env_clear();
-        command.env("PATH", "/usr/bin:/bin");
-        command.env("HOME", cwd);
-        command.env("XDG_CONFIG_HOME", cwd.join(".config"));
-        command.env("GIT_CONFIG_NOSYSTEM", "1");
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-        command.env("GIT_PAGER", "cat");
-    }
-    command
-}
-
-fn temp_root(name: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "watchman-server-scm-integration-{}-{}",
-        std::process::id(),
-        name
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    root
 }

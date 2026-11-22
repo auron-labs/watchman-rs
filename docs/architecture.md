@@ -56,8 +56,7 @@ for discovery, limits, and recovery behavior.
 - `audit` compares Watchman output with the filesystem.
 - `diag` collects shareable health and failure summaries from a running Watchman
   installation without emitting raw local state.
-- `rage` is retained only as a Facebook-build legacy entry point; other builds
-  direct users to `diag`.
+- `rage` is a legacy entry point that redirects users to `diag`.
 
 ### BSER
 

@@ -7,7 +7,7 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub(crate) struct DaemonDiagnostics {
@@ -42,7 +42,7 @@ impl DaemonDiagnostics {
         if started == 0 {
             return 0.0;
         }
-        monotonic_nanos().saturating_sub(started) as f64 / 1_000_000.0
+        Duration::from_nanos(monotonic_nanos().saturating_sub(started)).as_secs_f64() * 1_000.0
     }
 }
 
@@ -56,25 +56,18 @@ impl Drop for ConnectionGuard<'_> {
     }
 }
 
-pub(crate) fn process_thread_count() -> (Option<usize>, &'static str) {
+/// Number of threads in this process, where the OS exposes it (procfs on Linux).
+pub(crate) fn process_thread_count() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
-        let count = std::fs::read_dir("/proc/self/task")
+        std::fs::read_dir("/proc/self/task")
             .ok()
-            .map(|threads| threads.filter_map(Result::ok).count());
-        (
-            count,
-            if count.is_some() {
-                "procfs"
-            } else {
-                "unavailable"
-            },
-        )
+            .map(|threads| threads.filter_map(Result::ok).count())
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        (None, "unavailable")
+        None
     }
 }
 
@@ -85,5 +78,6 @@ fn monotonic_nanos() -> u64 {
         .elapsed()
         .as_nanos()
         .max(1)
-        .min(u64::MAX as u128) as u64
+        .try_into()
+        .unwrap_or(u64::MAX)
 }

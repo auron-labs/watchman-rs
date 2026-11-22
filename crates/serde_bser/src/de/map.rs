@@ -10,9 +10,8 @@ use serde::forward_to_deserialize_any;
 
 use super::Deserializer;
 use super::read::DeRead;
-use super::reentrant::ReentrantGuard;
-use crate::errors::*;
-use crate::header::*;
+use crate::errors::{Error, Result};
+use crate::header::{BSER_BYTESTRING, BSER_UTF8STRING};
 
 pub struct MapAccess<'a, R> {
     de: &'a mut Deserializer<R>,
@@ -23,10 +22,7 @@ impl<'a, 'de, R> MapAccess<'a, R>
 where
     R: 'a + DeRead<'de>,
 {
-    /// Create a new `MapAccess`.
-    ///
-    /// `_guard` makes sure the caller is accounting for the recursion limit.
-    pub fn new(de: &'a mut Deserializer<R>, nitems: usize, _guard: &ReentrantGuard) -> Self {
+    pub fn new(de: &'a mut Deserializer<R>, nitems: usize) -> Self {
         MapAccess {
             de,
             remaining: nitems,
@@ -67,7 +63,7 @@ struct MapKey<'a, R> {
     de: &'a mut Deserializer<R>,
 }
 
-impl<'a, 'de, R> de::Deserializer<'de> for MapKey<'a, R>
+impl<'de, R> de::Deserializer<'de> for MapKey<'_, R>
 where
     R: DeRead<'de>,
 {

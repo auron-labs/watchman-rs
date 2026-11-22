@@ -12,7 +12,9 @@
 
 pub mod backend;
 pub mod config;
-pub mod fake_backend;
+mod event_queue;
+#[cfg(test)]
+mod fake_backend;
 pub mod logging;
 pub mod monitor;
 pub mod notify_backend;

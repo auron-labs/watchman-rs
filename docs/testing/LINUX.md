@@ -390,11 +390,11 @@ daemon resources so a helper leak cannot be hidden in aggregate measurements.
 
 ## 10. Expand fuzzing and packaged acceptance
 
-Run the existing bounded fuzz regressions explicitly:
+Run the existing bounded codec fuzz regression explicitly (the corrupted-frame
+framing check runs in the normal `watchman-client` suite):
 
 ```sh
 mise exec -- cargo test --locked -p serde_bser --lib bounded_codec_fuzz_regression -- --ignored
-mise exec -- cargo test --locked -p watchman-client --test framing bounded_framing_fuzz_regression -- --ignored
 ```
 
 Then add longer, time-bounded campaigns for BSER/framing boundaries, fragmented

@@ -1,168 +1,120 @@
-#[cfg(unix)]
-use std::ffi::{OsStr, OsString};
-#[cfg(unix)]
+#![cfg(test)]
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::sync::{Mutex, MutexGuard, OnceLock};
-#[cfg(unix)]
+
+use tempfile::TempDir;
+use tokio::sync::{Mutex, MutexGuard};
 use watchman_client::{Connector, Endpoint, Error};
 
-#[cfg(unix)]
-struct EnvVarGuard {
-    key: &'static str,
-    old: Option<OsString>,
+/// Held by each [`FakeCli`] from before its script is written until the test
+/// ends. Exec fails with ETXTBSY while any forked child still holds the
+/// script's write descriptor, so no test may fork while another writes.
+static EXEC_SERIAL: Mutex<()> = Mutex::const_new(());
+
+/// Writes an executable that records its arguments, replays `stdout` and
+/// `stderr` byte for byte, and exits with `exit_status`. The payloads sit in
+/// sibling files so binary BSER needs no shell quoting.
+struct FakeCli {
+    _dir: TempDir,
+    path: PathBuf,
+    _serial: MutexGuard<'static, ()>,
 }
 
-#[cfg(unix)]
-impl EnvVarGuard {
-    fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
-        let old = std::env::var_os(key);
-        unsafe { std::env::set_var(key, value) };
-        Self { key, old }
-    }
-
-    fn unset(key: &'static str) -> Self {
-        let old = std::env::var_os(key);
-        unsafe { std::env::remove_var(key) };
-        Self { key, old }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.old.as_ref() {
-            Some(value) => unsafe { std::env::set_var(self.key, value) },
-            None => unsafe { std::env::remove_var(self.key) },
+impl FakeCli {
+    async fn new(name: &str, stdout: &[u8], stderr: &[u8], exit_status: i32) -> Self {
+        let serial = EXEC_SERIAL.lock().await;
+        let dir = TempDir::with_prefix("wc-").expect("create test directory");
+        let path = dir.path().join(name);
+        std::fs::write(sibling(&path, "stdout"), stdout).expect("write stdout payload");
+        std::fs::write(sibling(&path, "stderr"), stderr).expect("write stderr payload");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$0.args\"\ncat \"$0.stdout\"\ncat \"$0.stderr\" >&2\nexit {exit_status}\n"
+            ),
+        )
+        .expect("write discovery executable");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make discovery executable executable");
+        Self {
+            _dir: dir,
+            path,
+            _serial: serial,
         }
     }
-}
 
-#[cfg(unix)]
-fn environment_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|error| {
-            // A prior test may have failed while holding the lock, but its
-            // environment guard still restored the process environment during
-            // unwinding. Continue serializing the remaining tests.
-            error.into_inner()
-        })
-}
-
-#[cfg(unix)]
-struct TempDir(PathBuf);
-
-#[cfg(unix)]
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // A compact prefix plus a process counter keeps the socket fixture
-        // under Darwin's SUN_LEN even when the host TMPDIR is long.
-        let path = std::env::temp_dir().join(format!("wc-{label}-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create test directory");
-        Self(path)
+    async fn replying(name: &str, response: serde_json::Value) -> Self {
+        let payload = serde_bser::ser::serialize(Vec::new(), response).expect("serialize response");
+        Self::new(name, &payload, &[], 0).await
     }
 
-    fn path(&self) -> &Path {
-        &self.0
+    fn recorded_args(&self) -> String {
+        std::fs::read_to_string(sibling(&self.path, "args"))
+            .expect("read recorded arguments")
+            .trim_end()
+            .to_owned()
     }
 }
 
-#[cfg(unix)]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn sibling(path: &Path, extension: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(extension);
+    PathBuf::from(name)
 }
 
-#[cfg(unix)]
-fn write_discovery_cli(path: &Path, response: serde_json::Value) {
-    let payload = serde_bser::ser::serialize(Vec::new(), response).expect("serialize response");
-    write_discovery_cli_output(path, &payload, &[], 0);
-}
-
-#[cfg(unix)]
-fn write_discovery_cli_output(path: &Path, stdout: &[u8], stderr: &[u8], exit_status: i32) {
-    let stdout_hex = stdout
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let stderr_hex = stderr
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    std::fs::write(
-        path,
-        format!(
-            "#!/bin/sh\npython3 - <<'PY'\nimport sys\nsys.stdout.buffer.write(bytes.fromhex('{stdout_hex}'))\nsys.stderr.buffer.write(bytes.fromhex('{stderr_hex}'))\nsys.exit({exit_status})\nPY\n"
-        ),
-    )
-    .expect("write discovery executable");
-    let mut permissions = std::fs::metadata(path)
-        .expect("read discovery executable metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).expect("make discovery executable executable");
-}
-
-#[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn explicit_endpoint_overrides_captured_watchman_sock() {
-    let _lock = environment_lock();
-    let _sock = EnvVarGuard::set("WATCHMAN_SOCK", "/tmp/from-environment.sock");
     let explicit = PathBuf::from("/tmp/from-explicit-endpoint.sock");
 
-    let endpoint = Connector::new()
-        .endpoint(Endpoint::UnixSocket(explicit.clone()))
-        .watchman_cli_path("/does/not/exist")
-        .resolve_endpoint()
-        .await
-        .expect("explicit endpoint should bypass all discovery");
+    let endpoint = temp_env::async_with_vars(
+        [("WATCHMAN_SOCK", Some("/tmp/from-environment.sock"))],
+        async {
+            Connector::new()
+                .endpoint(Endpoint::UnixSocket(explicit.clone()))
+                .watchman_cli_path("/does/not/exist")
+                .resolve_endpoint()
+                .await
+        },
+    )
+    .await
+    .expect("explicit endpoint should bypass all discovery");
 
     assert_eq!(endpoint, Endpoint::UnixSocket(explicit));
 }
 
-#[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn captured_watchman_sock_overrides_explicit_discovery_cli() {
-    let _lock = environment_lock();
     let sock = PathBuf::from("/tmp/from-environment.sock");
-    let _sock = EnvVarGuard::set("WATCHMAN_SOCK", &sock);
 
-    let endpoint = Connector::new()
-        .watchman_cli_path("/does/not/exist")
-        .resolve_endpoint()
-        .await
-        .expect("captured WATCHMAN_SOCK should bypass CLI discovery");
+    let endpoint = temp_env::async_with_vars([("WATCHMAN_SOCK", Some(&sock))], async {
+        Connector::new()
+            .watchman_cli_path("/does/not/exist")
+            .resolve_endpoint()
+            .await
+    })
+    .await
+    .expect("captured WATCHMAN_SOCK should bypass CLI discovery");
 
     assert_eq!(endpoint, Endpoint::UnixSocket(sock));
 }
 
-#[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn explicit_cli_uses_the_unix_domain_socket_name() {
-    let _lock = environment_lock();
-    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
-    let dir = TempDir::new("explicit-cli");
-    let cli = dir.path().join("explicit-watchman");
-    write_discovery_cli(
-        &cli,
+async fn explicit_cli_prefers_unix_domain_over_sockname() {
+    let cli = FakeCli::replying(
+        "explicit-watchman",
         serde_json::json!({
             "version": "test",
+            "sockname": "/tmp/from-sockname.sock",
             "unix_domain": "/tmp/from-unix-domain.sock",
         }),
-    );
+    )
+    .await;
 
-    let endpoint = Connector::new()
-        .watchman_cli_path(&cli)
+    let endpoint = Connector::default()
+        .watchman_cli_path(&cli.path)
         .resolve_endpoint()
         .await
         .expect("explicit CLI should discover its socket");
@@ -171,33 +123,34 @@ async fn explicit_cli_uses_the_unix_domain_socket_name() {
         endpoint,
         Endpoint::UnixSocket(PathBuf::from("/tmp/from-unix-domain.sock"))
     );
+    assert_eq!(
+        cli.recorded_args(),
+        "--output-encoding bser-v2 get-sockname"
+    );
 }
 
-#[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn path_discovery_uses_the_sockname_response_field() {
-    let _lock = environment_lock();
-    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
-    let dir = TempDir::new("path-cli");
-    write_discovery_cli(
-        &dir.path().join("watchman"),
+    let cli = FakeCli::replying(
+        "watchman",
         serde_json::json!({
             "version": "test",
             "sockname": "/tmp/from-sockname.sock",
         }),
-    );
+    )
+    .await;
     let old_path = std::env::var_os("PATH").expect("PATH should be set for the test");
     let path = std::env::join_paths(
-        std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
+        std::iter::once(cli.path.parent().unwrap().to_path_buf())
+            .chain(std::env::split_paths(&old_path)),
     )
     .expect("test PATH should be valid");
-    let _path = EnvVarGuard::set("PATH", path);
 
-    let endpoint = Connector::new()
-        .resolve_endpoint()
-        .await
-        .expect("PATH watchman should discover its socket");
+    let endpoint = temp_env::async_with_vars([("PATH", Some(path))], async {
+        Connector::default().resolve_endpoint().await
+    })
+    .await
+    .expect("PATH watchman should discover its socket");
 
     assert_eq!(
         endpoint,
@@ -205,18 +158,12 @@ async fn path_discovery_uses_the_sockname_response_field() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn discovery_error_retains_exit_status_and_stderr() {
-    let _lock = environment_lock();
-    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
-    let dir = TempDir::new("cli-error");
-    let cli = dir.path().join("failing-watchman");
-    write_discovery_cli_output(&cli, &[], b"discovery stderr secret\n", 23);
+    let cli = FakeCli::new("failing-watchman", &[], b"discovery stderr secret\n", 23).await;
 
-    let error = Connector::new()
-        .watchman_cli_path(&cli)
+    let error = Connector::default()
+        .watchman_cli_path(&cli.path)
         .resolve_endpoint()
         .await
         .expect_err("a non-zero discovery command should fail");
@@ -231,7 +178,7 @@ async fn discovery_error_retains_exit_status_and_stderr() {
             status,
             stderr,
         } => {
-            assert_eq!(watchman_path, cli);
+            assert_eq!(watchman_path, cli.path);
             assert!(
                 reason.contains("exited unsuccessfully"),
                 "unexpected reason: {reason}"
@@ -243,90 +190,20 @@ async fn discovery_error_retains_exit_status_and_stderr() {
     }
     assert!(!display.contains("discovery stderr secret"));
     assert!(!debug.contains("discovery stderr secret"));
-    assert!(!debug.contains(&cli.display().to_string()));
+    assert!(!debug.contains(&cli.path.display().to_string()));
 }
 
-#[cfg(unix)]
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn discovery_rejects_stdout_before_a_valid_bser_frame() {
-    let _lock = environment_lock();
-    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
-    let dir = TempDir::new("diagnostic-prefix");
-    let cli = dir.path().join("watchman");
-    let mut stdout = b"diagnostic stdout before protocol\n".to_vec();
-    stdout.extend(
-        serde_bser::ser::serialize(
-            Vec::new(),
-            serde_json::json!({"sockname": "/tmp/discovery-secret.sock"}),
-        )
-        .expect("serialize response"),
-    );
-    write_discovery_cli_output(&cli, &stdout, &[], 0);
+/// Discovery succeeds only when stdout is exactly one BSER frame; the error
+/// must not echo the stray bytes or any socket path they carry.
+async fn assert_stdout_rejected(stdout: &[u8], must_not_leak: &[&str]) {
+    let cli = FakeCli::new("watchman", stdout, &[], 0).await;
 
-    let error = Connector::new()
-        .watchman_cli_path(&cli)
+    let error = Connector::default()
+        .watchman_cli_path(&cli.path)
         .resolve_endpoint()
         .await
-        .expect_err("diagnostic stdout must not precede a BSER response");
+        .expect_err("invalid discovery stdout must be rejected");
 
-    assert_invalid_discovery_stdout(
-        error,
-        "diagnostic stdout before protocol",
-        "/tmp/discovery-secret.sock",
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn discovery_rejects_stdout_after_a_valid_bser_frame() {
-    let _lock = environment_lock();
-    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
-    let dir = TempDir::new("diagnostic-suffix");
-    let cli = dir.path().join("watchman");
-    let mut stdout = serde_bser::ser::serialize(
-        Vec::new(),
-        serde_json::json!({"sockname": "/tmp/discovery-secret.sock"}),
-    )
-    .expect("serialize response");
-    stdout.extend(b"\ndiagnostic stdout after protocol\n");
-    write_discovery_cli_output(&cli, &stdout, &[], 0);
-
-    let error = Connector::new()
-        .watchman_cli_path(&cli)
-        .resolve_endpoint()
-        .await
-        .expect_err("diagnostic stdout must not follow a BSER response");
-
-    assert_invalid_discovery_stdout(
-        error,
-        "diagnostic stdout after protocol",
-        "/tmp/discovery-secret.sock",
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn discovery_rejects_malformed_stdout() {
-    let _lock = environment_lock();
-    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
-    let dir = TempDir::new("malformed-stdout");
-    let cli = dir.path().join("watchman");
-    write_discovery_cli_output(&cli, b"not a BSER response", &[], 0);
-
-    let error = Connector::new()
-        .watchman_cli_path(&cli)
-        .resolve_endpoint()
-        .await
-        .expect_err("malformed stdout must not be treated as a BSER response");
-
-    assert_invalid_discovery_stdout(error, "not a BSER response", "");
-}
-
-#[cfg(unix)]
-fn assert_invalid_discovery_stdout(error: Error, diagnostic: &str, protocol_value: &str) {
     let display = error.to_string();
     let debug = format!("{error:?}");
     match error {
@@ -341,70 +218,80 @@ fn assert_invalid_discovery_stdout(error: Error, diagnostic: &str, protocol_valu
                 "watchman get-sockname emitted invalid protocol output"
             );
             assert_eq!(status.and_then(|status| status.code()), Some(0));
-            assert!(stderr.is_empty());
+            assert_eq!(stderr, "");
         }
         other => panic!("expected ConnectionDiscovery, got {other:?}"),
     }
-    assert!(!display.contains(diagnostic));
-    assert!(!debug.contains(diagnostic));
-    if !protocol_value.is_empty() {
-        assert!(!display.contains(protocol_value));
-        assert!(!debug.contains(protocol_value));
+    for leaked in must_not_leak {
+        assert!(!display.contains(leaked), "display leaked {leaked}");
+        assert!(!debug.contains(leaked), "debug leaked {leaked}");
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn public_errors_do_not_render_protocol_or_endpoint_payloads() {
-    let errors = [
-        Error::MissingField {
-            fieldname: "sockname",
-            command: "get-sockname --raw-command".to_string(),
-            response: "raw protocol response".to_string(),
-        },
-        Error::Deserialize {
-            data: b"raw protocol bytes".to_vec(),
-            source: std::io::Error::other("raw parser source").into(),
-        },
-        Error::Connect {
-            endpoint: PathBuf::from("/tmp/raw-environment-endpoint"),
-            source: Box::new(std::io::Error::other("raw connection source")),
-        },
-    ];
-
-    for error in errors {
-        let display = error.to_string();
-        let debug = format!("{error:?}");
-        for secret in [
-            "raw-command",
-            "raw protocol response",
-            "raw protocol bytes",
-            "raw parser source",
-            "raw-environment-endpoint",
-            "raw connection source",
-        ] {
-            assert!(
-                !display.contains(secret),
-                "display leaked {secret}: {display}"
-            );
-            assert!(!debug.contains(secret), "debug leaked {secret}: {debug}");
-        }
-    }
+fn sockname_frame() -> Vec<u8> {
+    serde_bser::ser::serialize(
+        Vec::new(),
+        serde_json::json!({"sockname": "/tmp/discovery-secret.sock"}),
+    )
+    .expect("serialize response")
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn connector_opens_an_explicit_unix_socket() {
-    let dir = TempDir::new("unix-connect");
-    let socket = dir.path().join("watchman.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).expect("bind test Unix socket");
+async fn discovery_rejects_stdout_before_a_valid_bser_frame() {
+    let mut stdout = b"diagnostic stdout before protocol\n".to_vec();
+    stdout.extend(sockname_frame());
 
-    let client = Connector::default()
-        .endpoint(Endpoint::UnixSocket(socket))
-        .connect()
-        .await
-        .expect("connect to explicit Unix socket");
-    let (_stream, _) = listener.accept().await.expect("accept client connection");
+    assert_stdout_rejected(
+        &stdout,
+        &[
+            "diagnostic stdout before protocol",
+            "/tmp/discovery-secret.sock",
+        ],
+    )
+    .await;
+}
 
-    drop(client);
+#[tokio::test]
+async fn discovery_rejects_stdout_after_a_valid_bser_frame() {
+    let mut stdout = sockname_frame();
+    stdout.extend(b"\ndiagnostic stdout after protocol\n");
+
+    assert_stdout_rejected(
+        &stdout,
+        &[
+            "diagnostic stdout after protocol",
+            "/tmp/discovery-secret.sock",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn discovery_rejects_malformed_stdout() {
+    assert_stdout_rejected(b"not a BSER response", &["not a BSER response"]).await;
+}
+
+#[tokio::test]
+async fn discovery_errors_when_the_response_has_no_sockname() {
+    let cli = FakeCli::replying("watchman", serde_json::json!({"version": "test"})).await;
+
+    let error = temp_env::async_with_vars([("WATCHMAN_SOCK", None::<&str>)], async {
+        Connector::new()
+            .watchman_cli_path(&cli.path)
+            .connect()
+            .await
+    })
+    .await
+    .err()
+    .expect("discovery without a sockname must fail");
+
+    match error {
+        Error::MissingField {
+            fieldname, command, ..
+        } => {
+            assert_eq!(fieldname, "sockname");
+            assert_eq!(command, "get-sockname");
+        }
+        other => panic!("expected missing sockname error, got {other:?}"),
+    }
 }

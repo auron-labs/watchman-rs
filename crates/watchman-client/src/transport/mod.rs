@@ -28,7 +28,6 @@ pub(crate) trait ReadWriteStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T> ReadWriteStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
-/// Establish a stream for a platform-native Watchman endpoint.
 pub(crate) async fn connect(endpoint: Endpoint) -> Result<Box<dyn ReadWriteStream>, Error> {
     #[cfg(unix)]
     let stream = match endpoint {

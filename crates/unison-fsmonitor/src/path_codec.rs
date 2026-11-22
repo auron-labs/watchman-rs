@@ -1,65 +1,62 @@
 use std::path::{Path, PathBuf};
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode, percent_encode};
+
 use crate::protocol::ProtocolError;
 
-const fn is_unescaped(byte: u8) -> bool {
-    matches!(byte,
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' |
-        b'-' | b'_' | b'.' | b'~' | b'!' | b'*' | b'\'' | b'(' | b')' |
-        b';' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'/' | b'?' |
-        b'#' | b'[' | b']'
-    )
-}
+/// Everything except alphanumerics, `-_.~` and the URI reserved characters
+/// `!*'();:@&=+$,/?#[]`, which the helper has always sent literally. The set
+/// is part of the wire format: escaping more would change every path sent.
+const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b'!')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b';')
+    .remove(b':')
+    .remove(b'@')
+    .remove(b'&')
+    .remove(b'=')
+    .remove(b'+')
+    .remove(b'$')
+    .remove(b',')
+    .remove(b'/')
+    .remove(b'?')
+    .remove(b'#')
+    .remove(b'[')
+    .remove(b']');
 
 /// Percent-encode a V1 protocol argument without assuming UTF-8.
 pub fn encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut encoded = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        if is_unescaped(byte) {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push('%');
-            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-    }
-    encoded
+    percent_encode(bytes, ESCAPED).to_string()
 }
 
-/// Decode one V1 protocol argument.
+/// Decode one V1 protocol argument. Unlike `percent_decode`, a `%` that is
+/// not followed by two hex digits is an error rather than a literal.
 pub fn decode(value: &[u8]) -> Result<Vec<u8>, ProtocolError> {
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut index = 0;
-    while index < value.len() {
-        if value[index] != b'%' {
-            decoded.push(value[index]);
-            index += 1;
-            continue;
+    let mut rest = value;
+    while let Some(percent) = rest.iter().position(|&byte| byte == b'%') {
+        match rest.get(percent + 1..percent + 3) {
+            Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                rest = &rest[percent + 3..];
+            }
+            _ => return Err(ProtocolError::InvalidEncoding),
         }
-        let high = *value.get(index + 1).ok_or(ProtocolError::InvalidEncoding)?;
-        let low = *value.get(index + 2).ok_or(ProtocolError::InvalidEncoding)?;
-        decoded.push((hex(high)? << 4) | hex(low)?);
-        index += 3;
     }
-    Ok(decoded)
-}
-
-fn hex(byte: u8) -> Result<u8, ProtocolError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(ProtocolError::InvalidEncoding),
-    }
+    Ok(percent_decode(value).collect())
 }
 
 /// Convert a decoded protocol argument into a native path without loss.
 #[cfg(unix)]
-pub fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+pub fn path_from_bytes(bytes: Vec<u8>) -> Result<PathBuf, ProtocolError> {
     use std::os::unix::ffi::OsStringExt;
 
-    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
 /// Windows protocol paths are Unicode. Reject invalid UTF-8 rather than
@@ -71,36 +68,66 @@ pub fn path_from_bytes(bytes: Vec<u8>) -> Result<PathBuf, ProtocolError> {
         .map_err(|_| ProtocolError::InvalidPath)
 }
 
-/// Obtain native bytes for an outgoing protocol path.
 #[cfg(unix)]
-pub fn path_to_bytes(path: &Path) -> Vec<u8> {
+pub fn path_to_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
     use std::os::unix::ffi::OsStrExt;
 
-    path.as_os_str().as_bytes().to_vec()
+    Ok(path.as_os_str().as_bytes().to_vec())
 }
 
+/// Unison paths always use '/' separators, so a PathBuf on Windows must
+/// render its components that way instead of leaking the native '\'
+/// separator.
 #[cfg(windows)]
 pub fn path_to_bytes(path: &Path) -> Result<Vec<u8>, ProtocolError> {
-    path.to_str()
-        .map(|value| value.as_bytes().to_vec())
-        .ok_or(ProtocolError::InvalidPath)
+    use std::path::Component;
+
+    let mut rendered = String::new();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return Err(ProtocolError::InvalidPath);
+        };
+        if !rendered.is_empty() {
+            rendered.push('/');
+        }
+        rendered.push_str(part.to_str().ok_or(ProtocolError::InvalidPath)?);
+    }
+    Ok(rendered.into_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Bytes Unison leaves literal, listed independently of `ESCAPED`.
+    const LITERAL: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~!*'();:@&=+$,/?#[]";
+
     #[test]
-    fn encoding_round_trips_non_utf8_and_uses_uppercase_hex() {
-        let bytes = [b'a', b' ', b'%', 0, 0xff, b'/'];
-        assert_eq!(encode(&bytes), "a%20%25%00%FF/");
-        assert_eq!(decode(b"a%20%25%00%ff/").unwrap(), bytes);
+    fn every_byte_is_literal_or_uppercase_hex_escaped() {
+        for byte in 0..=u8::MAX {
+            let expected = if LITERAL.contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            };
+            assert_eq!(encode(&[byte]), expected, "byte {byte:#04x}");
+            assert_eq!(decode(expected.as_bytes()).unwrap(), [byte]);
+        }
     }
 
     #[test]
-    fn encoding_rejects_incomplete_and_bad_escapes() {
-        for value in [b"%".as_slice(), b"%1", b"%GG"] {
-            assert!(matches!(decode(value), Err(ProtocolError::InvalidEncoding)));
+    fn decoding_accepts_lowercase_hex() {
+        assert_eq!(decode(b"a%20%25%00%ff/").unwrap(), b"a %\0\xff/");
+    }
+
+    #[test]
+    fn decoding_rejects_incomplete_and_bad_escapes() {
+        for value in [b"%".as_slice(), b"%1", b"%GG", b"ok%2", b"%41%"] {
+            assert!(
+                matches!(decode(value), Err(ProtocolError::InvalidEncoding)),
+                "{value:?}"
+            );
         }
     }
 }

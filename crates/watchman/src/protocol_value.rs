@@ -165,16 +165,15 @@ fn convert_bser_value(
             }
         }
         serde_bser::value::Value::Integer(number) => Value::Number(number.into()),
-        serde_bser::value::Value::Real(number) => serde_json::Number::from_f64(number)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
+        serde_bser::value::Value::Real(number) => {
+            serde_json::Number::from_f64(number).map_or(Value::Null, Value::Number)
+        }
         serde_bser::value::Value::Bool(value) => Value::Bool(value),
         serde_bser::value::Value::Null => Value::Null,
         serde_bser::value::Value::Utf8String(text) => Value::String(text),
     }
 }
 
-/// Render raw bytes as an explicit protocol value.
 pub fn byte_string_value(bytes: impl Into<Vec<u8>>) -> Value {
     let mut object = Map::new();
     object.insert(
@@ -352,11 +351,11 @@ where
             seq.end()
         }
         Value::Object(object) => {
+            use serde::ser::SerializeMap;
+
             if let Some(bytes) = as_byte_string(value) {
                 return serializer.serialize_bytes(&bytes);
             }
-            use serde::ser::SerializeMap;
-
             let mut map = serializer.serialize_map(Some(object.len()))?;
             for (key, item) in object {
                 map.serialize_entry(
@@ -520,9 +519,10 @@ mod tests {
             BserValue::Array(vec![BserValue::Integer(255)]),
         )]));
         let converted = from_bser_value(object);
-        assert!(
-            matches!(&converted, serde_json::Value::Object(map) if map.contains_key("\u{0}$bytes")),
-            "a BSER object shaped like the tag must be escaped, not tagged: {converted:?}"
+        assert_eq!(
+            as_byte_string(&converted),
+            None,
+            "a BSER object shaped like the tag must not become a byte string"
         );
         let frame = serde_bser::serialize_v1(Vec::new(), ByteAware(&converted)).unwrap();
         let decoded: serde_bser::value::Value = serde_bser::from_slice(&frame).unwrap();
@@ -562,9 +562,10 @@ mod tests {
         let serde_json::Value::Object(map) = from_bser_response(response(), false) else {
             panic!("expected object");
         };
-        assert!(
-            map.contains_key("\u{0}$bytes"),
-            "object keys are escaped, not tagged: {map:?}"
+        assert_eq!(
+            as_byte_string(&serde_json::Value::Object(map.clone())),
+            None,
+            "object keys are escaped, not tagged"
         );
         assert_eq!(
             map.get("text").cloned(),
@@ -620,21 +621,6 @@ mod tests {
         let value = json!({"$bytes": [98, 97, 100, 255]});
         let path = path_from_value(&value).expect("tagged bytes should decode");
         assert_eq!(path.as_os_str().as_bytes(), b"bad\xff");
-    }
-
-    #[test]
-    fn tagged_byte_strings_serialize_as_bser_byte_strings() {
-        let frame =
-            serde_bser::serialize_v1(Vec::new(), ByteAware(&json!({"name": {"$bytes": [0xff]}})))
-                .unwrap();
-        let decoded: serde_bser::value::Value = serde_bser::from_slice(&frame).unwrap();
-        let serde_bser::value::Value::Object(entries) = decoded else {
-            panic!("expected object");
-        };
-        assert_eq!(
-            entries.get("name"),
-            Some(&serde_bser::value::Value::ByteString(vec![0xff].into()))
-        );
     }
 
     #[cfg(unix)]

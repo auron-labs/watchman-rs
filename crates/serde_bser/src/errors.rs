@@ -11,6 +11,8 @@ use serde::de;
 use serde::ser;
 use thiserror::Error;
 
+use crate::frame::FrameError;
+use crate::frame::MAX_FRAME_BYTES;
 use crate::header::header_byte_desc;
 
 pub type Result<T> = ::std::result::Result<T, Error>;
@@ -50,7 +52,7 @@ pub enum Error {
     #[error("reader error while deserializing")]
     DeReader {
         #[source]
-        source: anyhow::Error,
+        source: ::std::io::Error,
     },
 
     #[error("error while serializing BSER: {}", .msg)]
@@ -62,23 +64,44 @@ pub enum Error {
     #[error("while serializing BSER: integer too big: {}", .v)]
     SerU64TooBig { v: u64 },
 
-    #[error("while serializing BSER: unsupported version: {version}")]
-    SerUnsupportedVersion { version: u8 },
-
     #[error("IO Error")]
     Io(#[from] ::std::io::Error),
 }
 
 impl Error {
-    pub fn de_reader_error(source: anyhow::Error) -> Self {
+    pub fn de_reader_error(source: ::std::io::Error) -> Self {
         Self::DeReader { source }
+    }
+}
+
+impl From<FrameError> for Error {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::NegativeLength { length } => Error::DeInvalidLength {
+                kind: "PDU payload".into(),
+                length,
+            },
+            FrameError::LengthOverflow => Error::DeLengthTooLarge {
+                kind: "BSER frame".into(),
+                length: usize::MAX,
+                max: MAX_FRAME_BYTES,
+            },
+            FrameError::FrameTooLarge { length } => Error::DeLengthTooLarge {
+                kind: "BSER frame".into(),
+                length,
+                max: MAX_FRAME_BYTES,
+            },
+            FrameError::InvalidHeader | FrameError::InvalidLengthOpcode { .. } => Error::DeCustom {
+                msg: error.to_string(),
+            },
+        }
     }
 }
 
 impl de::Error for Error {
     fn custom<T: fmt::Display>(msg: T) -> Self {
         Error::DeCustom {
-            msg: format!("{}", msg),
+            msg: format!("{msg}"),
         }
     }
 }
@@ -86,7 +109,7 @@ impl de::Error for Error {
 impl ser::Error for Error {
     fn custom<T: fmt::Display>(msg: T) -> Self {
         Error::SerCustom {
-            msg: format!("{}", msg),
+            msg: format!("{msg}"),
         }
     }
 }

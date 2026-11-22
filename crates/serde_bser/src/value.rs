@@ -64,12 +64,11 @@ impl From<String> for Value {
     }
 }
 
-impl TryInto<Value> for PathBuf {
+impl TryFrom<PathBuf> for Value {
     type Error = &'static str;
 
-    fn try_into(self) -> Result<Value, Self::Error> {
-        let s: ByteString = self.try_into()?;
-        Ok(Value::ByteString(s))
+    fn try_from(path: PathBuf) -> Result<Value, Self::Error> {
+        Ok(Value::ByteString(path.try_into()?))
     }
 }
 
@@ -79,15 +78,13 @@ impl From<i64> for Value {
     }
 }
 
-impl TryInto<Value> for usize {
+impl TryFrom<usize> for Value {
     type Error = &'static str;
 
-    fn try_into(self) -> Result<Value, Self::Error> {
-        if self > i64::MAX as usize {
-            Err("value is too large to represent as i64")
-        } else {
-            Ok(Value::Integer(self as i64))
-        }
+    fn try_from(n: usize) -> Result<Value, Self::Error> {
+        i64::try_from(n)
+            .map(Value::Integer)
+            .map_err(|_| "value is too large to represent as i64")
     }
 }
 
@@ -115,22 +112,6 @@ impl<'de> Deserialize<'de> for Value {
             fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
                 Ok(Value::Integer(value))
             }
-
-            /*
-            #[inline]
-            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-                // maybe_put_int! doesn't work for u64 because it converts to i64
-                // internally.
-                if v > (i64::MAX as u64) {
-                    Err(serde::de::Error::custom(format!(
-                        "value {} is too large to represent as a BSER integer",
-                        v
-                    )))
-                } else {
-                    Ok(Value::Integer(v as i64))
-                }
-            }
-            */
 
             #[inline]
             fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
@@ -196,36 +177,11 @@ impl<'de> Deserialize<'de> for Value {
             where
                 V: MapAccess<'de>,
             {
-                match visitor.next_key()? {
-                    Some(Value::ByteString(key)) => {
-                        let mut values = HashMap::new();
-
-                        values.insert(
-                            key.try_into().map_err(serde::de::Error::custom)?,
-                            visitor.next_value()?,
-                        );
-                        while let Some((key, value)) = visitor.next_entry()? {
-                            values.insert(key, value);
-                        }
-
-                        Ok(Value::Object(values))
-                    }
-                    Some(Value::Utf8String(key)) => {
-                        let mut values = HashMap::new();
-
-                        values.insert(key, visitor.next_value()?);
-                        while let Some((key, value)) = visitor.next_entry()? {
-                            values.insert(key, value);
-                        }
-
-                        Ok(Value::Object(values))
-                    }
-                    Some(value) => Err(serde::de::Error::custom(format!(
-                        "value {:?} is illegal as a key in a BSER map",
-                        value
-                    ))),
-                    None => Ok(Value::Object(HashMap::new())),
+                let mut values = HashMap::new();
+                while let Some((key, value)) = visitor.next_entry::<String, Value>()? {
+                    values.insert(key, value);
                 }
+                Ok(Value::Object(values))
             }
         }
 

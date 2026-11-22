@@ -41,19 +41,11 @@ extern "C" fn termination_signal_handler(signal: libc::c_int) {
 
 #[cfg(unix)]
 pub fn install_signal_handlers() {
-    unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            termination_signal_handler as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            termination_signal_handler as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGHUP,
-            termination_signal_handler as *const () as libc::sighandler_t,
-        );
+    use nix::sys::signal::{SigHandler, Signal, signal};
+
+    for signum in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        // SAFETY: the handler only stores to atomics, which is async-signal-safe.
+        let _ = unsafe { signal(signum, SigHandler::Handler(termination_signal_handler)) };
     }
 }
 
@@ -71,4 +63,20 @@ pub fn reset_reload_state_for_test() {
 #[cfg(unix)]
 pub fn handle_signal_for_test(signal: libc::c_int) {
     termination_signal_handler(signal);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_handler_turns_sighup_into_reload_request() {
+        reset_reload_state_for_test();
+        install_signal_handlers();
+
+        nix::sys::signal::raise(nix::sys::signal::Signal::SIGHUP).unwrap();
+
+        assert!(consume_reload_request());
+        assert!(!should_reload());
+    }
 }

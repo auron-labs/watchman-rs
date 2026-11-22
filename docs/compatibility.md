@@ -90,8 +90,8 @@ not claimed to reproduce across hosts.
 The pinned 4.9.0 response shape is preserved at the protocol boundary. A
 `version` response omits `buildinfo` when the oracle has no build information;
 `get-sockname` returns `version` and `sockname` without the Rust-only
-`unix_domain` alias; and regular `query`/`since` responses do not expose the
-Rust query engine's internal cookie-debug object. The `BUILDINFO` value remains
+`unix_domain` alias; and regular `query`/`since` responses omit the upstream
+`debug` object. The `BUILDINFO` value remains
 available to standalone Rust diagnostics, and the client keeps optional
 response fields tolerant for other Watchman servers.
 

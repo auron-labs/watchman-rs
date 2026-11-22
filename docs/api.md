@@ -35,6 +35,7 @@ Builder methods can override those defaults with:
 
 - `Connector::watchman_cli_path(...)`
 - `Connector::unix_domain_socket(...)`
+- `Connector::named_pipe_path(...)`
 
 The public transport uses Unix domain sockets on Unix and named pipes on Windows.
 
@@ -89,14 +90,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## `serde_bser`
 
-The `serde_bser` crate provides BSER support for serde-based code.
+The `serde_bser` crate provides BSER support for serde-based code. It reports
+failures with its own `serde_bser::Error`; it does not depend on `anyhow`.
 
 Public API from `crates/serde_bser/src/lib.rs`:
 
-- `from_slice()`
-- `from_reader()`
-- `ser`
-- `value`
+- `from_slice()` / `from_reader()` decode one BSER v1 or v2 frame.
+- `serialize()` (v2), `serialize_v1()`, and `serialize_with_options()` with
+  `SerializerOptions::v1()`, `v2(capabilities)`, and `v2_error(capabilities)`
+  encode a frame.
+- `de::Deserializer` exposes the frame's `version()` and `capabilities()` for
+  callers that need the header negotiation after decoding.
+- `value::Value` and `bytestring::ByteString` represent dynamic values and byte
+  paths without UTF-8 decoding.
+- `frame::parse_frame_length()` and `frame::MAX_FRAME_BYTES` size a frame from
+  its header before it is buffered.
+- `BSER_CAP_DISABLE_UNICODE`, `BSER_MAGIC`, `BSER_VERSION_1`, `BSER_VERSION_2`,
+  and the `BSER_*` opcode constants are the wire constants shared by the daemon,
+  the client, and tests.
 
 ## `unison-fsmonitor`
 

@@ -51,11 +51,12 @@ impl CppDelegate {
 
     pub fn sync(&self, roots: &RootRegistry, triggers: &TriggerRegistry) -> io::Result<()> {
         let _ = self.request(&[json!("watch-del-all")])?;
-        for root in roots.list_roots() {
+        let watched = roots.list_roots();
+        for root in &watched {
             let _ = self.request(&[json!("watch-project"), json!(root)])?;
         }
-        for (root, root_triggers) in triggers.snapshot() {
-            for trigger in root_triggers {
+        for root in &watched {
+            for trigger in triggers.list(root) {
                 let _ = self.request(&[json!("trigger"), json!(root), trigger])?;
             }
         }
@@ -131,17 +132,15 @@ impl CppDelegate {
     }
 
     fn spawn(&self) -> io::Result<()> {
-        if let Some(parent) = self.socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if let Some(parent) = self.statefile.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if let Some(parent) = self.pidfile.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if let Some(parent) = self.logfile.parent() {
-            std::fs::create_dir_all(parent)?;
+        for path in [
+            &self.socket_path,
+            &self.statefile,
+            &self.pidfile,
+            &self.logfile,
+        ] {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
 
         let _ = std::fs::remove_file(&self.socket_path);
@@ -175,7 +174,7 @@ fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("watchman");
-    path.with_file_name(format!("{}.{}", file_name, suffix))
+    path.with_file_name(format!("{file_name}.{suffix}"))
 }
 
 #[cfg(test)]
@@ -183,36 +182,12 @@ mod tests {
     use super::CppDelegate;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
-
-    fn unique_temp_dir(name: &str) -> PathBuf {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "watchman-delegate-{name}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn wait_for_file(path: &std::path::Path) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if path.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("timed out waiting for {}", path.display());
-    }
+    use std::time::Duration;
 
     #[test]
     fn cpp_delegate_spawn_uses_cpp_sockname_flag() {
-        let dir = unique_temp_dir("spawn-flags");
+        let dir_guard = crate::test_support::tempdir();
+        let dir = dir_guard.path();
         let log_path = dir.join("captured-args.txt");
         let binary_path = dir.join("fake-watchman.sh");
         fs::write(
@@ -237,7 +212,11 @@ mod tests {
         };
 
         delegate.spawn().unwrap();
-        wait_for_file(&log_path);
+        crate::test_support::wait_until(
+            "the delegate to write its arguments",
+            Duration::from_secs(2),
+            || log_path.exists(),
+        );
 
         let args = fs::read_to_string(&log_path).unwrap();
         assert!(args.contains("--foreground\n"), "unexpected args: {args}");

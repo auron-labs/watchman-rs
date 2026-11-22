@@ -1,4 +1,4 @@
-FROM rust:1.98.1-bookworm AS rust
+FROM rust:1.100.0-bookworm AS rust
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

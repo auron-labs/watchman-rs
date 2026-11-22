@@ -5,7 +5,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#![cfg(windows)]
 use std::io::Error as IoError;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -52,7 +51,7 @@ impl NamedPipeServer {
         let file = unsafe {
             // SAFETY: CreateNamedPipeW returned an owned, valid handle which has not been
             // wrapped elsewhere. `File` assumes ownership and will close it exactly once.
-            std::fs::File::from_raw_handle(handle as _)
+            std::fs::File::from_raw_handle(handle.cast())
         };
         Ok(Self { file })
     }
@@ -62,18 +61,20 @@ impl NamedPipeServer {
         let result = unsafe {
             // SAFETY: the handle belongs to `self.file` and is valid for the duration of the
             // call. No overlapped operation is requested because the pipe uses PIPE_NOWAIT.
-            ConnectNamedPipe(self.file.as_raw_handle() as _, std::ptr::null_mut())
+            ConnectNamedPipe(self.file.as_raw_handle().cast(), std::ptr::null_mut())
         };
         if result != 0 {
             return self.set_blocking_mode().map(|()| true);
         }
 
-        match IoError::last_os_error().raw_os_error() {
-            Some(code) if code == ERROR_PIPE_CONNECTED as i32 => {
-                self.set_blocking_mode().map(|()| true)
-            }
-            Some(code) if code == ERROR_PIPE_LISTENING as i32 => Ok(false),
-            _ => Err(IoError::last_os_error()),
+        let error = IoError::last_os_error();
+        match error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok())
+        {
+            Some(ERROR_PIPE_CONNECTED) => self.set_blocking_mode().map(|()| true),
+            Some(ERROR_PIPE_LISTENING) => Ok(false),
+            _ => Err(error),
         }
     }
 
@@ -83,8 +84,8 @@ impl NamedPipeServer {
             // SAFETY: the handle belongs to `self.file`; `mode` is a valid writable DWORD for
             // the duration of the call, and the remaining optional outputs are null.
             SetNamedPipeHandleState(
-                self.file.as_raw_handle() as _,
-                &mut mode,
+                self.file.as_raw_handle().cast(),
+                &raw mut mode,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             )

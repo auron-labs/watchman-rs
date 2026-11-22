@@ -48,6 +48,7 @@ pub fn decode_bser_value(buf: &[u8]) -> Result<Value, Error> {
     bunser(buf)
 }
 
+#[expect(clippy::expect_used, reason = "a malformed fixture is a test bug")]
 pub fn decode_hex_fixture(input: &str) -> Vec<u8> {
     let digits: Vec<_> = input
         .bytes()

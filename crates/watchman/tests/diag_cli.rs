@@ -5,36 +5,74 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![cfg(test)]
 #![cfg(unix)]
 
-pub mod common;
+mod common;
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{
-    DebugStatusBehavior, EnvVarGuard, WatcherKind, env_lock_guard, spawn_server, temp_path,
-    wait_for_socket, write_fake_watchman_cli,
-};
+use common::{EnvVarGuard, env_lock_guard, spawn_server, temp_dir, write_fake_watchman_cli};
+
+/// Shell snippets the fake CLI runs for `--pretty debug-status`.
+const DEBUG_STATUS_OK: &str = "printf 'status: ok from fake cli\\nthreads: 2\\n'\nexit 0\n";
+const DEBUG_STATUS_FAILS: &str = "printf 'debug-status probe failed\\n' >&2\nexit 7\n";
+const DEBUG_STATUS_FAILS_WITH_SECRETS: &str = "printf 'token=abc123\\nkeep=visible\\ncredentials: top-secret\\npath=/home/identifying-user/project\\n'\nprintf '{\"cookie\":\"crumb\",\"safe\":\"stderr ok\",\"path\":\"/srv/private/config.json\"}\\n' >&2\nexit 7\n";
+
+/// A watched root with the files the diag probes compare, a fake daemon
+/// serving it, and a fake `watchman` CLI pointing at that daemon.
+struct DiagFixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    sock: PathBuf,
+    cli: PathBuf,
+    args_log: PathBuf,
+    server: std::thread::JoinHandle<()>,
+}
+
+impl DiagFixture {
+    fn new(debug_status: &str) -> Self {
+        let dir = temp_dir();
+        let root = common::subdir(&dir, "root");
+        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+        fs::write(root.join("hello.txt"), b"hello\n").unwrap();
+        fs::write(root.join("missing.txt"), b"missing\n").unwrap();
+
+        let sock = dir.path().join("diag.sock");
+        let server = spawn_server(&sock, &root, common::PLATFORM_WATCHER, 10);
+        let cli = dir.path().join("watchman");
+        let args_log = dir.path().join("cli.args");
+        write_fake_watchman_cli(&cli, &sock, &args_log, debug_status);
+        Self {
+            _dir: dir,
+            root,
+            sock,
+            cli,
+            args_log,
+            server,
+        }
+    }
+
+    fn logged_args(&self) -> Vec<String> {
+        fs::read_to_string(&self.args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
 
 #[test]
 fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() {
     let _guard = env_lock_guard();
-
-    let root = temp_path("diag-cli-explicit-root");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-    fs::write(root.join("hello.txt"), b"hello\n").unwrap();
-    fs::write(root.join("missing.txt"), b"missing\n").unwrap();
-
-    let sock = temp_path("diag-cli-explicit.sock");
-    let _ = fs::remove_file(&sock);
-    let server = spawn_server(&sock, &root, WatcherKind::PlatformNative, 10);
-    wait_for_socket(&sock);
-
-    let cli = temp_path("diag-cli-explicit-watchman");
-    let args_log = temp_path("diag-cli-explicit.args");
-    write_fake_watchman_cli(&cli, &sock, &args_log, DebugStatusBehavior::Fail);
+    let fixture = DiagFixture::new(DEBUG_STATUS_FAILS);
+    let (root, sock, cli) = (&fixture.root, &fixture.sock, &fixture.cli);
 
     let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
 
@@ -42,14 +80,14 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
         .args([
             "diag",
             "--socket",
-            sock.to_str().unwrap(),
+            path_str(sock),
             "--watchman-cli-path",
-            cli.to_str().unwrap(),
+            path_str(cli),
         ])
         .output()
         .unwrap();
 
-    assert!(output.status.success(), "{:?}", output);
+    assert!(output.status.success(), "{output:?}");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -98,42 +136,24 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
     assert!(stderr.contains("[watchman diag] system"), "{stderr}");
     assert!(stderr.contains("[watchman diag] watch-list"), "{stderr}");
 
-    let logged_args = fs::read_to_string(&args_log).unwrap();
-    assert_eq!(
-        logged_args.lines().collect::<Vec<_>>(),
-        vec!["--pretty debug-status"]
-    );
-
-    server.join().unwrap();
+    assert_eq!(fixture.logged_args(), ["--pretty debug-status"]);
+    fixture.server.join().unwrap();
 }
 
 #[test]
 fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
     let _guard = env_lock_guard();
-
-    let root = temp_path("diag-cli-discovery-root");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-    fs::write(root.join("hello.txt"), b"hello\n").unwrap();
-    fs::write(root.join("missing.txt"), b"missing\n").unwrap();
-
-    let sock = temp_path("diag-cli-discovery.sock");
-    let _ = fs::remove_file(&sock);
-    let server = spawn_server(&sock, &root, WatcherKind::PlatformNative, 10);
-    wait_for_socket(&sock);
-
-    let cli = temp_path("diag-cli-discovery-watchman");
-    let args_log = temp_path("diag-cli-discovery.args");
-    write_fake_watchman_cli(&cli, &sock, &args_log, DebugStatusBehavior::Success);
+    let fixture = DiagFixture::new(DEBUG_STATUS_OK);
+    let (root, sock, cli) = (&fixture.root, &fixture.sock, &fixture.cli);
 
     let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
 
     let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
-        .args(["diag", "--watchman-cli-path", cli.to_str().unwrap()])
+        .args(["diag", "--watchman-cli-path", path_str(cli)])
         .output()
         .unwrap();
 
-    assert!(output.status.success(), "{:?}", output);
+    assert!(output.status.success(), "{output:?}");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -171,41 +191,21 @@ fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
     assert!(stderr.contains("[watchman diag] discovery"), "{stderr}");
     assert!(stderr.contains("[watchman diag] version"), "{stderr}");
 
-    let logged_args = fs::read_to_string(&args_log).unwrap();
     assert_eq!(
-        logged_args.lines().collect::<Vec<_>>(),
-        vec![
+        fixture.logged_args(),
+        [
             "--output-encoding bser-v2 get-sockname",
             "--pretty debug-status"
         ]
     );
-
-    server.join().unwrap();
+    fixture.server.join().unwrap();
 }
 
 #[test]
 fn diag_binary_omits_sensitive_failed_probe_output() {
     let _guard = env_lock_guard();
-
-    let root = temp_path("diag-cli-redacted-root");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-    fs::write(root.join("hello.txt"), b"hello\n").unwrap();
-    fs::write(root.join("missing.txt"), b"missing\n").unwrap();
-
-    let sock = temp_path("diag-cli-redacted.sock");
-    let _ = fs::remove_file(&sock);
-    let server = spawn_server(&sock, &root, WatcherKind::PlatformNative, 10);
-    wait_for_socket(&sock);
-
-    let cli = temp_path("diag-cli-redacted-watchman");
-    let args_log = temp_path("diag-cli-redacted.args");
-    write_fake_watchman_cli(
-        &cli,
-        &sock,
-        &args_log,
-        DebugStatusBehavior::FailWithSensitiveOutput,
-    );
+    let fixture = DiagFixture::new(DEBUG_STATUS_FAILS_WITH_SECRETS);
+    let (sock, cli) = (&fixture.sock, &fixture.cli);
 
     let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
     let _token_guard = EnvVarGuard::set("WATCHMAN_AUTH_TOKEN", "diag-env-secret");
@@ -214,14 +214,14 @@ fn diag_binary_omits_sensitive_failed_probe_output() {
         .args([
             "diag",
             "--socket",
-            sock.to_str().unwrap(),
+            path_str(sock),
             "--watchman-cli-path",
-            cli.to_str().unwrap(),
+            path_str(cli),
         ])
         .output()
         .unwrap();
 
-    assert!(output.status.success(), "{:?}", output);
+    assert!(output.status.success(), "{output:?}");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("## debug-status"), "{stdout}");
@@ -241,12 +241,11 @@ fn diag_binary_omits_sensitive_failed_probe_output() {
     assert!(!stdout.contains("/home/identifying-user"), "{stdout}");
     assert!(!stdout.contains("/srv/private"), "{stdout}");
 
-    server.join().unwrap();
+    fixture.server.join().unwrap();
 }
 
-#[cfg(not(feature = "fb"))]
 #[test]
-fn rage_non_facebook_build_redirects_to_diag_without_collecting_local_data() {
+fn rage_redirects_to_diag_without_collecting_local_data() {
     let _guard = env_lock_guard();
     let identifying_path = "/home/identifying-user/private-watchman-state";
     let output = Command::new(env!("CARGO_BIN_EXE_watchman"))

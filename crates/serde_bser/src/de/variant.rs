@@ -9,8 +9,7 @@ use serde::de;
 
 use super::Deserializer;
 use super::read::DeRead;
-use super::reentrant::ReentrantGuard;
-use crate::errors::*;
+use crate::errors::{Error, Result};
 
 macro_rules! impl_enum_access {
     ($type:ident) => {
@@ -41,10 +40,7 @@ impl<'a, 'de, R> VariantAccess<'a, R>
 where
     R: 'a + DeRead<'de>,
 {
-    /// Create a new `VariantAccess`.
-    ///
-    /// `_guard` makes sure the caller is accounting for the recursion limit.
-    pub fn new(de: &'a mut Deserializer<R>, _guard: &ReentrantGuard) -> Self {
+    pub fn new(de: &'a mut Deserializer<R>) -> Self {
         VariantAccess { de }
     }
 }

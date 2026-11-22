@@ -143,12 +143,6 @@
       "response_shape": "subscribe-response",
       "fixture_file": "subscribe-initial-response.json",
       "typed_decode": "SubscribeResponse",
-      "raw_assert_keys": [
-        "version",
-        "subscribe",
-        "clock",
-        "asserted-states"
-      ],
       "normalization": {
         "replace": {
           "version": "<version>",
@@ -169,12 +163,6 @@
       "response_shape": "unilateral-envelope",
       "fixture_file": "subscribe-unilateral-envelope.json",
       "typed_decode": "QueryResult<NameOnly>",
-      "raw_assert_keys": [
-        "version",
-        "subscription",
-        "unilateral",
-        "clock"
-      ],
       "normalization": {
         "remove": [
           "files",

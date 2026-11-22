@@ -9,8 +9,7 @@ use serde::de;
 
 use super::Deserializer;
 use super::read::DeRead;
-use super::reentrant::ReentrantGuard;
-use crate::errors::*;
+use crate::errors::{Error, Result};
 
 pub struct SeqAccess<'a, R> {
     de: &'a mut Deserializer<R>,
@@ -21,10 +20,7 @@ impl<'a, 'de, R> SeqAccess<'a, R>
 where
     R: 'a + DeRead<'de>,
 {
-    /// Create a new `MapAccess`.
-    ///
-    /// `_guard` makes sure the caller is accounting for the recursion limit.
-    pub fn new(de: &'a mut Deserializer<R>, nitems: usize, _guard: &ReentrantGuard) -> Self {
+    pub fn new(de: &'a mut Deserializer<R>, nitems: usize) -> Self {
         SeqAccess {
             de,
             remaining: nitems,

@@ -11,15 +11,11 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use serde_json::json;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubscriptionAction {
-    NoSyncNeeded,
-    Execute,
-    Defer,
-    Drop,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-subscription flags reported by the protocol"
+)]
 pub struct SubscriptionEntry {
     pub root: PathBuf,
     pub query: Value,
@@ -31,6 +27,16 @@ pub struct SubscriptionEntry {
     pub defer: BTreeSet<String>,
     pub drop: BTreeSet<String>,
     pub defer_vcs: bool,
+}
+
+impl SubscriptionEntry {
+    /// Moves the subscription's resume point; `since_clock` is its text form.
+    fn set_since(&mut self, since: Value) {
+        self.since_clock = since
+            .as_str()
+            .map_or_else(|| since.to_string(), ToOwned::to_owned);
+        self.since = since;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,27 +61,22 @@ impl SubscriptionRegistry {
         policies: SubscriptionPolicies,
     ) -> Result<(), String> {
         if self.subscriptions.contains_key(name) {
-            return Err(format!("subscription name '{}' is not unique", name));
+            return Err(format!("subscription name '{name}' is not unique"));
         }
-        let since_clock = since
-            .as_str()
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| since.to_string());
-        self.subscriptions.insert(
-            name.to_string(),
-            SubscriptionEntry {
-                root,
-                query,
-                since_clock,
-                since,
-                deferred: false,
-                dropped: false,
-                debug_paused: false,
-                defer: policies.defer,
-                drop: policies.drop,
-                defer_vcs: policies.defer_vcs,
-            },
-        );
+        let mut entry = SubscriptionEntry {
+            root,
+            query,
+            since_clock: String::new(),
+            since: Value::Null,
+            deferred: false,
+            dropped: false,
+            debug_paused: false,
+            defer: policies.defer,
+            drop: policies.drop,
+            defer_vcs: policies.defer_vcs,
+        };
+        entry.set_since(since);
+        self.subscriptions.insert(name.to_string(), entry);
         Ok(())
     }
 
@@ -83,38 +84,9 @@ impl SubscriptionRegistry {
         self.subscriptions.remove(name);
     }
 
-    pub fn apply_action(&mut self, name: &str, action: SubscriptionAction, current_clock: &str) {
-        if let Some(sub) = self.subscriptions.get_mut(name) {
-            match action {
-                SubscriptionAction::Drop => {
-                    sub.since_clock = current_clock.to_string();
-                    sub.since = json!(current_clock);
-                    sub.dropped = true;
-                }
-                SubscriptionAction::Defer => {
-                    sub.deferred = true;
-                }
-                SubscriptionAction::Execute | SubscriptionAction::NoSyncNeeded => {
-                    sub.deferred = false;
-                }
-            }
-        }
-    }
-
-    pub fn set_since_clock(&mut self, name: &str, clock: &str) {
-        if let Some(sub) = self.subscriptions.get_mut(name) {
-            sub.since_clock = clock.to_string();
-            sub.since = json!(clock);
-        }
-    }
-
     pub fn set_since_value(&mut self, name: &str, since: Value) {
         if let Some(sub) = self.subscriptions.get_mut(name) {
-            sub.since_clock = since
-                .as_str()
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| since.to_string());
-            sub.since = since;
+            sub.set_since(since);
         }
     }
 
@@ -138,8 +110,7 @@ impl SubscriptionRegistry {
 
             if should_drop {
                 if !sub.dropped {
-                    sub.since_clock = current_clock.to_string();
-                    sub.since = json!(current_clock);
+                    sub.set_since(json!(current_clock));
                 }
                 sub.dropped = true;
                 sub.deferred = false;
@@ -147,8 +118,7 @@ impl SubscriptionRegistry {
             }
 
             if sub.dropped {
-                sub.since_clock = current_clock.to_string();
-                sub.since = json!(current_clock);
+                sub.set_since(json!(current_clock));
             }
 
             sub.dropped = false;
@@ -191,29 +161,25 @@ impl SubscriptionRegistry {
         &mut self,
         paused: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<serde_json::Value, String> {
+        let mut updates = Vec::with_capacity(paused.len());
         for (name, value) in paused {
             if !self.subscriptions.contains_key(name) {
                 return Err(format!(
-                    "this client does not have a subscription named '{}'",
-                    name
+                    "this client does not have a subscription named '{name}'"
                 ));
             }
-            if !value.is_boolean() {
-                return Err(format!(
-                    "new value for subscription '{}' not a boolean",
-                    name
-                ));
-            }
+            let Some(new) = value.as_bool() else {
+                return Err(format!("new value for subscription '{name}' not a boolean"));
+            };
+            updates.push((name, new));
         }
 
         let mut states = serde_json::Map::new();
-        for (name, value) in paused {
-            let entry = self
-                .subscriptions
-                .get_mut(name)
-                .expect("subscription checked above");
+        for (name, new) in updates {
+            let Some(entry) = self.subscriptions.get_mut(name) else {
+                continue;
+            };
             let old = entry.debug_paused;
-            let new = value.as_bool().expect("boolean checked above");
             entry.debug_paused = new;
             states.insert(name.clone(), json!({"old": old, "new": new}));
         }

@@ -5,13 +5,15 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use crate::sync;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, RwLock};
 
-const MAX_LOG_SIZE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_LOG_SIZE: usize = 10 * 1024 * 1024;
+const MAX_LOG_SIZE_BYTES: u64 = MAX_LOG_SIZE as u64;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LogLevel {
@@ -74,6 +76,16 @@ struct LoggingState {
     stderr_errors: bool,
 }
 
+/// Serializes rotation and appends to the log file.
+static FILE_LOCK: Mutex<()> = Mutex::new(());
+
+static STATE: RwLock<LoggingState> = RwLock::new(LoggingState {
+    log_path: None,
+    level: LogLevel::Err,
+    verbose: false,
+    stderr_errors: false,
+});
+
 pub fn initialize(log_path: Option<&Path>, level: LogLevel, verbose: bool) -> io::Result<()> {
     initialize_with_stderr(log_path, level, verbose, false)
 }
@@ -84,7 +96,7 @@ pub(crate) fn initialize_with_stderr(
     verbose: bool,
     stderr_errors: bool,
 ) -> io::Result<()> {
-    let _file_guard = file_lock().lock().expect("log file lock poisoned");
+    let _file_guard = sync::lock(&FILE_LOCK);
     if let Some(path) = log_path {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -92,7 +104,7 @@ pub(crate) fn initialize_with_stderr(
         rotate_if_needed(path, 0)?;
         OpenOptions::new().create(true).append(true).open(path)?;
     }
-    let mut state = state().write().expect("logging state lock poisoned");
+    let mut state = sync::write(&STATE);
     state.log_path = log_path.map(Path::to_path_buf);
     state.level = if verbose && log_path.is_none() {
         LogLevel::Debug
@@ -105,30 +117,25 @@ pub(crate) fn initialize_with_stderr(
 }
 
 pub fn log_path() -> Option<PathBuf> {
-    state()
-        .read()
-        .expect("logging state lock poisoned")
-        .log_path
-        .clone()
+    sync::read(&STATE).log_path.clone()
 }
 
 pub fn log_level() -> LogLevel {
-    state().read().expect("logging state lock poisoned").level
+    sync::read(&STATE).level
 }
 
 pub fn set_log_level(level: LogLevel) {
-    let mut state = state().write().expect("logging state lock poisoned");
+    let mut state = sync::write(&STATE);
     state.level = level;
 }
 
 pub fn is_verbose() -> bool {
-    state().read().expect("logging state lock poisoned").verbose
+    sync::read(&STATE).verbose
 }
 
 pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
-    let _file_guard = file_lock().lock().expect("log file lock poisoned");
     let (path, verbose, stderr_errors, current_level) = {
-        let state = state().read().expect("logging state lock poisoned");
+        let state = sync::read(&STATE);
         (
             state.log_path.clone(),
             state.verbose,
@@ -140,8 +147,8 @@ pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
         return Ok(());
     }
     let mut line = format!("[{}] {text}", level.as_str());
-    if line.len() >= MAX_LOG_SIZE_BYTES as usize {
-        let mut boundary = MAX_LOG_SIZE_BYTES as usize - 1;
+    if line.len() >= MAX_LOG_SIZE {
+        let mut boundary = MAX_LOG_SIZE - 1;
         while !line.is_char_boundary(boundary) {
             boundary -= 1;
         }
@@ -149,20 +156,19 @@ pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
     }
     line.push('\n');
     if let Some(path) = path {
+        let _file_guard = sync::lock(&FILE_LOCK);
         rotate_if_needed(&path, line.len() as u64)?;
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(line.as_bytes())?;
     }
-    drop(_file_guard);
     if verbose || (stderr_errors && level == LogLevel::Err) {
-        let mut stderr = stderr_lock().lock().expect("stderr lock poisoned");
-        stderr.write_all(line.as_bytes())?;
+        io::stderr().write_all(line.as_bytes())?;
     }
     Ok(())
 }
 
 pub fn reset_for_test() {
-    let mut state = state().write().expect("logging state lock poisoned");
+    let mut state = sync::write(&STATE);
     state.log_path = None;
     state.level = LogLevel::Err;
     state.verbose = false;
@@ -188,7 +194,7 @@ fn rotate_if_needed(path: &Path, incoming_bytes: u64) -> io::Result<()> {
 
     if current_bytes > MAX_LOG_SIZE_BYTES {
         let mut source = std::fs::File::open(path)?;
-        source.seek(SeekFrom::End(-(MAX_LOG_SIZE_BYTES as i64)))?;
+        source.seek(SeekFrom::End(-MAX_LOG_SIZE_BYTES.cast_signed()))?;
         let mut rotated = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -212,64 +218,34 @@ pub(crate) fn rotated_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn file_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn state() -> &'static RwLock<LoggingState> {
-    static STATE: OnceLock<RwLock<LoggingState>> = OnceLock::new();
-    STATE.get_or_init(|| RwLock::new(LoggingState::default()))
-}
-
-fn stderr_lock() -> &'static Mutex<std::io::Stderr> {
-    static STDERR_LOCK: OnceLock<Mutex<std::io::Stderr>> = OnceLock::new();
-    STDERR_LOCK.get_or_init(|| Mutex::new(std::io::stderr()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn log_file_rotation_keeps_active_and_previous_files_bounded() {
-        let _guard = crate::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let _guard = crate::test_support::env_lock();
         reset_for_test();
 
-        const MAX_SIZE: u64 = 10 * 1024 * 1024;
-        let path = std::env::temp_dir().join(format!(
-            "watchman-log-rotation-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let rotated_path =
-            path.with_file_name(format!("{}.1", path.file_name().unwrap().to_string_lossy()));
+        let dir = crate::test_support::tempdir();
+        let path = dir.path().join("watchman.log");
         initialize(Some(&path), LogLevel::Debug, false).unwrap();
 
-        write_log(LogLevel::Debug, &"x".repeat(MAX_SIZE as usize + 1)).unwrap();
+        write_log(LogLevel::Debug, &"x".repeat(MAX_LOG_SIZE + 1)).unwrap();
         write_log(LogLevel::Debug, "after rotation").unwrap();
+        reset_for_test();
 
         assert!(
-            std::fs::metadata(&path).unwrap().len() <= MAX_SIZE,
+            std::fs::metadata(&path).unwrap().len() <= MAX_LOG_SIZE_BYTES,
             "active log exceeded the size limit"
         );
         assert!(
-            std::fs::metadata(&rotated_path).unwrap().len() <= MAX_SIZE,
+            std::fs::metadata(rotated_path(&path)).unwrap().len() <= MAX_LOG_SIZE_BYTES,
             "rotated log exceeded the size limit"
         );
-        assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("after rotation")
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[debug] after rotation\n"
         );
-
-        reset_for_test();
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_file(rotated_path);
     }
 }

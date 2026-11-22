@@ -70,39 +70,6 @@ impl ClockState {
         self.recrawl.clone()
     }
 
-    pub fn query_is_fresh_instance(&self, since: Option<&str>) -> bool {
-        let Some(since) = since else {
-            return true;
-        };
-
-        if since == self.current_clock_string() {
-            return false;
-        }
-
-        if self.fresh_instance {
-            return true;
-        }
-
-        let Some(parsed) = parse_clock(since) else {
-            return true;
-        };
-
-        match parsed {
-            ParsedClock::Current {
-                start_time,
-                pid,
-                root_number,
-                tick,
-            } => {
-                start_time != self.identity.start_time
-                    || pid != self.identity.pid
-                    || root_number != self.identity.root_number
-                    || tick > self.tick
-            }
-            ParsedClock::Legacy { .. } | ParsedClock::NamedCursor(_) => true,
-        }
-    }
-
     pub fn resolve_since_boundary(
         &self,
         since: Option<&str>,
@@ -184,7 +151,7 @@ pub enum ParsedClock {
         tick: u64,
     },
     Legacy {
-        generation: u64,
+        pid: u64,
         tick: u64,
     },
     NamedCursor(String),
@@ -200,26 +167,21 @@ pub fn parse_clock(clock: &str) -> Option<ParsedClock> {
         return None;
     }
 
-    let first = parts.next()?;
-    let second = parts.next()?;
-    let third = parts.next()?;
-
-    if let Some(fourth) = parts.next() {
-        if parts.next().is_some() {
-            return None;
-        }
-        return Some(ParsedClock::Current {
-            start_time: first.parse().ok()?,
-            pid: second.parse().ok()?,
-            root_number: third.parse().ok()?,
-            tick: fourth.parse().ok()?,
-        });
+    // Upstream reads `c:<pid>:<ticks>` (pre-2.8.2) with a prefix scan, so any
+    // trailing component after those two is ignored.
+    match parts.collect::<Vec<_>>()[..] {
+        [start_time, pid, root_number, tick] => Some(ParsedClock::Current {
+            start_time: start_time.parse().ok()?,
+            pid: pid.parse().ok()?,
+            root_number: root_number.parse().ok()?,
+            tick: tick.parse().ok()?,
+        }),
+        [pid, tick] | [pid, tick, _] => Some(ParsedClock::Legacy {
+            pid: pid.parse().ok()?,
+            tick: tick.parse().ok()?,
+        }),
+        _ => None,
     }
-
-    Some(ParsedClock::Legacy {
-        generation: first.parse().ok()?,
-        tick: second.parse().ok()?,
-    })
 }
 
 fn process_start_time() -> u64 {
@@ -230,4 +192,39 @@ fn process_start_time() -> u64 {
             .unwrap_or_default()
             .as_secs()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_current_and_pre_2_8_2_clock_strings() {
+        assert_eq!(
+            parse_clock("c:100:200:3:4"),
+            Some(ParsedClock::Current {
+                start_time: 100,
+                pid: 200,
+                root_number: 3,
+                tick: 4,
+            })
+        );
+        assert_eq!(
+            parse_clock("c:200:4"),
+            Some(ParsedClock::Legacy { pid: 200, tick: 4 })
+        );
+        assert_eq!(parse_clock("c:1"), None);
+        assert_eq!(parse_clock("c:1:2:3:4:5"), None);
+        assert_eq!(parse_clock("c:x:2"), None);
+        assert_eq!(parse_clock("x:1:2"), None);
+    }
+
+    #[test]
+    fn pre_2_8_2_clock_is_a_fresh_instance_from_the_start() {
+        let state = ClockState::new(1);
+        assert_eq!(
+            state.resolve_since_boundary(Some("c:200:4"), 0, None),
+            (Some(0), true)
+        );
+    }
 }
