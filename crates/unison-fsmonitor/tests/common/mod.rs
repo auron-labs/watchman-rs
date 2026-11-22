@@ -1,78 +1,83 @@
-//! Shared process-level fixtures for the unison-fsmonitor test suites.
-//!
-//! Every fixture owns a unique endpoint and root beneath the workspace
-//! `target/` directory (or the canonicalized temp directory for native-only
-//! tests), a `.watchmanconfig` marker, bounded read timeouts, and drop-time
-//! cleanup so daemon and helper processes never attach to a user's real
-//! Watchman state. Tests that mutate process environment (`WATCHMAN_SOCK`,
-//! `UNISON_FSMONITOR_BACKEND`, `PATH`) run serialized via `--test-threads=1`.
+//! Process-level fixtures shared by the unison-fsmonitor test suites. Tests
+//! that mutate process environment (`WATCHMAN_SOCK`, `PATH`) run serialized
+//! via `--test-threads=1`.
+// Every test target compiles this module but uses only part of it.
 #![allow(dead_code)]
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncWriteExt, BufReader, Lines};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-/// One bounded read deadline for every protocol exchange. A stuck helper or
-/// daemon fails the test instead of hanging the suite. Generous because a
-/// real daemon's first `START` acknowledgement includes watch-project and
+/// One bounded deadline for every protocol read, so a stuck helper or daemon
+/// fails the test instead of hanging the suite. Generous because a real
+/// daemon's first `START` acknowledgement includes watch-project and
 /// subscription settle, which can take tens of seconds on a loaded host.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `sockaddr_un.sun_path` holds 108 bytes on Linux (104 on macOS) including
+/// the trailing NUL.
+const SOCKET_PATH_BUDGET: usize = 100;
 
 pub type StdoutLines = Lines<BufReader<ChildStdout>>;
 
-/// Compact unique suffix: process id plus a per-process counter. A full
-/// nanosecond timestamp would add 39 digits to every fixture name, and
-/// fixture directories sit beneath the (already deep) workspace `target/`
-/// tree — the daemon's Unix socket must stay within the ~108-byte
-/// `sockaddr_un` budget on CI checkouts.
-fn unique_suffix() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    )
+/// A temporary directory and its canonical path. Backend events and routes
+/// share one path namespace only when TMPDIR is not a symlinked spelling
+/// (e.g. macOS /var -> /private/var).
+pub fn temporary_root() -> (TempDir, PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix("ufm-")
+        .tempdir()
+        .expect("create temporary root");
+    let root = dir.path().canonicalize().expect("canonicalize temp root");
+    (dir, root)
 }
 
-/// `sockaddr_un.sun_path` is 108 bytes on Linux (104 on macOS), including
-/// the trailing NUL. Fixture construction — not daemon startup — is where a
-/// too-long socket path should fail.
-const SOCKET_PATH_BUDGET: usize = 100;
-
-/// Unique workspace-owned fixture directory. The daemon rejects socket
-/// directories owned by another user, so isolated runtime trees live beneath
-/// the workspace rather than a sandbox-provided /tmp whose ownership may be
-/// remapped. Keep the name short: the runtime directory and socket suffix add
-/// bytes before the platform Unix-socket path limit applies.
-pub fn workspace_base(case: &str) -> PathBuf {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("canonicalize workspace root");
-    workspace.join("target").join(format!(
-        "ufm-{}-{}",
-        &case[..case.len().min(12)],
-        unique_suffix()
-    ))
+/// The profile directory (`target/debug`) holding this test executable and the
+/// workspace binaries. Derived from the executable so a relocated
+/// `CARGO_TARGET_DIR` or `--target` build resolves the same way.
+/// The Cargo profile directory (`target/debug`) that holds built binaries.
+/// Test executables live in `<profile>/deps/`, or in
+/// `<profile>/build/<package>/<hash>/out/` under Cargo's newer build-dir layout.
+fn profile_dir() -> PathBuf {
+    let executable = std::env::current_exe().expect("current test executable");
+    executable
+        .ancestors()
+        .find(|dir| {
+            matches!(
+                dir.file_name().and_then(|name| name.to_str()),
+                Some("deps" | "build")
+            )
+        })
+        .and_then(Path::parent)
+        .expect("target profile directory")
+        .to_path_buf()
 }
 
-/// Unique root beneath the system temp directory, canonicalized so backend
-/// events and routes share one path namespace even when TMPDIR is a symlinked
-/// spelling (e.g. macOS /var -> /private/var).
-pub fn temporary_root(case: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "unison-fsmonitor-{}-{}",
-        &case[..case.len().min(12)],
-        unique_suffix()
-    ));
-    std::fs::create_dir_all(&root).expect("create temporary root");
-    root.canonicalize().expect("canonicalize temporary root")
+/// A temporary directory beside the build output. The daemon rejects socket
+/// directories owned by another user, so isolated runtime trees cannot live
+/// in a sandbox-provided /tmp whose ownership may be remapped. A target
+/// directory too deep for the AF_UNIX socket limit falls back to the system
+/// temporary directory.
+pub fn workspace_tempdir() -> TempDir {
+    // `/ufm-XXXXXX` plus the fixture's `/runtime/watchman.sock`.
+    const SOCKET_SUFFIX_BYTES: usize = 11 + 22;
+    let profile = profile_dir();
+    let target = profile.parent().expect("target directory");
+    let parent = if target.as_os_str().len() + SOCKET_SUFFIX_BYTES <= SOCKET_PATH_BUDGET {
+        target.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    tempfile::Builder::new()
+        .prefix("ufm-")
+        .tempdir_in(parent)
+        .expect("create workspace fixture directory")
 }
 
 /// Create a directory carrying the `.watchmanconfig` root marker and return
@@ -83,26 +88,214 @@ pub fn marked_dir(path: &Path) -> PathBuf {
     path.canonicalize().expect("canonicalize marked directory")
 }
 
-/// A helper process command with the protocol pipes wired up. Callers add the
-/// backend/endpoint environment they need, then spawn.
-pub fn helper_command() -> Command {
+/// A helper process command with the protocol pipes wired up and the given
+/// `UNISON_FSMONITOR_BACKEND`.
+pub fn helper_command(backend: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_unison-fsmonitor"));
     command
+        .env("UNISON_FSMONITOR_BACKEND", backend)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
 }
 
+/// Run the helper to completion on `input` with extra environment.
+pub async fn run_helper(backend: &str, input: &[u8], env: &[(&str, &str)]) -> Output {
+    let mut command = helper_command(backend);
+    command.envs(env.iter().copied());
+    let mut child = command.spawn().expect("start helper");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    stdin.write_all(input).await.expect("write protocol input");
+    drop(stdin);
+    child.wait_with_output().await.expect("wait helper")
+}
+
+/// The helper's exit status and everything it printed.
+pub struct Finished {
+    pub status: ExitStatus,
+    pub stdout: Vec<String>,
+    pub stderr: String,
+}
+
+impl Finished {
+    pub fn assert_success(&self) {
+        assert!(self.status.success(), "stderr: {}", self.stderr);
+    }
+}
+
+/// A running helper process driven line by line.
+pub struct Helper {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: StdoutLines,
+}
+
+impl Helper {
+    pub fn start(mut command: Command) -> Self {
+        let mut child = command.spawn().expect("start helper");
+        let stdin = child.stdin.take().expect("child stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("child stdout")).lines();
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    pub async fn send(&mut self, text: &str) {
+        self.stdin
+            .write_all(text.as_bytes())
+            .await
+            .unwrap_or_else(|error| panic!("write {text:?}: {error}"));
+    }
+
+    pub async fn next_line(&mut self, operation: &str) -> String {
+        timeout(RESPONSE_TIMEOUT, self.stdout.next_line())
+            .await
+            .unwrap_or_else(|_| panic!("helper response timeout while waiting for {operation}"))
+            .expect("read helper stdout")
+            .expect("helper stdout closed")
+    }
+
+    pub async fn expect(&mut self, expected: &str, operation: &str) {
+        assert_eq!(self.next_line(operation).await, expected, "{operation}");
+    }
+
+    /// Read one `CHANGES` batch up to `DONE`, returning the reported lines.
+    pub async fn drain_events(&mut self, operation: &str) -> Vec<String> {
+        let mut drained = Vec::new();
+        loop {
+            let line = self.next_line(operation).await;
+            if line == "DONE" {
+                return drained;
+            }
+            drained.push(line);
+        }
+    }
+
+    /// Issue `WAIT`/`CHANGES` until every path in `wanted` has been reported,
+    /// by itself, through an ancestor, or through a root rescan. Backends may
+    /// split one change across several batches, so a single drain does not
+    /// synchronize with them. Passing a later same-watch marker alongside the
+    /// path under test guarantees the earlier change was already delivered.
+    pub async fn drain_through(&mut self, replica: &str, wanted: &[&str], operation: &str) {
+        let mut seen = vec![false; wanted.len()];
+        while !seen.iter().all(|seen| *seen) {
+            self.send(&format!("WAIT {replica}\n")).await;
+            self.expect(&format!("CHANGES {replica}"), operation).await;
+            self.send(&format!("CHANGES {replica}\n")).await;
+            for line in self.drain_events(operation).await {
+                for (path, seen) in wanted.iter().zip(&mut seen) {
+                    *seen |= reports_path_or_ancestor(&line, path);
+                }
+            }
+        }
+    }
+
+    /// Close stdin, then collect the remaining output and exit status.
+    pub async fn finish(self) -> Finished {
+        let Self {
+            child,
+            stdin,
+            mut stdout,
+        } = self;
+        drop(stdin);
+        let mut lines = Vec::new();
+        while let Some(line) = timeout(RESPONSE_TIMEOUT, stdout.next_line())
+            .await
+            .expect("helper did not close stdout")
+            .expect("read helper stdout")
+        {
+            lines.push(line);
+        }
+        let output = child.wait_with_output().await.expect("wait helper");
+        Finished {
+            status: output.status,
+            stdout: lines,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
+/// A `RECURSIVE` report names the expected path, one of its ancestors, or the
+/// whole replica (empty path).
+fn reports_path_or_ancestor(line: &str, expected: &str) -> bool {
+    line.strip_prefix("RECURSIVE ").is_some_and(|value| {
+        let value = Path::new(value);
+        value.as_os_str().is_empty() || Path::new(expected).starts_with(value)
+    })
+}
+
+/// Chmod, rename, delete and nested-create changes on `tracked.txt` under
+/// `root`, each of which must reach `replica`. The file must already exist
+/// and its creation must already be drained.
+#[cfg(unix)]
+pub async fn exercise_mutations(helper: &mut Helper, replica: &str, root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tracked = root.join("tracked.txt");
+    std::fs::set_permissions(&tracked, std::fs::Permissions::from_mode(0o600))
+        .expect("change tracked metadata");
+    helper
+        .drain_through(replica, &["tracked.txt"], "metadata")
+        .await;
+
+    // Backends may send the two rename paths as separate events. Draining
+    // through a later same-watch marker covers the complete rename without
+    // accepting the old path by itself.
+    std::fs::rename(&tracked, root.join("renamed.txt")).expect("rename tracked file");
+    std::fs::write(root.join("rename-marker.txt"), b"marker").expect("write rename marker");
+    helper
+        .drain_through(replica, &["rename-marker.txt", "renamed.txt"], "rename")
+        .await;
+
+    std::fs::remove_file(root.join("renamed.txt")).expect("delete renamed file");
+    std::fs::write(root.join("deletion-marker.txt"), b"marker").expect("write deletion marker");
+    helper
+        .drain_through(replica, &["deletion-marker.txt", "renamed.txt"], "delete")
+        .await;
+
+    std::fs::create_dir_all(root.join("nested/tree")).expect("create nested tree");
+    std::fs::write(root.join("nested/tree/file.txt"), b"nested").expect("create nested file");
+    helper
+        .drain_through(replica, &["nested/tree/file.txt"], "nested create")
+        .await;
+}
+
+/// `START` a replica rooted at an existing file and another rooted at a
+/// path that does not exist yet; changes to each must be reported. Leaves
+/// both replicas started.
+pub async fn exercise_file_and_missing_routes(helper: &mut Helper, root: &Path) {
+    let watched = root.join("watched.txt");
+    std::fs::write(&watched, b"before").expect("create watched file");
+    helper
+        .send(&format!("START file {} watched.txt\n", root.display()))
+        .await;
+    helper.expect("OK", "file-root acknowledgement").await;
+    std::fs::write(&watched, b"after").expect("modify watched file");
+    helper
+        .drain_through("file", &["watched.txt"], "file-root")
+        .await;
+
+    helper
+        .send(&format!(
+            "START missing {} nested/appearing.txt\n",
+            root.display()
+        ))
+        .await;
+    helper.expect("OK", "missing-path acknowledgement").await;
+    std::fs::create_dir_all(root.join("nested")).expect("create missing parent");
+    std::fs::write(root.join("nested/appearing.txt"), b"appeared").expect("create missing file");
+    helper
+        .drain_through("missing", &["nested/appearing.txt"], "missing")
+        .await;
+}
+
 /// The workspace daemon binary, building it on first use so process tests can
 /// run from a bare `cargo test` invocation.
 pub fn watchman_binary() -> PathBuf {
-    let test_exe = std::env::current_exe().expect("current test executable");
-    let binary = test_exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target debug directory")
-        .join("watchman");
+    let binary = profile_dir().join("watchman");
     if binary.is_file() {
         return binary;
     }
@@ -115,45 +308,9 @@ pub fn watchman_binary() -> PathBuf {
     binary
 }
 
-/// Start an isolated foreground daemon on the fixture's unique endpoint and
-/// wait until the socket accepts connections. Unix-only: the daemon listener
-/// is a Unix socket and `tokio::net::UnixStream` does not exist on Windows,
-/// where these tests never run.
-#[cfg(unix)]
-pub async fn start_daemon(socket: &Path, log: &Path, pid: &Path) -> Child {
-    let mut child = Command::new(watchman_binary())
-        .args([
-            "--foreground",
-            "--no-save-state",
-            "--unix-listener-path",
-            socket.to_str().expect("UTF-8 socket path"),
-            "--logfile",
-            log.to_str().expect("UTF-8 log path"),
-            "--pidfile",
-            pid.to_str().expect("UTF-8 pid path"),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start daemon");
-    for _ in 0..100 {
-        if tokio::net::UnixStream::connect(socket).await.is_ok() {
-            return child;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    stop(&mut child).await;
-    panic!("daemon did not accept connections; log: {}", read(log));
-}
-
 pub async fn stop(child: &mut Child) {
     let _ignored = child.kill().await;
     let _ignored = child.wait().await;
-}
-
-pub fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
 }
 
 /// Put a fixture's `bin/` first on PATH for a child process.
@@ -165,168 +322,27 @@ pub fn prepend_path(directory: &Path) -> OsString {
     std::env::join_paths(paths).expect("valid PATH entries")
 }
 
-pub async fn next_line(stdout: &mut StdoutLines, operation: &str) -> String {
-    timeout(RESPONSE_TIMEOUT, stdout.next_line())
-        .await
-        .unwrap_or_else(|_| panic!("helper response timeout while waiting for {operation}"))
-        .expect("read helper stdout")
-        .expect("helper stdout closed")
-}
-
-/// A `RECURSIVE` report is valid for a change when it names the expected
-/// path, one of its ancestors, or the whole replica (empty path).
-pub fn reports_path_or_ancestor(line: &str, expected: &str) -> bool {
-    line.strip_prefix("RECURSIVE ").is_some_and(|value| {
-        let value = Path::new(value);
-        value.as_os_str().is_empty() || Path::new(expected).starts_with(value)
-    })
-}
-
-/// Drain one `CHANGES` batch up to `DONE`, returning the reported paths.
-pub async fn drain_events(stdout: &mut StdoutLines, operation: &str) -> Vec<String> {
-    let mut drained = Vec::new();
-    loop {
-        let line = next_line(stdout, operation).await;
-        if line == "DONE" {
-            return drained;
-        }
-        drained.push(line);
-    }
-}
-
-pub async fn drain(stdout: &mut StdoutLines, operation: &str) {
-    let _drained = drain_events(stdout, operation).await;
-}
-
-/// Issue `WAIT`/`CHANGES` until the expected path, one of its ancestors, or a
-/// conservative root rescan is drained. Backends may deliver one change across
-/// several batches, so a lone drain does not synchronize with the backend.
-pub async fn wait_and_drain(
-    stdin: &mut ChildStdin,
-    stdout: &mut StdoutLines,
-    replica: &str,
-    expected: &str,
-    operation: &str,
-) {
-    loop {
-        stdin
-            .write_all(format!("WAIT {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("wait for {operation}: {error}"));
-        assert_eq!(
-            next_line(stdout, operation).await,
-            format!("CHANGES {replica}"),
-            "expected change notification for {operation}"
-        );
-        stdin
-            .write_all(format!("CHANGES {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("drain {operation}: {error}"));
-        let drained = drain_events(stdout, operation).await;
-        if drained
-            .iter()
-            .any(|line| reports_path_or_ancestor(line, expected))
-        {
-            return;
-        }
-    }
-}
-
-/// Issue `WAIT`/`CHANGES` until the marker path is drained, returning every
-/// path reported along the way. Writing a later same-watch marker guarantees
-/// the change under test was already delivered, so callers can assert over
-/// the complete drained set without racing the backend.
-pub async fn drain_until_marker(
-    stdin: &mut ChildStdin,
-    stdout: &mut StdoutLines,
-    replica: &str,
-    marker: &str,
-    operation: &str,
-) -> Vec<String> {
-    let mut drained = Vec::new();
-    loop {
-        stdin
-            .write_all(format!("WAIT {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("wait for {operation} marker: {error}"));
-        assert_eq!(
-            next_line(stdout, operation).await,
-            format!("CHANGES {replica}"),
-            "expected change notification for {operation} marker"
-        );
-        stdin
-            .write_all(format!("CHANGES {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("drain {operation} marker: {error}"));
-        let mut saw_marker = false;
-        for line in drain_events(stdout, operation).await {
-            saw_marker |= reports_path_or_ancestor(&line, marker);
-            drained.push(line);
-        }
-        if saw_marker {
-            return drained;
-        }
-    }
-}
-
-/// Like [`drain_until_marker`] but keeps draining until BOTH the expected
-/// path and the marker have been observed across batches. Backends may split
-/// a change and the marker into different batches, so returning on the marker
-/// alone could end before the expected path arrives; callers then assert the
-/// expected path is somewhere in the accumulated drain.
-pub async fn drain_until_marker_and_path(
-    stdin: &mut ChildStdin,
-    stdout: &mut StdoutLines,
-    replica: &str,
-    marker: &str,
-    expected: &str,
-    operation: &str,
-) -> Vec<String> {
-    let mut drained = Vec::new();
-    let mut saw_marker = false;
-    let mut saw_expected = false;
-    loop {
-        stdin
-            .write_all(format!("WAIT {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("wait for {operation} marker: {error}"));
-        assert_eq!(
-            next_line(stdout, operation).await,
-            format!("CHANGES {replica}"),
-            "expected change notification for {operation} marker"
-        );
-        stdin
-            .write_all(format!("CHANGES {replica}\n").as_bytes())
-            .await
-            .unwrap_or_else(|error| panic!("drain {operation} marker: {error}"));
-        for line in drain_events(stdout, operation).await {
-            saw_marker |= reports_path_or_ancestor(&line, marker);
-            saw_expected |= reports_path_or_ancestor(&line, expected);
-            drained.push(line);
-        }
-        if saw_marker && saw_expected {
-            return drained;
-        }
-    }
-}
-
-/// Isolated daemon endpoint: unique runtime socket, log, pidfile, and a
-/// marked root, all beneath one workspace-owned base that is removed on drop.
-/// Unix-only like [`start_daemon`].
+/// Isolated daemon endpoint: a unique runtime socket, log and pidfile beside
+/// a marked root, all beneath one directory removed on drop. Unix-only: the
+/// daemon listens on a Unix socket, which these tests never use on Windows.
 #[cfg(unix)]
 pub struct DaemonFixture {
+    _dir: TempDir,
     pub base: PathBuf,
     pub root: PathBuf,
     pub socket: PathBuf,
-    pub log: PathBuf,
-    pub pid: PathBuf,
+    log: PathBuf,
+    pid: PathBuf,
 }
 
 #[cfg(unix)]
 impl DaemonFixture {
-    pub fn new(case: &str) -> Self {
-        let base = workspace_base(case);
+    pub fn new() -> Self {
+        let dir = workspace_tempdir();
+        let base = dir.path().to_path_buf();
         let root = marked_dir(&base.join("root"));
+        // The daemon creates and marks the runtime directory itself;
+        // precreating it would be rejected by its runtime-dir guard.
         let socket = base.join("runtime").join("watchman.sock");
         assert!(
             socket.as_os_str().len() <= SOCKET_PATH_BUDGET,
@@ -334,25 +350,44 @@ impl DaemonFixture {
             socket.display()
         );
         Self {
-            // The daemon creates and marks this directory itself; precreating
-            // it would deliberately be rejected by its runtime-dir guard.
-            socket,
             log: base.join("watchman.log"),
             pid: base.join("watchman.pid"),
+            _dir: dir,
             base,
             root,
+            socket,
         }
     }
 
-    /// Spawn the isolated daemon for this fixture's endpoint.
+    /// Start the daemon in the foreground and wait until its socket accepts
+    /// connections.
     pub async fn start_daemon(&self) -> Child {
-        start_daemon(&self.socket, &self.log, &self.pid).await
-    }
-}
-
-#[cfg(unix)]
-impl Drop for DaemonFixture {
-    fn drop(&mut self) {
-        let _ignored = std::fs::remove_dir_all(&self.base);
+        let mut child = Command::new(watchman_binary())
+            .args([
+                "--foreground",
+                "--no-save-state",
+                "--unix-listener-path",
+                self.socket.to_str().expect("UTF-8 socket path"),
+                "--logfile",
+                self.log.to_str().expect("UTF-8 log path"),
+                "--pidfile",
+                self.pid.to_str().expect("UTF-8 pid path"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start daemon");
+        for _ in 0..100 {
+            if tokio::net::UnixStream::connect(&self.socket).await.is_ok() {
+                return child;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop(&mut child).await;
+        panic!(
+            "daemon did not accept connections; log: {}",
+            std::fs::read_to_string(&self.log).unwrap_or_default()
+        );
     }
 }

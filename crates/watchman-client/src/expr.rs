@@ -6,17 +6,18 @@
  */
 
 //! Working with the watchman expression term syntax
+
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use maplit::hashmap;
 use serde::Serialize;
+use serde::Serializer;
 use serde_bser::value::Value;
 
-use crate::pdu::*;
+use crate::pdu::{ClockSpec, FileType};
 
 /// An expression term used to filter candidate files from query results.
-#[derive(Serialize, Debug, Clone)]
-#[serde(into = "Value")]
+#[derive(Debug, Clone)]
 pub enum Expr {
     /// Always evaluates to true
     True,
@@ -104,145 +105,103 @@ pub enum Expr {
     FileType(FileType),
 }
 
-impl From<Expr> for Value {
-    fn from(val: Expr) -> Self {
-        match val {
+/// Fails when a path or size has no wire representation: a Windows path that
+/// is not valid UTF-8, or a size above `i64::MAX`.
+impl TryFrom<Expr> for Value {
+    type Error = &'static str;
+
+    fn try_from(expr: Expr) -> Result<Self, Self::Error> {
+        Ok(match expr {
             Expr::True => "true".into(),
             Expr::False => "false".into(),
-            Expr::Not(expr) => Value::Array(vec!["not".into(), (*expr).into()]),
-            Expr::All(expr) => {
-                let mut expr: Vec<Value> = expr.into_iter().map(Into::into).collect();
-                expr.insert(0, "allof".into());
-                Value::Array(expr)
-            }
-            Expr::Any(expr) => {
-                let mut expr: Vec<Value> = expr.into_iter().map(Into::into).collect();
-                expr.insert(0, "anyof".into());
-                Value::Array(expr)
-            }
-            Expr::DirName(term) => {
-                let mut expr: Vec<Value> = vec!["dirname".into(), term.path.try_into().unwrap()];
-                if let Some(depth) = term.depth {
-                    expr.push(depth.into_term("depth"));
-                }
-                expr.into()
-            }
-            Expr::IDirName(term) => {
-                let mut expr: Vec<Value> = vec!["idirname".into(), term.path.try_into().unwrap()];
-                if let Some(depth) = term.depth {
-                    expr.push(depth.into_term("depth"));
-                }
-                expr.into()
-            }
             Expr::Empty => "empty".into(),
             Expr::Exists => "exists".into(),
-            Expr::Match(term) => vec![
-                "match".into(),
-                term.glob.into(),
-                if term.wholename {
-                    "wholename"
-                } else {
-                    "basename"
-                }
-                .into(),
-                Value::Object(hashmap! {
-                    "includedotfiles".to_string() => term.include_dot_files.into(),
-                    "noescape".to_string() => term.no_escape.into()
-                }),
-            ]
-            .into(),
-            Expr::IMatch(term) => vec![
-                "imatch".into(),
-                term.glob.into(),
-                if term.wholename {
-                    "wholename"
-                } else {
-                    "basename"
-                }
-                .into(),
-                Value::Object(hashmap! {
-                    "includedotfiles".to_string() => term.include_dot_files.into(),
-                    "noescape".to_string() => term.no_escape.into()
-                }),
-            ]
-            .into(),
-            Expr::Name(term) => vec![
-                "name".into(),
-                Value::Array(
-                    term.paths
-                        .into_iter()
-                        .map(|p| p.try_into().unwrap())
-                        .collect(),
-                ),
-                if term.wholename {
-                    "wholename"
-                } else {
-                    "basename"
-                }
-                .into(),
-            ]
-            .into(),
-            Expr::IName(term) => vec![
-                "iname".into(),
-                Value::Array(
-                    term.paths
-                        .into_iter()
-                        .map(|p| p.try_into().unwrap())
-                        .collect(),
-                ),
-                if term.wholename {
-                    "wholename"
-                } else {
-                    "basename"
-                }
-                .into(),
-            ]
-            .into(),
-            Expr::Pcre(term) => vec![
-                "pcre".into(),
-                term.pattern.into(),
-                if term.wholename {
-                    "wholename"
-                } else {
-                    "basename"
-                }
-                .into(),
-            ]
-            .into(),
-            Expr::IPcre(term) => vec![
-                "ipcre".into(),
-                term.pattern.into(),
-                if term.wholename {
-                    "wholename"
-                } else {
-                    "basename"
-                }
-                .into(),
-            ]
-            .into(),
-            Expr::Since(term) => match term {
-                SinceTerm::ObservedClock(c) => {
-                    vec!["since".into(), c.into(), "oclock".into()].into()
-                }
-                SinceTerm::CreatedClock(c) => {
-                    vec!["since".into(), c.into(), "cclock".into()].into()
-                }
-                SinceTerm::MTime(c) => {
-                    vec!["since".into(), c.to_string().into(), "mtime".into()].into()
-                }
-                SinceTerm::CTime(c) => {
-                    vec!["since".into(), c.to_string().into(), "ctime".into()].into()
-                }
+            Expr::Not(expr) => term("not", [(*expr).try_into()?]),
+            Expr::All(exprs) => term("allof", children(exprs)?),
+            Expr::Any(exprs) => term("anyof", children(exprs)?),
+            Expr::DirName(dir) => dirname("dirname", dir)?,
+            Expr::IDirName(dir) => dirname("idirname", dir)?,
+            Expr::Match(glob) => glob_match("match", glob),
+            Expr::IMatch(glob) => glob_match("imatch", glob),
+            Expr::Name(name) => named("name", name)?,
+            Expr::IName(name) => named("iname", name)?,
+            Expr::Pcre(pcre) => regex("pcre", pcre),
+            Expr::IPcre(pcre) => regex("ipcre", pcre),
+            Expr::Since(since) => match since {
+                SinceTerm::ObservedClock(c) => term("since", [c.into(), "oclock".into()]),
+                SinceTerm::CreatedClock(c) => term("since", [c.into(), "cclock".into()]),
+                SinceTerm::MTime(t) => term("since", [t.to_string().into(), "mtime".into()]),
+                SinceTerm::CTime(t) => term("since", [t.to_string().into(), "ctime".into()]),
             },
-            Expr::Size(term) => term.into_term("size"),
-            Expr::Suffix(term) => vec![
-                "suffix".into(),
-                Value::Array(term.into_iter().map(|p| p.try_into().unwrap()).collect()),
-            ]
-            .into(),
-            Expr::FileType(term) => vec!["type".into(), term.to_string().into()].into(),
-        }
+            Expr::Size(op) => op.into_term("size")?,
+            Expr::Suffix(paths) => term("suffix", [path_array(paths)?]),
+            Expr::FileType(file_type) => term("type", [file_type.to_string().into()]),
+        })
     }
+}
+
+impl Serialize for Expr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Value::try_from(self.clone())
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+fn term(name: &str, args: impl IntoIterator<Item = Value>) -> Value {
+    let mut term = vec![name.into()];
+    term.extend(args);
+    term.into()
+}
+
+fn children(exprs: Vec<Expr>) -> Result<Vec<Value>, &'static str> {
+    exprs.into_iter().map(Value::try_from).collect()
+}
+
+fn path_array(paths: Vec<PathBuf>) -> Result<Value, &'static str> {
+    Ok(paths
+        .into_iter()
+        .map(Value::try_from)
+        .collect::<Result<Vec<_>, _>>()?
+        .into())
+}
+
+fn name_scope(wholename: bool) -> Value {
+    if wholename { "wholename" } else { "basename" }.into()
+}
+
+fn dirname(op: &str, dir: DirNameTerm) -> Result<Value, &'static str> {
+    let mut args = vec![Value::try_from(dir.path)?];
+    if let Some(depth) = dir.depth {
+        args.push(depth.into_term("depth")?);
+    }
+    Ok(term(op, args))
+}
+
+fn glob_match(op: &str, glob: MatchTerm) -> Value {
+    let flags = HashMap::from([
+        ("includedotfiles".to_string(), glob.include_dot_files.into()),
+        ("noescape".to_string(), glob.no_escape.into()),
+    ]);
+    term(
+        op,
+        [
+            glob.glob.into(),
+            name_scope(glob.wholename),
+            Value::Object(flags),
+        ],
+    )
+}
+
+fn named(op: &str, name: NameTerm) -> Result<Value, &'static str> {
+    Ok(term(
+        op,
+        [path_array(name.paths)?, name_scope(name.wholename)],
+    ))
+}
+
+fn regex(op: &str, pcre: PcreTerm) -> Value {
+    term(op, [pcre.pattern.into(), name_scope(pcre.wholename)])
 }
 
 /// Performs an exact match against the file name.
@@ -316,7 +275,7 @@ pub enum RelOp {
 }
 
 impl RelOp {
-    fn into_term(self, field: &str) -> Value {
+    fn into_term(self, field: &str) -> Result<Value, &'static str> {
         let (op, value) = match self {
             Self::Equal(value) => ("eq", value),
             Self::NotEqual(value) => ("ne", value),
@@ -325,7 +284,7 @@ impl RelOp {
             Self::Less(value) => ("lt", value),
             Self::LessOrEqual(value) => ("le", value),
         };
-        Value::Array(vec![field.into(), op.into(), value.try_into().unwrap()])
+        Ok(term(field, [op.into(), value.try_into()?]))
     }
 }
 
@@ -356,221 +315,201 @@ mod tests {
     use super::*;
 
     fn val(expr: Expr) -> Value {
-        expr.into()
+        expr.try_into().expect("expression converts")
+    }
+
+    fn path(name: &str) -> Value {
+        Value::ByteString(name.into())
+    }
+
+    fn array<const N: usize>(items: [Value; N]) -> Value {
+        Value::Array(items.into())
+    }
+
+    fn glob_flags(include_dot_files: bool, no_escape: bool) -> Value {
+        Value::Object(HashMap::from([
+            (
+                "includedotfiles".to_string(),
+                Value::Bool(include_dot_files),
+            ),
+            ("noescape".to_string(), Value::Bool(no_escape)),
+        ]))
     }
 
     #[test]
-    fn exprs() {
+    fn constants_and_combinators() {
         assert_eq!(val(Expr::True), "true".into());
         assert_eq!(val(Expr::False), "false".into());
         assert_eq!(val(Expr::Empty), "empty".into());
         assert_eq!(val(Expr::Exists), "exists".into());
         assert_eq!(
             val(Expr::Not(Box::new(Expr::False))),
-            vec!["not".into(), "false".into()].into()
+            array(["not".into(), "false".into()])
         );
         assert_eq!(
             val(Expr::All(vec![Expr::True, Expr::False])),
-            vec!["allof".into(), "true".into(), "false".into()].into()
+            array(["allof".into(), "true".into(), "false".into()])
         );
         assert_eq!(
             val(Expr::Any(vec![Expr::True, Expr::False])),
-            vec!["anyof".into(), "true".into(), "false".into()].into()
+            array(["anyof".into(), "true".into(), "false".into()])
         );
+    }
 
-        assert_eq!(
-            val(Expr::DirName(DirNameTerm {
-                path: "foo".into(),
-                depth: None,
-            })),
-            vec!["dirname".into(), Value::ByteString("foo".into())].into()
-        );
-        assert_eq!(
-            val(Expr::IDirName(DirNameTerm {
-                path: "foo".into(),
-                depth: None,
-            })),
-            vec!["idirname".into(), Value::ByteString("foo".into())].into()
-        );
-        assert_eq!(
-            val(Expr::DirName(DirNameTerm {
-                path: "foo".into(),
-                depth: Some(RelOp::GreaterOrEqual(1)),
-            })),
-            vec![
-                "dirname".into(),
-                Value::ByteString("foo".into()),
-                vec!["depth".into(), "ge".into(), 1.into()].into()
-            ]
-            .into()
-        );
-        assert_eq!(
-            val(Expr::IDirName(DirNameTerm {
-                path: "foo".into(),
-                depth: Some(RelOp::GreaterOrEqual(1)),
-            })),
-            vec![
-                "idirname".into(),
-                Value::ByteString("foo".into()),
-                vec!["depth".into(), "ge".into(), 1.into()].into()
-            ]
-            .into()
-        );
+    #[test]
+    fn dirname_terms() {
+        for (expr, op) in [
+            (Expr::DirName as fn(DirNameTerm) -> Expr, "dirname"),
+            (Expr::IDirName, "idirname"),
+        ] {
+            assert_eq!(
+                val(expr(DirNameTerm {
+                    path: "foo".into(),
+                    depth: None,
+                })),
+                array([op.into(), path("foo")])
+            );
+            assert_eq!(
+                val(expr(DirNameTerm {
+                    path: "foo".into(),
+                    depth: Some(RelOp::GreaterOrEqual(1)),
+                })),
+                array([
+                    op.into(),
+                    path("foo"),
+                    array(["depth".into(), "ge".into(), 1.into()])
+                ])
+            );
+        }
+    }
 
-        assert_eq!(
-            val(Expr::Match(MatchTerm {
-                glob: "*.txt".into(),
-                ..Default::default()
-            })),
-            vec![
-                "match".into(),
-                "*.txt".into(),
-                "basename".into(),
-                hashmap! {
-                    "includedotfiles".to_string() => Value::Bool(false),
-                    "noescape".to_string() => Value::Bool(false),
-                }
-                .into()
-            ]
-            .into()
-        );
-        assert_eq!(
-            val(Expr::IMatch(MatchTerm {
-                glob: "*.txt".into(),
-                ..Default::default()
-            })),
-            vec![
-                "imatch".into(),
-                "*.txt".into(),
-                "basename".into(),
-                hashmap! {
-                    "includedotfiles".to_string() => Value::Bool(false),
-                    "noescape".to_string() => Value::Bool(false),
-                }
-                .into()
-            ]
-            .into()
-        );
+    #[test]
+    fn match_terms() {
+        for (expr, op) in [
+            (Expr::Match as fn(MatchTerm) -> Expr, "match"),
+            (Expr::IMatch, "imatch"),
+        ] {
+            assert_eq!(
+                val(expr(MatchTerm {
+                    glob: "*.txt".into(),
+                    ..Default::default()
+                })),
+                array([
+                    op.into(),
+                    "*.txt".into(),
+                    "basename".into(),
+                    glob_flags(false, false)
+                ])
+            );
+            assert_eq!(
+                val(expr(MatchTerm {
+                    glob: "*.txt".into(),
+                    wholename: true,
+                    include_dot_files: true,
+                    no_escape: true,
+                })),
+                array([
+                    op.into(),
+                    "*.txt".into(),
+                    "wholename".into(),
+                    glob_flags(true, true)
+                ])
+            );
+        }
+    }
 
-        assert_eq!(
-            val(Expr::Match(MatchTerm {
-                glob: "*.txt".into(),
-                wholename: true,
-                include_dot_files: true,
-                ..Default::default()
-            })),
-            vec![
-                "match".into(),
-                "*.txt".into(),
-                "wholename".into(),
-                hashmap! {
-                    "includedotfiles".to_string() => Value::Bool(true),
-                    "noescape".to_string() => Value::Bool(false),
-                }
-                .into()
-            ]
-            .into()
-        );
-        assert_eq!(
-            val(Expr::IMatch(MatchTerm {
-                glob: "*.txt".into(),
-                wholename: true,
-                include_dot_files: true,
-                no_escape: true,
-            })),
-            vec![
-                "imatch".into(),
-                "*.txt".into(),
-                "wholename".into(),
-                hashmap! {
-                    "includedotfiles".to_string() => Value::Bool(true),
-                    "noescape".to_string() => Value::Bool(true),
-                }
-                .into()
-            ]
-            .into()
-        );
+    #[test]
+    fn name_and_pcre_terms() {
+        for (expr, op) in [
+            (Expr::Name as fn(NameTerm) -> Expr, "name"),
+            (Expr::IName, "iname"),
+        ] {
+            for (wholename, scope) in [(true, "wholename"), (false, "basename")] {
+                assert_eq!(
+                    val(expr(NameTerm {
+                        paths: vec!["foo".into()],
+                        wholename,
+                    })),
+                    array([op.into(), array([path("foo")]), scope.into()])
+                );
+            }
+        }
 
-        assert_eq!(
-            val(Expr::Name(NameTerm {
-                paths: vec!["foo".into()],
-                wholename: true,
-            })),
-            vec![
-                "name".into(),
-                vec![Value::ByteString("foo".into())].into(),
-                "wholename".into()
-            ]
-            .into()
-        );
-        assert_eq!(
-            val(Expr::IName(NameTerm {
-                paths: vec!["foo".into()],
-                wholename: true,
-            })),
-            vec![
-                "iname".into(),
-                vec![Value::ByteString("foo".into())].into(),
-                "wholename".into()
-            ]
-            .into()
-        );
-        assert_eq!(
-            val(Expr::IName(NameTerm {
-                paths: vec!["foo".into()],
-                wholename: false,
-            })),
-            vec![
-                "iname".into(),
-                vec![Value::ByteString("foo".into())].into(),
-                "basename".into()
-            ]
-            .into()
-        );
+        for (expr, op) in [
+            (Expr::Pcre as fn(PcreTerm) -> Expr, "pcre"),
+            (Expr::IPcre, "ipcre"),
+        ] {
+            for (wholename, scope) in [(true, "wholename"), (false, "basename")] {
+                assert_eq!(
+                    val(expr(PcreTerm {
+                        pattern: "foo$".into(),
+                        wholename,
+                    })),
+                    array([op.into(), "foo$".into(), scope.into()])
+                );
+            }
+        }
+    }
 
-        assert_eq!(
-            val(Expr::Pcre(PcreTerm {
-                pattern: "foo$".into(),
-                wholename: true,
-            })),
-            vec!["pcre".into(), "foo$".into(), "wholename".into()].into()
-        );
-        assert_eq!(
-            val(Expr::IPcre(PcreTerm {
-                pattern: "foo$".into(),
-                wholename: false,
-            })),
-            vec!["ipcre".into(), "foo$".into(), "basename".into()].into()
-        );
-        assert_eq!(
-            val(Expr::IPcre(PcreTerm {
-                pattern: "foo$".into(),
-                wholename: true,
-            })),
-            vec!["ipcre".into(), "foo$".into(), "wholename".into()].into()
-        );
-
-        assert_eq!(
-            val(Expr::FileType(FileType::Regular)),
-            vec!["type".into(), "f".into()].into()
-        );
-
+    #[test]
+    fn suffix_type_and_since_terms() {
         assert_eq!(
             val(Expr::Suffix(vec!["php".into(), "js".into()])),
-            vec![
-                "suffix".into(),
-                vec![
-                    Value::ByteString("php".into()),
-                    Value::ByteString("js".into())
-                ]
-                .into()
-            ]
-            .into()
+            array(["suffix".into(), array([path("php"), path("js")])])
         );
-
+        assert_eq!(
+            val(Expr::FileType(FileType::Regular)),
+            array(["type".into(), "f".into()])
+        );
         assert_eq!(
             val(Expr::Since(SinceTerm::ObservedClock(ClockSpec::null()))),
-            vec!["since".into(), "c:0:0".into(), "oclock".into()].into()
+            array(["since".into(), "c:0:0".into(), "oclock".into()])
+        );
+        assert_eq!(
+            val(Expr::Since(SinceTerm::CreatedClock(ClockSpec::null()))),
+            array(["since".into(), "c:0:0".into(), "cclock".into()])
+        );
+    }
+
+    #[test]
+    fn size_terms_use_watchman_operator_names() {
+        for (op, name) in [
+            (RelOp::Equal(7), "eq"),
+            (RelOp::NotEqual(7), "ne"),
+            (RelOp::Greater(7), "gt"),
+            (RelOp::GreaterOrEqual(7), "ge"),
+            (RelOp::Less(7), "lt"),
+            (RelOp::LessOrEqual(7), "le"),
+        ] {
+            assert_eq!(
+                val(Expr::Size(op)),
+                array(["size".into(), name.into(), 7.into()])
+            );
+        }
+    }
+
+    #[test]
+    fn size_beyond_i64_fails_to_serialize_instead_of_panicking() {
+        let expr = Expr::Size(RelOp::Greater(usize::MAX));
+        assert!(Value::try_from(expr.clone()).is_err());
+        assert!(serde_bser::ser::serialize(Vec::new(), &expr).is_err());
+    }
+
+    #[test]
+    fn serializes_nested_expression_as_bser() {
+        let expr = Expr::All(vec![
+            Expr::Not(Box::new(Expr::Empty)),
+            Expr::Suffix(vec!["rs".into()]),
+        ]);
+        let encoded = serde_bser::ser::serialize(Vec::new(), &expr).expect("serialize");
+        let decoded: Value = serde_bser::from_slice(&encoded).expect("decode");
+        assert_eq!(
+            decoded,
+            array([
+                "allof".into(),
+                array(["not".into(), "empty".into()]),
+                array(["suffix".into(), array([path("rs")])]),
+            ])
         );
     }
 }

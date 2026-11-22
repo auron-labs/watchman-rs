@@ -29,8 +29,6 @@ pub mod fs_detect;
 pub mod logging;
 #[cfg(windows)]
 pub mod named_pipe;
-#[cfg(not(windows))]
-mod named_pipe;
 pub use watchman_client::pdu;
 pub mod persistence;
 pub mod poison;
@@ -48,6 +46,7 @@ pub mod signals;
 pub mod socket_perms;
 pub mod state;
 pub mod subscription;
+pub(crate) mod sync;
 #[doc(hidden)]
 pub mod test_support;
 pub mod trigger;

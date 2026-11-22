@@ -62,19 +62,13 @@ impl ClientSession {
     }
 
     pub fn remove_subscriptions_for_root(&mut self, root: &std::path::Path) {
-        let removed = self
-            .subscriptions
-            .subscriptions
-            .iter()
-            .filter(|(_, entry)| entry.root.as_path() == root)
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>();
-        self.subscriptions
-            .subscriptions
-            .retain(|_, entry| entry.root.as_path() != root);
-        for name in removed {
-            self.forget_subscription(&name);
-        }
+        self.subscriptions.subscriptions.retain(|name, entry| {
+            let keep = entry.root.as_path() != root;
+            if !keep {
+                self.seen_subscriptions.remove(name);
+            }
+            keep
+        });
     }
 
     pub fn asserted_states(&self) -> &BTreeMap<String, BTreeSet<String>> {
@@ -103,10 +97,6 @@ impl ClientSession {
         }
     }
 
-    pub fn queue_unilateral(&mut self, payload: Value) {
-        let _ = self.try_queue_unilateral(payload);
-    }
-
     pub(crate) fn try_queue_unilateral(&mut self, payload: Value) -> bool {
         if self.unilateral_queue.len() >= MAX_PENDING_UNILATERAL {
             return false;
@@ -119,9 +109,8 @@ impl ClientSession {
         std::mem::take(&mut self.unilateral_queue)
     }
 
-    pub fn drop_privileges(&mut self) -> bool {
+    pub fn drop_privileges(&mut self) {
         self.client_is_owner = false;
-        self.client_is_owner
     }
 
     pub fn is_owner(&self) -> bool {

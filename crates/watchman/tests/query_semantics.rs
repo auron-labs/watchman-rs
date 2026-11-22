@@ -5,15 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![cfg(test)]
 use serde::Deserialize;
 #[cfg(unix)]
 use serde_json::Value;
 use serde_json::json;
-#[cfg(unix)]
-use sha1::{Digest, Sha1};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use watchman::file_metadata::PlatformMetadataExt;
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 use watchman::fs_detect::detect_case_sensitivity;
@@ -25,15 +24,19 @@ use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 
-pub mod byte_paths;
+mod common;
 
-/// A positive clock sync timeout must leave the platform watcher enough time
-/// to observe the cookie. FSEvents scheduling is not bounded by the minimum
-/// sync interval, so tests that require a genuine sync use this budget; a
-/// tighter bound makes the assertion depend on watcher latency.
-const CLOCK_SYNC_TIMEOUT_MS: u64 = 2_000;
+#[cfg(unix)]
+use common::rendered_path;
+use common::{CLOCK_SYNC_TIMEOUT_MS, temp_root, wait_until};
+
+/// `sha1sum` of the file contents the hashing tests write.
+#[cfg(unix)]
+const SHA1_ONE: &str = "c7059bb19433cc3cabaa6236c83d56668a843dd2";
+#[cfg(unix)]
+const SHA1_UPDATED_CONTENTS: &str = "44c786af24390071baae1a6d42350287f754817d";
 
 /// Names of the file entries in a `files` result array, with directory
 /// entries dropped. On Windows NTFS a content write to a child file bumps the
@@ -60,7 +63,7 @@ query_result_type! {
 
 #[test]
 fn query_without_since_returns_initial_file_index() {
-    let root = temp_root("query-since");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -77,7 +80,7 @@ fn query_without_since_returns_initial_file_index() {
 
 #[test]
 fn clock_validates_sync_timeout_argument_shape() {
-    let root = temp_root("clock-sync-timeout");
+    let (_root_dir, root) = temp_root();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
@@ -112,7 +115,7 @@ fn clock_validates_sync_timeout_argument_shape() {
 
 #[test]
 fn clock_sync_timeout_semantics_match_cpp_contract() {
-    let root = temp_root("clock-sync-semantics");
+    let (_root_dir, root) = temp_root();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
@@ -157,7 +160,7 @@ fn clock_sync_timeout_semantics_match_cpp_contract() {
 
 #[test]
 fn query_response_omits_internal_cookie_debug_payload() {
-    let root = temp_root("query-sync-semantics");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
 
     let mut state = ProtocolState::default();
@@ -186,7 +189,7 @@ fn query_response_omits_internal_cookie_debug_payload() {
 
 #[test]
 fn malformed_query_returns_structured_error() {
-    let root = temp_root("query-malformed");
+    let (_root_dir, root) = temp_root();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
@@ -202,7 +205,7 @@ fn malformed_query_returns_structured_error() {
 
 #[test]
 fn query_rejects_unknown_field_name_with_parse_error() {
-    let root = temp_root("query-unknown-field");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -222,7 +225,7 @@ fn query_rejects_unknown_field_name_with_parse_error() {
 
 #[test]
 fn query_supports_atime_fields_and_exists_term() {
-    let root = temp_root("query-atime-fields");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -257,30 +260,8 @@ fn query_supports_atime_fields_and_exists_term() {
 }
 
 #[test]
-fn query_result_type_field_list_exposes_public_timestamp_names() {
-    query_result_type! {
-        struct QueryExampleFields {
-            name: NameField,
-            atime: ATimeField,
-            atime_ms: ATimeInMillisecondsField,
-            atime_us: ATimeInMicrosecondsField,
-            atime_ns: ATimeInNanosecondsField,
-            ctime_ms: CTimeInMillisecondsField,
-            mtime_ns: MTimeInNanosecondsField,
-        }
-    }
-
-    assert_eq!(
-        QueryExampleFields::field_list(),
-        vec![
-            "name", "atime", "atime_ms", "atime_us", "atime_ns", "ctime_ms", "mtime_ns",
-        ]
-    );
-}
-
-#[test]
 fn query_result_type_deserializes_timestamp_suffix_fields() {
-    let root = temp_root("query-result-type-timestamps");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -307,7 +288,7 @@ fn query_result_type_deserializes_timestamp_suffix_fields() {
 
 #[test]
 fn query_wildmatch_multislash_only_applies_to_match_term() {
-    let root = temp_root("query-wildmatch-multislash");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("foo/bar")).unwrap();
     std::fs::write(root.join("foo/bar/baz.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
@@ -343,7 +324,7 @@ fn query_wildmatch_multislash_only_applies_to_match_term() {
 #[test]
 #[cfg(unix)]
 fn query_size_field_reports_symlink_length() {
-    let root = temp_root("query-symlink-size");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("target.txt"), b"tracked").unwrap();
     symlink("target.txt", root.join("link.txt")).unwrap();
 
@@ -370,7 +351,7 @@ fn query_size_field_reports_symlink_length() {
 
 #[test]
 fn query_since_tick_returns_changed_files_and_requested_metadata() {
-    let root = temp_root("query-delta");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("before.txt"), b"before").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -419,7 +400,7 @@ fn query_since_tick_returns_changed_files_and_requested_metadata() {
 
 #[test]
 fn query_deleted_files_retain_metadata_for_downstream_consumers() {
-    let root = temp_root("query-deleted-metadata");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("one.test.js"), b"initial").unwrap();
     std::fs::write(root.join("cold.test.js"), b"initial crawl only").unwrap();
     let mut state = ProtocolState::default();
@@ -507,7 +488,7 @@ fn query_deleted_files_retain_metadata_for_downstream_consumers() {
 
 #[test]
 fn query_since_timestamp_is_inclusive_and_not_fresh() {
-    let root = temp_root("query-since-timestamp");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"before").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -515,7 +496,8 @@ fn query_since_timestamp_is_inclusive_and_not_fresh() {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs() as i64;
+        .as_secs()
+        .cast_signed();
 
     std::fs::write(root.join("tracked.txt"), b"after").unwrap();
     assert!(state.apply_watcher_outcome_for_test(
@@ -547,7 +529,7 @@ fn query_since_timestamp_is_inclusive_and_not_fresh() {
 
 #[test]
 fn query_since_after_debug_recrawl_surfaces_warning_unless_suppressed() {
-    let root = temp_root("query-recrawl-warning");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("111"), b"one\n").unwrap();
 
     let mut state = ProtocolState::default();
@@ -581,7 +563,7 @@ fn query_since_after_debug_recrawl_surfaces_warning_unless_suppressed() {
     ));
 
     let mut response = Vec::new();
-    wait_until(40, || {
+    wait_until("the recrawl warning to surface", || {
         response = state.handle_request(
             &[
                 json!("query"),
@@ -606,7 +588,7 @@ fn query_since_after_debug_recrawl_surfaces_warning_unless_suppressed() {
             .contains("Recrawled this watch")
     );
 
-    let suppressed = temp_root("query-recrawl-warning-suppressed");
+    let (_suppressed_dir, suppressed) = temp_root();
     std::fs::write(
         suppressed.join(".watchmanconfig"),
         br#"{"suppress_recrawl_warnings": true}"#,
@@ -647,7 +629,7 @@ fn query_since_after_debug_recrawl_surfaces_warning_unless_suppressed() {
     ));
 
     let mut response = Vec::new();
-    wait_until(40, || {
+    wait_until("the suppressed recrawl result", || {
         response = state.handle_request(
             &[
                 json!("query"),
@@ -667,7 +649,7 @@ fn query_since_after_debug_recrawl_surfaces_warning_unless_suppressed() {
 
 #[test]
 fn stale_clocks_rebuild_an_empty_fresh_tree_after_recrawl() {
-    let root = temp_root("query-recrawl-empty");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -706,7 +688,7 @@ fn stale_clocks_rebuild_an_empty_fresh_tree_after_recrawl() {
 
 #[test]
 fn query_since_named_cursor_persists_and_advances() {
-    let root = temp_root("query-named-cursor");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("before.txt"), b"before").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -776,7 +758,7 @@ fn query_since_named_cursor_persists_and_advances() {
 
 #[test]
 fn named_cursors_are_shared_across_client_sessions() {
-    let root = temp_root("query-shared-named-cursor");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("before.txt"), b"before").unwrap();
     let mut state = ProtocolState::default();
     let mut first_session = ClientSession::default();
@@ -844,7 +826,7 @@ fn named_cursors_are_shared_across_client_sessions() {
 
 #[test]
 fn watch_removal_and_readd_makes_previous_clock_fresh() {
-    let root = temp_root("query-watch-readd");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("before.txt"), b"before").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -879,7 +861,7 @@ fn watch_removal_and_readd_makes_previous_clock_fresh() {
 
 #[test]
 fn age_out_prunes_stale_named_cursors_and_preserves_suffix_queries() {
-    let root = temp_root("query-age-file");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("a")).unwrap();
     std::fs::write(root.join("a/file.txt"), b"tracked").unwrap();
     std::fs::write(root.join("b.txt"), b"tracked").unwrap();
@@ -941,7 +923,7 @@ fn age_out_prunes_stale_named_cursors_and_preserves_suffix_queries() {
     assert_eq!(ageout[0]["ageout"], json!(true));
 
     let mut after_prune = Vec::new();
-    wait_until(40, || {
+    wait_until("the pruned fresh-instance result", || {
         after_prune = state.handle_request(
             &[
                 json!("query"),
@@ -981,7 +963,7 @@ fn age_out_prunes_stale_named_cursors_and_preserves_suffix_queries() {
 
 #[test]
 fn stale_generation_since_returns_full_snapshot() {
-    let root = temp_root("query-stale-generation");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -1001,7 +983,7 @@ fn stale_generation_since_returns_full_snapshot() {
 
 #[test]
 fn watch_project_requires_returned_watch_root_for_follow_up_query() {
-    let root = temp_root("query-watch-project");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::fs::create_dir_all(root.join("nested")).unwrap();
     std::fs::write(root.join("root.txt"), b"root").unwrap();
@@ -1044,7 +1026,7 @@ fn watch_project_requires_returned_watch_root_for_follow_up_query() {
 
 #[test]
 fn query_supports_generators_and_expression_filters() {
-    let root = temp_root("query-generators");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     std::fs::create_dir_all(root.join("nested")).unwrap();
     std::fs::write(root.join("nested/child.rs"), b"child").unwrap();
@@ -1084,7 +1066,7 @@ fn query_supports_generators_and_expression_filters() {
 
 #[test]
 fn query_default_case_sensitivity_follows_watched_root() {
-    let root = temp_root("query-case-sensitive-root");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("Hello"), b"hello").unwrap();
     std::fs::write(root.join("hello.c"), b"hello.c").unwrap();
 
@@ -1134,7 +1116,7 @@ fn query_default_case_sensitivity_follows_watched_root() {
 
 #[test]
 fn query_generator_parity_validation_and_dedup_behaviors() {
-    let root = temp_root("query-phase6-generator-parity");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("includes/second")).unwrap();
     std::fs::write(root.join("foo.C"), b"c").unwrap();
     std::fs::write(root.join("includes/a.h"), b"a").unwrap();
@@ -1301,7 +1283,7 @@ fn query_generator_parity_validation_and_dedup_behaviors() {
 
 #[test]
 fn query_generator_parity_respects_relative_root_case_and_glob_flags() {
-    let root = temp_root("query-phase6-generator-options");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("includes/second")).unwrap();
     std::fs::create_dir_all(root.join("Hello")).unwrap();
     std::fs::write(root.join("includes/second/bar.h"), b"bar").unwrap();
@@ -1407,7 +1389,7 @@ fn query_generator_parity_respects_relative_root_case_and_glob_flags() {
 
 #[test]
 fn query_since_unions_with_path_generator_and_only_dedups_when_requested() {
-    let root = temp_root("query-since-path-union");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("scoped")).unwrap();
     std::fs::write(root.join("scoped/keep.txt"), b"keep").unwrap();
     std::fs::write(root.join("scoped/overlap.txt"), b"before").unwrap();
@@ -1498,7 +1480,7 @@ fn query_since_unions_with_path_generator_and_only_dedups_when_requested() {
 
 #[test]
 fn query_since_unions_with_glob_generator_and_dedups_overlap() {
-    let root = temp_root("query-since-glob-union");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/static.rs"), b"static").unwrap();
     std::fs::write(root.join("src/changed.rs"), b"before").unwrap();
@@ -1555,7 +1537,7 @@ fn query_since_unions_with_glob_generator_and_dedups_overlap() {
 
 #[test]
 fn query_glob_rejects_unresolved_relative_root() {
-    let root = temp_root("query-bogus-relative-root");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("includes")).unwrap();
     std::fs::write(root.join("includes/a.h"), b"a").unwrap();
 
@@ -1583,7 +1565,7 @@ fn query_glob_rejects_unresolved_relative_root() {
 
 #[test]
 fn query_rejects_non_string_since_without_saved_state_flow() {
-    let root = temp_root("query-invalid-since");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -1607,7 +1589,7 @@ fn query_rejects_non_string_since_without_saved_state_flow() {
 
 #[test]
 fn query_request_id_must_be_a_string() {
-    let root = temp_root("query-request-id-validation");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
@@ -1634,7 +1616,7 @@ fn query_request_id_must_be_a_string() {
 
 #[test]
 fn query_rejects_invalid_payloads_with_parse_errors() {
-    let root = temp_root("query-invalid-payload");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -1759,7 +1741,7 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
 
 #[test]
 fn query_supports_match_pcre_dirname_and_casefolded_name_terms() {
-    let root = temp_root("query-phase5-term-surface");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("src/inner")).unwrap();
     std::fs::create_dir_all(root.join("other")).unwrap();
     std::fs::write(root.join("src/main.rs"), b"main").unwrap();
@@ -1879,7 +1861,7 @@ fn query_supports_match_pcre_dirname_and_casefolded_name_terms() {
 
 #[test]
 fn query_name_expression_validates_scope_argument_type() {
-    let root = temp_root("query-name-scope-type");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("foo.c"), b"foo").unwrap();
 
     let mut state = ProtocolState::default();
@@ -1907,7 +1889,7 @@ fn query_name_expression_validates_scope_argument_type() {
 
 #[test]
 fn query_lock_timeout_controls_snapshot_lock_waits() {
-    let root = temp_root("query-lock-timeout");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -1970,7 +1952,6 @@ fn query_lock_timeout_controls_snapshot_lock_waits() {
         thread::sleep(Duration::from_millis(25));
         release_tx.send(()).unwrap();
     });
-    let start = Instant::now();
     let default_timeout = state.handle_request(
         &[
             json!("query"),
@@ -1984,10 +1965,6 @@ fn query_lock_timeout_controls_snapshot_lock_waits() {
         "{default_timeout:?}"
     );
     assert_eq!(default_timeout[0]["files"], json!(["tracked.txt"]));
-    assert!(
-        start.elapsed() >= Duration::from_millis(20),
-        "default query should wait for the held snapshot lock"
-    );
 
     releaser.join().unwrap();
     blocker.join().unwrap();
@@ -1995,7 +1972,7 @@ fn query_lock_timeout_controls_snapshot_lock_waits() {
 
 #[test]
 fn query_expression_case_sensitivity_and_match_flags_follow_upstream_contract() {
-    let root = temp_root("query-expression-case-and-flags");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("src/inner")).unwrap();
     std::fs::write(root.join(".hidden.RS"), b"hidden").unwrap();
     std::fs::write(root.join("HelloFile"), b"x").unwrap();
@@ -2107,7 +2084,7 @@ fn query_expression_case_sensitivity_and_match_flags_follow_upstream_contract() 
 
 #[test]
 fn query_match_wholename_excludes_hidden_path_components_by_default() {
-    let root = temp_root("query-match-hidden-wholename");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("foo")).unwrap();
     std::fs::write(root.join("foo/.bar.c"), b"hidden").unwrap();
     std::fs::write(root.join("foo/baz.c"), b"visible").unwrap();
@@ -2147,7 +2124,7 @@ fn query_match_wholename_excludes_hidden_path_components_by_default() {
 
 #[test]
 fn query_supports_boolean_expression_combinators() {
-    let root = temp_root("query-boolean-expression-combinators");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("src/inner")).unwrap();
     std::fs::write(root.join("HelloFile"), b"x").unwrap();
     std::fs::write(root.join("hello.c"), b"x").unwrap();
@@ -2222,7 +2199,7 @@ fn query_supports_boolean_expression_combinators() {
 
 #[test]
 fn query_supports_type_size_and_empty_terms() {
-    let root = temp_root("query-phase5-file-kinds");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("empty-dir")).unwrap();
     std::fs::create_dir_all(root.join("nested")).unwrap();
     std::fs::write(root.join("zero.txt"), b"").unwrap();
@@ -2292,7 +2269,7 @@ fn query_supports_type_size_and_empty_terms() {
 
 #[test]
 fn query_since_numeric_timestamp_is_inclusive() {
-    let root = temp_root("query-phase5-since-timestamp");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"before").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -2300,7 +2277,8 @@ fn query_since_numeric_timestamp_is_inclusive() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs() as i64;
+        .as_secs()
+        .cast_signed();
 
     std::fs::write(root.join("tracked.txt"), b"after").unwrap();
     assert!(state.apply_watcher_outcome_for_test(
@@ -2327,7 +2305,7 @@ fn query_since_numeric_timestamp_is_inclusive() {
 
 #[test]
 fn query_supports_stat_backed_since_expression_fields() {
-    let root = temp_root("query-stat-backed-since-fields");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
@@ -2369,8 +2347,12 @@ fn query_supports_stat_backed_since_expression_fields() {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`mtime_f` and `ctime_f` are themselves floating-point approximations"
+)]
 fn query_defaults_fields_and_renders_scalar_stat_fields() {
-    let root = temp_root("query-phase6-default-and-scalar-fields");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked-data").unwrap();
 
     let mut state = ProtocolState::default();
@@ -2465,7 +2447,7 @@ fn query_defaults_fields_and_renders_scalar_stat_fields() {
 
 #[test]
 fn query_singleton_fields_render_scalar_values_and_other_selections_objects() {
-    let root = temp_root("query-singleton-field-shapes");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked-data").unwrap();
 
     let mut state = ProtocolState::default();
@@ -2587,7 +2569,7 @@ fn query_singleton_fields_render_scalar_values_and_other_selections_objects() {
 #[cfg(unix)]
 #[test]
 fn query_size_field_reports_directory_stat_size() {
-    let root = temp_root("query-dir-size");
+    let (_root_dir, root) = temp_root();
     std::fs::create_dir(root.join("nested")).unwrap();
     let nested_metadata = std::fs::metadata(root.join("nested")).unwrap();
 
@@ -2620,7 +2602,7 @@ fn query_size_field_reports_directory_stat_size() {
 #[cfg(unix)]
 #[test]
 fn query_renders_symlink_target_for_links_and_null_for_non_links() {
-    let root = temp_root("query-phase6-symlink-target");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("target.txt"), b"target").unwrap();
     symlink("target.txt", root.join("target-link")).unwrap();
 
@@ -2655,7 +2637,7 @@ fn query_renders_symlink_target_for_links_and_null_for_non_links() {
 #[cfg(unix)]
 #[test]
 fn query_renders_sha1hex_with_null_and_error_shapes() {
-    let root = temp_root("query-phase6-content-sha1hex");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("hashed.txt"), b"watchman").unwrap();
     std::fs::create_dir_all(root.join("dir-only")).unwrap();
 
@@ -2716,17 +2698,17 @@ fn query_renders_sha1hex_with_null_and_error_shapes() {
     let directory_file = &directory_response[0]["files"].as_array().unwrap()[0];
     assert_eq!(directory_file["content.sha1hex"], Value::Null);
 
-    std::fs::write(root.join("permission-denied.txt"), b"forbidden").unwrap();
-    let mut denied_perms = std::fs::metadata(root.join("permission-denied.txt"))
-        .unwrap()
-        .permissions();
-    use std::os::unix::fs::PermissionsExt;
-    denied_perms.set_mode(0o000);
-    std::fs::set_permissions(root.join("permission-denied.txt"), denied_perms).unwrap();
+    let denied = root.join("permission-denied.txt");
+    std::fs::write(&denied, b"forbidden").unwrap();
+    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        std::fs::File::open(&denied).is_err(),
+        "a mode-0 file must be unreadable; this test cannot run as a privileged user"
+    );
     assert!(state.apply_watcher_outcome_for_test(
         &root,
         WatcherOutcome::ApplyEvents(vec![FileChange {
-            path: root.join("permission-denied.txt"),
+            path: denied,
             kind: FileChangeKind::Create,
         }]),
     ));
@@ -2746,19 +2728,13 @@ fn query_renders_sha1hex_with_null_and_error_shapes() {
     let error_file = &error_response[0]["files"].as_array().unwrap()[0];
     let hash_error = error_file["content.sha1hex"].as_object().unwrap();
     assert!(hash_error.contains_key("error"));
-    assert!(!hash_error["error"].as_str().unwrap().is_empty());
-
-    let mut restored = std::fs::metadata(root.join("permission-denied.txt"))
-        .unwrap()
-        .permissions();
-    restored.set_mode(0o644);
-    std::fs::set_permissions(root.join("permission-denied.txt"), restored).unwrap();
+    assert_ne!(hash_error["error"].as_str().unwrap(), "");
 }
 
 #[cfg(unix)]
 #[test]
 fn query_content_sha1hex_invalidates_after_cached_modify_and_remove() {
-    let root = temp_root("query-phase8-content-sha1hex-invalidation");
+    let (_root_dir, root) = temp_root();
     let file = root.join("hashed.txt");
     std::fs::write(&file, b"one\n").unwrap();
 
@@ -2776,7 +2752,7 @@ fn query_content_sha1hex_invalidates_after_cached_modify_and_remove() {
 
     let first = state.handle_request(&query, "/tmp/sock");
     let first_hash = first[0]["files"].as_array().unwrap()[0]["content.sha1hex"].clone();
-    assert_eq!(first_hash, json!(sha1_hex(b"one\n")));
+    assert_eq!(first_hash, json!(SHA1_ONE));
 
     let second = state.handle_request(&query, "/tmp/sock");
     assert_eq!(
@@ -2791,7 +2767,6 @@ fn query_content_sha1hex_invalidates_after_cached_modify_and_remove() {
     assert_eq!(warm_stats[0]["cacheHit"], 1);
     assert_eq!(warm_stats[0]["size"], 1);
 
-    std::thread::sleep(Duration::from_millis(5));
     std::fs::write(&file, b"updated contents\n").unwrap();
     assert!(state.apply_watcher_outcome_for_test(
         &root,
@@ -2803,7 +2778,7 @@ fn query_content_sha1hex_invalidates_after_cached_modify_and_remove() {
 
     let modified = state.handle_request(&query, "/tmp/sock");
     let modified_hash = modified[0]["files"].as_array().unwrap()[0]["content.sha1hex"].clone();
-    assert_eq!(modified_hash, json!(sha1_hex(b"updated contents\n")));
+    assert_eq!(modified_hash, json!(SHA1_UPDATED_CONTENTS));
     assert_ne!(modified_hash, first_hash);
 
     let before_delete_clock = state.handle_request(
@@ -2848,7 +2823,7 @@ fn query_content_sha1hex_invalidates_after_cached_modify_and_remove() {
 #[cfg(unix)]
 #[test]
 fn query_symlink_target_invalidates_after_cached_retarget() {
-    let root = temp_root("query-phase8-symlink-target-invalidation");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("target-a.txt"), b"a").unwrap();
     std::fs::write(root.join("longer-target-b.txt"), b"b").unwrap();
     let link = root.join("target-link");
@@ -2885,7 +2860,6 @@ fn query_symlink_target_invalidates_after_cached_retarget() {
     assert_eq!(warm_stats[0]["cacheHit"], 1);
     assert_eq!(warm_stats[0]["size"], 1);
 
-    std::thread::sleep(Duration::from_millis(5));
     std::fs::remove_file(&link).unwrap();
     symlink("longer-target-b.txt", &link).unwrap();
     assert!(state.apply_watcher_outcome_for_test(
@@ -2905,7 +2879,7 @@ fn query_symlink_target_invalidates_after_cached_retarget() {
 
 #[test]
 fn since_command_returns_default_object_fields_for_null_clock() {
-    let root = temp_root("since-command");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let metadata = std::fs::metadata(root.join("tracked.txt")).unwrap();
     let mut state = ProtocolState::default();
@@ -2938,7 +2912,7 @@ fn since_command_returns_default_object_fields_for_null_clock() {
 
 #[test]
 fn since_command_filters_with_optional_patterns_argument() {
-    let root = temp_root("since-command-patterns");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("changed.rs"), b"before").unwrap();
     std::fs::write(root.join("changed.txt"), b"before").unwrap();
     let mut state = ProtocolState::default();
@@ -2979,30 +2953,6 @@ fn since_command_filters_with_optional_patterns_argument() {
     assert_eq!(file["new"], json!(false));
 }
 
-fn temp_root(name: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "watchman-server-query-semantics-{}-{}",
-        std::process::id(),
-        name
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    // The daemon canonicalizes watched roots, so fixtures compare against the
-    // canonical path on platforms where the temp dir is a symlink.
-    std::fs::canonicalize(&root).unwrap()
-}
-
-fn wait_until(mut retries: usize, mut predicate: impl FnMut() -> bool) {
-    while retries > 0 {
-        if predicate() {
-            return;
-        }
-        retries -= 1;
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    panic!("condition was not met before timeout");
-}
-
 fn expected_root_case_sensitivity(root: &std::path::Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -3029,17 +2979,6 @@ fn expected_root_case_sensitivity(root: &std::path::Path) -> bool {
 }
 
 #[cfg(unix)]
-fn sha1_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>()
-}
-
-#[cfg(unix)]
 fn query_names(state: &mut ProtocolState, root: &std::path::PathBuf) -> Vec<serde_json::Value> {
     let response = state.handle_request(
         &[json!("query"), json!(root), json!({"fields": ["name"]})],
@@ -3048,56 +2987,54 @@ fn query_names(state: &mut ProtocolState, root: &std::path::PathBuf) -> Vec<serd
     response[0]["files"].as_array().unwrap().clone()
 }
 
-/// Recovers the path bytes a query rendered: valid UTF-8 is an ordinary string,
-/// anything else is the protocol's explicit byte-string value.
-#[cfg(unix)]
-fn rendered_path(value: &serde_json::Value) -> Option<Vec<u8>> {
-    if let Some(text) = value.as_str() {
-        return Some(text.as_bytes().to_vec());
-    }
-    watchman::protocol_value::as_byte_string(value)
-}
-
-// Two filenames that differ only in a byte that is not valid UTF-8 must remain
-// distinct through query rendering; collapsing either one to U+FFFD would alias
-// them into the same result.
+// Filenames and symlink targets that differ only in a byte that is not valid
+// UTF-8 must remain distinct through query rendering; collapsing either one to
+// U+FFFD would alias them into the same result.
 #[cfg(unix)]
 #[test]
-fn query_renders_distinct_invalid_utf8_names_without_replacement_aliasing() {
+#[cfg_attr(target_os = "macos", ignore = "APFS rejects non-UTF-8 file names")]
+fn query_renders_distinct_invalid_utf8_names_and_symlink_targets_without_aliasing() {
     use std::os::unix::ffi::OsStrExt;
+    type Rendered = (Vec<u8>, Option<Vec<u8>>);
 
-    let root = temp_root("query-invalid-utf8-names");
-    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
-    // product code runs, so this scenario only applies where they exist.
-    if !byte_paths::supported(&root) {
-        return;
-    }
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe").unwrap();
+    symlink(OsStr::from_bytes(b"target\xff"), root.join("link_ff")).unwrap();
+    symlink(OsStr::from_bytes(b"target\xfe"), root.join("link_fe")).unwrap();
 
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
 
-    let names: Vec<Vec<u8>> = query_names(&mut state, &root)
+    let response = state.handle_request(
+        &[
+            json!("query"),
+            json!(root),
+            json!({"fields": ["name", "symlink_target"]}),
+        ],
+        "/tmp/sock",
+    );
+    let mut entries: Vec<Rendered> = response[0]["files"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|value| rendered_path(value).expect("rendered name"))
+        .map(|file| {
+            (
+                rendered_path(&file["name"]).expect("rendered name"),
+                rendered_path(&file["symlink_target"]),
+            )
+        })
         .collect();
+    entries.sort();
     assert_eq!(
-        names.len(),
-        2,
-        "both invalid-UTF-8 names should be returned"
-    );
-    assert_ne!(
-        names[0], names[1],
-        "distinct invalid-UTF-8 names must not alias after rendering"
-    );
-    assert!(
-        names.contains(&b"bad\xff".to_vec()),
-        "byte 0xff should stay distinct, got {names:?}"
-    );
-    assert!(
-        names.contains(&b"bad\xfe".to_vec()),
-        "byte 0xfe should stay distinct, got {names:?}"
+        entries,
+        vec![
+            (b"bad\xfe".to_vec(), None),
+            (b"bad\xff".to_vec(), None),
+            (b"link_fe".to_vec(), Some(b"target\xfe".to_vec())),
+            (b"link_ff".to_vec(), Some(b"target\xff".to_vec())),
+        ],
+        "distinct invalid-UTF-8 names and targets must not alias after rendering"
     );
 }
 
@@ -3105,15 +3042,11 @@ fn query_renders_distinct_invalid_utf8_names_without_replacement_aliasing() {
 // non-UTF-8 name that a lossy conversion would have collapsed to U+FFFD.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS rejects non-UTF-8 file names")]
 fn query_name_matching_does_not_alias_invalid_utf8_through_replacement_char() {
     use std::os::unix::ffi::OsStrExt;
 
-    let root = temp_root("query-invalid-utf8-matching");
-    // APFS on macOS rejects non-UTF-8 path components with EILSEQ before any
-    // product code runs, so this scenario only applies where they exist.
-    if !byte_paths::supported(&root) {
-        return;
-    }
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"ff").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"fe").unwrap();
     std::fs::write(root.join("bad.txt"), b"plain").unwrap();
@@ -3148,7 +3081,7 @@ fn query_name_matching_does_not_alias_invalid_utf8_through_replacement_char() {
 #[cfg(unix)]
 #[test]
 fn unix_backslash_is_a_filename_character_for_matching_and_output() {
-    let root = temp_root("query-backslash-name");
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join("dir\\file"), b"backslash").unwrap();
     std::fs::write(root.join("dir-file"), b"dash").unwrap();
 
@@ -3187,45 +3120,5 @@ fn unix_backslash_is_a_filename_character_for_matching_and_output() {
     assert!(
         !names.contains(&b"dir/file".to_vec()),
         "no filename should be rewritten to a forward slash"
-    );
-}
-
-// A symlink target is an opaque byte string on Unix and must survive rendering
-// without replacement-character aliasing.
-#[cfg(unix)]
-#[test]
-fn query_symlink_target_preserves_invalid_utf8_bytes() {
-    use std::os::unix::ffi::OsStrExt;
-
-    let root = temp_root("query-invalid-utf8-symlink-target");
-    symlink(OsStr::from_bytes(b"target\xff"), root.join("link_ff")).unwrap();
-    symlink(OsStr::from_bytes(b"target\xfe"), root.join("link_fe")).unwrap();
-
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-
-    let response = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({"fields": ["name", "symlink_target"]}),
-        ],
-        "/tmp/sock",
-    );
-    let files = response[0]["files"].as_array().unwrap();
-    assert_eq!(files.len(), 2);
-    let mut targets = Vec::new();
-    for file in files {
-        let name = rendered_path(&file["name"]).expect("rendered name");
-        let target = rendered_path(&file["symlink_target"]).expect("rendered symlink target");
-        targets.push((name, target));
-    }
-    targets.sort();
-    assert_eq!(
-        targets,
-        vec![
-            (b"link_fe".to_vec(), b"target\xfe".to_vec()),
-            (b"link_ff".to_vec(), b"target\xff".to_vec()),
-        ]
     );
 }

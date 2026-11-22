@@ -18,6 +18,9 @@ use serde_json::Value;
 use crate::view::InMemoryView;
 use crate::watcher::WatcherOutcome;
 
+const STDIN_NULL: &str = "/dev/null";
+const STDIN_NAME_PER_LINE: &str = "NAME_PER_LINE";
+
 type TriggerStdinWriter = JoinHandle<io::Result<()>>;
 type SpawnedTrigger = (Child, Option<TriggerStdinWriter>);
 
@@ -75,7 +78,6 @@ impl TriggerRegistry {
         &mut self,
         root: &Path,
         trigger: Value,
-        _current_clock: String,
     ) -> Result<(String, TriggerDisposition), String> {
         validate_trigger_definition(&trigger)?;
         let Some(name) = trigger
@@ -109,13 +111,17 @@ impl TriggerRegistry {
         Ok((name, disposition))
     }
 
-    pub fn execute_matching(&mut self, root: &Path, view: Arc<InMemoryView>) -> Result<(), String> {
+    pub fn execute_matching(
+        &mut self,
+        root: &Path,
+        view: &Arc<InMemoryView>,
+    ) -> Result<(), String> {
         let Some(triggers) = self.roots.get_mut(root) else {
             return Ok(());
         };
 
         for entry in triggers.values_mut() {
-            if reap_finished_trigger(entry)? {
+            if reap_finished_trigger(root, entry)? {
                 let pending = self.pending.entry(root.to_path_buf()).or_default();
                 pending.dirty = true;
                 pending.deferred_until_watcher_outcome = true;
@@ -124,7 +130,7 @@ impl TriggerRegistry {
             if entry.running.is_some() {
                 continue;
             }
-            if run_trigger(root, &view, entry)? == TriggerRunOutcome::Deferred {
+            if run_trigger(root, view, entry)? == TriggerRunOutcome::Deferred {
                 let pending = self.pending.entry(root.to_path_buf()).or_default();
                 pending.dirty = true;
                 pending.deferred_until_watcher_outcome = true;
@@ -154,7 +160,7 @@ impl TriggerRegistry {
         }
     }
 
-    pub fn execute_pending(&mut self, root: &Path, view: Arc<InMemoryView>) -> Result<(), String> {
+    pub fn execute_pending(&mut self, root: &Path, view: &Arc<InMemoryView>) -> Result<(), String> {
         let Some(triggers) = self.roots.get_mut(root) else {
             self.pending.remove(root);
             return Ok(());
@@ -172,7 +178,7 @@ impl TriggerRegistry {
         let mut keep_pending = false;
         let mut defer_pending = false;
         for entry in triggers.values_mut() {
-            if reap_finished_trigger(entry)? {
+            if reap_finished_trigger(root, entry)? {
                 keep_pending = true;
                 defer_pending = true;
                 continue;
@@ -181,7 +187,7 @@ impl TriggerRegistry {
                 keep_pending = true;
                 continue;
             }
-            if run_trigger(root, &view, entry)? == TriggerRunOutcome::Deferred {
+            if run_trigger(root, view, entry)? == TriggerRunOutcome::Deferred {
                 keep_pending = true;
                 defer_pending = true;
             }
@@ -219,36 +225,17 @@ impl TriggerRegistry {
         I: IntoIterator<Item = PathBuf>,
     {
         for root in roots {
-            self.roots.remove(&root);
-            self.pending.remove(&root);
+            self.remove_root(&root);
         }
     }
 
     pub fn list(&self, root: &Path) -> Vec<Value> {
-        self.roots
-            .get(root)
-            .map(|triggers| {
-                triggers
-                    .values()
-                    .map(|entry| entry.definition.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn snapshot(&self) -> Vec<(PathBuf, Vec<Value>)> {
-        self.roots
-            .iter()
-            .map(|(root, triggers)| {
-                (
-                    root.clone(),
-                    triggers
-                        .values()
-                        .map(|entry| entry.definition.clone())
-                        .collect::<Vec<Value>>(),
-                )
-            })
-            .collect()
+        self.roots.get(root).map_or_default(|triggers| {
+            triggers
+                .values()
+                .map(|entry| entry.definition.clone())
+                .collect()
+        })
     }
 
     pub fn has_pending(&self, root: &Path) -> bool {
@@ -267,7 +254,7 @@ impl TriggerRegistry {
         };
         let mut retry_pending = false;
         for entry in triggers.values_mut() {
-            retry_pending |= reap_finished_trigger(entry)?;
+            retry_pending |= reap_finished_trigger(root, entry)?;
         }
         if retry_pending {
             let pending = self.pending.entry(root.to_path_buf()).or_default();
@@ -296,7 +283,7 @@ fn validate_trigger_definition(trigger: &Value) -> Result<(), String> {
 
     if let Some(stdin) = object.get("stdin") {
         if let Some(value) = stdin.as_str() {
-            if value != "/dev/null" && value != "NAME_PER_LINE" {
+            if value != STDIN_NULL && value != STDIN_NAME_PER_LINE {
                 return Err(format!("invalid stdin value {value}"));
             }
         } else if !stdin.is_array() {
@@ -304,11 +291,7 @@ fn validate_trigger_definition(trigger: &Value) -> Result<(), String> {
         }
     }
 
-    if let Some(max_files_stdin) = object.get("max_files_stdin").and_then(Value::as_i64) {
-        if max_files_stdin < 0 {
-            return Err("max_files_stdin must be >= 0".to_string());
-        }
-    }
+    parse_max_files_stdin(trigger)?;
 
     validate_redirect_prefix(object.get("stdout"), "stdout")?;
     validate_redirect_prefix(object.get("stderr"), "stderr")?;
@@ -325,12 +308,21 @@ fn validate_redirect_prefix(value: Option<&Value>, label: &str) -> Result<(), St
             "{label}: must be prefixed with either > or >>, got "
         ));
     };
-    if path.starts_with(">>") || path.starts_with('>') {
+    if parse_redirect(path).is_some() {
         return Ok(());
     }
     Err(format!(
         "{label}: must be prefixed with either > or >>, got {path}"
     ))
+}
+
+/// Splits a `>path` or `>>path` redirect into whether it appends and the path.
+fn parse_redirect(redirect: &str) -> Option<(bool, &str)> {
+    if let Some(path) = redirect.strip_prefix(">>") {
+        Some((true, path))
+    } else {
+        redirect.strip_prefix('>').map(|path| (false, path))
+    }
 }
 
 fn run_trigger(
@@ -342,11 +334,10 @@ fn run_trigger(
     let previous_since = entry.since.clone();
     let name_query = build_trigger_query(
         definition,
-        &previous_since,
+        previous_since.as_deref(),
         &[Value::String("name".to_string())],
     );
-    let name_result =
-        crate::query::execute_query(Arc::clone(view), &name_query, None, &[], None, false);
+    let name_result = crate::query::execute_query(view, &name_query, None, None);
     let current_clock = name_result
         .get("clock")
         .and_then(Value::as_str)
@@ -361,7 +352,7 @@ fn run_trigger(
     match spawn_trigger_command(
         root,
         definition,
-        &previous_since,
+        previous_since.as_deref(),
         &current_clock,
         &files,
         view,
@@ -382,14 +373,14 @@ fn run_trigger(
                 .unwrap_or("<unknown>");
             let _ = crate::logging::write_log(
                 crate::logging::LogLevel::Err,
-                &format!("trigger {root:?}:{trigger_name} failed: {err}"),
+                &format!("trigger {}:{trigger_name} failed: {err}", root.display()),
             );
             Ok(TriggerRunOutcome::Deferred)
         }
     }
 }
 
-fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<bool, String> {
+fn reap_finished_trigger(root: &Path, entry: &mut TriggerEntry) -> Result<bool, String> {
     let Some(running) = entry.running.as_mut() else {
         return Ok(false);
     };
@@ -430,8 +421,8 @@ fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<bool, String> {
         let _ = crate::logging::write_log(
             crate::logging::LogLevel::Err,
             &format!(
-                "trigger {:?}:{} failed with status {status}",
-                "<root>", trigger_name
+                "trigger {}:{trigger_name} failed with status {status}",
+                root.display()
             ),
         );
     }
@@ -442,11 +433,11 @@ fn reap_finished_trigger(entry: &mut TriggerEntry) -> Result<bool, String> {
     Ok(stdin_delivery_failed)
 }
 
-fn build_trigger_query(definition: &Value, since: &Option<String>, fields: &[Value]) -> Value {
+fn build_trigger_query(definition: &Value, since: Option<&str>, fields: &[Value]) -> Value {
     let mut query = serde_json::Map::new();
     query.insert("fields".to_string(), Value::Array(fields.to_vec()));
     if let Some(since) = since {
-        query.insert("since".to_string(), Value::String(since.clone()));
+        query.insert("since".to_string(), Value::String(since.to_string()));
     }
     if let Some(relative_root) = definition.get("relative_root") {
         query.insert("relative_root".to_string(), relative_root.clone());
@@ -473,7 +464,7 @@ fn extract_file_names(result: &Value) -> Result<Vec<PathBuf>, String> {
 fn spawn_trigger_command(
     root: &Path,
     definition: &Value,
-    since: &Option<String>,
+    since: Option<&str>,
     current_clock: &str,
     files: &[PathBuf],
     view: &Arc<InMemoryView>,
@@ -490,22 +481,10 @@ fn spawn_trigger_command(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| "trigger definition must include a string name".to_string())?;
-    let max_files_stdin = definition
-        .get("max_files_stdin")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if max_files_stdin < 0 {
-        return Err("max_files_stdin must be >= 0".to_string());
-    }
-    let overflow = max_files_stdin > 0 && files.len() > max_files_stdin as usize;
-    let stdin_files: Vec<PathBuf> = if max_files_stdin > 0 {
-        files
-            .iter()
-            .take(max_files_stdin as usize)
-            .cloned()
-            .collect()
-    } else {
-        files.to_vec()
+    let max_files_stdin = max_files_stdin(definition);
+    let stdin_files = match max_files_stdin {
+        Some(max) => &files[..files.len().min(max)],
+        None => files,
     };
 
     let mut child = Command::new(program);
@@ -529,14 +508,13 @@ fn spawn_trigger_command(
     }
     child.env("WATCHMAN_TRIGGER", trigger_name);
     child.env("WATCHMAN_CLOCK", current_clock);
-    if max_files_stdin > 0 {
-        child.env(
+    match max_files_stdin {
+        Some(max) => child.env(
             "WATCHMAN_FILES_OVERFLOW",
-            if overflow { "true" } else { "false" },
-        );
-    } else {
-        child.env_remove("WATCHMAN_FILES_OVERFLOW");
-    }
+            if files.len() > max { "true" } else { "false" },
+        ),
+        None => child.env_remove("WATCHMAN_FILES_OVERFLOW"),
+    };
     if let Some(since) = since {
         child.env("WATCHMAN_SINCE", since);
     } else {
@@ -557,19 +535,19 @@ fn spawn_trigger_command(
         child.stderr(open_redirect(stderr, "stderr")?);
     }
 
-    let stdin_payload = build_stdin_payload(definition, &stdin_files, since, view)?;
+    let stdin_payload = build_stdin_payload(definition, stdin_files, since, view)?;
     if let Some(payload) = stdin_payload {
         child.stdin(Stdio::piped());
         let mut child = child
             .spawn()
             .map_err(|err| format!("failed to spawn trigger command: {err}"))?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "trigger stdin pipe was not created".to_string())?;
         let stdin_writer = match std::thread::Builder::new()
             .name("watchman-trigger-stdin".to_string())
-            .spawn(move || write_trigger_stdin(stdin, payload))
+            .spawn(move || stdin.write_all(&payload))
         {
             Ok(writer) => writer,
             Err(err) => {
@@ -588,8 +566,20 @@ fn spawn_trigger_command(
     }
 }
 
-fn write_trigger_stdin(mut stdin: std::process::ChildStdin, payload: Vec<u8>) -> io::Result<()> {
-    stdin.write_all(&payload)
+/// How many files a trigger passes on stdin; `None` means all of them.
+fn parse_max_files_stdin(definition: &Value) -> Result<Option<usize>, String> {
+    let Some(max) = definition.get("max_files_stdin").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    if max < 0 {
+        return Err("max_files_stdin must be >= 0".to_string());
+    }
+    Ok(usize::try_from(max).ok().filter(|&max| max > 0))
+}
+
+/// Registration rejected invalid values, so only a valid limit reaches here.
+fn max_files_stdin(definition: &Value) -> Option<usize> {
+    parse_max_files_stdin(definition).ok().flatten()
 }
 
 fn resolve_working_dir(root: &Path, definition: &Value) -> Result<PathBuf, String> {
@@ -618,7 +608,7 @@ fn resolve_working_dir(root: &Path, definition: &Value) -> Result<PathBuf, Strin
 fn build_stdin_payload(
     definition: &Value,
     files: &[PathBuf],
-    since: &Option<String>,
+    since: Option<&str>,
     view: &Arc<InMemoryView>,
 ) -> Result<Option<Vec<u8>>, String> {
     let stdin = definition.get("stdin");
@@ -626,11 +616,11 @@ fn build_stdin_payload(
         return Ok(None);
     };
 
-    if stdin.as_str() == Some("/dev/null") {
+    if stdin.as_str() == Some(STDIN_NULL) {
         return Ok(None);
     }
 
-    if stdin.as_str() == Some("NAME_PER_LINE") {
+    if stdin.as_str() == Some(STDIN_NAME_PER_LINE) {
         let mut payload = Vec::new();
         for file in files {
             extend_with_path_bytes(&mut payload, file);
@@ -646,8 +636,7 @@ fn build_stdin_payload(
     Err("unsupported trigger stdin configuration".to_string())
 }
 
-/// Appends a path's raw bytes. On Unix this keeps non-UTF-8 names exact;
-/// other platforms keep the existing display rendering.
+/// Appends a path's raw bytes, which keeps non-UTF-8 names exact.
 #[cfg(unix)]
 fn extend_with_path_bytes(payload: &mut Vec<u8>, path: &Path) {
     use std::os::unix::ffi::OsStrExt;
@@ -663,24 +652,20 @@ fn extend_with_path_bytes(payload: &mut Vec<u8>, path: &Path) {
 fn render_structured_stdin(
     definition: &Value,
     fields: &[Value],
-    since: &Option<String>,
+    since: Option<&str>,
     view: &Arc<InMemoryView>,
 ) -> Result<Vec<u8>, String> {
     let query = build_trigger_query(definition, since, fields);
-    let result = crate::query::execute_query(Arc::clone(view), &query, None, &[], None, false);
+    let result = crate::query::execute_query(view, &query, None, None);
     let mut files = result
         .get("files")
         .cloned()
         .ok_or_else(|| "trigger query did not return stdin payload".to_string())?;
-    let max_files_stdin = definition
-        .get("max_files_stdin")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if max_files_stdin > 0 {
+    if let Some(max) = max_files_stdin(definition) {
         let Some(files_array) = files.as_array_mut() else {
             return Err("trigger query returned a non-array stdin payload".to_string());
         };
-        files_array.truncate(max_files_stdin as usize);
+        files_array.truncate(max);
     }
     serde_json::to_vec(&files).map_err(|err| format!("failed to encode trigger stdin: {err}"))
 }
@@ -689,11 +674,7 @@ fn open_redirect(value: &Value, label: &str) -> Result<Stdio, String> {
     let Some(path) = value.as_str() else {
         return Err(format!("trigger {label} must be a string"));
     };
-    let (append, path) = if let Some(path) = path.strip_prefix(">>") {
-        (true, path)
-    } else if let Some(path) = path.strip_prefix('>') {
-        (false, path)
-    } else {
+    let Some((append, path)) = parse_redirect(path) else {
         return Err(format!("trigger {label} must start with > or >>"));
     };
     let mut file = OpenOptions::new();

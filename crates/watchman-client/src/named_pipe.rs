@@ -5,8 +5,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Compatibility export for the Windows named-pipe client transport.
-
 #![cfg(windows)]
 
 pub use crate::transport::NamedPipe;

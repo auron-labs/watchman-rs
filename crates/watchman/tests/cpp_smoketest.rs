@@ -5,15 +5,19 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![cfg(test)]
 #![cfg(unix)]
 #![recursion_limit = "256"]
+#![expect(
+    clippy::needless_pass_by_value,
+    reason = "response normalizers share one owned `Value -> Value` shape so they compose"
+)]
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -21,11 +25,11 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
+use nix::sys::signal::Signal;
 use serde::Deserialize;
 use serde_json::json;
 use watchman::CanonicalPath;
@@ -35,6 +39,10 @@ use watchman::Value as BserValue;
 use watchman::fields::NameOnly;
 use watchman::fs_detect::detect_watchman_filesystem_type;
 use watchman::pdu::SubscribeRequest;
+
+mod common;
+
+use common::write_executable;
 
 const SMOKE_CAPABILITIES: &[&str] = &[
     "bser-v2",
@@ -55,6 +63,8 @@ const SMOKE_CAPABILITIES: &[&str] = &[
 
 const COMPATIBILITY_PROFILE: &str = include_str!("../../../docs/compatibility-profile.json");
 
+// Parsed strictly: an unreviewed key in the profile fails the gate. The
+// modern-oracle section is validated by scripts/modern-watchman-oracle.py.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompatibilityProfile {
@@ -347,15 +357,14 @@ fn compatibility_profile() -> CompatibilityProfile {
         .expect("compatibility profile should be valid machine-readable JSON")
 }
 
+/// Checks the profile against the harness, the pinned consumer manifests, and
+/// itself: facts that live elsewhere must agree, and the declared scenarios must
+/// be exactly the tests defined by `parity_tests!`.
 fn validate_compatibility_profile(profile: &CompatibilityProfile) {
     assert_eq!(
         profile.schema_version, 1,
         "unsupported compatibility profile schema"
     );
-    assert_nonempty("profile", &profile.profile);
-    assert_nonempty("claim", &profile.claim);
-    assert_eq!(profile.primary_target, "modern");
-    assert!(profile.modern_oracle.is_object());
     let modern_profile = Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/modern-watchman-oracle.py"))
         .arg("profile")
@@ -367,87 +376,254 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
         String::from_utf8_lossy(&modern_profile.stderr)
     );
 
-    assert_nonempty("oracle.project", &profile.oracle.project);
-    assert_nonempty("oracle.version", &profile.oracle.version);
-    assert_nonempty("oracle.source_revision", &profile.oracle.source_revision);
-    assert_nonempty("oracle.buildinfo", &profile.oracle.buildinfo);
-    assert_nonempty("oracle.distribution", &profile.oracle.distribution);
-    assert!(!profile.oracle.build_features.is_empty());
-    for feature in &profile.oracle.build_features {
-        assert_nonempty("oracle.build_features", feature);
-    }
     assert_sha256("oracle.package_sha256", &profile.oracle.package_sha256);
     assert_sha256(
         "oracle.executable_sha256",
         &profile.oracle.executable_sha256,
     );
     assert_eq!(
-        profile.macos_oracle.repository,
-        "https://github.com/facebook/watchman.git"
-    );
-    assert_eq!(
         profile.macos_oracle.source_revision,
         profile.oracle.source_revision
     );
     assert_eq!(profile.macos_oracle.version, profile.oracle.version);
-    assert_eq!(
-        profile.macos_oracle.installer,
-        "scripts/install-pinned-macos-watchman.sh"
-    );
-    assert_eq!(
-        profile.macos_oracle.build_command,
-        "./autogen.sh && ./configure --prefix=PREFIX --enable-lenient --without-python --disable-cppclient --disable-statedir && make -j2 && make install"
-    );
-    assert!(profile.macos_oracle.receipt.contains("SHA-256"));
 
-    assert!(
-        !profile.supported_hosts.is_empty(),
-        "supported_hosts must not be empty"
+    validate_profile_shape(profile);
+    validate_hosts(profile);
+    validate_independent_consumers(&profile.independent_consumers);
+    assert_eq!(
+        profile.relevant_defaults.root_files,
+        profile.configuration.root_admission.default_root_files,
+        "relevant_defaults.root_files and root_admission.default_root_files must agree"
     );
-    for host in &profile.supported_hosts {
-        assert_nonempty("supported_hosts.os", &host.os);
-        assert_nonempty("supported_hosts.architecture", &host.architecture);
-        assert_nonempty("supported_hosts.watcher", &host.watcher);
-    }
-    let expected_hosts = [
-        ("linux", "x86_64", "inotify"),
-        ("macos", "x86_64", "fsevents"),
-        ("macos", "arm64", "fsevents"),
-    ];
-    assert_eq!(profile.supported_hosts.len(), expected_hosts.len());
-    for (os, architecture, watcher) in expected_hosts {
-        assert!(
-            profile.supported_hosts.iter().any(|host| {
-                host.os == os && host.architecture == architecture && host.watcher == watcher
-            }),
-            "supported_hosts must include {os} {architecture} with {watcher}"
-        );
+    assert_eq!(
+        profile.relevant_defaults.settle_ms, profile.configuration.root_local.settle_default_ms,
+        "relevant_defaults.settle_ms and root_local.settle_default_ms must agree"
+    );
+    validate_protocol(&profile.protocol);
+    validate_test_configuration(&profile.test_configuration);
+}
+
+/// Destructures every profile section exhaustively, so a key added to the
+/// profile (rejected by `deny_unknown_fields`) or to these structs is reviewed
+/// here, and requires each declared value to be filled in. Host platforms,
+/// native watcher capabilities and the command/capability lists are
+/// cross-checked by `validate_hosts` and `validate_protocol`.
+fn validate_profile_shape(profile: &CompatibilityProfile) {
+    let CompatibilityProfile {
+        schema_version: _,
+        profile: name,
+        primary_target,
+        modern_oracle,
+        claim,
+        oracle,
+        macos_oracle,
+        supported_hosts: _,
+        evidence_hosts,
+        rust_revision,
+        independent_consumers: _,
+        relevant_defaults,
+        configuration,
+        discovery,
+        protocol,
+        test_configuration,
+        explicit_exclusions,
+    } = profile;
+    require_filled("profile", &[name, primary_target, claim]);
+    assert!(modern_oracle.is_object(), "modern_oracle must be an object");
+    require_entries("explicit_exclusions", explicit_exclusions, true);
+
+    let OracleProfile {
+        project,
+        version,
+        source_revision,
+        buildinfo,
+        build_features,
+        distribution,
+        package_sha256: _,
+        executable_sha256: _,
+    } = oracle;
+    require_filled(
+        "oracle",
+        &[project, version, source_revision, buildinfo, distribution],
+    );
+    require_entries("oracle.build_features", build_features, true);
+
+    let MacosOracleProfile {
+        repository,
+        source_revision: _,
+        version: _,
+        installer,
+        build_command,
+        receipt,
+    } = macos_oracle;
+    require_filled(
+        "macos_oracle",
+        &[repository, installer, build_command, receipt],
+    );
+
+    for CompatibilityEvidenceHost {
+        os: _,
+        architecture: _,
+        runner,
+        oracle,
+    } in evidence_hosts
+    {
+        require_filled("evidence_hosts", &[runner, oracle]);
     }
 
-    assert!(
-        !profile.evidence_hosts.is_empty(),
-        "evidence_hosts must not be empty"
-    );
-    for host in &profile.evidence_hosts {
-        assert_nonempty("evidence_hosts.os", &host.os);
-        assert_nonempty("evidence_hosts.architecture", &host.architecture);
-        assert_nonempty("evidence_hosts.runner", &host.runner);
-        assert_nonempty("evidence_hosts.oracle", &host.oracle);
+    let RustRevision {
+        source_revision,
+        toolchain,
+        build_features,
+    } = rust_revision;
+    require_filled("rust_revision", &[source_revision, toolchain]);
+    require_entries("rust_revision.build_features", build_features, false);
+
+    let RelevantDefaults {
+        root_files,
+        default_socket,
+        statefile,
+        query_lock_timeout_ms,
+        sync_timeout_ms,
+        settle_ms: _,
+        max_request_frame_bytes,
+        pending_unilateral_events,
+    } = relevant_defaults;
+    require_entries("relevant_defaults.root_files", root_files, true);
+    require_filled("relevant_defaults", &[default_socket, statefile]);
+    for (field, value) in [
+        ("query_lock_timeout_ms", query_lock_timeout_ms),
+        ("sync_timeout_ms", sync_timeout_ms),
+        ("max_request_frame_bytes", max_request_frame_bytes),
+        ("pending_unilateral_events", pending_unilateral_events),
+    ] {
+        assert!(*value > 0, "relevant_defaults.{field} must be positive");
     }
-    assert!(
-        profile.evidence_hosts.iter().any(|host| {
-            host.os == "linux" && host.architecture == "x86_64" && host.runner == "ubuntu-24.04"
-        }),
-        "evidence_hosts must include the pinned Ubuntu parity runner"
+
+    let ConfigurationProfile {
+        supported_sources,
+        unsupported_sources,
+        root_admission,
+        root_local,
+        global_reload,
+        malformed_file_behavior,
+    } = configuration;
+    require_entries("configuration.supported_sources", supported_sources, true);
+    require_entries(
+        "configuration.unsupported_sources",
+        unsupported_sources,
+        true,
     );
-    for (architecture, runner) in [("x86_64", "macos-15-intel"), ("arm64", "macos-15")] {
-        assert!(
-            profile.evidence_hosts.iter().any(|host| {
-                host.os == "macos" && host.architecture == architecture && host.runner == runner
-            }),
-            "evidence_hosts must include the pinned macOS {architecture} parity runner"
-        );
+    require_filled("configuration", &[global_reload, malformed_file_behavior]);
+    let RootAdmissionProfile {
+        keys,
+        default_root_files: _,
+        default_enforce_root_files,
+    } = root_admission;
+    assert!(
+        !default_enforce_root_files,
+        "root files are not enforced by default"
+    );
+    require_entries("root_admission.keys", keys, true);
+    let RootLocalConfigurationProfile {
+        ignore_dirs_default,
+        ignore_vcs_default,
+        settle_default_ms: _,
+        reload,
+    } = root_local;
+    require_entries("root_local.ignore_dirs_default", ignore_dirs_default, false);
+    require_entries("root_local.ignore_vcs_default", ignore_vcs_default, true);
+    require_filled("root_local", &[reload]);
+
+    let DiscoveryProfile {
+        unix_request_precedence,
+        published_file,
+        published_file_format,
+        auto_spawn,
+        inherited_listener,
+    } = discovery;
+    require_entries(
+        "discovery.unix_request_precedence",
+        unix_request_precedence,
+        true,
+    );
+    require_filled(
+        "discovery",
+        &[
+            published_file,
+            published_file_format,
+            auto_spawn,
+            inherited_listener,
+        ],
+    );
+
+    let ProtocolProfile {
+        encodings,
+        supported_commands,
+        advertised_capabilities,
+        platform_native_watcher_capabilities: _,
+        omitted_optional_capabilities,
+    } = protocol;
+    require_entries("protocol.encodings", encodings, true);
+    require_entries("protocol.supported_commands", supported_commands, false);
+    require_entries(
+        "protocol.advertised_capabilities",
+        advertised_capabilities,
+        false,
+    );
+    require_entries(
+        "protocol.omitted_optional_capabilities",
+        omitted_optional_capabilities,
+        true,
+    );
+
+    let TestConfiguration {
+        harness,
+        oracle_environment,
+        command,
+        cargo_command,
+        semantic_attempts: _,
+        readiness_timeout_seconds: _,
+        socket_response_timeout_seconds: _,
+        shutdown_timeout_seconds: _,
+        required_scenarios: _,
+        approved_skips: _,
+        first_failure_trace,
+    } = test_configuration;
+    require_filled(
+        "test_configuration",
+        &[
+            harness,
+            oracle_environment,
+            command,
+            cargo_command,
+            first_failure_trace,
+        ],
+    );
+}
+
+fn require_filled(context: &str, values: &[&String]) {
+    for value in values {
+        assert!(!value.is_empty(), "{context} has an empty value");
     }
+}
+
+fn require_entries(context: &str, values: &[String], non_empty_list: bool) {
+    assert!(
+        !non_empty_list || !values.is_empty(),
+        "{context} must not be empty"
+    );
+    assert!(
+        values.iter().all(|value| !value.is_empty()),
+        "{context} has an empty entry"
+    );
+}
+
+fn validate_hosts(profile: &CompatibilityProfile) {
+    assert!(
+        !profile.supported_hosts.is_empty() && !profile.evidence_hosts.is_empty(),
+        "the profile must declare supported hosts and evidence hosts"
+    );
     for host in &profile.evidence_hosts {
         assert!(
             profile.supported_hosts.iter().any(|supported| {
@@ -458,168 +634,69 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
             host.architecture
         );
     }
-
-    assert_nonempty(
-        "rust_revision.source_revision",
-        &profile.rust_revision.source_revision,
-    );
-    assert_nonempty("rust_revision.toolchain", &profile.rust_revision.toolchain);
-    assert!(
-        profile.rust_revision.build_features.is_empty()
-            || profile
-                .rust_revision
-                .build_features
-                .iter()
-                .all(|feature| !feature.is_empty()),
-        "rust_revision.build_features contains an empty feature"
-    );
-
-    assert_eq!(profile.independent_consumers.len(), 3);
-    let expected_consumers = [
-        ("python", "pywatchman", "3.0.0", "pywatchman.client"),
-        (
-            "node",
-            "fb-watchman",
-            "2.0.2",
-            "require('fb-watchman').Client",
-        ),
-        (
-            "rust",
-            "watchman_client",
-            "0.9.0",
-            "watchman_client::Connector",
-        ),
-    ];
-    for (language, package, version, entry_point) in expected_consumers {
-        assert!(
-            profile.independent_consumers.iter().any(|consumer| {
-                consumer.language == language
-                    && consumer.package == package
-                    && consumer.version == version
-                    && consumer.entry_point == entry_point
-            }),
-            "independent consumer is not pinned: {language} {package} {version}"
-        );
-    }
-
-    assert!(!profile.relevant_defaults.root_files.is_empty());
-    for root_file in &profile.relevant_defaults.root_files {
-        assert_nonempty("relevant_defaults.root_files", root_file);
-    }
-    assert_nonempty(
-        "relevant_defaults.default_socket",
-        &profile.relevant_defaults.default_socket,
-    );
-    assert_eq!(
-        profile.relevant_defaults.statefile,
-        "Unix default: adjacent to the selected listener; $XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock uses $XDG_RUNTIME_DIR/watchman/watchman-<euid>.state (or ${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state fallback); custom /path/name uses /path/name.state, including /path/name.sock.state. Clean same-version restarts restore watched roots and trigger registrations. Persistence is best-effort and not crash-durable. Unusable, corrupt, unreadable, unsupported, or partial state starts conservatively and is not overwritten for that daemon run. On Unix filesystems that can represent non-UTF-8 path components, watched roots with such names remain usable at runtime but are omitted from the JSON statefile and must be registered again after restart; filesystems that cannot represent them (such as APFS on macOS) reject the path with EILSEQ, so such a watch cannot be registered. Upstream state import and byte-identical state compatibility are not claimed."
-    );
-    assert!(profile.relevant_defaults.query_lock_timeout_ms > 0);
-    assert!(profile.relevant_defaults.sync_timeout_ms > 0);
-    assert_eq!(
-        profile.relevant_defaults.settle_ms, 20,
-        "the pinned profile declares the upstream local settle default"
-    );
-    assert!(profile.relevant_defaults.max_request_frame_bytes > 0);
-    assert!(profile.relevant_defaults.pending_unilateral_events > 0);
-
-    let configuration = &profile.configuration;
-    assert_eq!(
-        configuration.supported_sources,
-        [
-            "WATCHMAN_CONFIG_FILE global JSON object",
-            "/etc/watchman.json global JSON object when WATCHMAN_CONFIG_FILE is unset",
-            ".watchmanconfig root-local JSON object",
-        ]
-    );
-    assert_eq!(
-        configuration.unsupported_sources,
-        [
-            "~/.watchman.json user configuration",
-            "<global-config>.default fallback",
-        ]
-    );
-    assert_eq!(
-        configuration.root_admission.keys,
-        [
-            "illegal_fstypes",
-            "illegal_fstypes_advice",
-            "enforce_root_files",
-            "root_files",
-            "root_restrict_files",
-        ]
-    );
-    assert_eq!(
-        configuration.root_admission.default_root_files,
-        [".watchmanconfig", ".hg", ".git", ".svn"]
-    );
-    assert!(!configuration.root_admission.default_enforce_root_files);
-    assert_eq!(
-        configuration.root_local.ignore_dirs_default,
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        configuration.root_local.ignore_vcs_default,
-        [".git", ".svn", ".hg", ".jj"]
-    );
-    assert_eq!(configuration.root_local.settle_default_ms, 20);
-    assert_eq!(
-        configuration.root_local.reload,
-        "root-local configuration is fixed when a root is created and reloads after watch-del followed by watch"
-    );
-    assert_eq!(
-        configuration.global_reload,
-        "SIGHUP reloads the selected global file on the next runtime poll; malformed reloads retain the previous global configuration"
-    );
-    assert_eq!(
-        configuration.malformed_file_behavior,
-        "malformed selected global files log a startup error and use an empty global configuration; malformed selected-global reloads report failure and retain the previous global configuration; malformed root-local JSON is ignored for that root; missing global files use an empty global configuration without fallback"
-    );
-
-    let discovery = &profile.discovery;
-    assert_eq!(
-        discovery.unix_request_precedence,
-        [
-            "--sockname",
-            "WATCHMAN_SOCK",
-            "published discovery file",
-            "existing default socket"
-        ]
-    );
-    assert_nonempty("discovery.published_file", &discovery.published_file);
-    assert_nonempty(
-        "discovery.published_file_format",
-        &discovery.published_file_format,
-    );
-    assert_nonempty("discovery.auto_spawn", &discovery.auto_spawn);
-    assert_nonempty(
-        "discovery.inherited_listener",
-        &discovery.inherited_listener,
-    );
-
-    assert!(!profile.protocol.encodings.is_empty());
-    assert!(!profile.protocol.supported_commands.is_empty());
-    for encoding in &profile.protocol.encodings {
-        assert_nonempty("protocol.encodings", encoding);
-    }
-    for command in &profile.protocol.supported_commands {
-        assert_nonempty("protocol.supported_commands", command);
+    for host in &profile.supported_hosts {
+        let capability = format!("watcher-{}", host.watcher);
         assert!(
             profile
                 .protocol
-                .advertised_capabilities
+                .platform_native_watcher_capabilities
                 .iter()
-                .any(|capability| capability == &format!("cmd-{command}")),
+                .any(|native| native.os == host.os && native.capability == capability),
+            "supported host {} {} lacks the {capability} native watcher capability",
+            host.os,
+            host.architecture
+        );
+    }
+}
+
+/// Each consumer version the profile claims must be the one the consumer
+/// project installs.
+fn validate_independent_consumers(consumers: &[IndependentConsumerProfile]) {
+    const PYTHON_REQUIREMENTS: &str =
+        include_str!("../../../tests/compatibility-consumers/requirements.txt");
+    const NODE_PACKAGE: &str =
+        include_str!("../../../tests/compatibility-consumers/node/package.json");
+    const RUST_MANIFEST: &str =
+        include_str!("../../../tests/compatibility-consumers/rust/Cargo.toml");
+
+    assert!(!consumers.is_empty(), "no independent consumers declared");
+    for consumer in consumers {
+        let IndependentConsumerProfile {
+            language,
+            package,
+            version,
+            entry_point,
+        } = consumer;
+        assert!(
+            !entry_point.is_empty(),
+            "{language} consumer declares no entry point"
+        );
+        let (manifest, pin) = match language.as_str() {
+            "python" => (PYTHON_REQUIREMENTS, format!("{package}=={version}")),
+            "node" => (NODE_PACKAGE, format!("\"{package}\": \"{version}\"")),
+            "rust" => (RUST_MANIFEST, format!("{package} = \"={version}\"")),
+            other => panic!("unknown independent consumer language: {other}"),
+        };
+        assert!(
+            manifest.contains(&pin),
+            "{language} consumer manifest does not pin {pin}"
+        );
+    }
+}
+
+fn validate_protocol(protocol: &ProtocolProfile) {
+    for command in &protocol.supported_commands {
+        assert!(
+            protocol
+                .advertised_capabilities
+                .contains(&format!("cmd-{command}")),
             "protocol.supported_commands entry {command} is not advertised as a capability"
         );
     }
-    assert!(!profile.protocol.advertised_capabilities.is_empty());
-    for capability in &profile.protocol.advertised_capabilities {
-        assert_nonempty("protocol.advertised_capabilities", capability);
+    for capability in &protocol.advertised_capabilities {
         if let Some(command) = capability.strip_prefix("cmd-") {
             assert!(
-                profile
-                    .protocol
+                protocol
                     .supported_commands
                     .iter()
                     .any(|entry| entry == command),
@@ -627,112 +704,54 @@ fn validate_compatibility_profile(profile: &CompatibilityProfile) {
             );
         }
     }
-    assert_eq!(
-        profile.protocol.platform_native_watcher_capabilities.len(),
-        3,
-        "the profile declares one native watcher capability for each supported OS"
-    );
-    assert!(
-        profile
-            .protocol
-            .platform_native_watcher_capabilities
-            .iter()
-            .any(|watcher| watcher.os == "linux" && watcher.capability == "watcher-inotify")
-    );
-    assert!(
-        profile
-            .protocol
-            .platform_native_watcher_capabilities
-            .iter()
-            .any(|watcher| watcher.os == "macos" && watcher.capability == "watcher-fsevents")
-    );
-    // Windows has no dedicated watcher capability; the notify backend is
-    // advertised under the generic `watcher-inotify` name there too.
-    assert!(
-        profile
-            .protocol
-            .platform_native_watcher_capabilities
-            .iter()
-            .any(|watcher| watcher.os == "windows" && watcher.capability == "watcher-inotify")
-    );
-    assert!(!profile.protocol.omitted_optional_capabilities.is_empty());
-    for capability in &profile.protocol.omitted_optional_capabilities {
-        assert_nonempty("protocol.omitted_optional_capabilities", capability);
+    for capability in &protocol.omitted_optional_capabilities {
         assert!(
-            !profile
-                .protocol
-                .advertised_capabilities
-                .contains(capability),
+            !protocol.advertised_capabilities.contains(capability),
             "omitted optional capability is advertised: {capability}"
         );
     }
-    for omitted in [
-        "watcher-eden",
-        "watcher-kqueue",
-        "watcher-kqueue+fsevents",
-        "watcher-win32",
-        "cmd-debug-fsevents-inject-drop",
-        "cmd-debug-kqueue-and-fsevents-recrawl",
-    ] {
-        assert!(
-            profile
-                .protocol
-                .omitted_optional_capabilities
-                .iter()
-                .any(|capability| capability == omitted),
-            "protocol.omitted_optional_capabilities must declare {omitted}"
-        );
-    }
-
-    let configuration = &profile.test_configuration;
-    assert_nonempty("test_configuration.harness", &configuration.harness);
-    assert_nonempty(
-        "test_configuration.oracle_environment",
-        &configuration.oracle_environment,
-    );
-    assert_nonempty("test_configuration.command", &configuration.command);
-    assert_nonempty(
-        "test_configuration.cargo_command",
-        &configuration.cargo_command,
-    );
-    assert_eq!(configuration.semantic_attempts, 1);
-    assert!(configuration.readiness_timeout_seconds > 0);
-    assert!(configuration.socket_response_timeout_seconds > 0);
-    assert!(configuration.shutdown_timeout_seconds > 0);
-    assert!(!configuration.required_scenarios.is_empty());
-    assert!(configuration.approved_skips.is_empty());
-    assert_nonempty(
-        "test_configuration.first_failure_trace",
-        &configuration.first_failure_trace,
-    );
-
-    let mut scenarios = HashSet::with_capacity(configuration.required_scenarios.len());
-    for scenario in &configuration.required_scenarios {
-        assert!(
-            scenario.starts_with("cpp_and_rust_"),
-            "required scenario is not a parity test: {scenario}"
-        );
-        assert!(
-            scenarios.insert(scenario),
-            "required scenario is duplicated: {scenario}"
-        );
-    }
-    assert!(!profile.explicit_exclusions.is_empty());
-    for exclusion in &profile.explicit_exclusions {
-        assert_nonempty("explicit_exclusions", exclusion);
-    }
-    assert!(
-        profile
-            .explicit_exclusions
-            .iter()
-            .any(|exclusion| exclusion.contains("settle_period")
-                && exclusion.contains("settle_timeout")),
-        "explicit_exclusions must declare the unsupported upstream query settle fields"
-    );
 }
 
-fn assert_nonempty(field: &str, value: &str) {
-    assert!(!value.is_empty(), "{field} must not be empty");
+fn validate_test_configuration(configuration: &TestConfiguration) {
+    assert_eq!(
+        configuration.semantic_attempts, 1,
+        "the harness runs each scenario once"
+    );
+    assert!(
+        configuration.approved_skips.is_empty(),
+        "the harness cannot honor approved skips"
+    );
+    assert_eq!(
+        Duration::from_secs(configuration.readiness_timeout_seconds),
+        WAIT_TIMEOUT
+    );
+    assert_eq!(
+        Duration::from_secs(configuration.socket_response_timeout_seconds),
+        SOCKET_RESPONSE_TIMEOUT
+    );
+    assert_eq!(
+        Duration::from_secs(configuration.shutdown_timeout_seconds),
+        SHUTDOWN_TIMEOUT
+    );
+
+    let declared: HashSet<&str> = configuration
+        .required_scenarios
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        declared.len(),
+        configuration.required_scenarios.len(),
+        "required scenarios must be unique"
+    );
+    let defined: HashSet<&str> = PARITY_TEST_NAMES.iter().copied().collect();
+    let without_test: Vec<_> = declared.difference(&defined).collect();
+    let without_declaration: Vec<_> = defined.difference(&declared).collect();
+    assert!(
+        without_test.is_empty() && without_declaration.is_empty(),
+        "required_scenarios must name exactly the tests declared by parity_tests!; \
+         declared without a test: {without_test:?}; tests not declared: {without_declaration:?}"
+    );
 }
 
 fn assert_sha256(field: &str, value: &str) {
@@ -757,9 +776,9 @@ fn parity_gate_rejects_same_and_mismatched_oracle_binaries() {
 }
 
 async fn cpp_parity_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     validate_configured_parity_binaries();
     install_parity_trace_hook();
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     LOCK.lock().await
 }
 
@@ -813,2388 +832,189 @@ fn validate_configured_parity_binaries() {
     }
 }
 
-fn parity_timeout_env(name: &str, default_secs: u64) -> Duration {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(default_secs))
+/// The profile's `test_configuration` timeouts must equal these defaults.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn parity_timeout_env(name: &str, default: Duration) -> Duration {
+    match std::env::var(name) {
+        Ok(value) => Duration::from_secs(
+            value
+                .parse()
+                .unwrap_or_else(|err| panic!("{name} must be a whole number of seconds: {err}")),
+        ),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(err) => panic!("{name} is not readable: {err}"),
+    }
 }
 
 fn parity_wait_timeout() -> Duration {
     static VALUE: OnceLock<Duration> = OnceLock::new();
-    *VALUE.get_or_init(|| parity_timeout_env("WATCHMAN_PARITY_WAIT_TIMEOUT_SECS", 5))
+    *VALUE.get_or_init(|| parity_timeout_env("WATCHMAN_PARITY_WAIT_TIMEOUT_SECS", WAIT_TIMEOUT))
 }
 
 fn parity_socket_response_timeout() -> Duration {
     static VALUE: OnceLock<Duration> = OnceLock::new();
-    *VALUE.get_or_init(|| parity_timeout_env("WATCHMAN_PARITY_SOCKET_TIMEOUT_SECS", 15))
+    *VALUE.get_or_init(|| {
+        parity_timeout_env(
+            "WATCHMAN_PARITY_SOCKET_TIMEOUT_SECS",
+            SOCKET_RESPONSE_TIMEOUT,
+        )
+    })
 }
 
 fn parity_shutdown_timeout() -> Duration {
     static VALUE: OnceLock<Duration> = OnceLock::new();
-    *VALUE.get_or_init(|| parity_timeout_env("WATCHMAN_PARITY_SHUTDOWN_TIMEOUT_SECS", 3))
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_smoke_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_smoke_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_smoke_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized smoke snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_info_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_info_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_info_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized info surface snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_get_config_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_get_config_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_get_config_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized get-config snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_clock_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_clock_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_clock_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized clock snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watch_project_root_files_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_watch_project_root_files_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_watch_project_root_files_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watch-project root-files snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watch_identity_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_watch_identity_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_watch_identity_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watch identity snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watch_canonicalization_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_watch_canonicalization_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_watch_canonicalization_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watch canonicalization snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watch_admission_config_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_watch_admission_config_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_watch_admission_config_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watch admission snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_absolute_root_contract_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_absolute_root_contract_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_absolute_root_contract_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized absolute-root snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_invalid_watchmanconfig_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_invalid_watchmanconfig_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_invalid_watchmanconfig_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized invalid-watchmanconfig snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watched_root_removal_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_watched_root_removal_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_watched_root_removal_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watched-root-removal snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_ignore_behavior_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_ignore_behavior_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_ignore_behavior_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized ignore behavior snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_case_change_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches("case change", cpp_bin, run_case_change_scenario).await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_idle_reap_reload_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_idle_reap_reload_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_idle_reap_reload_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized idle reap reload snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_idle_reap_blocker_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_idle_reap_blocker_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_idle_reap_blocker_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized idle reap blocker snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_log_validation_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_log_validation_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_log_validation_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized log validation snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_log_session_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_log_session_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_log_session_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized log session snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_gc_age_out_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches("gc age-out", cpp_bin, run_gc_age_out_scenario).await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_execution_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_trigger_execution_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_execution_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_capability_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_capability_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_capability_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized capability snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watcher_runtime_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_watcher_runtime_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_watcher_runtime_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watcher snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_admin_debug_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches("admin/debug", cpp_bin, run_admin_debug_surface_scenario)
-        .await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_debug_subscription_poison_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_debug_subscription_poison_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_debug_subscription_poison_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized debug subscription/poison snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_subscription_delivery_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_subscription_delivery_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_subscription_delivery_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized subscription snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_subscription_state_sync_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_subscription_state_sync_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_subscription_state_sync_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized subscription state-sync snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_subscription_drop_state_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_subscription_drop_state_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_subscription_drop_state_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized subscription drop-state snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_subscription_defer_vcs_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_subscription_defer_vcs_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_subscription_defer_vcs_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized defer_vcs subscription snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_subscription_validation_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_subscription_validation_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_subscription_validation_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized subscription validation snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_semantics_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_query_semantics_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_semantics_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_content_sha1hex_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_content_sha1hex_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_content_sha1hex_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized content.sha1hex snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_glob_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_glob_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_glob_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query glob snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_path_generator_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_path_generator_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_path_generator_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query path-generator snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_dedup_results_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_dedup_results_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_dedup_results_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query dedup_results snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_suffix_generator_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_suffix_generator_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_suffix_generator_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query suffix-generator snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_find_command_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_find_command_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_find_command_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized find-command snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_find_pcre_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches("find-pcre", cpp_bin, run_find_pcre_surface_scenario).await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_two_deep_find_metadata_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_two_deep_find_metadata_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_two_deep_find_metadata_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized two-deep find metadata snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_empty_expression_deletion_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches(
-        "empty-expression deletion",
-        cpp_bin,
-        run_empty_expression_deletion_scenario,
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_permission_denied_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_permission_denied_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_permission_denied_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized permission-denied snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_fields_contract_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches("fields-contract", cpp_bin, run_fields_contract_scenario)
-        .await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_type_expression_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_type_expression_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_type_expression_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized type-expression snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_size_expression_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_size_expression_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_size_expression_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized size-expression snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_big_file_size_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches("big-file-size", cpp_bin, run_big_file_size_scenario).await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_big_query_payload_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches("big-query-payload", cpp_bin, run_big_query_payload_scenario)
-        .await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_dirname_depth_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_dirname_depth_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_dirname_depth_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized dirname-depth snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_remove_flow_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_remove_flow_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_remove_flow_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized remove-flow snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_glob_mutation_validation_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches(
-        "glob-mutation-validation",
-        cpp_bin,
-        run_glob_mutation_validation_scenario,
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_binaries_match_on_unknown_command_cli_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_unknown_command_cli_scenario(&rust_bin);
-    let cpp_snapshot = run_unknown_command_cli_scenario(&PathBuf::from(cpp_bin));
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized unknown-command CLI snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_since_relative_root_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_since_relative_root_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_since_relative_root_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized since-relative-root snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_path_churn_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_path_churn_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_path_churn_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized path churn snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_name_expression_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_name_expression_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_name_expression_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query name-expression snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_match_expression_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_match_expression_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_match_expression_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query match-expression snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_option_validation_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_option_validation_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_option_validation_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query option validation snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_invalid_expression_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_invalid_expression_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_invalid_expression_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query invalid-expression snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_exists_and_multislash_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_exists_and_multislash_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_exists_and_multislash_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query exists/multislash snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_local_saved_state_config_validation_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_local_saved_state_config_validation_scenario(Implementation::Rust { bin: rust_bin })
-            .await;
-    let cpp_snapshot = run_local_saved_state_config_validation_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized local saved-state config validation snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watch_del_all_teardown_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_watch_del_all_teardown_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_watch_del_all_teardown_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watch-del-all teardown snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_definition_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_trigger_definition_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_definition_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger definition surface snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_registration_validation_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_trigger_registration_validation_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_registration_validation_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger registration validation snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_auth_drop_privs_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_auth_drop_privs_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_auth_drop_privs_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized auth drop-privs snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_since_env_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_trigger_since_env_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_since_env_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger since-env snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_contract_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_trigger_contract_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_contract_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger contract snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_since_command_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_since_command_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_since_command_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized since-command snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_since_fresh_instance_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_since_fresh_instance_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_since_fresh_instance_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized since fresh-instance snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_named_cursor_contract_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_named_cursor_contract_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_named_cursor_contract_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized named-cursor snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_recrawl_warning_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_recrawl_warning_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_recrawl_warning_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query recrawl warning snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_force_recrawl_recovery_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches(
-        "force-recrawl-recovery",
-        cpp_bin,
-        run_force_recrawl_recovery_scenario,
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_request_id_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_request_id_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_request_id_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized request-id snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_query_debug_cookie_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_query_debug_cookie_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_query_debug_cookie_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized query-debug snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_git_always_include_directories_scope_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_git_always_include_directories_scope_scenario(Implementation::Rust { bin: rust_bin })
-            .await;
-    let cpp_snapshot = run_git_always_include_directories_scope_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized SCM always_include_directories snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_cli_request_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_cli_request_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_cli_request_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized CLI snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_json_command_stdin_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_json_command_stdin_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_json_command_stdin_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized json-command stdin snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_cli_autospawn_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_cli_autospawn_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_cli_autospawn_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized CLI autospawn snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_short_alias_cli_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_short_alias_cli_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_short_alias_cli_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized short-alias CLI snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_binaries_match_on_version_flag_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_version_flag_scenario(&rust_bin);
-    let cpp_snapshot = run_version_flag_scenario(&PathBuf::from(cpp_bin));
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized version-flag snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_daemon_lifecycle_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_daemon_lifecycle_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_daemon_lifecycle_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized lifecycle snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_inetd_lifecycle_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_inetd_lifecycle_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_inetd_lifecycle_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized inetd lifecycle snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_no_save_state_restart_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_no_save_state_restart_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_no_save_state_restart_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized no-save-state restart snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watch_del_no_save_state_persistence_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_watch_del_no_save_state_persistence_scenario(Implementation::Rust { bin: rust_bin })
-            .await;
-    let cpp_snapshot = run_watch_del_no_save_state_persistence_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watch-del no-save-state persistence snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_watch_del_all_no_save_state_persistence_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_watch_del_all_no_save_state_persistence_scenario(Implementation::Rust {
-            bin: rust_bin,
-        })
-        .await;
-    let cpp_snapshot = run_watch_del_all_no_save_state_persistence_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized watch-del-all no-save-state persistence snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_error_surface_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_error_surface_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_error_surface_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized error snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_scm_saved_state_scenario() {
-    let _guard = cpp_parity_test_lock().await;
+    *VALUE.get_or_init(|| {
+        parity_timeout_env("WATCHMAN_PARITY_SHUTDOWN_TIMEOUT_SECS", SHUTDOWN_TIMEOUT)
+    })
+}
+
+/// Needs the pinned Python, Node, and Rust Watchman clients (see
+/// scripts/run-independent-watchman-consumers.sh).
+async fn run_independent_consumers_scenario(implementation: Implementation) -> serde_json::Value {
+    let paths = scenario_paths(&format!("independent-consumers-{}", implementation.name()));
+    write_watchmanconfig(&paths.root, b"{}\n");
+    fs::write(paths.root.join("consumer.txt"), b"consumer evidence\n")
+        .expect("consumer fixture should be writable");
+
+    let mut daemon = start_daemon(&implementation, &paths);
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/run-independent-watchman-consumers.sh");
+    let output = Command::new(runner)
+        .arg(&paths.sock)
+        .arg(&paths.root)
+        .output()
+        .expect("independent consumer runner should launch");
     assert!(
-        tool_available("git"),
-        "PARITY_SKIP: required SCM scenario needs git"
+        output.status.success(),
+        "{} independent consumers failed: stdout={} stderr={}",
+        implementation.name(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
 
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_scm_saved_state_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_scm_saved_state_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized SCM/saved-state snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
+    let shutdown = shutdown_via_cli(&implementation, &paths);
+    assert!(shutdown.get("shutdown-server").is_some());
+    daemon.wait_for_shutdown();
+    json!({"consumers_passed": true})
 }
 
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_hg_scm_query_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
+/// Declares one `#[ignore]`d test per scenario: both daemons run it and the
+/// normalized snapshots must match. The test names are the scenario names
+/// declared by docs/compatibility-profile.json and matched by
+/// scripts/check-parity-results.py.
+macro_rules! parity_tests {
+    ($($test:ident => $scenario:ident,)*) => {
+        $(
+            #[tokio::test]
+            #[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
+            async fn $test() {
+                let _guard = cpp_parity_test_lock().await;
+                assert_cpp_rust_scenario_matches(stringify!($scenario), $scenario).await;
+            }
+        )*
+
+        const PARITY_TEST_NAMES: &[&str] = &[$(stringify!($test)),*];
     };
-    assert_cpp_rust_scenario_matches("Mercurial SCM", cpp_bin, run_hg_scm_query_scenario).await;
 }
 
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_hg_scm_subscription_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches(
-        "Mercurial SCM subscription",
-        cpp_bin,
-        run_hg_scm_subscription_scenario,
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_hg_scm_state_notification_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-    assert_cpp_rust_scenario_matches(
-        "Mercurial SCM state notification",
-        cpp_bin,
-        run_hg_scm_state_notification_scenario,
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_subscription_disconnect_cleanup_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_subscription_disconnect_cleanup_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_subscription_disconnect_cleanup_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized disconnect-cleanup snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_subscription_recrawl_warning_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_subscription_recrawl_warning_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_subscription_recrawl_warning_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized subscription recrawl warning snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_restart_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_trigger_restart_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_restart_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger-restart snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_del_persistence_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot =
-        run_trigger_del_persistence_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_del_persistence_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger-del persistence snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_recrawl_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_trigger_recrawl_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_recrawl_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger-recrawl snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires WATCHMAN_CPP_BIN and a local upstream Watchman binary"]
-async fn cpp_and_rust_daemons_match_on_trigger_overlap_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let Some(cpp_bin) = std::env::var_os("WATCHMAN_CPP_BIN") else {
-        return;
-    };
-
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    let rust_snapshot = run_trigger_overlap_scenario(Implementation::Rust { bin: rust_bin }).await;
-    let cpp_snapshot = run_trigger_overlap_scenario(Implementation::Cpp {
-        bin: PathBuf::from(cpp_bin),
-    })
-    .await;
-
-    assert_eq!(
-        rust_snapshot,
-        cpp_snapshot,
-        "normalized trigger-overlap snapshots differed\nRust: {}\nC++: {}",
-        serde_json::to_string_pretty(&rust_snapshot).unwrap(),
-        serde_json::to_string_pretty(&cpp_snapshot).unwrap()
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned independent Python, Node, and Rust Watchman clients"]
-async fn cpp_and_rust_daemons_accept_pinned_independent_consumers() {
-    let _guard = cpp_parity_test_lock().await;
-    let cpp_bin = std::env::var_os("WATCHMAN_CPP_BIN")
-        .expect("compatibility profile gate requires WATCHMAN_CPP_BIN");
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-
-    for implementation in [
-        Implementation::Rust { bin: rust_bin },
-        Implementation::Cpp {
-            bin: PathBuf::from(cpp_bin.clone()),
-        },
-    ] {
-        let paths = scenario_paths(&format!("independent-consumers-{}", implementation.name()));
-        fs::create_dir_all(&paths.root).expect("consumer root should be creatable");
-        fs::write(paths.root.join(".watchmanconfig"), b"{}\n")
-            .expect("consumer root configuration should be writable");
-        fs::write(paths.root.join("consumer.txt"), b"consumer evidence\n")
-            .expect("consumer fixture should be writable");
-
-        let mut daemon = spawn_daemon(&implementation, &paths);
-        wait_for_socket(&mut daemon, &paths.sock);
-        let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/run-independent-watchman-consumers.sh");
-        let output = Command::new(runner)
-            .arg(&paths.sock)
-            .arg(&paths.root)
-            .output()
-            .expect("independent consumer runner should launch");
-        assert!(
-            output.status.success(),
-            "{} independent consumers failed: stdout={} stderr={}",
-            implementation.name(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-
-        let shutdown = run_cli_json_request(
-            implementation.bin(),
-            &[
-                "--sockname",
-                paths.sock.to_str().unwrap(),
-                "shutdown-server",
-            ],
-        );
-        assert!(shutdown.get("shutdown-server").is_some());
-        daemon.wait(Duration::from_secs(5));
-    }
+parity_tests! {
+    cpp_and_rust_daemons_match_on_smoke_scenario => run_smoke_scenario,
+    cpp_and_rust_daemons_match_on_info_surface_scenario => run_info_surface_scenario,
+    cpp_and_rust_daemons_match_on_get_config_surface_scenario => run_get_config_surface_scenario,
+    cpp_and_rust_daemons_match_on_clock_surface_scenario => run_clock_surface_scenario,
+    cpp_and_rust_daemons_match_on_watch_project_root_files_scenario => run_watch_project_root_files_scenario,
+    cpp_and_rust_daemons_match_on_watch_identity_scenario => run_watch_identity_scenario,
+    cpp_and_rust_daemons_match_on_watch_canonicalization_scenario => run_watch_canonicalization_scenario,
+    cpp_and_rust_daemons_match_on_watch_admission_config_scenario => run_watch_admission_config_scenario,
+    cpp_and_rust_daemons_match_on_absolute_root_contract_scenario => run_absolute_root_contract_scenario,
+    cpp_and_rust_daemons_match_on_invalid_watchmanconfig_scenario => run_invalid_watchmanconfig_scenario,
+    cpp_and_rust_daemons_match_on_watched_root_removal_scenario => run_watched_root_removal_scenario,
+    cpp_and_rust_daemons_match_on_ignore_behavior_scenario => run_ignore_behavior_scenario,
+    cpp_and_rust_daemons_match_on_case_change_scenario => run_case_change_scenario,
+    cpp_and_rust_daemons_match_on_idle_reap_reload_scenario => run_idle_reap_reload_scenario,
+    cpp_and_rust_daemons_match_on_idle_reap_blocker_scenario => run_idle_reap_blocker_scenario,
+    cpp_and_rust_daemons_match_on_log_validation_scenario => run_log_validation_scenario,
+    cpp_and_rust_daemons_match_on_log_session_surface_scenario => run_log_session_surface_scenario,
+    cpp_and_rust_daemons_match_on_gc_age_out_scenario => run_gc_age_out_scenario,
+    cpp_and_rust_daemons_match_on_trigger_execution_scenario => run_trigger_execution_scenario,
+    cpp_and_rust_daemons_match_on_capability_surface_scenario => run_capability_surface_scenario,
+    cpp_and_rust_daemons_match_on_watcher_runtime_scenario => run_watcher_runtime_scenario,
+    cpp_and_rust_daemons_match_on_admin_debug_surface_scenario => run_admin_debug_surface_scenario,
+    cpp_and_rust_daemons_match_on_debug_subscription_poison_scenario => run_debug_subscription_poison_scenario,
+    cpp_and_rust_daemons_match_on_subscription_delivery_scenario => run_subscription_delivery_scenario,
+    cpp_and_rust_daemons_match_on_subscription_state_sync_scenario => run_subscription_state_sync_scenario,
+    cpp_and_rust_daemons_match_on_subscription_drop_state_scenario => run_subscription_drop_state_scenario,
+    cpp_and_rust_daemons_match_on_subscription_defer_vcs_scenario => run_subscription_defer_vcs_scenario,
+    cpp_and_rust_daemons_match_on_subscription_validation_scenario => run_subscription_validation_scenario,
+    cpp_and_rust_daemons_match_on_query_semantics_scenario => run_query_semantics_scenario,
+    cpp_and_rust_daemons_match_on_query_content_sha1hex_scenario => run_query_content_sha1hex_scenario,
+    cpp_and_rust_daemons_match_on_query_glob_surface_scenario => run_query_glob_surface_scenario,
+    cpp_and_rust_daemons_match_on_query_path_generator_scenario => run_query_path_generator_scenario,
+    cpp_and_rust_daemons_match_on_query_dedup_results_scenario => run_query_dedup_results_scenario,
+    cpp_and_rust_daemons_match_on_query_suffix_generator_scenario => run_query_suffix_generator_scenario,
+    cpp_and_rust_daemons_match_on_find_command_scenario => run_find_command_scenario,
+    cpp_and_rust_daemons_match_on_find_pcre_surface_scenario => run_find_pcre_surface_scenario,
+    cpp_and_rust_daemons_match_on_two_deep_find_metadata_scenario => run_two_deep_find_metadata_scenario,
+    cpp_and_rust_daemons_match_on_empty_expression_deletion_scenario => run_empty_expression_deletion_scenario,
+    cpp_and_rust_daemons_match_on_permission_denied_scenario => run_permission_denied_scenario,
+    cpp_and_rust_daemons_match_on_fields_contract_scenario => run_fields_contract_scenario,
+    cpp_and_rust_daemons_match_on_type_expression_scenario => run_type_expression_scenario,
+    cpp_and_rust_daemons_match_on_size_expression_scenario => run_size_expression_scenario,
+    cpp_and_rust_daemons_match_on_big_file_size_scenario => run_big_file_size_scenario,
+    cpp_and_rust_daemons_match_on_big_query_payload_scenario => run_big_query_payload_scenario,
+    cpp_and_rust_daemons_match_on_dirname_depth_scenario => run_dirname_depth_scenario,
+    cpp_and_rust_daemons_match_on_remove_flow_scenario => run_remove_flow_scenario,
+    cpp_and_rust_daemons_match_on_glob_mutation_validation_scenario => run_glob_mutation_validation_scenario,
+    cpp_and_rust_binaries_match_on_unknown_command_cli_scenario => run_unknown_command_cli_scenario,
+    cpp_and_rust_daemons_match_on_since_relative_root_scenario => run_since_relative_root_scenario,
+    cpp_and_rust_daemons_match_on_path_churn_scenario => run_path_churn_scenario,
+    cpp_and_rust_daemons_match_on_query_name_expression_scenario => run_query_name_expression_scenario,
+    cpp_and_rust_daemons_match_on_query_match_expression_scenario => run_query_match_expression_scenario,
+    cpp_and_rust_daemons_match_on_query_option_validation_scenario => run_query_option_validation_scenario,
+    cpp_and_rust_daemons_match_on_query_invalid_expression_scenario => run_query_invalid_expression_scenario,
+    cpp_and_rust_daemons_match_on_query_exists_and_multislash_scenario => run_query_exists_and_multislash_scenario,
+    cpp_and_rust_daemons_match_on_local_saved_state_config_validation_scenario => run_local_saved_state_config_validation_scenario,
+    cpp_and_rust_daemons_match_on_watch_del_all_teardown_scenario => run_watch_del_all_teardown_scenario,
+    cpp_and_rust_daemons_match_on_trigger_definition_surface_scenario => run_trigger_definition_surface_scenario,
+    cpp_and_rust_daemons_match_on_trigger_registration_validation_scenario => run_trigger_registration_validation_scenario,
+    cpp_and_rust_daemons_match_on_auth_drop_privs_scenario => run_auth_drop_privs_scenario,
+    cpp_and_rust_daemons_match_on_trigger_since_env_scenario => run_trigger_since_env_scenario,
+    cpp_and_rust_daemons_match_on_trigger_contract_surface_scenario => run_trigger_contract_surface_scenario,
+    cpp_and_rust_daemons_match_on_since_command_surface_scenario => run_since_command_surface_scenario,
+    cpp_and_rust_daemons_match_on_since_fresh_instance_scenario => run_since_fresh_instance_scenario,
+    cpp_and_rust_daemons_match_on_named_cursor_contract_scenario => run_named_cursor_contract_scenario,
+    cpp_and_rust_daemons_match_on_query_recrawl_warning_scenario => run_query_recrawl_warning_scenario,
+    cpp_and_rust_daemons_match_on_force_recrawl_recovery_scenario => run_force_recrawl_recovery_scenario,
+    cpp_and_rust_daemons_match_on_request_id_surface_scenario => run_request_id_surface_scenario,
+    cpp_and_rust_daemons_match_on_query_debug_cookie_surface_scenario => run_query_debug_cookie_surface_scenario,
+    cpp_and_rust_daemons_match_on_git_always_include_directories_scope_scenario => run_git_always_include_directories_scope_scenario,
+    cpp_and_rust_daemons_match_on_cli_request_scenario => run_cli_request_scenario,
+    cpp_and_rust_daemons_match_on_json_command_stdin_surface_scenario => run_json_command_stdin_surface_scenario,
+    cpp_and_rust_daemons_match_on_cli_autospawn_scenario => run_cli_autospawn_scenario,
+    cpp_and_rust_daemons_match_on_short_alias_cli_scenario => run_short_alias_cli_scenario,
+    cpp_and_rust_binaries_match_on_version_flag_scenario => run_version_flag_scenario,
+    cpp_and_rust_daemons_match_on_daemon_lifecycle_scenario => run_daemon_lifecycle_scenario,
+    cpp_and_rust_daemons_match_on_inetd_lifecycle_scenario => run_inetd_lifecycle_scenario,
+    cpp_and_rust_daemons_match_on_no_save_state_restart_scenario => run_no_save_state_restart_scenario,
+    cpp_and_rust_daemons_match_on_watch_del_no_save_state_persistence_scenario => run_watch_del_no_save_state_persistence_scenario,
+    cpp_and_rust_daemons_match_on_watch_del_all_no_save_state_persistence_scenario => run_watch_del_all_no_save_state_persistence_scenario,
+    cpp_and_rust_daemons_match_on_error_surface_scenario => run_error_surface_scenario,
+    cpp_and_rust_daemons_match_on_scm_saved_state_scenario => run_scm_saved_state_scenario,
+    cpp_and_rust_daemons_match_on_hg_scm_query_scenario => run_hg_scm_query_scenario,
+    cpp_and_rust_daemons_match_on_hg_scm_subscription_scenario => run_hg_scm_subscription_scenario,
+    cpp_and_rust_daemons_match_on_hg_scm_state_notification_scenario => run_hg_scm_state_notification_scenario,
+    cpp_and_rust_daemons_match_on_subscription_disconnect_cleanup_scenario => run_subscription_disconnect_cleanup_scenario,
+    cpp_and_rust_daemons_match_on_subscription_recrawl_warning_scenario => run_subscription_recrawl_warning_scenario,
+    cpp_and_rust_daemons_match_on_trigger_restart_scenario => run_trigger_restart_scenario,
+    cpp_and_rust_daemons_match_on_trigger_del_persistence_scenario => run_trigger_del_persistence_scenario,
+    cpp_and_rust_daemons_match_on_trigger_recrawl_scenario => run_trigger_recrawl_scenario,
+    cpp_and_rust_daemons_match_on_trigger_overlap_scenario => run_trigger_overlap_scenario,
+    cpp_and_rust_daemons_accept_pinned_independent_consumers => run_independent_consumers_scenario,
+    cpp_and_rust_daemons_match_on_live_cli_scenario => run_live_cli_scenario,
+    cpp_and_rust_daemons_match_on_query_inventory_scenario => run_query_inventory_scenario,
 }
 
 #[derive(Clone)]
@@ -3218,66 +1038,44 @@ impl Implementation {
     }
 
     fn daemon_args(&self, paths: &ScenarioPaths) -> Vec<String> {
-        match self {
-            Self::Rust { .. } => vec![
-                "--foreground".to_string(),
-                format!("--unix-listener-path={}", paths.sock.display()),
-                format!("--logfile={}", paths.log.display()),
-                format!("--statefile={}", paths.state.display()),
-                format!("--pidfile={}", paths.pid.display()),
-            ],
-            Self::Cpp { .. } => vec![
-                "--foreground".to_string(),
-                format!("--sockname={}", paths.sock.display()),
-                format!("--logfile={}", paths.log.display()),
-                format!("--statefile={}", paths.state.display()),
-                format!("--pidfile={}", paths.pid.display()),
-            ],
-        }
+        let mut args = vec!["--foreground".to_string()];
+        args.extend(self.listener_and_state_args(paths));
+        args
     }
 
     fn inetd_daemon_args(&self, paths: &ScenarioPaths) -> Vec<String> {
-        match self {
-            Self::Rust { .. } => vec![
-                "--foreground".to_string(),
-                "--inetd".to_string(),
-                format!("--unix-listener-path={}", paths.sock.display()),
-                format!("--logfile={}", paths.log.display()),
-                format!("--statefile={}", paths.state.display()),
-                format!("--pidfile={}", paths.pid.display()),
-            ],
-            Self::Cpp { .. } => vec![
-                "--foreground".to_string(),
-                "--inetd".to_string(),
-                format!("--sockname={}", paths.sock.display()),
-                format!("--logfile={}", paths.log.display()),
-                format!("--statefile={}", paths.state.display()),
-                format!("--pidfile={}", paths.pid.display()),
-            ],
-        }
+        let mut args = vec!["--foreground".to_string(), "--inetd".to_string()];
+        args.extend(self.listener_and_state_args(paths));
+        args
     }
 
     fn short_alias_daemon_args(&self, paths: &ScenarioPaths) -> Vec<String> {
-        match self {
-            Self::Rust { .. } => vec![
-                "-f".to_string(),
-                "-u".to_string(),
-                paths.sock.display().to_string(),
-                "-o".to_string(),
-                paths.log.display().to_string(),
-                format!("--statefile={}", paths.state.display()),
-                format!("--pidfile={}", paths.pid.display()),
-            ],
-            Self::Cpp { .. } => vec![
-                "-f".to_string(),
-                "-U".to_string(),
-                paths.sock.display().to_string(),
-                "-o".to_string(),
-                paths.log.display().to_string(),
-                format!("--statefile={}", paths.state.display()),
-                format!("--pidfile={}", paths.pid.display()),
-            ],
-        }
+        let listener_flag = match self {
+            Self::Rust { .. } => "-u",
+            Self::Cpp { .. } => "-U",
+        };
+        vec![
+            "-f".to_string(),
+            listener_flag.to_string(),
+            paths.sock.display().to_string(),
+            "-o".to_string(),
+            paths.log.display().to_string(),
+            format!("--statefile={}", paths.state.display()),
+            format!("--pidfile={}", paths.pid.display()),
+        ]
+    }
+
+    fn listener_and_state_args(&self, paths: &ScenarioPaths) -> [String; 4] {
+        let listener_flag = match self {
+            Self::Rust { .. } => "--unix-listener-path",
+            Self::Cpp { .. } => "--sockname",
+        };
+        [
+            format!("{listener_flag}={}", paths.sock.display()),
+            format!("--logfile={}", paths.log.display()),
+            format!("--statefile={}", paths.state.display()),
+            format!("--pidfile={}", paths.pid.display()),
+        ]
     }
 }
 
@@ -3298,18 +1096,18 @@ fn begin_parity_trace(implementation: &Implementation, paths: &ScenarioPaths) {
     if matches!(implementation, Implementation::Rust { .. }) {
         traces
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
     traces
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entry(key.clone())
         .or_default();
     *CURRENT_PARITY_TRACE
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(key);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
 }
 
 fn record_parity_trace(operation: &str, request: TraceValue, response: TraceValue) {
@@ -3318,26 +1116,29 @@ fn record_parity_trace(operation: &str, request: TraceValue, response: TraceValu
     let key = CURRENT_PARITY_TRACE
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let Some(key) = key else {
         return;
     };
     let traces = PARITY_TRACES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut traces = traces.lock().unwrap_or_else(|error| error.into_inner());
+    let mut traces = traces
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entries = traces.entry(key).or_default();
     if entries.len() < 512 {
-        entries.push(json!({
-            "operation": operation,
-            "request": request,
-            "wire_response": response,
-        }));
+        let mut entry = json!({ "operation": operation });
+        entry["request"] = request;
+        entry["wire_response"] = response;
+        entries.push(entry);
     }
 }
 
 fn parity_trace_report() -> String {
     let traces = PARITY_TRACES.get_or_init(|| Mutex::new(HashMap::new()));
-    let traces = traces.lock().unwrap_or_else(|error| error.into_inner());
+    let traces = traces
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if traces.is_empty() {
         return String::new();
     }
@@ -3389,15 +1190,13 @@ fn assert_parity_snapshots(
     );
 }
 
-async fn assert_cpp_rust_scenario_matches<F, Fut>(label: &str, cpp_bin: std::ffi::OsString, run: F)
+async fn assert_cpp_rust_scenario_matches<F, Fut>(label: &str, run: F)
 where
     F: Fn(Implementation) -> Fut + Copy,
     Fut: std::future::Future<Output = serde_json::Value>,
 {
-    let rust_bin = std::env::var_os("CARGO_BIN_EXE_watchman")
-        .map(PathBuf::from)
-        .expect("cargo should provide CARGO_BIN_EXE_watchman for integration tests");
-    let cpp_bin = PathBuf::from(cpp_bin);
+    let rust_bin = PathBuf::from(env!("CARGO_BIN_EXE_watchman"));
+    let cpp_bin = required_cpp_bin();
     let rust_result = std::panic::AssertUnwindSafe(run(Implementation::Rust { bin: rust_bin }))
         .catch_unwind()
         .await;
@@ -3419,210 +1218,170 @@ where
     }
 }
 
-struct ScenarioPaths {
-    base: PathBuf,
-    root: PathBuf,
-    sock: PathBuf,
-    log: PathBuf,
-    state: PathBuf,
-    pid: PathBuf,
-}
-
-struct ChildGuard {
-    implementation: &'static str,
-    log: PathBuf,
-    child: Child,
-}
-
-impl ChildGuard {
-    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
-        self.child.try_wait().expect("try_wait should succeed")
-    }
-
-    fn wait(&mut self, timeout: Duration) {
-        let timeout = timeout.min(parity_shutdown_timeout());
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if self.try_wait().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!(
-            "{} process did not exit within {timeout:?}; log {}: {}",
-            self.implementation,
-            self.log.display(),
-            fs::read_to_string(&self.log).unwrap_or_default()
-        );
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.try_wait().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
 async fn run_smoke_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(implementation.name());
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
-    fs::write(
-        paths.root.join(".watchmanconfig"),
+    write_watchmanconfig(
+        &paths.root,
         br#"{"test-key":"test-value","ignore_dirs":["buck-out"]}"#,
-    )
-    .unwrap();
+    );
     fs::write(paths.root.join("foo.c"), b"int main() {}\n").unwrap();
     fs::write(paths.root.join("nested/existing.txt"), b"existing\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let version = request_json(&client, vec![json!("version")]).await;
-    let sockname = request_json(&client, vec![json!("get-sockname")]).await;
-    let pid = request_json(&client, vec![json!("get-pid")]).await;
+    observed.record(
+        "version",
+        request_json(&client, vec![json!("version")]).await,
+    );
+    observed.record(
+        "get_sockname",
+        request_json(&client, vec![json!("get-sockname")]).await,
+    );
+    let pid = observed.record(
+        "get_pid",
+        request_json(&client, vec![json!("get-pid")]).await,
+    );
     assert!(pid["pid"].as_i64().unwrap_or_default() > 0);
 
-    let capabilities = request_json(&client, vec![json!("list-capabilities")]).await;
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.join("nested"))],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    observed.record(
+        "list_capabilities",
+        request_json(&client, vec![json!("list-capabilities")]).await,
     );
-    let watch_list = request_json(&client, vec![json!("watch-list")]).await;
-    let get_config = request_json(&client, vec![json!("get-config"), json!(watch_root)]).await;
-    let find_all = request_json(&client, vec![json!("find"), json!(watch_root)]).await;
-    let find_pcre = request_json(
-        &client,
-        vec![
-            json!("find"),
-            json!(watch_root),
-            json!("-p"),
-            json!(".*\\.txt$"),
-        ],
-    )
-    .await;
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.join("nested"))],
+        )
+        .await,
+    );
+    let watch_root = watch_path(&watch_project);
+    observed.record(
+        "watch_list",
+        request_json(&client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "get_config",
+        request_json(&client, vec![json!("get-config"), json!(watch_root)]).await,
+    );
+    observed.record(
+        "find_all",
+        request_json(&client, vec![json!("find"), json!(watch_root)]).await,
+    );
+    observed.record(
+        "find_pcre",
+        request_json(
+            &client,
+            vec![
+                json!("find"),
+                json!(watch_root),
+                json!("-p"),
+                json!(".*\\.txt$"),
+            ],
+        )
+        .await,
+    );
 
-    let initial_query = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
-            json!({"fields": ["name"]}),
-        ],
-    )
-    .await;
-    let clock = request_json(&client, vec![json!("clock"), json!(watch_root), json!({})]).await;
+    observed.record(
+        "initial_query",
+        query(&client, &watch_root, json!({"fields": ["name"]})).await,
+    );
+    let clock = observed.record(
+        "clock",
+        request_json(&client, vec![json!("clock"), json!(watch_root), json!({})]).await,
+    );
     let since_clock = clock["clock"].clone();
 
-    let trigger_create = request_json(
-        &client,
-        vec![
-            json!("trigger"),
-            json!(watch_root),
-            json!({
-                "name": "smoke-trigger",
-                "command": ["/bin/true"],
-            }),
-        ],
-    )
-    .await;
-    let trigger_list = request_json(&client, vec![json!("trigger-list"), json!(watch_root)]).await;
+    observed.record(
+        "trigger_create",
+        request_json(
+            &client,
+            vec![
+                json!("trigger"),
+                json!(watch_root),
+                json!({
+                    "name": "smoke-trigger",
+                    "command": ["/bin/true"],
+                }),
+            ],
+        )
+        .await,
+    );
+    observed.record(
+        "trigger_list",
+        request_json(&client, vec![json!("trigger-list"), json!(watch_root)]).await,
+    );
 
     fs::write(paths.root.join("nested/added.txt"), b"added\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "nested/added.txt").await;
 
-    let since_query = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+    observed.record(
+        "since_query",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name"],
                 "since": since_clock,
                 "sync_timeout": 60000,
             }),
-        ],
-    )
-    .await;
-
-    let trigger_delete = request_json(
-        &client,
-        vec![
-            json!("trigger-del"),
-            json!(watch_root),
-            json!("smoke-trigger"),
-        ],
-    )
-    .await;
-    let watch_del = request_json(&client, vec![json!("watch-del"), json!(watch_root)]).await;
-    let watch_list_after_del = request_json(&client, vec![json!("watch-list")]).await;
-    let rewatch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.join("nested"))],
-    )
-    .await;
-    let watch_del_all = request_json(&client, vec![json!("watch-del-all")]).await;
-    let watch_list_after_del_all = request_json(&client, vec![json!("watch-list")]).await;
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+        )
+        .await,
     );
-    drop(client);
-    daemon.wait(Duration::from_secs(5));
 
-    normalize_snapshot(
-        json!({
-            "version": version,
-            "get_sockname": sockname,
-            "get_pid": pid,
-            "list_capabilities": capabilities,
-            "watch_project": watch_project,
-            "watch_list": watch_list,
-            "get_config": get_config,
-            "find_all": find_all,
-            "find_pcre": find_pcre,
-            "initial_query": initial_query,
-            "clock": clock,
-            "trigger_create": trigger_create,
-            "trigger_list": trigger_list,
-            "since_query": since_query,
-            "trigger_delete": trigger_delete,
-            "watch_del": watch_del,
-            "watch_list_after_del": watch_list_after_del,
-            "rewatch_project": rewatch_project,
-            "watch_del_all": watch_del_all,
-            "watch_list_after_del_all": watch_list_after_del_all,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "trigger_delete",
+        request_json(
+            &client,
+            vec![
+                json!("trigger-del"),
+                json!(watch_root),
+                json!("smoke-trigger"),
+            ],
+        )
+        .await,
+    );
+    observed.record(
+        "watch_del",
+        request_json(&client, vec![json!("watch-del"), json!(watch_root)]).await,
+    );
+    observed.record(
+        "watch_list_after_del",
+        request_json(&client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "rewatch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.join("nested"))],
+        )
+        .await,
+    );
+    observed.record(
+        "watch_del_all",
+        request_json(&client, vec![json!("watch-del-all")]).await,
+    );
+    observed.record(
+        "watch_list_after_del_all",
+        request_json(&client, vec![json!("watch-list")]).await,
+    );
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    drop(client);
+    daemon.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_info_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("info-surface-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
     wait_for_file(&paths.pid);
 
     let pidfile = fs::read_to_string(&paths.pid).expect("pidfile should be readable");
@@ -3631,11 +1390,7 @@ async fn run_info_surface_scenario(implementation: Implementation) -> serde_json
         .parse::<i64>()
         .expect("pidfile should contain an integer pid");
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
     let socket_get_sockname = request_json(&client, vec![json!("get-sockname")]).await;
     let socket_get_pid = request_json(&client, vec![json!("get-pid")]).await;
@@ -3649,154 +1404,138 @@ async fn run_info_surface_scenario(implementation: Implementation) -> serde_json
         &["--sockname", paths.sock.to_str().unwrap(), "get-pid"],
     );
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "socket_get_sockname": {
+    observed.record("socket_get_sockname", json!({
                 "sockname_matches": socket_get_sockname["sockname"] == json!(paths.sock),
                 "unix_domain_matches": socket_get_sockname["unix_domain"] == json!(paths.sock),
                 "legacy_matches_preferred": socket_get_sockname["sockname"] == socket_get_sockname["unix_domain"],
-            },
-            "socket_get_pid": {
-                "pid_matches_pidfile": socket_get_pid["pid"] == json!(pidfile),
-                "pid_positive": socket_get_pid["pid"].as_i64().unwrap_or_default() > 0,
-            },
-            "cli_get_sockname": {
+            }));
+    observed.record(
+        "socket_get_pid",
+        json!({
+            "pid_matches_pidfile": socket_get_pid["pid"] == json!(pidfile),
+            "pid_positive": socket_get_pid["pid"].as_i64().unwrap_or_default() > 0,
+        }),
+    );
+    observed.record("cli_get_sockname", json!({
                 "sockname_matches": cli_get_sockname["sockname"] == json!(paths.sock),
                 "unix_domain_matches": cli_get_sockname["unix_domain"] == json!(paths.sock),
                 "legacy_matches_preferred": cli_get_sockname["sockname"] == cli_get_sockname["unix_domain"],
-            },
-            "cli_get_pid": {
-                "pid_matches_pidfile": cli_get_pid["pid"] == json!(pidfile),
-                "matches_socket_pid": cli_get_pid["pid"] == socket_get_pid["pid"],
-            },
-            "shutdown_server": shutdown,
+            }));
+    observed.record(
+        "cli_get_pid",
+        json!({
+            "pid_matches_pidfile": cli_get_pid["pid"] == json!(pidfile),
+            "matches_socket_pid": cli_get_pid["pid"] == socket_get_pid["pid"],
         }),
-        &paths,
-    )
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_get_config_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("get-config-surface-{}", implementation.name()));
+    let mut observed = Observations::default();
     let empty_root = paths.base.join("empty-root");
     let configured_root = paths.base.join("configured-root");
     fs::create_dir_all(&empty_root).unwrap();
     fs::create_dir_all(empty_root.join(".git")).unwrap();
     fs::create_dir_all(&configured_root).unwrap();
-    fs::write(
-        configured_root.join(".watchmanconfig"),
+    write_watchmanconfig(
+        &configured_root,
         br#"{"test-key":"test-value","ignore_dirs":["buck-out"]}"#,
-    )
-    .unwrap();
+    );
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let empty_watch = request_json(&client, vec![json!("watch-project"), json!(empty_root)]).await;
-    let configured_watch = request_json(
-        &client,
-        vec![json!("watch-project"), json!(configured_root.clone())],
-    )
-    .await;
+    observed.record(
+        "empty_watch",
+        request_json(&client, vec![json!("watch-project"), json!(empty_root)]).await,
+    );
+    observed.record(
+        "configured_watch",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(configured_root.clone())],
+        )
+        .await,
+    );
 
-    let empty_config = request_json(&client, vec![json!("get-config"), json!(empty_root)]).await;
-    let initial_config = request_json(
-        &client,
-        vec![json!("get-config"), json!(configured_root.clone())],
-    )
-    .await;
+    observed.record(
+        "empty_config",
+        request_json(&client, vec![json!("get-config"), json!(empty_root)]).await,
+    );
+    observed.record(
+        "initial_config",
+        request_json(
+            &client,
+            vec![json!("get-config"), json!(configured_root.clone())],
+        )
+        .await,
+    );
 
-    fs::write(
-        configured_root.join(".watchmanconfig"),
+    write_watchmanconfig(
+        &configured_root,
         br#"{"test-key":"updated","ignore_dirs":["gen"]}"#,
-    )
-    .unwrap();
+    );
 
-    let stale_config = request_json(
-        &client,
-        vec![json!("get-config"), json!(configured_root.clone())],
-    )
-    .await;
-    let watch_del = request_json(
-        &client,
-        vec![json!("watch-del"), json!(configured_root.clone())],
-    )
-    .await;
-    let rewatch = request_json(
-        &client,
-        vec![json!("watch-project"), json!(configured_root.clone())],
-    )
-    .await;
+    observed.record(
+        "stale_config",
+        request_json(
+            &client,
+            vec![json!("get-config"), json!(configured_root.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "watch_del",
+        request_json(
+            &client,
+            vec![json!("watch-del"), json!(configured_root.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "rewatch",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(configured_root.clone())],
+        )
+        .await,
+    );
     let rewatched_config =
         request_json(&client, vec![json!("get-config"), json!(configured_root)]).await;
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "empty_watch": empty_watch,
-            "configured_watch": configured_watch,
-            "empty_config": empty_config,
-            "initial_config": initial_config,
-            "stale_config": stale_config,
-            "watch_del": watch_del,
-            "rewatch": rewatch,
-            "rewatched_config": rewatched_config,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("rewatched_config", json!(rewatched_config));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_clock_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("clock-surface-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
+    let watch_root = watch_path(&watch_project);
 
     let default_clock_first =
         request_json(&client, vec![json!("clock"), json!(watch_root.clone())]).await;
@@ -3821,44 +1560,44 @@ async fn run_clock_surface_scenario(implementation: Implementation) -> serde_jso
     )
     .await;
 
-    let bad_third_arg = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(r#"["clock", "{}", 1]"#, watch_root.display()).as_bytes(),
-    ));
-    let bad_sync_timeout = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            r#"["clock", "{}", {{"sync_timeout": "bad"}}]"#,
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
-
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+    observed.record(
+        "bad_third_arg",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(r#"["clock", "{}", 1]"#, watch_root.display()).as_bytes(),
+        )),
     );
-    drop(client);
-    daemon.wait(Duration::from_secs(5));
+    observed.record(
+        "bad_sync_timeout",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                r#"["clock", "{}", {{"sync_timeout": "bad"}}]"#,
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
+    );
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "default_same": default_clock_first["clock"] == default_clock_second["clock"],
-            "sync_disabled_matches_default": default_clock_second["clock"] == sync_disabled["clock"],
-            "sync_enabled_differs": sync_enabled["clock"] != sync_disabled["clock"],
-            "bad_third_arg": bad_third_arg,
-            "bad_sync_timeout": bad_sync_timeout,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    drop(client);
+    daemon.wait_for_shutdown();
+
+    observed.record(
+        "default_same",
+        json!(default_clock_first["clock"] == default_clock_second["clock"]),
+    );
+    observed.record(
+        "sync_disabled_matches_default",
+        json!(default_clock_second["clock"] == sync_disabled["clock"]),
+    );
+    observed.record(
+        "sync_enabled_differs",
+        json!(sync_enabled["clock"] != sync_disabled["clock"]),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_watch_project_root_files_scenario(
@@ -3868,6 +1607,7 @@ async fn run_watch_project_root_files_scenario(
         "watch-project-root-files-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     let git_root = paths.base.join("git-root");
     let git_child = git_root.join("nested/dir");
     let fallback_root = paths.base.join("fallback-root");
@@ -3881,7 +1621,7 @@ async fn run_watch_project_root_files_scenario(
     fs::create_dir_all(&fallback_child).unwrap();
     fs::create_dir_all(&local_config_child).unwrap();
     fs::create_dir_all(local_config_root.join("a/b/.hg")).unwrap();
-    fs::write(local_config_root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&local_config_root, b"{}\n");
     fs::create_dir_all(&blocked_child).unwrap();
 
     let root_files_config = paths.base.join("root-files.json");
@@ -3893,7 +1633,7 @@ async fn run_watch_project_root_files_scenario(
     )
     .unwrap();
 
-    let mut root_files_daemon = spawn_daemon_with_env(
+    let mut root_files_daemon = spawn_daemon_with(
         &implementation,
         &paths,
         implementation.daemon_args(&paths),
@@ -3901,33 +1641,38 @@ async fn run_watch_project_root_files_scenario(
     );
     wait_for_socket(&mut root_files_daemon, &paths.sock);
 
-    let root_files_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let root_files_client = connect_client(&implementation, &paths).await;
 
-    let git_discovery = request_json(
-        &root_files_client,
-        vec![json!("watch-project"), json!(git_child.clone())],
-    )
-    .await;
-    let fallback_watch = request_json(
-        &root_files_client,
-        vec![json!("watch-project"), json!(fallback_child.clone())],
-    )
-    .await;
-    let local_config_watch = request_json(
-        &root_files_client,
-        vec![json!("watch-project"), json!(local_config_child.clone())],
-    )
-    .await;
+    observed.record(
+        "git_discovery",
+        request_json(
+            &root_files_client,
+            vec![json!("watch-project"), json!(git_child.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "fallback_watch",
+        request_json(
+            &root_files_client,
+            vec![json!("watch-project"), json!(fallback_child.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "local_config_watch",
+        request_json(
+            &root_files_client,
+            vec![json!("watch-project"), json!(local_config_child.clone())],
+        )
+        .await,
+    );
     let root_files_shutdown =
         request_json(&root_files_client, vec![json!("shutdown-server")]).await;
     drop(root_files_client);
-    root_files_daemon.wait(Duration::from_secs(5));
+    root_files_daemon.wait_for_shutdown();
 
-    let mut enforced_daemon = spawn_daemon_with_env(
+    let mut enforced_daemon = spawn_daemon_with(
         &implementation,
         &paths,
         implementation.daemon_args(&paths),
@@ -3935,116 +1680,108 @@ async fn run_watch_project_root_files_scenario(
     );
     wait_for_socket(&mut enforced_daemon, &paths.sock);
 
-    let enforced_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
-    let enforced_failure = request_json(
-        &enforced_client,
-        vec![json!("watch-project"), json!(blocked_child.clone())],
-    )
-    .await;
-    let enforced_shutdown = request_json(&enforced_client, vec![json!("shutdown-server")]).await;
+    let enforced_client = connect_client(&implementation, &paths).await;
+    observed.record(
+        "enforced_failure",
+        request_json(
+            &enforced_client,
+            vec![json!("watch-project"), json!(blocked_child.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "enforced_shutdown",
+        request_json(&enforced_client, vec![json!("shutdown-server")]).await,
+    );
     drop(enforced_client);
-    enforced_daemon.wait(Duration::from_secs(5));
+    enforced_daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "git_discovery": git_discovery,
-            "fallback_watch": fallback_watch,
-            "local_config_watch": local_config_watch,
-            "enforced_failure": enforced_failure,
-            "root_files_shutdown": root_files_shutdown,
-            "enforced_shutdown": enforced_shutdown,
-        }),
-        &paths,
-    )
+    observed.record("root_files_shutdown", json!(root_files_shutdown));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_watch_identity_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("watch-identity-{}", implementation.name()));
+    let mut observed = Observations::default();
     let child = paths.root.join("nested/dir");
     fs::create_dir_all(&child).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
+    observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
     let watch_project =
         request_json(&client, vec![json!("watch-project"), json!(child.clone())]).await;
-    let watch_project_root = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_list = request_json(&client, vec![json!("watch-list")]).await;
+    observed.record(
+        "watch_project_root",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "watch_list",
+        request_json(&client, vec![json!("watch-list")]).await,
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "watch_project": watch_project,
-            "watch_project_root": watch_project_root,
-            "watch_list": watch_list,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("watch_project", json!(watch_project));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_watch_canonicalization_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("watch-canonicalization-{}", implementation.name()));
+    let mut observed = Observations::default();
     let link_path = paths.base.join("watch-link");
     let missing_path = paths.base.join("missing-root");
     fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     symlink(&paths.root, &link_path).unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
     let watch_via_symlink =
         request_json(&client, vec![json!("watch"), json!(link_path.clone())]).await;
-    let watch_list = request_json(&client, vec![json!("watch-list")]).await;
+    observed.record(
+        "watch_list",
+        request_json(&client, vec![json!("watch-list")]).await,
+    );
     let watch_del_via_symlink =
         request_json(&client, vec![json!("watch-del"), json!(link_path.clone())]).await;
-    let missing_watch = request_json(&client, vec![json!("watch"), json!(missing_path)]).await;
+    observed.record(
+        "missing_watch",
+        request_json(&client, vec![json!("watch"), json!(missing_path)]).await,
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_via_symlink": watch_via_symlink,
-            "watch_list": watch_list,
-            "watch_del_via_symlink": watch_del_via_symlink,
-            "missing_watch": missing_watch,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("watch_via_symlink", json!(watch_via_symlink));
+    observed.record("watch_del_via_symlink", json!(watch_del_via_symlink));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_watch_admission_config_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("watch-admission-{}", implementation.name()));
+    let mut observed = Observations::default();
     let illegal_root = paths.base.join("illegal-root");
     let restricted_root = paths.base.join("restricted-root");
     fs::create_dir_all(&illegal_root).unwrap();
@@ -4056,8 +1793,7 @@ async fn run_watch_admission_config_scenario(implementation: Implementation) -> 
     fs::write(
         &illegal_config,
         format!(
-            "{{\n  \"illegal_fstypes\": [\"{}\"],\n  \"illegal_fstypes_advice\": \"use a local directory\"\n}}\n",
-            fs_type
+            "{{\n  \"illegal_fstypes\": [\"{fs_type}\"],\n  \"illegal_fstypes_advice\": \"use a local directory\"\n}}\n"
         ),
     )
     .unwrap();
@@ -4068,63 +1804,54 @@ async fn run_watch_admission_config_scenario(implementation: Implementation) -> 
     )
     .unwrap();
 
-    let mut illegal_daemon = spawn_daemon_with_env(
+    let mut illegal_daemon = spawn_daemon_with(
         &implementation,
         &paths,
         implementation.daemon_args(&paths),
         &[("WATCHMAN_CONFIG_FILE", illegal_config.as_path())],
     );
     wait_for_socket(&mut illegal_daemon, &paths.sock);
-    let illegal_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let illegal_client = connect_client(&implementation, &paths).await;
     let illegal_watch =
         request_json(&illegal_client, vec![json!("watch"), json!(illegal_root)]).await;
-    let illegal_shutdown = request_json(&illegal_client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "illegal_shutdown",
+        request_json(&illegal_client, vec![json!("shutdown-server")]).await,
+    );
     drop(illegal_client);
-    illegal_daemon.wait(Duration::from_secs(5));
+    illegal_daemon.wait_for_shutdown();
 
-    let mut restricted_daemon = spawn_daemon_with_env(
+    let mut restricted_daemon = spawn_daemon_with(
         &implementation,
         &paths,
         implementation.daemon_args(&paths),
         &[("WATCHMAN_CONFIG_FILE", legacy_restrict_config.as_path())],
     );
     wait_for_socket(&mut restricted_daemon, &paths.sock);
-    let restricted_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
-    let restricted_watch = request_json(
-        &restricted_client,
-        vec![json!("watch"), json!(restricted_root)],
-    )
-    .await;
+    let restricted_client = connect_client(&implementation, &paths).await;
+    observed.record(
+        "restricted_watch",
+        request_json(
+            &restricted_client,
+            vec![json!("watch"), json!(restricted_root)],
+        )
+        .await,
+    );
     let restricted_shutdown =
         request_json(&restricted_client, vec![json!("shutdown-server")]).await;
     drop(restricted_client);
-    restricted_daemon.wait(Duration::from_secs(5));
+    restricted_daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "illegal_watch": illegal_watch,
-            "illegal_shutdown": illegal_shutdown,
-            "restricted_watch": restricted_watch,
-            "restricted_shutdown": restricted_shutdown,
-        }),
-        &paths,
-    )
+    observed.record("illegal_watch", json!(illegal_watch));
+    observed.record("restricted_shutdown", json!(restricted_shutdown));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_absolute_root_contract_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("absolute-root-contract-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let sockname = paths.sock.to_str().unwrap();
     let cli_watch_dot = run_cli_json_request_in_dir(
@@ -4141,99 +1868,111 @@ async fn run_absolute_root_contract_scenario(implementation: Implementation) -> 
         &paths.sock,
         &serde_json::to_vec(&json!(["watch", "/"])).unwrap(),
     );
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &["--sockname", sockname, "shutdown-server"],
+    observed.record(
+        "shutdown_server",
+        run_cli_json_request(
+            implementation.bin(),
+            &["--sockname", sockname, "shutdown-server"],
+        ),
     );
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "cli_watch_dot": summarize_absolute_root_watch_response(cli_watch_dot, Some(&paths.root)),
-            "socket_watch_dot": summarize_absolute_root_watch_response(socket_watch_dot, None),
-            "socket_watch_root": summarize_absolute_root_watch_response(socket_watch_root, None),
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "cli_watch_dot",
+        json!(summarize_absolute_root_watch_response(
+            cli_watch_dot,
+            Some(&paths.root)
+        )),
+    );
+    observed.record(
+        "socket_watch_dot",
+        json!(summarize_absolute_root_watch_response(
+            socket_watch_dot,
+            None
+        )),
+    );
+    observed.record(
+        "socket_watch_root",
+        json!(summarize_absolute_root_watch_response(
+            socket_watch_root,
+            None
+        )),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_invalid_watchmanconfig_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("invalid-watchmanconfig-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
     fs::write(
         paths.root.join(".watchmanconfig"),
         b"{\"ignore_dirs\":[\"foo\",],}\n",
     )
     .unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let invalid_watch = normalize_error_contains(
-        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
-        "failed to parse json",
+    observed.record(
+        "invalid_watch",
+        normalize_error_contains(
+            request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+            "failed to parse json",
+        ),
     );
-    let invalid_watch_project = normalize_error_contains(
+    observed.record(
+        "invalid_watch_project",
+        normalize_error_contains(
+            request_json(
+                &client,
+                vec![json!("watch-project"), json!(paths.root.clone())],
+            )
+            .await,
+            "failed to parse json",
+        ),
+    );
+
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
+    drop(client);
+    daemon.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
+}
+
+async fn run_watched_root_removal_scenario(implementation: Implementation) -> serde_json::Value {
+    let paths = scenario_paths(&format!("watched-root-removal-{}", implementation.name()));
+    let mut observed = Observations::default();
+    fs::create_dir_all(paths.root.join(".hg")).unwrap();
+    fs::write(paths.root.join("foo"), b"foo\n").unwrap();
+
+    let mut daemon = start_daemon(&implementation, &paths);
+
+    let client = connect_client(&implementation, &paths).await;
+
+    let watch_project = observed.record(
+        "watch_project",
         request_json(
             &client,
             vec![json!("watch-project"), json!(paths.root.clone())],
         )
         .await,
-        "failed to parse json",
     );
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
-    drop(client);
-    daemon.wait(Duration::from_secs(5));
-
-    normalize_snapshot(
-        json!({
-            "invalid_watch": invalid_watch,
-            "invalid_watch_project": invalid_watch_project,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
-}
-
-async fn run_watched_root_removal_scenario(implementation: Implementation) -> serde_json::Value {
-    let paths = scenario_paths(&format!("watched-root-removal-{}", implementation.name()));
-    fs::create_dir_all(paths.root.join(".hg")).unwrap();
-    fs::write(paths.root.join("foo"), b"foo\n").unwrap();
-
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
-
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
-
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
     let watch_root = PathBuf::from(watch_project["watch"].as_str().unwrap());
 
-    let initial_files = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "initial_files",
+        normalize_named_file_listing(
+            query(
+                &client,
+                &watch_root,
                 json!({"fields": ["name"], "sync_timeout": 60000}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::remove_dir(paths.root.join(".hg")).unwrap();
@@ -4247,16 +1986,16 @@ async fn run_watched_root_removal_scenario(implementation: Implementation) -> se
         },
     )
     .await;
-    let after_cookie_dir_removal = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "after_cookie_dir_removal",
+        normalize_named_file_listing(
+            query(
+                &client,
+                &watch_root,
                 json!({"fields": ["name"], "sync_timeout": 60000}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::remove_file(paths.root.join("foo")).unwrap();
@@ -4267,20 +2006,20 @@ async fn run_watched_root_removal_scenario(implementation: Implementation) -> se
         |response| {
             response["files"]
                 .as_array()
-                .is_some_and(|files| files.is_empty())
+                .is_some_and(std::vec::Vec::is_empty)
         },
     )
     .await;
-    let after_file_removal = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "after_file_removal",
+        normalize_named_file_listing(
+            query(
+                &client,
+                &watch_root,
                 json!({"fields": ["name"], "sync_timeout": 60000}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::remove_dir(&paths.root).unwrap();
@@ -4301,380 +2040,195 @@ async fn run_watched_root_removal_scenario(implementation: Implementation) -> se
         },
     )
     .await;
-    let after_root_removal = normalize_root_removed_error(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "after_root_removal",
+        normalize_root_removed_error(
+            query(
+                &client,
+                &watch_root,
                 json!({"fields": ["name"], "sync_timeout": 60000}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "initial_files": initial_files,
-            "after_cookie_dir_removal": after_cookie_dir_removal,
-            "after_file_removal": after_file_removal,
-            "after_root_removal": after_root_removal,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_ignore_behavior_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("ignore-behavior-{}", implementation.name()));
+    let mut observed = Observations::default();
 
     fs::create_dir_all(paths.root.join("build/lower")).unwrap();
     fs::create_dir_all(paths.root.join("builda")).unwrap();
     fs::create_dir_all(paths.root.join(".git/objects/pack")).unwrap();
-    fs::write(
-        paths.root.join(".watchmanconfig"),
-        br#"{"ignore_dirs":["build"]}"#,
-    )
-    .unwrap();
+    write_watchmanconfig(&paths.root, br#"{"ignore_dirs":["build"]}"#);
     fs::write(paths.root.join("foo"), b"foo\n").unwrap();
     fs::write(paths.root.join("build/bar"), b"bar\n").unwrap();
     fs::write(paths.root.join("build/lower/baz"), b"baz\n").unwrap();
     fs::write(paths.root.join("buildfile"), b"buildfile\n").unwrap();
     fs::write(paths.root.join("builda/hello"), b"hello\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
     let watch_root = PathBuf::from(
         watchman::protocol_value::as_text(&watch_project["watch"])
             .expect("watch-project response should contain a UTF-8 watch path"),
     );
 
-    let initial = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let initial =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::write(paths.root.join(".git/objects/dontlookatme"), b"ignored\n").unwrap();
     fs::write(paths.root.join("build/orme"), b"ignored\n").unwrap();
     fs::write(paths.root.join("buil"), b"seen\n").unwrap();
 
-    let updated = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let updated =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     let overlap_root = paths.base.join("overlap-root");
     fs::create_dir_all(overlap_root.join(".hg")).unwrap();
-    fs::write(
-        overlap_root.join(".watchmanconfig"),
-        br#"{"ignore_dirs":[".hg"]}"#,
-    )
-    .unwrap();
-    let overlap_watch = request_json(
-        &client,
-        vec![json!("watch-project"), json!(overlap_root.clone())],
-    )
-    .await;
+    write_watchmanconfig(&overlap_root, br#"{"ignore_dirs":[".hg"]}"#);
+    let overlap_watch = observed.record(
+        "overlap_watch",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(overlap_root.clone())],
+        )
+        .await,
+    );
     let overlap_watch_root = PathBuf::from(
         watchman::protocol_value::as_text(&overlap_watch["watch"])
             .expect("overlap watch-project response should contain a UTF-8 watch path"),
     );
-    let overlap_initial = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(overlap_watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "overlap_initial",
+        normalize_name_query(
+            query(&client, &overlap_watch_root, json!({"fields": ["name"]})).await,
+        ),
     );
     fs::write(overlap_root.join("foo"), b"foo\n").unwrap();
-    let overlap_updated = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(overlap_watch_root),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "overlap_updated",
+        normalize_name_query(
+            query(&client, &overlap_watch_root, json!({"fields": ["name"]})).await,
+        ),
     );
 
     let invalid_root = paths.base.join("invalid-ignore-root");
     fs::create_dir_all(&invalid_root).unwrap();
-    fs::write(
-        invalid_root.join(".watchmanconfig"),
-        br#"{"ignore_vcs":["foo",123]}"#,
-    )
-    .unwrap();
-    let invalid_watch = normalize_error_message(
-        request_json(&client, vec![json!("watch"), json!(invalid_root)]).await,
+    write_watchmanconfig(&invalid_root, br#"{"ignore_vcs":["foo",123]}"#);
+    observed.record(
+        "invalid_watch",
+        normalize_error_message(
+            request_json(&client, vec![json!("watch"), json!(invalid_root)]).await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "initial": initial,
-            "updated": updated,
-            "overlap_watch": overlap_watch,
-            "overlap_initial": overlap_initial,
-            "overlap_updated": overlap_updated,
-            "invalid_watch": invalid_watch,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("initial", json!(initial));
+    observed.record("updated", json!(updated));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_case_change_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("case-change-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("foo")).unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let initial = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let initial =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::rename(paths.root.join("foo"), paths.root.join("FOO")).unwrap();
     fs::write(paths.root.join("FOO/bar"), b"bar\n").unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"FOO".to_string()) && names.contains(&"FOO/bar".to_string())
-        },
-    )
-    .await;
-    let after_upper_dir = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    wait_for_names(&client, &watch_root, &["FOO", "FOO/bar"], &[]).await;
+    let after_upper_dir =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::rename(paths.root.join("FOO/bar"), paths.root.join("FOO/BAR")).unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"FOO/BAR".to_string()) && !names.contains(&"FOO/bar".to_string())
-        },
-    )
-    .await;
-    let after_upper_file = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    wait_for_names(&client, &watch_root, &["FOO/BAR"], &["FOO/bar"]).await;
+    let after_upper_file =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::rename(paths.root.join("FOO"), paths.root.join("foo")).unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"foo".to_string())
-                && names.contains(&"foo/BAR".to_string())
-                && !names.contains(&"FOO".to_string())
-        },
-    )
-    .await;
-    let after_lower_dir = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    wait_for_names(&client, &watch_root, &["foo", "foo/BAR"], &["FOO"]).await;
+    let after_lower_dir =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::create_dir_all(paths.root.join("foo/baz")).unwrap();
     fs::write(paths.root.join("foo/baz/file"), b"file\n").unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"foo/baz".to_string()) && names.contains(&"foo/baz/file".to_string())
-        },
-    )
-    .await;
-    let after_baz = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    wait_for_names(&client, &watch_root, &["foo/baz", "foo/baz/file"], &[]).await;
+    let after_baz =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::rename(paths.root.join("foo"), paths.root.join("Foo")).unwrap();
-    wait_for_query_shape(
+    wait_for_names(
         &client,
         &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"Foo".to_string())
-                && names.contains(&"Foo/BAR".to_string())
-                && names.contains(&"Foo/baz".to_string())
-                && names.contains(&"Foo/baz/file".to_string())
-                && !names.contains(&"foo".to_string())
-        },
+        &["Foo", "Foo/BAR", "Foo/baz", "Foo/baz/file"],
+        &["foo"],
     )
     .await;
-    let final_listing = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
+    let final_listing =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
+
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
     );
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "initial": initial,
-            "after_upper_dir": after_upper_dir,
-            "after_upper_file": after_upper_file,
-            "after_lower_dir": after_lower_dir,
-            "after_baz": after_baz,
-            "final_listing": final_listing,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("initial", json!(initial));
+    observed.record("after_upper_dir", json!(after_upper_dir));
+    observed.record("after_upper_file", json!(after_upper_file));
+    observed.record("after_lower_dir", json!(after_lower_dir));
+    observed.record("after_baz", json!(after_baz));
+    observed.record("final_listing", json!(final_listing));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_idle_reap_reload_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("idle-reap-reload-{}", implementation.name()));
+    let mut observed = Observations::default();
     let global_root = paths.base.join("global-root");
     let local_override_root = paths.base.join("local-override-root");
     fs::create_dir_all(&global_root).unwrap();
     fs::create_dir_all(&local_override_root).unwrap();
-    fs::write(global_root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&global_root, b"{}\n");
     fs::write(
         local_override_root.join(".watchmanconfig"),
         b"{\"idle_reap_age_seconds\":60}\n",
@@ -4684,7 +2238,7 @@ async fn run_idle_reap_reload_scenario(implementation: Implementation) -> serde_
     let global_config = paths.base.join("idle-reap-config.json");
     fs::write(&global_config, b"{\"idle_reap_age_seconds\":60}\n").unwrap();
 
-    let mut daemon = spawn_daemon_with_env(
+    let mut daemon = spawn_daemon_with(
         &implementation,
         &paths,
         implementation.daemon_args(&paths),
@@ -4692,34 +2246,37 @@ async fn run_idle_reap_reload_scenario(implementation: Implementation) -> serde_
     );
     wait_for_socket(&mut daemon, &paths.sock);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let global_watch = request_json(
-        &client,
-        vec![json!("watch-project"), json!(global_root.clone())],
-    )
-    .await;
-    let local_override_watch = request_json(
-        &client,
-        vec![json!("watch-project"), json!(local_override_root.clone())],
-    )
-    .await;
+    observed.record(
+        "global_watch",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(global_root.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "local_override_watch",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(local_override_root.clone())],
+        )
+        .await,
+    );
 
-    let before_reload = summarize_watch_list_membership(
-        request_json(&client, vec![json!("watch-list")]).await,
-        &[&global_root, &local_override_root],
+    observed.record(
+        "before_reload",
+        summarize_watch_list_membership(
+            request_json(&client, vec![json!("watch-list")]).await,
+            &[&global_root, &local_override_root],
+        ),
     );
 
     fs::write(&global_config, b"{\"idle_reap_age_seconds\":1}\n").unwrap();
-    unsafe {
-        libc::kill(daemon.child.id() as i32, libc::SIGHUP);
-    }
+    signal_daemon(&daemon, Signal::SIGHUP);
 
-    std::thread::sleep(Duration::from_secs(3));
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let after_reload = summarize_watch_list_membership(
         run_cli_json_request(
             implementation.bin(),
@@ -4728,189 +2285,180 @@ async fn run_idle_reap_reload_scenario(implementation: Implementation) -> serde_
         &[&global_root, &local_override_root],
     );
 
-    let _shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
+    let _shutdown = shutdown_via_cli(&implementation, &paths);
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "global_watch": global_watch,
-            "local_override_watch": local_override_watch,
-            "before_reload": before_reload,
-            "after_reload": json!({
-                "contains_global_root": after_reload["contains_expected_roots"][0].clone(),
-                "root_count": after_reload["root_count"].clone(),
-                "version": after_reload["version"].clone(),
-            }),
-        }),
-        &paths,
-    )
+    observed.record(
+        "after_reload",
+        json!(json!({
+            "contains_global_root": after_reload["contains_expected_roots"][0].clone(),
+            "root_count": after_reload["root_count"].clone(),
+            "version": after_reload["version"].clone(),
+        })),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_idle_reap_blocker_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("idle-reap-blocker-{}", implementation.name()));
+    let mut observed = Observations::default();
     let second_root = paths.base.join("second-root");
     fs::create_dir_all(&paths.root).unwrap();
     fs::create_dir_all(&second_root).unwrap();
-    fs::write(
-        paths.root.join(".watchmanconfig"),
-        br#"{"idle_reap_age_seconds":2}"#,
-    )
-    .unwrap();
-    fs::write(
-        second_root.join(".watchmanconfig"),
-        br#"{"idle_reap_age_seconds":2}"#,
-    )
-    .unwrap();
+    write_watchmanconfig(&paths.root, br#"{"idle_reap_age_seconds":2}"#);
+    write_watchmanconfig(&second_root, br#"{"idle_reap_age_seconds":2}"#);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
 
-    let watched_root = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
-    );
-    let watch_root = PathBuf::from(
-        watched_root["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
-
-    let trigger_create = normalize_trigger_response(socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!([
-            "trigger",
-            watch_root.clone(),
-            {
-                "name": "idle-trigger",
-                "command": ["/bin/true"],
-            }
-        ]))
-        .unwrap(),
-    ));
-
-    std::thread::sleep(Duration::from_secs(3));
-    let watch_list_while_triggered = normalize_watch_list_response(run_cli_json_request(
-        implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
-    ));
-
-    let trigger_delete = normalize_trigger_delete_response(socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["trigger-del", watch_root.clone(), "idle-trigger"])).unwrap(),
-    ));
-
-    let subscribe = normalize_subscription_name(
+    let watched_root = observed.record(
+        "watch_project",
         socket_json_request(
             &mut stream,
             &mut read_buffer,
+            &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
+        ),
+    );
+    let watch_root = watch_path(&watched_root);
+
+    observed.record(
+        "trigger_create",
+        normalize_trigger_response(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
             &serde_json::to_vec(&json!([
-                "subscribe",
+                "trigger",
                 watch_root.clone(),
-                "idle_sub",
-                {"fields": ["name"]}
+                {
+                    "name": "idle-trigger",
+                    "command": ["/bin/true"],
+                }
             ]))
             .unwrap(),
+        )),
+    );
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    observed.record(
+        "watch_list_while_triggered",
+        normalize_watch_list_response(run_cli_json_request(
+            implementation.bin(),
+            &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
+        )),
+    );
+
+    observed.record(
+        "trigger_delete",
+        normalize_trigger_delete_response(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["trigger-del", watch_root.clone(), "idle-trigger"]))
+                .unwrap(),
+        )),
+    );
+
+    observed.record(
+        "subscribe",
+        normalize_subscription_name(
+            socket_json_request(
+                &mut stream,
+                &mut read_buffer,
+                &serde_json::to_vec(&json!([
+                    "subscribe",
+                    watch_root.clone(),
+                    "idle_sub",
+                    {"fields": ["name"]}
+                ]))
+                .unwrap(),
+            ),
+            "idle_sub",
         ),
-        "idle_sub",
     );
 
-    std::thread::sleep(Duration::from_secs(3));
-    let watch_list_while_subscribed = normalize_watch_list_response(run_cli_json_request(
-        implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
-    ));
-
-    let second_watch = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["watch-project", second_root.clone()])).unwrap(),
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    observed.record(
+        "watch_list_while_subscribed",
+        normalize_watch_list_response(run_cli_json_request(
+            implementation.bin(),
+            &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
+        )),
     );
 
-    let watch_list_with_two_roots = normalize_watch_list_response(run_cli_json_request(
-        implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
-    ));
-
-    let unsubscribe = normalize_unsubscribe_response(socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["unsubscribe", watch_root.clone(), "idle_sub"])).unwrap(),
-    ));
-
-    let watch_list_after_unsubscribe = wait_for_watch_list(
-        implementation.bin(),
-        &paths.sock,
-        |roots| roots.is_empty(),
-        "all watched roots to reap after unsubscribe",
+    observed.record(
+        "second_watch_project",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["watch-project", second_root.clone()])).unwrap(),
+        ),
     );
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+    observed.record(
+        "watch_list_with_two_roots",
+        normalize_watch_list_response(run_cli_json_request(
+            implementation.bin(),
+            &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
+        )),
     );
+
+    observed.record(
+        "unsubscribe",
+        normalize_unsubscribe_response(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["unsubscribe", watch_root.clone(), "idle_sub"])).unwrap(),
+        )),
+    );
+
+    observed.record(
+        "watch_list_after_unsubscribe",
+        wait_for_watch_list(
+            implementation.bin(),
+            &paths.sock,
+            <[serde_json::Value]>::is_empty,
+            "all watched roots to reap after unsubscribe",
+        ),
+    );
+
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
     drop(stream);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watched_root,
-            "trigger_create": trigger_create,
-            "watch_list_while_triggered": watch_list_while_triggered,
-            "trigger_delete": trigger_delete,
-            "subscribe": subscribe,
-            "watch_list_while_subscribed": watch_list_while_subscribed,
-            "second_watch_project": second_watch,
-            "watch_list_with_two_roots": watch_list_with_two_roots,
-            "unsubscribe": unsubscribe,
-            "watch_list_after_unsubscribe": watch_list_after_unsubscribe,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_log_session_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("log-session-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let mut debug_stream = connect_json_socket(&paths.sock);
     let mut debug_buffer = Vec::new();
     let mut off_stream = connect_json_socket(&paths.sock);
     let mut off_buffer = Vec::new();
 
-    let debug_level = socket_json_request(
-        &mut debug_stream,
-        &mut debug_buffer,
-        br#"["log-level","debug"]"#,
+    observed.record(
+        "debug_level",
+        socket_json_request(
+            &mut debug_stream,
+            &mut debug_buffer,
+            br#"["log-level","debug"]"#,
+        ),
     );
     let off_level =
         socket_json_request(&mut off_stream, &mut off_buffer, br#"["log-level","off"]"#);
-    let log_response = socket_json_request(
-        &mut debug_stream,
-        &mut debug_buffer,
-        br#"["log","debug","session scoped log"]"#,
+    observed.record(
+        "log_response",
+        socket_json_request(
+            &mut debug_stream,
+            &mut debug_buffer,
+            br#"["log","debug","session scoped log"]"#,
+        ),
     );
 
     let debug_packet = try_wait_for_json_matching(
@@ -4926,110 +2474,109 @@ async fn run_log_session_surface_scenario(implementation: Implementation) -> ser
         Duration::from_millis(500),
     );
 
-    let shutdown = socket_json_request(
-        &mut debug_stream,
-        &mut debug_buffer,
-        br#"["shutdown-server"]"#,
+    observed.record(
+        "shutdown_server",
+        socket_json_request(
+            &mut debug_stream,
+            &mut debug_buffer,
+            br#"["shutdown-server"]"#,
+        ),
     );
     drop(debug_stream);
     drop(off_stream);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "debug_level": debug_level,
-            "off_level": off_level,
-            "log_response": log_response,
-            "debug_packet": debug_packet.unwrap_or(serde_json::Value::Null),
-            "off_packet_present": off_packet.is_some(),
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("off_level", json!(off_level));
+    observed.record(
+        "debug_packet",
+        json!(debug_packet.unwrap_or(serde_json::Value::Null)),
+    );
+    observed.record("off_packet_present", json!(off_packet.is_some()));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_log_validation_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("log-validation-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
 
-    let log_level_wrong_arity = normalize_error_contains(
-        socket_json_request(&mut stream, &mut read_buffer, br#"["log-level"]"#),
-        "wrong number of arguments",
-    );
-    let log_level_invalid = normalize_error_contains(
-        socket_json_request(&mut stream, &mut read_buffer, br#"["log-level","invalid"]"#),
-        "invalid log level",
-    );
-    let log_wrong_arity = normalize_error_contains(
-        socket_json_request(&mut stream, &mut read_buffer, br#"["log"]"#),
-        "wrong number of arguments",
-    );
-    let log_missing_message = normalize_error_contains(
-        socket_json_request(&mut stream, &mut read_buffer, br#"["log","debug"]"#),
-        "wrong number of arguments",
-    );
-    let log_invalid_level = normalize_error_contains(
-        socket_json_request(
-            &mut stream,
-            &mut read_buffer,
-            br#"["log","invalid","test"]"#,
+    observed.record(
+        "log_level_wrong_arity",
+        normalize_error_contains(
+            socket_json_request(&mut stream, &mut read_buffer, br#"["log-level"]"#),
+            "wrong number of arguments",
         ),
-        "invalid log level",
+    );
+    observed.record(
+        "log_level_invalid",
+        normalize_error_contains(
+            socket_json_request(&mut stream, &mut read_buffer, br#"["log-level","invalid"]"#),
+            "invalid log level",
+        ),
+    );
+    observed.record(
+        "log_wrong_arity",
+        normalize_error_contains(
+            socket_json_request(&mut stream, &mut read_buffer, br#"["log"]"#),
+            "wrong number of arguments",
+        ),
+    );
+    observed.record(
+        "log_missing_message",
+        normalize_error_contains(
+            socket_json_request(&mut stream, &mut read_buffer, br#"["log","debug"]"#),
+            "wrong number of arguments",
+        ),
+    );
+    observed.record(
+        "log_invalid_level",
+        normalize_error_contains(
+            socket_json_request(
+                &mut stream,
+                &mut read_buffer,
+                br#"["log","invalid","test"]"#,
+            ),
+            "invalid log level",
+        ),
     );
 
-    let shutdown = socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#);
+    observed.record(
+        "shutdown_server",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#),
+    );
     drop(stream);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "log_level_wrong_arity": log_level_wrong_arity,
-            "log_level_invalid": log_level_invalid,
-            "log_wrong_arity": log_wrong_arity,
-            "log_missing_message": log_missing_message,
-            "log_invalid_level": log_invalid_level,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_gc_age_out_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("gc-age-out-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(
-        paths.root.join(".watchmanconfig"),
+    let mut observed = Observations::default();
+    write_watchmanconfig(
+        &paths.root,
         br#"{"gc_age_seconds":0,"gc_interval_seconds":1}"#,
-    )
-    .unwrap();
+    );
     fs::write(paths.root.join("deleted.txt"), b"gone soon\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
+    let watch_root = watch_path(&watch_project);
     let initial_clock = request_json(
         &client,
         vec![json!("clock"), json!(watch_root.clone()), json!({})],
@@ -5050,122 +2597,117 @@ async fn run_gc_age_out_scenario(implementation: Implementation) -> serde_json::
     )
     .await;
 
-    let deleted_visible = normalize_name_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "deleted_visible",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "expression": ["name", "deleted.txt"],
                     "fields": ["name", "exists"],
                     "sync_timeout": 60000,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    std::thread::sleep(Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let after_prune = normalize_name_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "after_prune",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "expression": ["name", "deleted.txt"],
                     "fields": ["name", "exists"],
                     "sync_timeout": 60000,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let since_pre_prune = normalize_name_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "since_pre_prune",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "fields": ["name", "exists"],
                     "since": initial_clock,
                     "sync_timeout": 60000,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = wait_for_socket_json_response(&paths.sock, br#"["shutdown-server"]"#);
+    observed.record(
+        "shutdown_server",
+        wait_for_socket_json_response(&paths.sock, br#"["shutdown-server"]"#),
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "deleted_visible": deleted_visible,
-            "after_prune": after_prune,
-            "since_pre_prune": since_pre_prune,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_trigger_execution_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("trigger-exec-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("nested/existing.rs"), b"fn main() {}\n").unwrap();
     fs::write(paths.root.join("nested/existing.txt"), b"existing\n").unwrap();
 
     let output = paths.base.join("trigger-output.txt");
     let script = write_trigger_script(&paths.base, &output);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.join("nested"))],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.join("nested"))],
+        )
+        .await,
     );
+    let watch_root = watch_path(&watch_project);
 
-    let trigger_create = request_json(
-        &client,
-        vec![
-            json!("trigger"),
-            json!(watch_root),
-            json!({
-                "name": "smoke-trigger",
-                "command": [script, output],
-                "append_files": true,
-                "expression": ["suffix", "rs"],
-            }),
-        ],
-    )
-    .await;
+    observed.record(
+        "trigger_create",
+        request_json(
+            &client,
+            vec![
+                json!("trigger"),
+                json!(watch_root),
+                json!({
+                    "name": "smoke-trigger",
+                    "command": [script, output],
+                    "append_files": true,
+                    "expression": ["suffix", "rs"],
+                }),
+            ],
+        )
+        .await,
+    );
     wait_for_file_contains(&paths.base.join("trigger-output.txt"), "nested/existing.rs");
-    let create_output = fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap();
+    observed.record(
+        "create_output",
+        fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
+    );
 
     fs::remove_file(paths.base.join("trigger-output.txt")).unwrap();
 
-    let trigger_replace = request_json(
+    observed.record("trigger_replace", request_json(
         &client,
         vec![
             json!("trigger"),
@@ -5178,64 +2720,47 @@ async fn run_trigger_execution_scenario(implementation: Implementation) -> serde
             }),
         ],
     )
-    .await;
+    .await);
     wait_for_file_contains(
         &paths.base.join("trigger-output.txt"),
         "nested/existing.txt",
     );
-    let replace_output = fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap();
-
-    let trigger_delete = request_json(
-        &client,
-        vec![
-            json!("trigger-del"),
-            json!(watch_root),
-            json!("smoke-trigger"),
-        ],
-    )
-    .await;
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+    observed.record(
+        "replace_output",
+        fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
     );
-    drop(client);
-    daemon.wait(Duration::from_secs(5));
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "trigger_create": trigger_create,
-            "create_output": create_output,
-            "trigger_replace": trigger_replace,
-            "replace_output": replace_output,
-            "trigger_delete": trigger_delete,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "trigger_delete",
+        request_json(
+            &client,
+            vec![
+                json!("trigger-del"),
+                json!(watch_root),
+                json!("smoke-trigger"),
+            ],
+        )
+        .await,
+    );
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    drop(client);
+    daemon.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_capability_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("capability-surface-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let version_plain = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        br#"["version"]"#,
-    );
-    let version_negotiated = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
+    let version_plain = run_json_command(&implementation, &paths, br#"["version"]"#);
+    let version_negotiated = run_json_request(
+        &implementation,
+        &paths,
+        &json!([
             "version",
             {
                 "optional": [
@@ -5248,74 +2773,54 @@ async fn run_capability_surface_scenario(implementation: Implementation) -> serd
                     "cmd-unknown-capability",
                 ],
             }
-        ]))
-        .unwrap()
-        .as_slice(),
+        ]),
     );
-    let list_capabilities = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        br#"["list-capabilities"]"#,
-    );
+    let list_capabilities = run_json_command(&implementation, &paths, br#"["list-capabilities"]"#);
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
-    daemon.wait(Duration::from_secs(5));
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    daemon.wait_for_shutdown();
 
     let mut all_capabilities = list_capabilities["capabilities"].clone();
     normalize_capabilities(&mut all_capabilities);
 
-    normalize_snapshot(
+    observed.record(
+        "version_plain",
         json!({
-            "version_plain": {
-                "version": version_plain["version"].clone(),
-                "has_buildinfo": version_plain.get("buildinfo").is_some(),
-                "has_capabilities": version_plain.get("capabilities").is_some(),
-            },
-            "version_negotiated": {
-                "version": version_negotiated["version"].clone(),
-                "has_buildinfo": version_negotiated.get("buildinfo").is_some(),
-                "requested": version_negotiated["capabilities"].clone(),
-                "error": version_negotiated["error"].clone(),
-            },
-            "all_capabilities": all_capabilities,
-            "shutdown_server": shutdown,
+            "version": version_plain["version"].clone(),
+            "has_buildinfo": version_plain.get("buildinfo").is_some(),
+            "has_capabilities": version_plain.get("capabilities").is_some(),
         }),
-        &paths,
-    )
+    );
+    observed.record(
+        "version_negotiated",
+        json!({
+            "version": version_negotiated["version"].clone(),
+            "has_buildinfo": version_negotiated.get("buildinfo").is_some(),
+            "requested": version_negotiated["capabilities"].clone(),
+            "error": version_negotiated["error"].clone(),
+        }),
+    );
+    observed.record("all_capabilities", json!(all_capabilities));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_watcher_runtime_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("watcher-runtime-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("nested/file.txt"), b"hello\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
     let watch_project = request_json(
         &client,
         vec![json!("watch-project"), json!(paths.root.join("nested"))],
     )
     .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
+    let watch_root = watch_path(&watch_project);
 
     let root_status =
         request_json(&client, vec![json!("debug-root-status"), json!(watch_root)]).await;
@@ -5324,66 +2829,65 @@ async fn run_watcher_runtime_scenario(implementation: Implementation) -> serde_j
         vec![json!("debug-watcher-info"), json!(watch_root)],
     )
     .await;
-    let watcher_clear = request_json(
-        &client,
-        vec![json!("debug-watcher-info-clear"), json!(watch_root)],
-    )
-    .await;
-
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+    observed.record(
+        "watcher_clear",
+        request_json(
+            &client,
+            vec![json!("debug-watcher-info-clear"), json!(watch_root)],
+        )
+        .await,
     );
-    drop(client);
-    daemon.wait(Duration::from_secs(5));
 
-    normalize_snapshot(
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    drop(client);
+    daemon.wait_for_shutdown();
+
+    observed.record(
+        "watch_project",
         json!({
-            "watch_project": {
-                "watch": watch_project["watch"].clone(),
-                "relative_path": watch_project["relative_path"].clone(),
-                "watcher": watch_project["watcher"].clone(),
-            },
-            "root_status": {
-                "watcher": root_status["root_status"]["watcher"].clone(),
-                "path": root_status["root_status"]["path"].clone(),
-                "fstype": root_status["root_status"]["fstype"].clone(),
-            },
-            "watcher_info": {
-                "watcher": watcher_info["watcher-debug-info"]
-                    .get("watcher")
-                    .and_then(serde_json::Value::as_str)
-                    .map(serde_json::Value::from)
-                    .or_else(|| {
-                        watcher_info["watcher-debug-info"]["watcher"]
-                            .get("name")
-                            .cloned()
-                    })
-                    .or_else(|| {
-                        root_status["root_status"]["watcher"]
-                            .as_str()
-                            .map(serde_json::Value::from)
-                    }),
-            },
-            "watcher_clear": watcher_clear,
-            "shutdown_server": shutdown,
+            "watch": watch_project["watch"].clone(),
+            "relative_path": watch_project["relative_path"].clone(),
+            "watcher": watch_project["watcher"].clone(),
         }),
-        &paths,
-    )
+    );
+    observed.record(
+        "root_status",
+        json!({
+            "watcher": root_status["root_status"]["watcher"].clone(),
+            "path": root_status["root_status"]["path"].clone(),
+            "fstype": root_status["root_status"]["fstype"].clone(),
+        }),
+    );
+    observed.record(
+        "watcher_info",
+        json!({
+            "watcher": watcher_info["watcher-debug-info"]
+                .get("watcher")
+                .and_then(serde_json::Value::as_str)
+                .map(serde_json::Value::from)
+                .or_else(|| {
+                    watcher_info["watcher-debug-info"]["watcher"]
+                        .get("name")
+                        .cloned()
+                })
+                .or_else(|| {
+                    root_status["root_status"]["watcher"]
+                        .as_str()
+                        .map(serde_json::Value::from)
+                }),
+        }),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_admin_debug_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("admin-debug-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("file.txt"), b"hello\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
 
@@ -5392,11 +2896,7 @@ async fn run_admin_debug_surface_scenario(implementation: Implementation) -> ser
         &mut read_buffer,
         &serde_json::to_vec(&json!(["watch-project", paths.root])).unwrap(),
     );
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
+    let watch_root = watch_path(&watch_project);
 
     let _named_cursor = socket_json_request(
         &mut stream,
@@ -5404,15 +2904,21 @@ async fn run_admin_debug_surface_scenario(implementation: Implementation) -> ser
         &serde_json::to_vec(&json!(["since", watch_root.clone(), "n:debug-cursor"])).unwrap(),
     );
     let status = socket_json_request(&mut stream, &mut read_buffer, br#"["debug-status"]"#);
-    let recrawl = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["debug-recrawl", watch_root.clone()])).unwrap(),
+    observed.record(
+        "debug_recrawl",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["debug-recrawl", watch_root.clone()])).unwrap(),
+        ),
     );
-    let ageout = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["debug-ageout", watch_root.clone(), 0])).unwrap(),
+    observed.record(
+        "debug_ageout",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["debug-ageout", watch_root.clone(), 0])).unwrap(),
+        ),
     );
     let cursors = socket_json_request(
         &mut stream,
@@ -5434,58 +2940,82 @@ async fn run_admin_debug_surface_scenario(implementation: Implementation) -> ser
         &mut read_buffer,
         &serde_json::to_vec(&json!(["debug-symlink-target-cache", watch_root.clone()])).unwrap(),
     );
-    let parallel = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!([
-            "debug-set-parallel-crawl",
-            watch_root.clone(),
-            false
-        ]))
-        .unwrap(),
+    observed.record(
+        "debug_parallel_crawl",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!([
+                "debug-set-parallel-crawl",
+                watch_root.clone(),
+                false
+            ]))
+            .unwrap(),
+        ),
     );
-    let get_log = socket_json_request(&mut stream, &mut read_buffer, br#"["get-log"]"#);
-    let global_log_level = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        br#"["global-log-level","off"]"#,
+    observed.record(
+        "get_log",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["get-log"]"#),
     );
-    let log_level = socket_json_request(&mut stream, &mut read_buffer, br#"["log-level","debug"]"#);
-    let log = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        br#"["log","debug","admin-debug-scenario"]"#,
+    observed.record(
+        "global_log_level",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            br#"["global-log-level","off"]"#,
+        ),
+    );
+    observed.record(
+        "log_level",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["log-level","debug"]"#),
+    );
+    observed.record(
+        "log",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            br#"["log","debug","admin-debug-scenario"]"#,
+        ),
     );
 
     let drop_privs = socket_json_request(&mut stream, &mut read_buffer, br#"["debug-drop-privs"]"#);
     let drop_privs_again =
         socket_json_request(&mut stream, &mut read_buffer, br#"["debug-drop-privs"]"#);
-    let shutdown = socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#);
+    observed.record(
+        "shutdown_server",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#),
+    );
     drop(stream);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
+    observed.record(
+        "status_counts",
+        json!(normalize_debug_status_counts(status)),
+    );
+    observed.record(
+        "debug_show_cursors",
+        json!(normalize_debug_show_cursors(cursors)),
+    );
+    observed.record(
+        "debug_root_status",
         json!({
-            "status_counts": normalize_debug_status_counts(status),
-            "debug_recrawl": recrawl,
-            "debug_ageout": ageout,
-            "debug_show_cursors": normalize_debug_show_cursors(cursors),
-            "debug_root_status": {
-                "watcher": root_status["root_status"]["watcher"].clone(),
-            },
-            "debug_contenthash": normalize_cache_stats(contenthash),
-            "debug_symlink_target_cache": normalize_cache_stats(symlink_target_cache),
-            "debug_parallel_crawl": parallel,
-            "get_log": get_log,
-            "global_log_level": global_log_level,
-            "log_level": log_level,
-            "log": log,
-            "drop_privs": normalize_drop_privs(drop_privs),
-            "drop_privs_again": normalize_drop_privs(drop_privs_again),
-            "shutdown_server": shutdown,
+            "watcher": root_status["root_status"]["watcher"].clone(),
         }),
-        &paths,
-    )
+    );
+    observed.record(
+        "debug_contenthash",
+        json!(normalize_cache_stats(contenthash)),
+    );
+    observed.record(
+        "debug_symlink_target_cache",
+        json!(normalize_cache_stats(symlink_target_cache)),
+    );
+    observed.record("drop_privs", json!(normalize_drop_privs(drop_privs)));
+    observed.record(
+        "drop_privs_again",
+        json!(normalize_drop_privs(drop_privs_again)),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_debug_subscription_poison_scenario(
@@ -5495,12 +3025,11 @@ async fn run_debug_subscription_poison_scenario(
         "debug-subscription-poison-{}",
         implementation.name()
     ));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("file.txt"), b"hello\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
@@ -5510,11 +3039,7 @@ async fn run_debug_subscription_poison_scenario(
         &mut read_buffer,
         &serde_json::to_vec(&json!(["watch-project", paths.root])).unwrap(),
     );
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
+    let watch_root = watch_path(&watch_project);
     let subscribe = socket_json_request(
         &mut stream,
         &mut read_buffer,
@@ -5551,45 +3076,61 @@ async fn run_debug_subscription_poison_scenario(
         socket_json_request(&mut stream, &mut read_buffer, br#"["version"]"#);
     let watch_list_after_poison =
         socket_json_request(&mut stream, &mut read_buffer, br#"["watch-list"]"#);
-    let shutdown = socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#);
+    observed.record(
+        "shutdown_server",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#),
+    );
     drop(stream);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
+    observed.record(
+        "watch_project",
         json!({
-            "watch_project": {
-                "watch": watch_project["watch"].clone(),
-                "watcher": watch_project["watcher"].clone(),
-            },
-            "subscribe": normalize_subscription_name(subscribe, "sub"),
-            "initial_unilateral": normalize_subscription_name(initial_unilateral, "sub"),
-            "subscriptions_before": normalize_debug_get_subscriptions_subset(subscriptions_before),
-            "pause": normalize_subscription_name(pause, "sub"),
-            "subscriptions_after": normalize_debug_get_subscriptions_subset(subscriptions_after),
-            "poison": normalize_debug_poison_response(poison),
-            "version_after_poison": version_after_poison,
-            "watch_list_after_poison": normalize_error_presence(watch_list_after_poison),
-            "shutdown_server": shutdown,
+            "watch": watch_project["watch"].clone(),
+            "watcher": watch_project["watcher"].clone(),
         }),
-        &paths,
-    )
+    );
+    observed.record(
+        "subscribe",
+        json!(normalize_subscription_name(subscribe, "sub")),
+    );
+    observed.record(
+        "initial_unilateral",
+        json!(normalize_subscription_name(initial_unilateral, "sub")),
+    );
+    observed.record(
+        "subscriptions_before",
+        json!(normalize_debug_get_subscriptions_subset(
+            subscriptions_before
+        )),
+    );
+    observed.record("pause", json!(normalize_subscription_name(pause, "sub")));
+    observed.record(
+        "subscriptions_after",
+        json!(normalize_debug_get_subscriptions_subset(
+            subscriptions_after
+        )),
+    );
+    observed.record("poison", json!(normalize_debug_poison_response(poison)));
+    observed.record("version_after_poison", json!(version_after_poison));
+    observed.record(
+        "watch_list_after_poison",
+        json!(normalize_error_presence(watch_list_after_poison)),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_subscription_delivery_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("subscription-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("a")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("a/lemon.txt"), b"lemon\n").unwrap();
     fs::write(paths.root.join("b.txt"), b"b\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(&paths.root).unwrap())
@@ -5601,47 +3142,54 @@ async fn run_subscription_delivery_scenario(implementation: Implementation) -> s
         .await
         .unwrap();
 
-    let initial = match wait_for_subscription_event(&mut sub).await {
-        SubscriptionData::FilesChanged(result) => render_subscription_result(result),
-        other => panic!("expected initial FilesChanged event, got {other:?}"),
-    };
+    observed.record(
+        "initial_event",
+        match wait_for_subscription_event(&mut sub).await {
+            SubscriptionData::FilesChanged(result) => render_subscription_result(result),
+            other => panic!("expected initial FilesChanged event, got {other:?}"),
+        },
+    );
 
     fs::write(paths.root.join("a/new.txt"), b"new\n").unwrap();
-    let live_update = wait_for_subscription_file(&mut sub, "a/new.txt").await;
+    observed.record(
+        "live_update",
+        wait_for_subscription_file(&mut sub, "a/new.txt").await,
+    );
 
-    let watch_del = request_json(
-        &client,
-        vec![
-            json!("watch-del"),
-            json!(paths.root.canonicalize().unwrap()),
-        ],
-    )
-    .await;
+    observed.record(
+        "watch_del",
+        request_json(
+            &client,
+            vec![
+                json!("watch-del"),
+                json!(paths.root.canonicalize().unwrap()),
+            ],
+        )
+        .await,
+    );
 
-    let canceled = match wait_for_subscription_event(&mut sub).await {
-        SubscriptionData::Canceled => json!({"kind": "canceled"}),
-        other => panic!("expected canceled event, got {other:?}"),
-    };
+    observed.record(
+        "canceled",
+        match wait_for_subscription_event(&mut sub).await {
+            SubscriptionData::Canceled => json!({"kind": "canceled"}),
+            other => panic!("expected canceled event, got {other:?}"),
+        },
+    );
 
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
+    observed.record(
+        "subscribe_setup",
         json!({
-            "subscribe_setup": {
-                "subscribe": "<subname>",
-                "clock": setup.clock,
-                "asserted-states": setup.asserted_states,
-                "saved-state-info": setup.saved_state_info,
-                "version": setup.version,
-            },
-            "initial_event": initial,
-            "live_update": live_update,
-            "watch_del": watch_del,
-            "canceled": canceled,
+            "subscribe": "<subname>",
+            "clock": setup.clock,
+            "asserted-states": setup.asserted_states,
+            "saved-state-info": setup.saved_state_info,
+            "version": setup.version,
         }),
-        &paths,
-    )
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_subscription_state_sync_scenario(implementation: Implementation) -> serde_json::Value {
@@ -5649,18 +3197,14 @@ async fn run_subscription_state_sync_scenario(implementation: Implementation) ->
         "subscription-state-sync-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("a")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("a/existing.txt"), b"existing\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let subscriber = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let subscriber = connect_client(&implementation, &paths).await;
 
     let resolved = subscriber
         .resolve_root(CanonicalPath::canonicalize(&paths.root).unwrap())
@@ -5668,11 +3212,7 @@ async fn run_subscription_state_sync_scenario(implementation: Implementation) ->
         .unwrap();
     let resolved_root = resolved.project_root().to_path_buf();
 
-    let owner = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} owner connect failed: {err}", implementation.name()));
+    let owner = connect_named_client(&implementation, &paths, "owner").await;
 
     let (mut sub, setup) = subscriber
         .subscribe::<NameOnly>(
@@ -5687,73 +3227,94 @@ async fn run_subscription_state_sync_scenario(implementation: Implementation) ->
         .unwrap();
     let sub_name = sub.name().to_string();
 
-    let initial = render_subscription_event(wait_for_subscription_event(&mut sub).await);
+    observed.record(
+        "initial_event",
+        render_subscription_event(wait_for_subscription_event(&mut sub).await),
+    );
 
-    let invalid_enter_sync_timeout = normalize_error_message(
-        request_json(
-            &owner,
-            vec![
-                json!("state-enter"),
-                json!(resolved_root.clone()),
-                json!({"name":"busy","sync_timeout":"bad"}),
-            ],
-        )
-        .await,
+    observed.record(
+        "invalid_enter_sync_timeout",
+        normalize_error_message(
+            request_json(
+                &owner,
+                vec![
+                    json!("state-enter"),
+                    json!(resolved_root.clone()),
+                    json!({"name":"busy","sync_timeout":"bad"}),
+                ],
+            )
+            .await,
+        ),
     );
-    let negative_enter_sync_timeout = normalize_error_message(
-        request_json(
-            &owner,
-            vec![
-                json!("state-enter"),
-                json!(resolved_root.clone()),
-                json!({"name":"busy","sync_timeout":-1}),
-            ],
-        )
-        .await,
+    observed.record(
+        "negative_enter_sync_timeout",
+        normalize_error_message(
+            request_json(
+                &owner,
+                vec![
+                    json!("state-enter"),
+                    json!(resolved_root.clone()),
+                    json!({"name":"busy","sync_timeout":-1}),
+                ],
+            )
+            .await,
+        ),
     );
-    let too_large_enter_sync_timeout = normalize_error_message(
-        request_json(
-            &owner,
-            vec![
-                json!("state-enter"),
-                json!(resolved_root.clone()),
-                json!({"name":"busy","sync_timeout":86_400_001u64}),
-            ],
-        )
-        .await,
+    observed.record(
+        "too_large_enter_sync_timeout",
+        normalize_error_message(
+            request_json(
+                &owner,
+                vec![
+                    json!("state-enter"),
+                    json!(resolved_root.clone()),
+                    json!({"name":"busy","sync_timeout":86_400_001u64}),
+                ],
+            )
+            .await,
+        ),
     );
-    let invalid_leave_sync_timeout = normalize_error_message(
-        request_json(
-            &owner,
-            vec![
-                json!("state-leave"),
-                json!(resolved_root.clone()),
-                json!({"name":"busy","sync_timeout":"bad"}),
-            ],
-        )
-        .await,
+    observed.record(
+        "invalid_leave_sync_timeout",
+        normalize_error_message(
+            request_json(
+                &owner,
+                vec![
+                    json!("state-leave"),
+                    json!(resolved_root.clone()),
+                    json!({"name":"busy","sync_timeout":"bad"}),
+                ],
+            )
+            .await,
+        ),
     );
-    let negative_leave_sync_timeout = normalize_error_message(
-        request_json(
-            &owner,
-            vec![
-                json!("state-leave"),
-                json!(resolved_root.clone()),
-                json!({"name":"busy","sync_timeout":-1}),
-            ],
-        )
-        .await,
+    observed.record(
+        "negative_leave_sync_timeout",
+        normalize_error_message(
+            request_json(
+                &owner,
+                vec![
+                    json!("state-leave"),
+                    json!(resolved_root.clone()),
+                    json!({"name":"busy","sync_timeout":-1}),
+                ],
+            )
+            .await,
+        ),
     );
-    let too_large_leave_sync_timeout = normalize_error_message(
-        request_json(
-            &owner,
-            vec![
-                json!("state-leave"),
-                json!(resolved_root.clone()),
-                json!({"name":"busy","sync_timeout":86_400_001u64}),
-            ],
-        )
-        .await,
+    observed.record(
+        "too_large_leave_sync_timeout",
+        normalize_error_message(
+            request_json(
+                &owner,
+                vec![
+                    json!("state-leave"),
+                    json!(resolved_root.clone()),
+                    json!({"name":"busy","sync_timeout":86_400_001u64}),
+                ],
+            )
+            .await,
+        ),
     );
 
     let state_enter = request_json(
@@ -5765,35 +3326,47 @@ async fn run_subscription_state_sync_scenario(implementation: Implementation) ->
         ],
     )
     .await;
-    let asserted_during = normalize_asserted_states_response(
-        request_json(
-            &owner,
-            vec![
-                json!("debug-get-asserted-states"),
-                json!(resolved_root.clone()),
-            ],
-        )
-        .await,
-    );
-    let entered = render_subscription_event(wait_for_subscription_event(&mut sub).await);
-
-    fs::write(paths.root.join("a/deferred.txt"), b"deferred\n").unwrap();
-
-    let flush = normalize_subscription_name(
-        normalize_flush_subscriptions_response(
+    observed.record(
+        "asserted_during",
+        normalize_asserted_states_response(
             request_json(
-                &subscriber,
+                &owner,
                 vec![
-                    json!("flush-subscriptions"),
+                    json!("debug-get-asserted-states"),
                     json!(resolved_root.clone()),
-                    json!({"sync_timeout": 1000}),
                 ],
             )
             .await,
         ),
-        &sub_name,
     );
-    let flushed = wait_for_subscription_file(&mut sub, "a/deferred.txt").await;
+    observed.record(
+        "state_enter_event",
+        render_subscription_event(wait_for_subscription_event(&mut sub).await),
+    );
+
+    fs::write(paths.root.join("a/deferred.txt"), b"deferred\n").unwrap();
+
+    observed.record(
+        "flush_subscriptions",
+        normalize_subscription_name(
+            normalize_flush_subscriptions_response(
+                request_json(
+                    &subscriber,
+                    vec![
+                        json!("flush-subscriptions"),
+                        json!(resolved_root.clone()),
+                        json!({"sync_timeout": 1000}),
+                    ],
+                )
+                .await,
+            ),
+            &sub_name,
+        ),
+    );
+    observed.record(
+        "flushed_event",
+        wait_for_subscription_file(&mut sub, "a/deferred.txt").await,
+    );
 
     let state_leave = request_json(
         &owner,
@@ -5804,20 +3377,29 @@ async fn run_subscription_state_sync_scenario(implementation: Implementation) ->
         ],
     )
     .await;
-    let left = render_subscription_event(wait_for_subscription_event(&mut sub).await);
-    let asserted_after = normalize_asserted_states_response(
-        request_json(
-            &owner,
-            vec![
-                json!("debug-get-asserted-states"),
-                json!(resolved_root.clone()),
-            ],
-        )
-        .await,
+    observed.record(
+        "state_leave_event",
+        render_subscription_event(wait_for_subscription_event(&mut sub).await),
+    );
+    observed.record(
+        "asserted_after",
+        normalize_asserted_states_response(
+            request_json(
+                &owner,
+                vec![
+                    json!("debug-get-asserted-states"),
+                    json!(resolved_root.clone()),
+                ],
+            )
+            .await,
+        ),
     );
 
     fs::write(paths.root.join("a/resumed.txt"), b"resumed\n").unwrap();
-    let resumed = wait_for_subscription_file(&mut sub, "a/resumed.txt").await;
+    observed.record(
+        "resumed_event",
+        wait_for_subscription_file(&mut sub, "a/resumed.txt").await,
+    );
 
     let abandoned_enter = request_json(
         &owner,
@@ -5834,42 +3416,47 @@ async fn run_subscription_state_sync_scenario(implementation: Implementation) ->
     let abandoned_leave_event =
         render_subscription_event(wait_for_subscription_event(&mut sub).await);
 
-    let shutdown = request_json(&subscriber, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&subscriber, vec![json!("shutdown-server")]).await,
+    );
     drop(subscriber);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
+    observed.record(
+        "subscribe_setup",
         json!({
-            "subscribe_setup": {
-                "subscribe": "<subname>",
-                "clock": setup.clock,
-                "asserted-states": setup.asserted_states,
-                "saved-state-info": setup.saved_state_info,
-                "version": setup.version,
-            },
-            "initial_event": initial,
-            "invalid_enter_sync_timeout": invalid_enter_sync_timeout,
-            "negative_enter_sync_timeout": negative_enter_sync_timeout,
-            "too_large_enter_sync_timeout": too_large_enter_sync_timeout,
-            "invalid_leave_sync_timeout": invalid_leave_sync_timeout,
-            "negative_leave_sync_timeout": negative_leave_sync_timeout,
-            "too_large_leave_sync_timeout": too_large_leave_sync_timeout,
-            "state_enter": normalize_state_transition_response(state_enter, "state-enter"),
-            "asserted_during": asserted_during,
-            "state_enter_event": entered,
-            "flush_subscriptions": flush,
-            "flushed_event": flushed,
-            "state_leave": normalize_state_transition_response(state_leave, "state-leave"),
-            "state_leave_event": left,
-            "asserted_after": asserted_after,
-            "resumed_event": resumed,
-            "abandoned_state_enter": normalize_state_transition_response(abandoned_enter, "state-enter"),
-            "abandoned_state_enter_event": abandoned_enter_event,
-            "abandoned_state_leave_event": abandoned_leave_event,
-            "shutdown_server": shutdown,
+            "subscribe": "<subname>",
+            "clock": setup.clock,
+            "asserted-states": setup.asserted_states,
+            "saved-state-info": setup.saved_state_info,
+            "version": setup.version,
         }),
-        &paths,
-    )
+    );
+    observed.record(
+        "state_enter",
+        json!(normalize_state_transition_response(
+            state_enter,
+            "state-enter"
+        )),
+    );
+    observed.record(
+        "state_leave",
+        json!(normalize_state_transition_response(
+            state_leave,
+            "state-leave"
+        )),
+    );
+    observed.record(
+        "abandoned_state_enter",
+        json!(normalize_state_transition_response(
+            abandoned_enter,
+            "state-enter"
+        )),
+    );
+    observed.record("abandoned_state_enter_event", json!(abandoned_enter_event));
+    observed.record("abandoned_state_leave_event", json!(abandoned_leave_event));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_subscription_drop_state_scenario(implementation: Implementation) -> serde_json::Value {
@@ -5877,18 +3464,14 @@ async fn run_subscription_drop_state_scenario(implementation: Implementation) ->
         "subscription-drop-state-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("a")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("a/existing.txt"), b"existing\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let subscriber = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} subscriber connect failed: {err}", implementation.name()));
+    let subscriber = connect_named_client(&implementation, &paths, "subscriber").await;
 
     let resolved = subscriber
         .resolve_root(CanonicalPath::canonicalize(&paths.root).unwrap())
@@ -5896,11 +3479,7 @@ async fn run_subscription_drop_state_scenario(implementation: Implementation) ->
         .unwrap();
     let resolved_root = resolved.project_root().to_path_buf();
 
-    let owner = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} owner connect failed: {err}", implementation.name()));
+    let owner = connect_named_client(&implementation, &paths, "owner").await;
 
     let (mut sub, setup) = subscriber
         .subscribe::<NameOnly>(
@@ -5915,7 +3494,10 @@ async fn run_subscription_drop_state_scenario(implementation: Implementation) ->
         .unwrap();
     let sub_name = sub.name().to_string();
 
-    let initial = render_subscription_event(wait_for_subscription_event(&mut sub).await);
+    observed.record(
+        "initial_event",
+        render_subscription_event(wait_for_subscription_event(&mut sub).await),
+    );
 
     let state_enter = request_json(
         &owner,
@@ -5926,29 +3508,37 @@ async fn run_subscription_drop_state_scenario(implementation: Implementation) ->
         ],
     )
     .await;
-    let entered = render_subscription_event(wait_for_subscription_event(&mut sub).await);
+    observed.record(
+        "state_enter_event",
+        render_subscription_event(wait_for_subscription_event(&mut sub).await),
+    );
 
     fs::write(paths.root.join("a/dropped.txt"), b"dropped\n").unwrap();
     wait_for_name_in_query(&subscriber, &resolved_root, "a/dropped.txt").await;
 
-    let pre_flush_event = try_wait_for_subscription_event(&mut sub, Duration::from_millis(750))
-        .await
-        .map(render_subscription_event)
-        .unwrap_or(serde_json::Value::Null);
+    observed.record(
+        "pre_flush_event",
+        try_wait_for_subscription_event(&mut sub, Duration::from_millis(750))
+            .await
+            .map_or(serde_json::Value::Null, render_subscription_event),
+    );
 
-    let flush = normalize_subscription_name(
-        normalize_flush_subscriptions_response(
-            request_json(
-                &subscriber,
-                vec![
-                    json!("flush-subscriptions"),
-                    json!(resolved_root.clone()),
-                    json!({"sync_timeout": 1000}),
-                ],
-            )
-            .await,
+    observed.record(
+        "flush_subscriptions",
+        normalize_subscription_name(
+            normalize_flush_subscriptions_response(
+                request_json(
+                    &subscriber,
+                    vec![
+                        json!("flush-subscriptions"),
+                        json!(resolved_root.clone()),
+                        json!({"sync_timeout": 1000}),
+                    ],
+                )
+                .await,
+            ),
+            &sub_name,
         ),
-        &sub_name,
     );
 
     let state_leave = request_json(
@@ -5960,54 +3550,63 @@ async fn run_subscription_drop_state_scenario(implementation: Implementation) ->
         ],
     )
     .await;
-    let left = render_subscription_event(wait_for_subscription_event(&mut sub).await);
+    observed.record(
+        "state_leave_event",
+        render_subscription_event(wait_for_subscription_event(&mut sub).await),
+    );
 
     fs::write(paths.root.join("a/resumed.txt"), b"resumed\n").unwrap();
     wait_for_name_in_query(&subscriber, &resolved_root, "a/resumed.txt").await;
-    let resumed = wait_for_subscription_file(&mut sub, "a/resumed.txt").await;
+    observed.record(
+        "resumed_event",
+        wait_for_subscription_file(&mut sub, "a/resumed.txt").await,
+    );
 
-    let shutdown = request_json(&subscriber, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&subscriber, vec![json!("shutdown-server")]).await,
+    );
     drop(owner);
     drop(subscriber);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
+    observed.record(
+        "subscribe_setup",
         json!({
-            "subscribe_setup": {
-                "subscribe": "<subname>",
-                "clock": setup.clock,
-                "asserted-states": setup.asserted_states,
-                "saved-state-info": setup.saved_state_info,
-                "version": setup.version,
-            },
-            "initial_event": initial,
-            "state_enter": normalize_state_transition_response(state_enter, "state-enter"),
-            "state_enter_event": entered,
-            "pre_flush_event": pre_flush_event,
-            "flush_subscriptions": flush,
-            "state_leave": normalize_state_transition_response(state_leave, "state-leave"),
-            "state_leave_event": left,
-            "resumed_event": resumed,
-            "shutdown_server": shutdown,
+            "subscribe": "<subname>",
+            "clock": setup.clock,
+            "asserted-states": setup.asserted_states,
+            "saved-state-info": setup.saved_state_info,
+            "version": setup.version,
         }),
-        &paths,
-    )
+    );
+    observed.record(
+        "state_enter",
+        json!(normalize_state_transition_response(
+            state_enter,
+            "state-enter"
+        )),
+    );
+    observed.record(
+        "state_leave",
+        json!(normalize_state_transition_response(
+            state_leave,
+            "state-leave"
+        )),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_subscription_defer_vcs_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("subscription-defer-vcs-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join(".hg")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("foo"), b"foo\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(&paths.root).unwrap())
@@ -6021,64 +3620,74 @@ async fn run_subscription_defer_vcs_scenario(implementation: Implementation) -> 
         .unwrap();
     let sub_name = sub.name().to_string();
 
-    let initial = render_subscription_event(wait_for_subscription_event(&mut sub).await);
+    observed.record(
+        "initial_event",
+        render_subscription_event(wait_for_subscription_event(&mut sub).await),
+    );
 
     fs::write(paths.root.join(".hg/wlock"), b"locked\n").unwrap();
     wait_for_name_in_query(&client, &resolved_root, ".hg/wlock").await;
 
-    let pre_flush_event = try_wait_for_subscription_event(&mut sub, Duration::from_millis(750))
-        .await
-        .map(render_subscription_event)
-        .unwrap_or(serde_json::Value::Null);
-
-    let flush = normalize_subscription_name(
-        normalize_flush_subscriptions_response(
-            request_json(
-                &client,
-                vec![
-                    json!("flush-subscriptions"),
-                    json!(resolved_root.clone()),
-                    json!({"sync_timeout": 1000}),
-                ],
-            )
-            .await,
-        ),
-        &sub_name,
+    let pre_flush_event = observed.record(
+        "pre_flush_event",
+        try_wait_for_subscription_event(&mut sub, Duration::from_millis(750))
+            .await
+            .map_or(serde_json::Value::Null, render_subscription_event),
     );
 
-    let post_flush_event = if pre_flush_event.is_null() {
-        wait_for_subscription_file(&mut sub, ".hg/wlock").await
-    } else {
-        serde_json::Value::Null
-    };
+    observed.record(
+        "flush_subscriptions",
+        normalize_subscription_name(
+            normalize_flush_subscriptions_response(
+                request_json(
+                    &client,
+                    vec![
+                        json!("flush-subscriptions"),
+                        json!(resolved_root.clone()),
+                        json!({"sync_timeout": 1000}),
+                    ],
+                )
+                .await,
+            ),
+            &sub_name,
+        ),
+    );
+
+    observed.record(
+        "post_flush_event",
+        if pre_flush_event.is_null() {
+            wait_for_subscription_file(&mut sub, ".hg/wlock").await
+        } else {
+            serde_json::Value::Null
+        },
+    );
 
     fs::remove_file(paths.root.join(".hg/wlock")).unwrap();
     fs::write(paths.root.join("resumed.txt"), b"resumed\n").unwrap();
     wait_for_name_in_query(&client, &resolved_root, "resumed.txt").await;
-    let resumed_event = wait_for_subscription_file(&mut sub, "resumed.txt").await;
+    observed.record(
+        "resumed_event",
+        wait_for_subscription_file(&mut sub, "resumed.txt").await,
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
+    observed.record(
+        "subscribe_setup",
         json!({
-            "subscribe_setup": {
-                "subscribe": "<subname>",
-                "clock": setup.clock,
-                "asserted-states": setup.asserted_states,
-                "saved-state-info": setup.saved_state_info,
-                "version": setup.version,
-            },
-            "initial_event": initial,
-            "pre_flush_event": pre_flush_event,
-            "flush_subscriptions": flush,
-            "post_flush_event": post_flush_event,
-            "resumed_event": resumed_event,
-            "shutdown_server": shutdown,
+            "subscribe": "<subname>",
+            "clock": setup.clock,
+            "asserted-states": setup.asserted_states,
+            "saved-state-info": setup.saved_state_info,
+            "version": setup.version,
         }),
-        &paths,
-    )
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_subscription_validation_scenario(implementation: Implementation) -> serde_json::Value {
@@ -6086,14 +3695,14 @@ async fn run_subscription_validation_scenario(implementation: Implementation) ->
         "subscription-validation-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     let other_root = paths.base.join("other-root");
     fs::create_dir_all(&paths.root).unwrap();
     fs::create_dir_all(&other_root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
-    fs::write(other_root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
+    write_watchmanconfig(&other_root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
@@ -6103,29 +3712,24 @@ async fn run_subscription_validation_scenario(implementation: Implementation) ->
         &mut read_buffer,
         &serde_json::to_vec(&json!(["watch-project", paths.root])).unwrap(),
     );
-    let watch_root = PathBuf::from(
-        watch_root["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
+    let watch_root = watch_path(&watch_root);
     let other_watch_root = socket_json_request(
         &mut stream,
         &mut read_buffer,
         &serde_json::to_vec(&json!(["watch-project", other_root])).unwrap(),
     );
-    let other_watch_root = PathBuf::from(
-        other_watch_root["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
+    let other_watch_root = watch_path(&other_watch_root);
 
-    let first_subscribe = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(
-            &json!(["subscribe", watch_root.clone(), "sub_dup", {"fields": ["name"]}]),
-        )
-        .unwrap(),
+    observed.record(
+        "first_subscribe",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(
+                &json!(["subscribe", watch_root.clone(), "sub_dup", {"fields": ["name"]}]),
+            )
+            .unwrap(),
+        ),
     );
     let first_initial = read_next_json_matching(&mut stream, &mut read_buffer, |value| {
         value
@@ -6134,40 +3738,49 @@ async fn run_subscription_validation_scenario(implementation: Implementation) ->
             .unwrap_or(false)
     });
 
-    let invalid_expression = normalize_error_presence(socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!([
-            "subscribe",
-            watch_root.clone(),
-            "retry",
-            {"fields": ["name"], "expression": ["unknown"]}
-        ]))
-        .unwrap(),
-    ));
-    let no_unilateral_after_invalid_expression = try_wait_for_json_matching(
-        &mut stream,
-        &mut read_buffer,
-        |_| true,
-        Duration::from_millis(250),
-    )
-    .is_none();
+    observed.record(
+        "invalid_expression",
+        normalize_error_presence(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!([
+                "subscribe",
+                watch_root.clone(),
+                "retry",
+                {"fields": ["name"], "expression": ["unknown"]}
+            ]))
+            .unwrap(),
+        )),
+    );
+    observed.record(
+        "no_unilateral_after_invalid_expression",
+        try_wait_for_json_matching(
+            &mut stream,
+            &mut read_buffer,
+            |_| true,
+            Duration::from_millis(250),
+        )
+        .is_none(),
+    );
     let subscriptions_after_invalid_expression =
         normalize_debug_get_subscriptions_subset(socket_json_request(
             &mut stream,
             &mut read_buffer,
             &serde_json::to_vec(&json!(["debug-get-subscriptions", watch_root.clone()])).unwrap(),
         ));
-    let retry_subscribe = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!([
-            "subscribe",
-            watch_root.clone(),
-            "retry",
-            {"fields": ["name"]}
-        ]))
-        .unwrap(),
+    observed.record(
+        "retry_subscribe",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!([
+                "subscribe",
+                watch_root.clone(),
+                "retry",
+                {"fields": ["name"]}
+            ]))
+            .unwrap(),
+        ),
     );
     let retry_initial = read_next_json_matching(&mut stream, &mut read_buffer, |value| {
         value
@@ -6178,34 +3791,43 @@ async fn run_subscription_validation_scenario(implementation: Implementation) ->
 
     let mut independent_stream = connect_json_socket(&paths.sock);
     let mut independent_read_buffer = Vec::new();
-    let independent_invalid = normalize_error_presence(socket_json_request(
-        &mut independent_stream,
-        &mut independent_read_buffer,
-        &serde_json::to_vec(&json!([
-            "subscribe",
-            watch_root.clone(),
-            "independent-retry",
-            {"fields": ["name", 42]}
-        ]))
-        .unwrap(),
-    ));
-    let independent_no_unilateral_after_rejection = try_wait_for_json_matching(
-        &mut independent_stream,
-        &mut independent_read_buffer,
-        |_| true,
-        Duration::from_millis(250),
-    )
-    .is_none();
-    let independent_retry = socket_json_request(
-        &mut independent_stream,
-        &mut independent_read_buffer,
-        &serde_json::to_vec(&json!([
-            "subscribe",
-            watch_root.clone(),
-            "independent-retry",
-            {"fields": ["name"]}
-        ]))
-        .unwrap(),
+    observed.record(
+        "independent_invalid",
+        normalize_error_presence(socket_json_request(
+            &mut independent_stream,
+            &mut independent_read_buffer,
+            &serde_json::to_vec(&json!([
+                "subscribe",
+                watch_root.clone(),
+                "independent-retry",
+                {"fields": ["name", 42]}
+            ]))
+            .unwrap(),
+        )),
+    );
+    observed.record(
+        "independent_no_unilateral_after_rejection",
+        try_wait_for_json_matching(
+            &mut independent_stream,
+            &mut independent_read_buffer,
+            |_| true,
+            Duration::from_millis(250),
+        )
+        .is_none(),
+    );
+    observed.record(
+        "independent_retry",
+        socket_json_request(
+            &mut independent_stream,
+            &mut independent_read_buffer,
+            &serde_json::to_vec(&json!([
+                "subscribe",
+                watch_root.clone(),
+                "independent-retry",
+                {"fields": ["name"]}
+            ]))
+            .unwrap(),
+        ),
     );
     let independent_initial = read_next_json_matching(
         &mut independent_stream,
@@ -6227,127 +3849,160 @@ async fn run_subscription_validation_scenario(implementation: Implementation) ->
         &mut independent_read_buffer,
         &serde_json::to_vec(&json!(["debug-get-subscriptions", watch_root.clone()])).unwrap(),
     );
-    let duplicate_subscribe = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(
-            &json!(["subscribe", watch_root.clone(), "sub_dup", {"fields": ["name"]}]),
-        )
-        .unwrap(),
+    observed.record(
+        "duplicate_subscribe",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(
+                &json!(["subscribe", watch_root.clone(), "sub_dup", {"fields": ["name"]}]),
+            )
+            .unwrap(),
+        ),
     );
-    let unsubscribe = normalize_unsubscribe_response(socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["unsubscribe", watch_root.clone(), "sub_dup"])).unwrap(),
-    ));
-    let resubscribe = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(
-            &json!(["subscribe", watch_root.clone(), "sub_dup", {"fields": ["name"]}]),
-        )
-        .unwrap(),
+    observed.record(
+        "unsubscribe",
+        normalize_unsubscribe_response(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["unsubscribe", watch_root.clone(), "sub_dup"])).unwrap(),
+        )),
     );
-    let other_subscribe = socket_json_request(
+    observed.record(
+        "resubscribe",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(
+                &json!(["subscribe", watch_root.clone(), "sub_dup", {"fields": ["name"]}]),
+            )
+            .unwrap(),
+        ),
+    );
+    observed.record("other_subscribe", socket_json_request(
         &mut stream,
         &mut read_buffer,
         &serde_json::to_vec(
             &json!(["subscribe", other_watch_root.clone(), "sub_other_root", {"fields": ["name"]}]),
         )
         .unwrap(),
-    );
+    ));
 
-    let invalid_sync_timeout = normalize_error_presence(socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(
-            &json!(["flush-subscriptions", watch_root.clone(), {"sync_timeout": "bad"}]),
-        )
-        .unwrap(),
-    ));
-    let negative_sync_timeout = normalize_error_presence(socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(
-            &json!(["flush-subscriptions", watch_root.clone(), {"sync_timeout": -1}]),
-        )
-        .unwrap(),
-    ));
-    let non_object_third_arg = normalize_error_presence(socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!([
-            "flush-subscriptions",
-            watch_root.clone(),
-            "bad-third-arg"
-        ]))
-        .unwrap(),
-    ));
-    let unknown_subscription = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!([
-            "flush-subscriptions",
-            watch_root.clone(),
-            {"subscriptions": ["missing"], "sync_timeout": 0}
-        ]))
-        .unwrap(),
+    observed.record(
+        "invalid_sync_timeout",
+        normalize_error_presence(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(
+                &json!(["flush-subscriptions", watch_root.clone(), {"sync_timeout": "bad"}]),
+            )
+            .unwrap(),
+        )),
     );
-    let cross_root_subscription = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!([
-            "flush-subscriptions",
-            watch_root.clone(),
-            {"subscriptions": ["sub_other_root"], "sync_timeout": 0}
-        ]))
-        .unwrap(),
+    observed.record(
+        "negative_sync_timeout",
+        normalize_error_presence(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(
+                &json!(["flush-subscriptions", watch_root.clone(), {"sync_timeout": -1}]),
+            )
+            .unwrap(),
+        )),
+    );
+    observed.record(
+        "non_object_third_arg",
+        normalize_error_presence(socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!([
+                "flush-subscriptions",
+                watch_root.clone(),
+                "bad-third-arg"
+            ]))
+            .unwrap(),
+        )),
+    );
+    observed.record(
+        "unknown_subscription",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!([
+                "flush-subscriptions",
+                watch_root.clone(),
+                {"subscriptions": ["missing"], "sync_timeout": 0}
+            ]))
+            .unwrap(),
+        ),
+    );
+    observed.record(
+        "cross_root_subscription",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!([
+                "flush-subscriptions",
+                watch_root.clone(),
+                {"subscriptions": ["sub_other_root"], "sync_timeout": 0}
+            ]))
+            .unwrap(),
+        ),
     );
     drop(independent_stream);
-    let shutdown = socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#);
+    observed.record(
+        "shutdown_server",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#),
+    );
     drop(stream);
 
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "first_subscribe": first_subscribe,
-            "first_initial": normalize_subscription_name(first_initial, "sub_dup"),
-            "invalid_expression": invalid_expression,
-            "no_unilateral_after_invalid_expression": no_unilateral_after_invalid_expression,
-            "subscriptions_after_invalid_expression": subscriptions_after_invalid_expression,
-            "retry_subscribe": retry_subscribe,
-            "retry_initial": normalize_subscription_name(retry_initial, "retry"),
-            "independent_invalid": independent_invalid,
-            "independent_no_unilateral_after_rejection": independent_no_unilateral_after_rejection,
-            "independent_retry": independent_retry,
-            "independent_initial": normalize_subscription_name(independent_initial, "independent-retry"),
-            "primary_after_independent": normalize_debug_get_subscriptions_subset(primary_after_independent),
-            "independent_subscriptions": normalize_debug_get_subscriptions_subset(independent_subscriptions),
-            "duplicate_subscribe": duplicate_subscribe,
-            "unsubscribe": unsubscribe,
-            "resubscribe": resubscribe,
-            "other_subscribe": other_subscribe,
-            "invalid_sync_timeout": invalid_sync_timeout,
-            "negative_sync_timeout": negative_sync_timeout,
-            "non_object_third_arg": non_object_third_arg,
-            "unknown_subscription": unknown_subscription,
-            "cross_root_subscription": cross_root_subscription,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "first_initial",
+        json!(normalize_subscription_name(first_initial, "sub_dup")),
+    );
+    observed.record(
+        "subscriptions_after_invalid_expression",
+        json!(subscriptions_after_invalid_expression),
+    );
+    observed.record(
+        "retry_initial",
+        json!(normalize_subscription_name(retry_initial, "retry")),
+    );
+    observed.record(
+        "independent_initial",
+        json!(normalize_subscription_name(
+            independent_initial,
+            "independent-retry"
+        )),
+    );
+    observed.record(
+        "primary_after_independent",
+        json!(normalize_debug_get_subscriptions_subset(
+            primary_after_independent
+        )),
+    );
+    observed.record(
+        "independent_subscriptions",
+        json!(normalize_debug_get_subscriptions_subset(
+            independent_subscriptions
+        )),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_semantics_scenario(implementation: Implementation) -> serde_json::Value {
+    assert_not_root("unreadable-file behavior");
     let paths = scenario_paths(&format!("query-semantics-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("empty-dir")).unwrap();
     fs::create_dir_all(paths.root.join("includes/second")).unwrap();
     fs::create_dir_all(paths.root.join("Hello")).unwrap();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
     fs::create_dir_all(paths.root.join("scoped")).unwrap();
     fs::create_dir_all(paths.root.join("src/inner")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("includes/second/bar.h"), b"bar\n").unwrap();
     fs::write(paths.root.join(".hidden.c"), b"hidden\n").unwrap();
     fs::write(paths.root.join(".hidden.RS"), b"hidden-rs\n").unwrap();
@@ -6364,75 +4019,49 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
     fs::write(paths.root.join("scoped/keep.txt"), b"keep\n").unwrap();
     symlink("src/main.rs", paths.root.join("src-link")).unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![
-            json!("watch-project"),
-            json!(paths.root.join("includes/second")),
-        ],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![
+                json!("watch-project"),
+                json!(paths.root.join("includes/second")),
+            ],
+        )
+        .await,
     );
+    let watch_root = watch_path(&watch_project);
 
-    let watch_project_query = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    for (label, spec) in [
+        (
+            "watch_project_query",
             json!({
                 "fields": ["name"],
                 "relative_root": "includes/second",
             }),
-        ],
-    )
-    .await;
-
-    let fresh_instance_empty = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+        ),
+        (
+            "fresh_instance_empty",
             json!({
                 "fields": ["name"],
                 "empty_on_fresh_instance": true,
             }),
-        ],
-    )
-    .await;
-
-    let default_fields = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+        ),
+        (
+            "default_fields",
             json!({
                 "path": [
                     {"path": "src/main.rs", "depth": 0},
                     {"path": "src-link", "depth": 0},
                 ],
             }),
-        ],
-    )
-    .await;
-
-    let rich_fields = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+        ),
+        (
+            "rich_fields",
             json!({
                 "fields": [
                     "name",
@@ -6450,15 +4079,9 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                     {"path": "empty.txt", "depth": 0},
                 ],
             }),
-        ],
-    )
-    .await;
-
-    let scalar_fields = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+        ),
+        (
+            "scalar_fields",
             json!({
                 "fields": [
                     "name",
@@ -6489,369 +4112,187 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                     {"path": "src/main.rs", "depth": 0},
                 ],
             }),
-        ],
-    )
-    .await;
-
-    let relative_root = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "relative_root",
             json!({
                 "fields": ["name"],
                 "glob": ["**/*.h"],
                 "relative_root": "includes\\second",
             }),
-        ],
-    )
-    .await;
-
-    let dotfiles_disabled = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "dotfiles_disabled",
             json!({"fields": ["name"], "glob": ["*.c"]}),
-        ],
-    )
-    .await;
-
-    let dotfiles_enabled = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "dotfiles_enabled",
             json!({"fields": ["name"], "glob": ["*.c"], "glob_includedotfiles": true}),
-        ],
-    )
-    .await;
-
-    let noescape_disabled = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "noescape_disabled",
             json!({"fields": ["name"], "glob": ["escape\\*star.h"], "glob_noescape": false}),
-        ],
-    )
-    .await;
-
-    let noescape_enabled = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "noescape_enabled",
             json!({"fields": ["name"], "glob": ["escape\\*star.h"], "glob_noescape": true}),
-        ],
-    )
-    .await;
-
-    let case_sensitive_true = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "case_sensitive_true",
             json!({"fields": ["name"], "glob": ["Hello*"], "case_sensitive": true}),
-        ],
-    )
-    .await;
-
-    let case_sensitive_default = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "case_sensitive_default",
             json!({"fields": ["name"], "glob": ["Hello*"]}),
-        ],
-    )
-    .await;
-
-    let case_sensitive_false = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "case_sensitive_false",
             json!({"fields": ["name"], "glob": ["Hello*"], "case_sensitive": false}),
-        ],
-    )
-    .await;
-
-    let dedup_overlap = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "dedup_overlap",
             json!({
                 "fields": ["name"],
                 "glob": ["**/*.h", "**/**/*.h", "includes/*.h"],
             }),
-        ],
-    )
-    .await;
-
-    let path_depth_unlimited = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "path_depth_unlimited",
             json!({
                 "fields": ["name"],
                 "path": [{"path": "includes/second/bar.h", "depth": -1}],
             }),
-        ],
-    )
-    .await;
-
-    let suffix_string = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
-            json!({"fields": ["name"], "suffix": "c"}),
-        ],
-    )
-    .await;
-
-    let suffix_array = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        ("suffix_string", json!({"fields": ["name"], "suffix": "c"})),
+        (
+            "suffix_array",
             json!({"fields": ["name"], "suffix": ["c", "txt"]}),
-        ],
-    )
-    .await;
+        ),
+        ("empty_glob", json!({"fields": ["name"], "glob": []})),
+        ("empty_path", json!({"fields": ["name"], "path": []})),
+        ("empty_suffix", json!({"fields": ["name"], "suffix": []})),
+    ] {
+        observed.record(label, query(&client, &watch_root, spec).await);
+    }
 
-    let empty_glob = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
-            json!({"fields": ["name"], "glob": []}),
-        ],
-    )
-    .await;
-
-    let empty_path = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
-            json!({"fields": ["name"], "path": []}),
-        ],
-    )
-    .await;
-
-    let empty_suffix = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
-            json!({"fields": ["name"], "suffix": []}),
-        ],
-    )
-    .await;
-
-    let suffix_glob_conflict = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
+    observed.record("suffix_glob_conflict", run_json_command(&implementation, &paths, format!(
             "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"suffix\":[\"c\"],\"glob\":[\"**/*.h\"]}}]",
             watch_root.display()
         )
         .as_bytes(),
+    ));
+
+    observed.record(
+        "absolute_glob",
+        run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"glob\":[\"//fbandroid/*.cpp\"]}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        ),
     );
 
-    let absolute_glob = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"glob\":[\"//fbandroid/*.cpp\"]}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    );
-
-    let bad_glob_noescape = run_cli_json_command(
-        implementation.bin(),
-        &[
-            "-j",
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-        ],
-        format!(
+    observed.record("bad_glob_noescape", run_json_command(&implementation, &paths, format!(
             "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"glob\":[\"**/*.h\"],\"glob_noescape\":1}}]",
             watch_root.display()
         )
         .as_bytes(),
-    );
+    ));
 
-    let match_basename = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+    for (label, spec) in [
+        (
+            "match_basename",
             json!({
                 "fields": ["name"],
                 "expression": ["match", "*.rs", "basename", {"includedotfiles": true, "noescape": false}],
             }),
-        ],
-    )
-    .await;
-
-    let match_case_insensitive = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "match_case_insensitive",
             json!({
                 "fields": ["name"],
                 "case_sensitive": false,
                 "expression": ["match", "hello*", "basename"],
             }),
-        ],
-    )
-    .await;
-
-    let match_dotfiles = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "match_dotfiles",
             json!({
                 "fields": ["name"],
                 "case_sensitive": false,
                 "expression": ["match", "*.rs", "basename", {"includedotfiles": true}],
             }),
-        ],
-    )
-    .await;
-
-    let match_noescape = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "match_noescape",
             json!({
                 "fields": ["name"],
                 "expression": ["match", "escape\\*star.h", "basename", {"noescape": false}],
             }),
-        ],
-    )
-    .await;
-
-    let ipcre_basename = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "ipcre_basename",
             json!({
                 "fields": ["name"],
                 "expression": ["ipcre", "helper\\.txt$", "basename"],
             }),
-        ],
-    )
-    .await;
-
-    let imatch_basename = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "imatch_basename",
             json!({
                 "fields": ["name"],
                 "expression": ["imatch", "*.txt", "basename"],
             }),
-        ],
-    )
-    .await;
-
-    let suffix_set_expression = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "suffix_set_expression",
             json!({
                 "fields": ["name"],
                 "expression": ["suffix", ["rs", "txt"]],
             }),
-        ],
-    )
-    .await;
-
-    let name_array_wholename = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "name_array_wholename",
             json!({
                 "fields": ["name"],
                 "expression": ["name", ["src/main.rs", "empty.txt"], "wholename"],
             }),
-        ],
-    )
-    .await;
-
-    let pcre_case_insensitive = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "pcre_case_insensitive",
             json!({
                 "fields": ["name"],
                 "case_sensitive": false,
                 "expression": ["pcre", "helper\\.txt$", "basename"],
             }),
-        ],
-    )
-    .await;
-
-    let dirname = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "dirname",
             json!({
                 "fields": ["name"],
                 "expression": ["dirname", "src", ["depth", "ge", 1]],
             }),
-        ],
-    )
-    .await;
-
-    let idirname = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "idirname",
             json!({
                 "fields": ["name"],
                 "expression": ["idirname", "SRC", ["depth", "ge", 1]],
             }),
-        ],
-    )
-    .await;
-
-    let dirname_case_insensitive = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "dirname_case_insensitive",
             json!({
                 "fields": ["name"],
                 "case_sensitive": false,
                 "expression": ["dirname", "SRC", ["depth", "ge", 1]],
             }),
-        ],
-    )
-    .await;
-
-    let boolean_combinators = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "boolean_combinators",
             json!({
                 "fields": ["name"],
                 "path": [
@@ -6870,15 +4311,9 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                     ["not", ["name", "hello.c"]]
                 ],
             }),
-        ],
-    )
-    .await;
-
-    let true_expression = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "true_expression",
             json!({
                 "fields": ["name"],
                 "path": [
@@ -6888,15 +4323,9 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                 ],
                 "expression": "true",
             }),
-        ],
-    )
-    .await;
-
-    let false_expression = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "false_expression",
             json!({
                 "fields": ["name"],
                 "path": [
@@ -6906,15 +4335,9 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                 ],
                 "expression": "false",
             }),
-        ],
-    )
-    .await;
-
-    let empty_expression = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "empty_expression",
             json!({
                 "fields": ["name"],
                 "path": [
@@ -6924,15 +4347,9 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                 ],
                 "expression": "empty",
             }),
-        ],
-    )
-    .await;
-
-    let size_zero_expression = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "size_zero_expression",
             json!({
                 "fields": ["name"],
                 "path": [
@@ -6941,15 +4358,9 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                 ],
                 "expression": ["size", "eq", 0],
             }),
-        ],
-    )
-    .await;
-
-    let type_file = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "type_file",
             json!({
                 "fields": ["name"],
                 "path": [
@@ -6959,15 +4370,9 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                 ],
                 "expression": ["type", "f"],
             }),
-        ],
-    )
-    .await;
-
-    let type_directory = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "type_directory",
             json!({
                 "fields": ["name"],
                 "path": [
@@ -6977,249 +4382,234 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
                 ],
                 "expression": ["type", "d"],
             }),
-        ],
-    )
-    .await;
-
-    let type_symlink = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "type_symlink",
             json!({
                 "fields": ["name"],
                 "expression": ["type", "l"],
             }),
-        ],
-    )
-    .await;
-
-    let name_case_insensitive = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "name_case_insensitive",
             json!({
                 "fields": ["name"],
                 "case_sensitive": false,
                 "expression": ["name", "SRC/INNER/HELPER.TXT", "wholename"],
             }),
-        ],
-    )
-    .await;
-
-    let stat_since_mtime = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+        ),
+        (
+            "stat_since_mtime",
             json!({
                 "fields": ["name"],
                 "path": [{"path": "src/main.rs", "depth": 0}],
                 "expression": ["since", 0, "mtime"],
             }),
-        ],
-    )
-    .await;
+        ),
+    ] {
+        observed.record(label, query(&client, &watch_root, spec).await);
+    }
 
-    let stat_since_invalid_clock = run_cli_json_command(
-        implementation.bin(),
-        &[
-            "-j",
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-        ],
-        format!(
+    observed.record("stat_since_invalid_clock", run_json_command(&implementation, &paths, format!(
             "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"expression\":[\"since\",\"c:1:1\",\"mtime\"]}}]",
             watch_root.display()
         )
         .as_bytes(),
+    ));
+
+    observed.record(
+        "invalid_lock_timeout",
+        run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"lock_timeout\":-1}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        ),
     );
 
-    let invalid_lock_timeout = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"lock_timeout\":-1}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    );
-
-    let invalid_always_include_directories = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"always_include_directories\":1}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
+    observed.record(
+        "invalid_always_include_directories",
+        run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"always_include_directories\":1}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        ),
     );
 
     let initial_clock =
         request_json(&client, vec![json!("clock"), json!(watch_root), json!({})]).await;
     let initial_clock_value = initial_clock["clock"].clone();
 
-    let since_null_clock = request_json(
-        &client,
-        vec![json!("since"), json!(watch_root), json!("c:0:0:0:0")],
-    )
-    .await;
+    observed.record(
+        "since_null_clock",
+        request_json(
+            &client,
+            vec![json!("since"), json!(watch_root), json!("c:0:0:0:0")],
+        )
+        .await,
+    );
 
-    let named_cursor_first = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    observed.record(
+        "named_cursor_first",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name", "new"],
                 "since": "n:cpp-smoke-cursor",
                 "glob": ["cursor-*.txt"],
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
     fs::write(paths.root.join("cursor-after.txt"), b"after\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "cursor-after.txt").await;
 
-    let named_cursor_second = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    observed.record(
+        "named_cursor_second",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name", "new"],
                 "since": "n:cpp-smoke-cursor",
                 "glob": ["cursor-*.txt"],
                 "sync_timeout": 60000,
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
-    let named_cursor_third = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    observed.record(
+        "named_cursor_third",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name"],
                 "since": "n:cpp-smoke-cursor",
                 "glob": ["cursor-*.txt"],
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
     fs::write(paths.root.join("changed-outside.txt"), b"changed\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "changed-outside.txt").await;
 
-    let since_pattern = request_json(
-        &client,
-        vec![
-            json!("since"),
-            json!(watch_root),
-            initial_clock_value.clone(),
-            json!("*.txt"),
-        ],
-    )
-    .await;
+    observed.record(
+        "since_pattern",
+        request_json(
+            &client,
+            vec![
+                json!("since"),
+                json!(watch_root),
+                initial_clock_value.clone(),
+                json!("*.txt"),
+            ],
+        )
+        .await,
+    );
 
-    let since_plus_path = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+    observed.record(
+        "since_plus_path",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name"],
                 "since": initial_clock_value.clone(),
                 "path": [{"path": "scoped/keep.txt", "depth": 0}],
                 "sync_timeout": 60000,
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
     fs::write(paths.root.join("src/fresh.rs"), b"fresh\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "src/fresh.rs").await;
 
-    let since_plus_glob = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+    observed.record(
+        "since_plus_glob",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name"],
                 "since": initial_clock_value.clone(),
                 "glob": ["**/*.rs"],
                 "sync_timeout": 60000,
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
-    let invalid_relative_root = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
+    observed.record("invalid_relative_root", run_json_command(&implementation, &paths, format!(
             "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"glob\":[\"*/*.h\"],\"relative_root\":\"bogus\"}}]",
             watch_root.display()
         )
         .as_bytes(),
+    ));
+
+    observed.record(
+        "malformed_name_expression",
+        run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"expression\":\"name\"}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        ),
     );
 
-    let malformed_name_expression = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"expression\":\"name\"}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    );
-
-    let malformed_name_arity = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
+    observed.record("malformed_name_arity", run_json_command(&implementation, &paths, format!(
             "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"expression\":[\"name\",\"one\",\"two\",\"three\"]}}]",
             watch_root.display()
         )
         .as_bytes(),
-    );
+    ));
 
     let delete_clock =
         request_json(&client, vec![json!("clock"), json!(watch_root), json!({})]).await;
     let delete_clock_value = delete_clock["clock"].clone();
     fs::remove_file(paths.root.join("hashed.txt")).unwrap();
 
-    let deleted_sha1 = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+    observed.record(
+        "deleted_sha1",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name", "content.sha1hex"],
                 "since": delete_clock_value,
                 "sync_timeout": 60000,
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
-    let directory_sha1 = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+    observed.record(
+        "directory_sha1",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name", "content.sha1hex"],
                 "expression": ["name", "empty-dir"],
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
     let mut denied_perms = fs::metadata(paths.root.join("permission-denied.txt"))
         .unwrap()
@@ -7227,18 +4617,18 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
     denied_perms.set_mode(0o000);
     fs::set_permissions(paths.root.join("permission-denied.txt"), denied_perms).unwrap();
 
-    let unreadable_sha1 = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+    observed.record(
+        "unreadable_sha1",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name", "content.sha1hex"],
                 "expression": ["name", "permission-denied.txt"],
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
     let mut restored_perms = fs::metadata(paths.root.join("permission-denied.txt"))
         .unwrap()
@@ -7249,170 +4639,101 @@ async fn run_query_semantics_scenario(implementation: Implementation) -> serde_j
     fs::write(paths.root.join("src/new.rs"), b"new\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "src/new.rs").await;
 
-    let since_query = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root),
+    observed.record(
+        "since_query",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name"],
                 "since": initial_clock_value,
                 "sync_timeout": 60000,
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "watch_project_query": watch_project_query,
-            "fresh_instance_empty": fresh_instance_empty,
-            "default_fields": default_fields,
-            "rich_fields": rich_fields,
-            "scalar_fields": scalar_fields,
-            "relative_root": relative_root,
-            "dotfiles_disabled": dotfiles_disabled,
-            "dotfiles_enabled": dotfiles_enabled,
-            "noescape_disabled": noescape_disabled,
-            "noescape_enabled": noescape_enabled,
-            "case_sensitive_default": case_sensitive_default,
-            "case_sensitive_true": case_sensitive_true,
-            "case_sensitive_false": case_sensitive_false,
-            "dedup_overlap": dedup_overlap,
-            "path_depth_unlimited": path_depth_unlimited,
-            "suffix_string": suffix_string,
-            "suffix_array": suffix_array,
-            "empty_glob": empty_glob,
-            "empty_path": empty_path,
-            "empty_suffix": empty_suffix,
-            "suffix_glob_conflict": suffix_glob_conflict,
-            "absolute_glob": absolute_glob,
-            "bad_glob_noescape": bad_glob_noescape,
-            "match_basename": match_basename,
-            "match_case_insensitive": match_case_insensitive,
-            "match_dotfiles": match_dotfiles,
-            "match_noescape": match_noescape,
-            "ipcre_basename": ipcre_basename,
-            "imatch_basename": imatch_basename,
-            "suffix_set_expression": suffix_set_expression,
-            "name_array_wholename": name_array_wholename,
-            "pcre_case_insensitive": pcre_case_insensitive,
-            "dirname": dirname,
-            "idirname": idirname,
-            "dirname_case_insensitive": dirname_case_insensitive,
-            "boolean_combinators": boolean_combinators,
-            "true_expression": true_expression,
-            "false_expression": false_expression,
-            "empty_expression": empty_expression,
-            "size_zero_expression": size_zero_expression,
-            "type_file": type_file,
-            "type_directory": type_directory,
-            "type_symlink": type_symlink,
-            "name_case_insensitive": name_case_insensitive,
-            "stat_since_mtime": stat_since_mtime,
-            "stat_since_invalid_clock": stat_since_invalid_clock,
-            "invalid_lock_timeout": invalid_lock_timeout,
-            "invalid_always_include_directories": invalid_always_include_directories,
-            "initial_clock": initial_clock,
-            "since_null_clock": since_null_clock,
-            "named_cursor_first": named_cursor_first,
-            "named_cursor_second": named_cursor_second,
-            "named_cursor_third": named_cursor_third,
-            "since_pattern": since_pattern,
-            "since_plus_path": since_plus_path,
-            "since_plus_glob": since_plus_glob,
-            "invalid_relative_root": invalid_relative_root,
-            "malformed_name_expression": malformed_name_expression,
-            "malformed_name_arity": malformed_name_arity,
-            "deleted_sha1": deleted_sha1,
-            "directory_sha1": directory_sha1,
-            "unreadable_sha1": unreadable_sha1,
-            "since_query": since_query,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("initial_clock", json!(initial_clock));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_content_sha1hex_scenario(implementation: Implementation) -> serde_json::Value {
+    assert_not_root("unreadable-file behavior");
     let paths = scenario_paths(&format!("query-content-sha1hex-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("dir-only")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("foo"), b"hello\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
-
-    let first_hash = normalize_content_sha1hex_query(
+    let watch_project = observed.record(
+        "watch_project",
         request_json(
             &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
+    let watch_root = watch_path(&watch_project);
+
+    observed.record(
+        "first_hash",
+        normalize_content_sha1hex_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "expression": ["name", "foo"],
                     "fields": ["name", "content.sha1hex"],
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::write(paths.root.join("foo"), b"goodbye\n").unwrap();
     fs::write(paths.root.join("bar"), b"different\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "bar").await;
 
-    let multi_hash = normalize_content_sha1hex_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "multi_hash",
+        normalize_content_sha1hex_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "path": ["foo", "bar"],
                     "fields": ["name", "content.sha1hex"],
                     "sync_timeout": 60000,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let directory_hash = normalize_content_sha1hex_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "directory_hash",
+        normalize_content_sha1hex_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "expression": ["name", "dir-only"],
                     "fields": ["name", "content.sha1hex"],
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     let delete_clock = request_json(
@@ -7443,20 +4764,20 @@ async fn run_query_content_sha1hex_scenario(implementation: Implementation) -> s
     )
     .await;
 
-    let deleted_hash = normalize_content_sha1hex_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "deleted_hash",
+        normalize_content_sha1hex_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "fields": ["name", "content.sha1hex"],
                     "since": delete_clock,
                     "sync_timeout": 60000,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::write(paths.root.join("permission-denied.txt"), b"forbidden").unwrap();
@@ -7466,49 +4787,42 @@ async fn run_query_content_sha1hex_scenario(implementation: Implementation) -> s
     fs::set_permissions(&denied_path, denied_perms).unwrap();
     wait_for_name_in_query(&client, &watch_root, "permission-denied.txt").await;
 
-    let denied_hash = normalize_content_sha1hex_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "denied_hash",
+        normalize_content_sha1hex_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "expression": ["name", "permission-denied.txt"],
                     "fields": ["name", "content.sha1hex"],
                     "sync_timeout": 60000,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     let mut restored_perms = fs::metadata(&denied_path).unwrap().permissions();
     restored_perms.set_mode(0o644);
     fs::set_permissions(&denied_path, restored_perms).unwrap();
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "first_hash": first_hash,
-            "multi_hash": multi_hash,
-            "directory_hash": directory_hash,
-            "deleted_hash": deleted_hash,
-            "denied_hash": denied_hash,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_glob_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("query-glob-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("includes/second")).unwrap();
     fs::create_dir_all(paths.root.join("Hello")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("a.c"), b"a\n").unwrap();
     fs::write(paths.root.join("b.c"), b"b\n").unwrap();
     fs::write(paths.root.join(".a.c"), b"dot\n").unwrap();
@@ -7519,417 +4833,232 @@ async fn run_query_glob_surface_scenario(implementation: Implementation) -> serd
     fs::write(paths.root.join("includes/second/foo.h"), b"foo\n").unwrap();
     fs::write(paths.root.join("includes/second/bar.h"), b"bar\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let glob_none = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"glob": ["*.h"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    for (label, spec) in [
+        ("glob_none", json!({"glob": ["*.h"], "fields": ["name"]})),
+        (
+            "glob_relative_root",
+            json!({
+                "glob": ["*.h"],
+                "relative_root": "includes",
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "glob_recursive",
+            json!({"glob": ["**/*.h"], "fields": ["name"]}),
+        ),
+        (
+            "glob_relative_root_windows",
+            json!({
+                "glob": ["**/*.h"],
+                "relative_root": "includes\\second",
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "glob_relative_root_recursive",
+            json!({
+                "glob": ["**/*.h"],
+                "relative_root": "includes",
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "glob_dotfiles_default",
+            json!({"glob": ["*.c"], "fields": ["name"]}),
+        ),
+        (
+            "glob_dotfiles_enabled",
+            json!({
+                "glob": ["*.c"],
+                "glob_includedotfiles": true,
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "glob_overlap_dedup",
+            json!({
+                "glob": ["**/*.h", "**/**/*.h", "includes/*.h"],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "glob_case_sensitive_true",
+            json!({
+                "glob": ["Hello*"],
+                "case_sensitive": true,
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "glob_case_sensitive_default",
+            json!({
+                "glob": ["Hello*"],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "glob_case_sensitive_false",
+            json!({
+                "glob": ["Hello*"],
+                "case_sensitive": false,
+                "fields": ["name"],
+            }),
+        ),
+        ("glob_empty", json!({"glob": [], "fields": ["name"]})),
+    ] {
+        observed.record(
+            label,
+            normalize_name_query(query(&client, &watch_root, spec).await),
+        );
+    }
 
-    let glob_relative_root = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "glob": ["*.h"],
-                    "relative_root": "includes",
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let glob_recursive = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"glob": ["**/*.h"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let glob_relative_root_windows = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "glob": ["**/*.h"],
-                    "relative_root": "includes\\second",
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let glob_relative_root_recursive = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "glob": ["**/*.h"],
-                    "relative_root": "includes",
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let glob_dotfiles_default = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"glob": ["*.c"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let glob_dotfiles_enabled = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "glob": ["*.c"],
-                    "glob_includedotfiles": true,
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let glob_overlap_dedup = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "glob": ["**/*.h", "**/**/*.h", "includes/*.h"],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let glob_case_sensitive_true = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "glob": ["Hello*"],
-                    "case_sensitive": true,
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let glob_case_sensitive_default = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "glob": ["Hello*"],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let glob_case_sensitive_false = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "glob": ["Hello*"],
-                    "case_sensitive": false,
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let glob_empty = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"glob": [], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let glob_bad_relative_root = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
+    observed.record("glob_bad_relative_root", normalize_error_presence(run_json_command(&implementation, &paths, format!(
             "[\"query\",\"{}\",{{\"glob\":[\"*/*.h\"],\"relative_root\":\"bogus\",\"fields\":[\"name\"]}}]",
             watch_root.display()
         )
         .as_bytes(),
-    ));
+    )));
 
-    let glob_absolute = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"glob\":[\"//fbandroid/*.cpp\"],\"fields\":[\"name\"]}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
+    observed.record(
+        "glob_absolute",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"glob\":[\"//fbandroid/*.cpp\"],\"fields\":[\"name\"]}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "glob_none": glob_none,
-            "glob_relative_root": glob_relative_root,
-            "glob_recursive": glob_recursive,
-            "glob_relative_root_windows": glob_relative_root_windows,
-            "glob_relative_root_recursive": glob_relative_root_recursive,
-            "glob_dotfiles_default": glob_dotfiles_default,
-            "glob_dotfiles_enabled": glob_dotfiles_enabled,
-            "glob_overlap_dedup": glob_overlap_dedup,
-            "glob_case_sensitive_true": glob_case_sensitive_true,
-            "glob_case_sensitive_default": glob_case_sensitive_default,
-            "glob_case_sensitive_false": glob_case_sensitive_false,
-            "glob_empty": glob_empty,
-            "glob_bad_relative_root": glob_bad_relative_root,
-            "glob_absolute": glob_absolute,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_path_generator_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("query-path-generator-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("foo")).unwrap();
     fs::create_dir_all(paths.root.join("mydir")).unwrap();
     fs::write(paths.root.join("foo/bar"), b"bar\n").unwrap();
     fs::write(paths.root.join("myfile"), b"plain\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let path_dot = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"path": ["."], "fields": ["name"]}),
-            ],
-        )
-        .await,
+    for (label, spec) in [
+        ("path_dot", json!({"path": ["."], "fields": ["name"]})),
+        (
+            "path_dot_relative_root",
+            json!({"relative_root": ".", "path": ["."], "fields": ["name"]}),
+        ),
+        ("path_plain", json!({"path": ["foo"], "fields": ["name"]})),
+        (
+            "path_relative_root",
+            json!({
+                "relative_root": "foo",
+                "path": ["bar"],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "path_relative_root_depth_unlimited",
+            json!({
+                "relative_root": "foo",
+                "path": [{"path": "bar", "depth": -1}],
+                "fields": ["name"],
+            }),
+        ),
+        ("path_empty", json!({"path": [], "fields": ["name"]})),
+    ] {
+        observed.record(
+            label,
+            normalize_name_query(query(&client, &watch_root, spec).await),
+        );
+    }
+
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
     );
-
-    let path_dot_relative_root = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"relative_root": ".", "path": ["."], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let path_plain = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"path": ["foo"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let path_relative_root = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "relative_root": "foo",
-                    "path": ["bar"],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let path_relative_root_depth_unlimited = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "relative_root": "foo",
-                    "path": [{"path": "bar", "depth": -1}],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let path_empty = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"path": [], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "path_dot": path_dot,
-            "path_dot_relative_root": path_dot_relative_root,
-            "path_plain": path_plain,
-            "path_relative_root": path_relative_root,
-            "path_relative_root_depth_unlimited": path_relative_root_depth_unlimited,
-            "path_empty": path_empty,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_dedup_results_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("query-dedup-results-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("includes/second")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("includes/a.h"), b"a\n").unwrap();
     fs::write(paths.root.join("includes/second/bar.h"), b"bar\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let path_duplicates = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "path_duplicates",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "fields": ["name"],
                     "path": ["includes", {"path": "includes/a.h", "depth": 0}],
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let dedup_path_duplicates = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "dedup_path_duplicates",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "fields": ["name"],
                     "path": ["includes", {"path": "includes/a.h", "depth": 0}],
                     "dedup_results": true,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     let initial_clock = request_json(
@@ -7944,58 +5073,52 @@ async fn run_query_dedup_results_scenario(implementation: Implementation) -> ser
     fs::write(paths.root.join("includes/second/new.h"), b"new\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "includes/second/new.h").await;
 
-    let since_plus_path = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "since_plus_path",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "fields": ["name"],
                     "since": initial_clock.clone(),
                     "path": ["includes/second"],
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let since_plus_path_dedup = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "since_plus_path_dedup",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "fields": ["name"],
                     "since": initial_clock,
                     "path": ["includes/second"],
                     "dedup_results": true,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "path_duplicates": path_duplicates,
-            "dedup_path_duplicates": dedup_path_duplicates,
-            "since_plus_path": since_plus_path,
-            "since_plus_path_dedup": since_plus_path_dedup,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_suffix_generator_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("query-suffix-generator-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("subdir")).unwrap();
     fs::create_dir_all(paths.root.join("mydir")).unwrap();
     fs::create_dir_all(paths.root.join("mydir.dir")).unwrap();
@@ -8004,172 +5127,125 @@ async fn run_query_suffix_generator_scenario(implementation: Implementation) -> 
     fs::write(paths.root.join("myfile"), b"plain\n").unwrap();
     fs::write(paths.root.join("myfile.txt"), b"txt\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
+    let watch_root = watch_path(&watch);
+
+    for (label, spec) in [
+        ("suffix_string", json!({"suffix": "c", "fields": ["name"]})),
+        (
+            "suffix_array",
+            json!({"suffix": ["c", "txt"], "fields": ["name"]}),
+        ),
+        (
+            "suffix_relative_root",
+            json!({
+                "suffix": ["c", "txt"],
+                "relative_root": "subdir",
+                "fields": ["name"],
+            }),
+        ),
+    ] {
+        observed.record(
+            label,
+            normalize_name_query(query(&client, &watch_root, spec).await),
+        );
+    }
+
+    observed.record(
+        "suffix_invalid_shape",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"suffix\":{{\"a\":\"b\"}}}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
     );
 
-    let suffix_string = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"suffix": "c", "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let suffix_array = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"suffix": ["c", "txt"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let suffix_relative_root = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "suffix": ["c", "txt"],
-                    "relative_root": "subdir",
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let suffix_invalid_shape = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"suffix\":{{\"a\":\"b\"}}}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
-
-    let suffix_empty = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "suffix_empty",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"suffix": [], "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "suffix_string": suffix_string,
-            "suffix_array": suffix_array,
-            "suffix_relative_root": suffix_relative_root,
-            "suffix_invalid_shape": suffix_invalid_shape,
-            "suffix_empty": suffix_empty,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_find_command_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("find-command-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
     fs::write(paths.root.join("foo.c"), b"int main() {}\n").unwrap();
     fs::write(paths.root.join("bar.txt"), b"bar\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
+    let watch_root = watch_path(&watch);
+
+    observed.record(
+        "find_all_initial",
+        normalize_named_file_listing(
+            request_json(&client, vec![json!("find"), json!(watch_root.clone())]).await,
+        ),
     );
 
-    let find_all_initial = normalize_named_file_listing(
-        request_json(&client, vec![json!("find"), json!(watch_root.clone())]).await,
-    );
-
-    let find_pattern_initial = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("find"),
-                json!(watch_root.clone()),
-                json!("-p"),
-                json!(".*\\.txt$"),
-            ],
-        )
-        .await,
+    observed.record(
+        "find_pattern_initial",
+        normalize_named_file_listing(
+            request_json(
+                &client,
+                vec![
+                    json!("find"),
+                    json!(watch_root.clone()),
+                    json!("-p"),
+                    json!(".*\\.txt$"),
+                ],
+            )
+            .await,
+        ),
     );
 
     fs::remove_file(paths.root.join("bar.txt")).unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let files = response["files"].as_array().cloned().unwrap_or_default();
-            let names = files.iter().filter_map(file_name).collect::<Vec<_>>();
-            !names.contains(&"bar.txt")
-        },
-    )
-    .await;
+    wait_for_names(&client, &watch_root, &[], &["bar.txt"]).await;
 
-    let find_after_delete = normalize_named_file_listing(
-        request_json(&client, vec![json!("find"), json!(watch_root.clone())]).await,
+    observed.record(
+        "find_after_delete",
+        normalize_named_file_listing(
+            request_json(&client, vec![json!("find"), json!(watch_root.clone())]).await,
+        ),
     );
 
     fs::write(paths.root.join("bar.txt"), b"recreated\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "bar.txt").await;
     fs::remove_file(paths.root.join("bar.txt")).unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let files = response["files"].as_array().cloned().unwrap_or_default();
-            let names = files.iter().filter_map(file_name).collect::<Vec<_>>();
-            !names.contains(&"bar.txt")
-        },
-    )
-    .await;
+    wait_for_names(&client, &watch_root, &[], &["bar.txt"]).await;
 
     fs::create_dir_all(paths.root.join("adir/subdir")).unwrap();
     fs::write(paths.root.join("adir/subdir/file"), b"file\n").unwrap();
@@ -8178,290 +5254,257 @@ async fn run_find_command_scenario(implementation: Implementation) -> serde_json
         paths.root.join("adir/overhere"),
     )
     .unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let files = response["files"].as_array().cloned().unwrap_or_default();
-            let names = files.iter().filter_map(file_name).collect::<Vec<_>>();
-            names.contains(&"adir/overhere/file")
-        },
-    )
-    .await;
+    wait_for_names(&client, &watch_root, &["adir/overhere/file"], &[]).await;
 
-    let find_after_first_rename = normalize_named_file_listing(
-        request_json(&client, vec![json!("find"), json!(watch_root.clone())]).await,
+    observed.record(
+        "find_after_first_rename",
+        normalize_named_file_listing(
+            request_json(&client, vec![json!("find"), json!(watch_root.clone())]).await,
+        ),
     );
 
     std::fs::rename(paths.root.join("adir"), paths.root.join("bdir")).unwrap();
-    wait_for_query_shape(
+    wait_for_names(
         &client,
         &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let files = response["files"].as_array().cloned().unwrap_or_default();
-            let names = files.iter().filter_map(file_name).collect::<Vec<_>>();
-            names.contains(&"bdir/overhere/file") && !names.contains(&"adir/overhere/file")
-        },
+        &["bdir/overhere/file"],
+        &["adir/overhere/file"],
     )
     .await;
 
-    let find_after_second_rename = normalize_named_file_listing(
-        request_json(&client, vec![json!("find"), json!(watch_root.clone())]).await,
+    observed.record(
+        "find_after_second_rename",
+        normalize_named_file_listing(
+            request_json(&client, vec![json!("find"), json!(watch_root.clone())]).await,
+        ),
     );
 
     let watch_del =
         request_json(&client, vec![json!("watch-del"), json!(watch_root.clone())]).await;
-    let watch_list_after_del = request_json(&client, vec![json!("watch-list")]).await;
+    observed.record(
+        "watch_list_after_del",
+        request_json(&client, vec![json!("watch-list")]).await,
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "find_all_initial": find_all_initial,
-            "find_pattern_initial": find_pattern_initial,
-            "find_after_delete": find_after_delete,
-            "find_after_first_rename": find_after_first_rename,
-            "find_after_second_rename": find_after_second_rename,
-            "watch_del": watch_del,
-            "watch_list_after_del": watch_list_after_del,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("watch_del", json!(watch_del));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_find_pcre_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("find-pcre-surface-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
     fs::write(paths.root.join("foo.c"), b"int main() {}\n").unwrap();
     fs::write(paths.root.join("bar.txt"), b"bar\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
+    let watch_root = watch_path(&watch);
+
+    observed.record(
+        "find_lowercase_c",
+        normalize_named_file_listing(
+            request_json(
+                &client,
+                vec![
+                    json!("find"),
+                    json!(watch_root.clone()),
+                    json!("-p"),
+                    json!(".*c$"),
+                ],
+            )
+            .await,
+        ),
     );
 
-    let find_lowercase_c = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("find"),
-                json!(watch_root.clone()),
-                json!("-p"),
-                json!(".*c$"),
-            ],
-        )
-        .await,
+    observed.record(
+        "find_lowercase_txt",
+        normalize_named_file_listing(
+            request_json(
+                &client,
+                vec![
+                    json!("find"),
+                    json!(watch_root.clone()),
+                    json!("-p"),
+                    json!(".*txt$"),
+                ],
+            )
+            .await,
+        ),
     );
 
-    let find_lowercase_txt = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("find"),
-                json!(watch_root.clone()),
-                json!("-p"),
-                json!(".*txt$"),
-            ],
-        )
-        .await,
+    observed.record(
+        "find_invalid_pcre",
+        normalize_error_contains(
+            request_json(
+                &client,
+                vec![
+                    json!("find"),
+                    json!(watch_root.clone()),
+                    json!("-p"),
+                    json!("("),
+                ],
+            )
+            .await,
+            "at offset 1 in (",
+        ),
     );
 
-    let find_invalid_pcre = normalize_error_contains(
-        request_json(
-            &client,
-            vec![
-                json!("find"),
-                json!(watch_root.clone()),
-                json!("-p"),
-                json!("("),
-            ],
-        )
-        .await,
-        "at offset 1 in (",
+    observed.record(
+        "find_uppercase_case_sensitive",
+        normalize_named_file_listing(
+            request_json(
+                &client,
+                vec![
+                    json!("find"),
+                    json!(watch_root.clone()),
+                    json!("-p"),
+                    json!(".*C$"),
+                ],
+            )
+            .await,
+        ),
     );
 
-    let find_uppercase_case_sensitive = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("find"),
-                json!(watch_root.clone()),
-                json!("-p"),
-                json!(".*C$"),
-            ],
-        )
-        .await,
+    observed.record(
+        "find_uppercase_case_insensitive",
+        normalize_named_file_listing(
+            request_json(
+                &client,
+                vec![
+                    json!("find"),
+                    json!(watch_root.clone()),
+                    json!("-P"),
+                    json!(".*C$"),
+                ],
+            )
+            .await,
+        ),
     );
 
-    let find_uppercase_case_insensitive = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("find"),
-                json!(watch_root.clone()),
-                json!("-P"),
-                json!(".*C$"),
-            ],
-        )
-        .await,
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
     );
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "find_lowercase_c": find_lowercase_c,
-            "find_lowercase_txt": find_lowercase_txt,
-            "find_invalid_pcre": find_invalid_pcre,
-            "find_uppercase_case_sensitive": find_uppercase_case_sensitive,
-            "find_uppercase_case_insensitive": find_uppercase_case_insensitive,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_two_deep_find_metadata_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("two-deep-find-{}", implementation.name()));
+    let mut observed = Observations::default();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
     fs::create_dir_all(paths.root.join("foo/bar")).unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_secs(1)).await;
     fs::write(paths.root.join("foo/bar/111"), b"111\n").unwrap();
 
-    wait_for_query_shape(
+    wait_for_names(
         &client,
         &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"foo".to_string())
-                && names.contains(&"foo/bar".to_string())
-                && names.contains(&"foo/bar/111".to_string())
-        },
+        &["foo", "foo/bar", "foo/bar/111"],
+        &[],
     )
     .await;
 
-    let file_find = normalize_single_find_stat_entry(
-        request_json(
-            &client,
-            vec![
-                json!("find"),
-                json!(watch_root.clone()),
-                json!("foo/bar/111"),
-            ],
-        )
-        .await,
+    observed.record(
+        "file_find",
+        normalize_single_find_stat_entry(
+            request_json(
+                &client,
+                vec![
+                    json!("find"),
+                    json!(watch_root.clone()),
+                    json!("foo/bar/111"),
+                ],
+            )
+            .await,
+        ),
     );
-    let dir_find = normalize_single_find_stat_entry(
-        request_json(
-            &client,
-            vec![json!("find"), json!(watch_root.clone()), json!("foo/bar")],
-        )
-        .await,
+    observed.record(
+        "dir_find",
+        normalize_single_find_stat_entry(
+            request_json(
+                &client,
+                vec![json!("find"), json!(watch_root.clone()), json!("foo/bar")],
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "file_find": file_find,
-            "dir_find": dir_find,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_empty_expression_deletion_scenario(
     implementation: Implementation,
 ) -> serde_json::Value {
     let paths = scenario_paths(&format!("empty-expression-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::write(paths.root.join("empty"), b"").unwrap();
     fs::write(paths.root.join("notempty"), b"foo").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let empty_files = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "empty_files",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"expression": "empty", "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let exists_before_delete = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    let exists_before_delete = observed.record(
+        "exists_before_delete",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"expression": "exists", "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
     let clock = exists_before_delete["clock"].clone();
 
@@ -8483,59 +5526,49 @@ async fn run_empty_expression_deletion_scenario(
     )
     .await;
 
-    let exists_after_delete = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "exists_after_delete",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"expression": "exists", "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let deleted_since = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "deleted_since",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "since": clock,
                     "expression": ["not", "exists"],
                     "fields": ["name"],
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "empty_files": empty_files,
-            "exists_before_delete": exists_before_delete,
-            "exists_after_delete": exists_after_delete,
-            "deleted_since": deleted_since,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_permission_denied_scenario(implementation: Implementation) -> serde_json::Value {
-    assert_ne!(
-        unsafe { libc::geteuid() },
-        0,
-        "PARITY_SKIP: permission-denied behavior requires a non-root user"
-    );
+    assert_not_root("permission-denied behavior");
 
     let paths = scenario_paths(&format!("permission-denied-{}", implementation.name()));
+    let mut observed = Observations::default();
     let denied_subdir = paths.root.join("subdir");
     fs::create_dir_all(&denied_subdir).unwrap();
     fs::write(paths.root.join("visible.txt"), b"visible\n").unwrap();
@@ -8551,36 +5584,33 @@ async fn run_permission_denied_scenario(implementation: Implementation) -> serde
     denied_root_perms.set_mode(0o000);
     fs::set_permissions(&denied_root, denied_root_perms).unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let exists_with_denied_subdir = normalize_permission_denied_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "exists_with_denied_subdir",
+        normalize_permission_denied_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"expression": "exists", "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let denied_root_watch = normalize_permission_denied_watch_error(
-        request_json(&client, vec![json!("watch"), json!(denied_root.clone())]).await,
+    observed.record(
+        "denied_root_watch",
+        normalize_permission_denied_watch_error(
+            request_json(&client, vec![json!("watch"), json!(denied_root.clone())]).await,
+        ),
     );
 
     let mut restored_subdir_perms = fs::metadata(&denied_subdir).unwrap().permissions();
@@ -8591,420 +5621,264 @@ async fn run_permission_denied_scenario(implementation: Implementation) -> serde
     restored_root_perms.set_mode(0o755);
     fs::set_permissions(&denied_root, restored_root_perms).unwrap();
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "exists_with_denied_subdir": exists_with_denied_subdir,
-            "denied_root_watch": denied_root_watch,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_fields_contract_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("fields-contract-{}", implementation.name()));
+    let mut observed = Observations::default();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
     fs::write(paths.root.join("a"), b"").unwrap();
     wait_for_name_in_query(&client, &watch_root, "a").await;
 
-    let fields_query = request_json(
+    let fields_query = query(
         &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
-            json!({
-                "fields": [
-                    "name",
-                    "exists",
-                    "new",
-                    "size",
-                    "mode",
-                    "uid",
-                    "gid",
-                    "mtime",
-                    "mtime_ms",
-                    "mtime_us",
-                    "mtime_ns",
-                    "mtime_f",
-                    "ctime",
-                    "ctime_ms",
-                    "ctime_us",
-                    "ctime_ns",
-                    "ctime_f",
-                    "ino",
-                    "dev",
-                    "nlink",
-                    "oclock",
-                    "cclock",
-                ],
-                "since": "n:foo",
-            }),
-        ],
+        &watch_root,
+        json!({
+            "fields": [
+                "name",
+                "exists",
+                "new",
+                "size",
+                "mode",
+                "uid",
+                "gid",
+                "mtime",
+                "mtime_ms",
+                "mtime_us",
+                "mtime_ns",
+                "mtime_f",
+                "ctime",
+                "ctime_ms",
+                "ctime_us",
+                "ctime_ns",
+                "ctime_f",
+                "ino",
+                "dev",
+                "nlink",
+                "oclock",
+                "cclock",
+            ],
+            "since": "n:foo",
+        }),
     )
     .await;
 
     let stat = fs::symlink_metadata(paths.root.join("a")).unwrap();
-    let normalized_fields = normalize_fields_contract_query(fields_query, &stat);
+    observed.record(
+        "fields_query",
+        normalize_fields_contract_query(fields_query, &stat),
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "fields_query": normalized_fields,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_type_expression_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("type-expression-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("subdir")).unwrap();
     fs::write(paths.root.join("foo.c"), b"foo\n").unwrap();
     fs::write(paths.root.join("subdir/bar.txt"), b"bar\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
-    wait_for_query_shape(
+    let watch_root = watch_path(&watch);
+    wait_for_names(
         &client,
         &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"foo.c".to_string())
-                && names.contains(&"subdir".to_string())
-                && names.contains(&"subdir/bar.txt".to_string())
-        },
+        &["foo.c", "subdir", "subdir/bar.txt"],
+        &[],
     )
     .await;
 
-    let type_file = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "type_file",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"expression": ["type", "f"], "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let type_dir = normalize_type_directory_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "type_dir",
+        normalize_type_directory_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"expression": ["type", "d"], "fields": ["name", "type"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let invalid_type = normalize_type_expression_error(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["type", "x"]}),
-            ],
-        )
-        .await,
-        "invalid type string 'x'",
+    observed.record(
+        "invalid_type",
+        normalize_error_contains(
+            query(&client, &watch_root, json!({"expression": ["type", "x"]})).await,
+            "invalid type string 'x'",
+        ),
     );
 
-    let missing_type_arg = normalize_type_expression_error(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": "type"}),
-            ],
-        )
-        .await,
-        "\"type\" term requires a type string parameter",
+    observed.record(
+        "missing_type_arg",
+        normalize_error_contains(
+            query(&client, &watch_root, json!({"expression": "type"})).await,
+            "\"type\" term requires a type string parameter",
+        ),
     );
 
-    let non_string_type_arg = normalize_type_expression_error(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["type", 123]}),
-            ],
-        )
-        .await,
-        "First parameter to \"type\" term must be a type string",
+    observed.record(
+        "non_string_type_arg",
+        normalize_error_contains(
+            query(&client, &watch_root, json!({"expression": ["type", 123]})).await,
+            "First parameter to \"type\" term must be a type string",
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "type_file": type_file,
-            "type_dir": type_dir,
-            "invalid_type": invalid_type,
-            "missing_type_arg": missing_type_arg,
-            "non_string_type_arg": non_string_type_arg,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_size_expression_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("size-expression-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::write(paths.root.join("empty"), b"").unwrap();
     fs::write(paths.root.join("notempty"), b"foo").unwrap();
     let one_k = fs::File::create(paths.root.join("1k")).unwrap();
     one_k.set_len(1024).unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"empty".to_string())
-                && names.contains(&"notempty".to_string())
-                && names.contains(&"1k".to_string())
-        },
-    )
-    .await;
+    let watch_root = watch_path(&watch);
+    wait_for_names(&client, &watch_root, &["empty", "notempty", "1k"], &[]).await;
 
-    let eq_zero = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["size", "eq", 0], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-    let ne_zero = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["size", "ne", 0], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-    let gt_zero = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["size", "gt", 0], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-    let gt_two = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["size", "gt", 2], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-    let ge_three = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["size", "ge", 3], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-    let gt_three = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["size", "gt", 3], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-    let le_three = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["size", "le", 3], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-    let lt_three = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["size", "lt", 3], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    for (label, spec) in [
+        (
+            "eq_zero",
+            json!({"expression": ["size", "eq", 0], "fields": ["name"]}),
+        ),
+        (
+            "ne_zero",
+            json!({"expression": ["size", "ne", 0], "fields": ["name"]}),
+        ),
+        (
+            "gt_zero",
+            json!({"expression": ["size", "gt", 0], "fields": ["name"]}),
+        ),
+        (
+            "gt_two",
+            json!({"expression": ["size", "gt", 2], "fields": ["name"]}),
+        ),
+        (
+            "ge_three",
+            json!({"expression": ["size", "ge", 3], "fields": ["name"]}),
+        ),
+        (
+            "gt_three",
+            json!({"expression": ["size", "gt", 3], "fields": ["name"]}),
+        ),
+        (
+            "le_three",
+            json!({"expression": ["size", "le", 3], "fields": ["name"]}),
+        ),
+        (
+            "lt_three",
+            json!({"expression": ["size", "lt", 3], "fields": ["name"]}),
+        ),
+    ] {
+        observed.record(
+            label,
+            normalize_name_query(query(&client, &watch_root, spec).await),
+        );
+    }
 
     fs::remove_file(paths.root.join("1k")).unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            !names.contains(&"1k".to_string())
-        },
-    )
-    .await;
+    wait_for_names(&client, &watch_root, &[], &["1k"]).await;
 
-    let removed_not_matched = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "removed_not_matched",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"expression": ["size", "gt", 100], "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "eq_zero": eq_zero,
-            "ne_zero": ne_zero,
-            "gt_zero": gt_zero,
-            "gt_two": gt_two,
-            "ge_three": ge_three,
-            "gt_three": gt_three,
-            "le_three": le_three,
-            "lt_three": lt_three,
-            "removed_not_matched": removed_not_matched,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_big_file_size_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("big-file-size-{}", implementation.name()));
+    let mut observed = Observations::default();
     let big = paths.root.join("big");
     let file = fs::File::create(&big).unwrap();
     file.set_len(1u64 << 31).unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
     wait_for_query_shape(
         &client,
@@ -9024,16 +5898,11 @@ async fn run_big_file_size_scenario(implementation: Implementation) -> serde_jso
     )
     .await;
 
-    let int32_overflow = summarize_big_file_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name", "size"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "int32_overflow",
+        summarize_big_file_query(
+            query(&client, &watch_root, json!({"fields": ["name", "size"]})).await,
+        ),
     );
 
     fs::OpenOptions::new()
@@ -9061,66 +5930,48 @@ async fn run_big_file_size_scenario(implementation: Implementation) -> serde_jso
     )
     .await;
 
-    let uint32_overflow = summarize_big_file_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name", "size"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "uint32_overflow",
+        summarize_big_file_query(
+            query(&client, &watch_root, json!({"fields": ["name", "size"]})).await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "int32_overflow": int32_overflow,
-            "uint32_overflow": uint32_overflow,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_big_query_payload_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("big-query-payload-{}", implementation.name()));
+    let mut observed = Observations::default();
     let big_sizes = [
         2 * 1024 * 1024 - 256,
         2 * 1024 * 1024 - 193,
         2 * 1024 * 1024 + 185,
     ];
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
     let mut big_queries = Vec::new();
     for size in big_sizes {
-        let response = request_json(
+        let response = query(
             &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["name", "a".repeat(size)], "fields": ["name"]}),
-            ],
+            &watch_root,
+            json!({"expression": ["name", "a".repeat(size)], "fields": ["name"]}),
         )
         .await;
         big_queries.push(summarize_big_query_response(size, response));
@@ -9128,270 +5979,170 @@ async fn run_big_query_payload_scenario(implementation: Implementation) -> serde
 
     let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "big_queries": big_queries,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("big_queries", json!(big_queries));
+    observed.record("shutdown_server", json!(shutdown));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_dirname_depth_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("dirname-depth-{}", implementation.name()));
+    let mut observed = Observations::default();
 
     for i in 0..5 {
         let istr = i.to_string();
-        fs::create_dir_all(paths.root.join(format!("{0}/{0}/{0}/{0}/{0}", istr))).unwrap();
+        fs::create_dir_all(
+            paths
+                .root
+                .join(format!("{istr}/{istr}/{istr}/{istr}/{istr}")),
+        )
+        .unwrap();
         fs::write(paths.root.join("a"), b"a\n").unwrap();
-        fs::write(paths.root.join(format!("{0}/a", istr)), b"a\n").unwrap();
-        fs::write(paths.root.join(format!("{0}a", istr)), b"a\n").unwrap();
-        fs::write(paths.root.join(format!("{0}/{0}/a", istr)), b"a\n").unwrap();
-        fs::write(paths.root.join(format!("{0}/{0}/{0}/a", istr)), b"a\n").unwrap();
-        fs::write(paths.root.join(format!("{0}/{0}/{0}/{0}/a", istr)), b"a\n").unwrap();
+        fs::write(paths.root.join(format!("{istr}/a")), b"a\n").unwrap();
+        fs::write(paths.root.join(format!("{istr}a")), b"a\n").unwrap();
+        fs::write(paths.root.join(format!("{istr}/{istr}/a")), b"a\n").unwrap();
+        fs::write(paths.root.join(format!("{istr}/{istr}/{istr}/a")), b"a\n").unwrap();
         fs::write(
-            paths.root.join(format!("{0}/{0}/{0}/{0}/{0}/a", istr)),
+            paths.root.join(format!("{istr}/{istr}/{istr}/{istr}/a")),
+            b"a\n",
+        )
+        .unwrap();
+        fs::write(
+            paths
+                .root
+                .join(format!("{istr}/{istr}/{istr}/{istr}/{istr}/a")),
             b"a\n",
         )
         .unwrap();
     }
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    wait_for_query_shape(
+    wait_for_names(
         &client,
         &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            names.contains(&"a".to_string())
-                && names.contains(&"0/0/0/0/0/a".to_string())
-                && names.contains(&"4/4/4/4/4/a".to_string())
-        },
+        &["a", "0/0/0/0/0/a", "4/4/4/4/4/a"],
+        &[],
     )
     .await;
 
-    let root_all = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", ""], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let root_gt_four = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "", ["depth", "gt", 4]], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let root_gt_three = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "", ["depth", "gt", 3]], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let zero_all = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "0"], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let one_all = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "1"], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let one_gt_zero = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "1", ["depth", "gt", 0]], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let one_gt_one = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "1", ["depth", "gt", 1]], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let one_gt_two = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "1", ["depth", "gt", 2]], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let one_gt_three = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "1", ["depth", "gt", 3]], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-    let one_gt_four = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["allof", ["dirname", "1", ["depth", "gt", 4]], ["name", "a"]],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
+    for (label, spec) in [
+        (
+            "root_all",
+            json!({
+                "expression": ["allof", ["dirname", ""], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "root_gt_four",
+            json!({
+                "expression": ["allof", ["dirname", "", ["depth", "gt", 4]], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "root_gt_three",
+            json!({
+                "expression": ["allof", ["dirname", "", ["depth", "gt", 3]], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "zero_all",
+            json!({
+                "expression": ["allof", ["dirname", "0"], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "one_all",
+            json!({
+                "expression": ["allof", ["dirname", "1"], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "one_gt_zero",
+            json!({
+                "expression": ["allof", ["dirname", "1", ["depth", "gt", 0]], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "one_gt_one",
+            json!({
+                "expression": ["allof", ["dirname", "1", ["depth", "gt", 1]], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "one_gt_two",
+            json!({
+                "expression": ["allof", ["dirname", "1", ["depth", "gt", 2]], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "one_gt_three",
+            json!({
+                "expression": ["allof", ["dirname", "1", ["depth", "gt", 3]], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "one_gt_four",
+            json!({
+                "expression": ["allof", ["dirname", "1", ["depth", "gt", 4]], ["name", "a"]],
+                "fields": ["name"],
+            }),
+        ),
+    ] {
+        observed.record(
+            label,
+            normalize_name_query(query(&client, &watch_root, spec).await),
+        );
+    }
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "root_all": root_all,
-            "root_gt_four": root_gt_four,
-            "root_gt_three": root_gt_three,
-            "zero_all": zero_all,
-            "one_all": one_all,
-            "one_gt_zero": one_gt_zero,
-            "one_gt_one": one_gt_one,
-            "one_gt_two": one_gt_two,
-            "one_gt_three": one_gt_three,
-            "one_gt_four": one_gt_four,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_remove_flow_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("remove-flow-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("one/two")).unwrap();
     fs::write(paths.root.join("one/onefile"), b"one\n").unwrap();
     fs::write(paths.root.join("one/two/twofile"), b"two\n").unwrap();
     fs::write(paths.root.join("top"), b"top\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let initial_listing = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let initial_listing =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::remove_dir_all(paths.root.join("one")).unwrap();
     wait_for_query_shape(
@@ -9410,17 +6161,8 @@ async fn run_remove_flow_scenario(implementation: Implementation) -> serde_json:
         },
     )
     .await;
-    let after_subtree_remove = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let after_subtree_remove =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::write(paths.root.join("one"), b"recreated\n").unwrap();
     wait_for_query_shape(
@@ -9439,17 +6181,8 @@ async fn run_remove_flow_scenario(implementation: Implementation) -> serde_json:
         },
     )
     .await;
-    let after_readd = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let after_readd =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::remove_file(paths.root.join("one")).unwrap();
     wait_for_query_shape(
@@ -9468,48 +6201,41 @@ async fn run_remove_flow_scenario(implementation: Implementation) -> serde_json:
         },
     )
     .await;
-    let after_remove_readded_file = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let after_remove_readded_file =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::remove_dir_all(&paths.root).unwrap();
     fs::create_dir_all(paths.root.join("notme")).unwrap();
-    let watch_list_after_root_replace = wait_for_watch_list(
-        implementation.bin(),
-        &paths.sock,
-        |roots| {
-            !roots
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .any(|root| root == watch_root.to_str().unwrap())
-        },
-        "watched root to be canceled after root replacement",
+    observed.record(
+        "watch_list_after_root_replace",
+        wait_for_watch_list(
+            implementation.bin(),
+            &paths.sock,
+            |roots| {
+                !roots
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .any(|root| root == watch_root.to_str().unwrap())
+            },
+            "watched root to be canceled after root replacement",
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "initial_listing": initial_listing,
-            "after_subtree_remove": after_subtree_remove,
-            "after_readd": after_readd,
-            "after_remove_readded_file": after_remove_readded_file,
-            "watch_list_after_root_replace": watch_list_after_root_replace,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("initial_listing", json!(initial_listing));
+    observed.record("after_subtree_remove", json!(after_subtree_remove));
+    observed.record("after_readd", json!(after_readd));
+    observed.record(
+        "after_remove_readded_file",
+        json!(after_remove_readded_file),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_glob_mutation_validation_scenario(
@@ -9519,636 +6245,396 @@ async fn run_glob_mutation_validation_scenario(
         "glob-mutation-validation-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("includes/second")).unwrap();
     fs::write(paths.root.join("includes/a.h"), b"a\n").unwrap();
     fs::write(paths.root.join("includes/b.h"), b"b\n").unwrap();
     fs::write(paths.root.join("includes/second/foo.h"), b"foo\n").unwrap();
     fs::write(paths.root.join("includes/second/bar.h"), b"bar\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let initial_one_level_glob = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "initial_one_level_glob",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"glob": ["*/*.h"], "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::remove_dir_all(paths.root.join("includes/second")).unwrap();
-    wait_for_query_shape(
+    wait_for_names(
         &client,
         &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            !names.contains(&"includes/second/foo.h".to_string())
-                && !names.contains(&"includes/second/bar.h".to_string())
-        },
+        &[],
+        &["includes/second/foo.h", "includes/second/bar.h"],
     )
     .await;
-    let after_nested_remove = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "after_nested_remove",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"glob": ["**/*.h", "**/**/*.h"], "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let one_level_after_nested_remove = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "one_level_after_nested_remove",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"glob": ["*/*.h"], "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::remove_file(paths.root.join("includes/a.h")).unwrap();
-    wait_for_query_shape(
-        &client,
-        &watch_root,
-        json!({"fields": ["name"], "sync_timeout": 60000}),
-        |response| {
-            let names = response["files"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|value| file_name(&value).map(str::to_string))
-                .collect::<Vec<_>>();
-            !names.contains(&"includes/a.h".to_string())
-        },
-    )
-    .await;
-    let one_level_after_unlink = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    wait_for_names(&client, &watch_root, &[], &["includes/a.h"]).await;
+    observed.record(
+        "one_level_after_unlink",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"glob": ["*/*.h"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let invalid_glob_member = normalize_glob_validation_error(
-        run_cli_json_command(
-            implementation.bin(),
-            &["-j", "--sockname", paths.sock.to_str().unwrap()],
-            format!(
-                "[\"query\",\"{}\",{{\"glob\":[12345]}}]",
-                watch_root.display()
             )
-            .as_bytes(),
+            .await,
         ),
-        "expected json string object",
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
-    drop(client);
-    daemon.wait(Duration::from_secs(5));
+    observed.record(
+        "invalid_glob_member",
+        normalize_error_contains(
+            run_json_command(
+                &implementation,
+                &paths,
+                format!(
+                    "[\"query\",\"{}\",{{\"glob\":[12345]}}]",
+                    watch_root.display()
+                )
+                .as_bytes(),
+            ),
+            "expected json string object",
+        ),
+    );
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "initial_one_level_glob": initial_one_level_glob,
-            "after_nested_remove": after_nested_remove,
-            "one_level_after_nested_remove": one_level_after_nested_remove,
-            "one_level_after_unlink": one_level_after_unlink,
-            "invalid_glob_member": invalid_glob_member,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
+    drop(client);
+    daemon.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_path_churn_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("path-churn-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("dir")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("dir/a"), b"dir-a\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
-
-    let initial_dir = normalize_name_query(
+    let watch_project = observed.record(
+        "watch_project",
         request_json(
             &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
+            vec![json!("watch-project"), json!(paths.root.clone())],
         )
         .await,
     );
+    let watch_root = watch_path(&watch_project);
+
+    let initial_dir =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::create_dir_all(paths.root.join("foo/bar")).unwrap();
     fs::write(paths.root.join("foo/222"), b"222\n").unwrap();
-    let remove_then_add_initial = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let remove_then_add_initial =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::remove_dir_all(paths.root.join("foo")).unwrap();
-    let after_remove = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let after_remove =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::create_dir_all(paths.root.join("foo")).unwrap();
     fs::write(paths.root.join("foo/222"), b"222\n").unwrap();
-    let after_readd = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let after_readd =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::create_dir_all(paths.root.join("alt")).unwrap();
     fs::write(paths.root.join("alt/a"), b"alt-a\n").unwrap();
     fs::rename(paths.root.join("dir"), paths.root.join("bye")).unwrap();
     fs::rename(paths.root.join("alt"), paths.root.join("dir")).unwrap();
-    let atomic_move = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let atomic_move =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
     fs::remove_dir_all(paths.root.join("dir")).unwrap();
     fs::create_dir_all(paths.root.join("dir")).unwrap();
     fs::write(paths.root.join("dir/a"), b"dir-a-2\n").unwrap();
-    let non_atomic_move = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
+    let non_atomic_move =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
+
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
     );
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "initial_dir": initial_dir,
-            "remove_then_add_initial": remove_then_add_initial,
-            "after_remove": after_remove,
-            "after_readd": after_readd,
-            "atomic_move": atomic_move,
-            "non_atomic_move": non_atomic_move,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("initial_dir", json!(initial_dir));
+    observed.record("remove_then_add_initial", json!(remove_then_add_initial));
+    observed.record("after_remove", json!(after_remove));
+    observed.record("after_readd", json!(after_readd));
+    observed.record("atomic_move", json!(atomic_move));
+    observed.record("non_atomic_move", json!(non_atomic_move));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_name_expression_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("query-name-expression-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("subdir")).unwrap();
     fs::write(paths.root.join("foo.c"), b"foo\n").unwrap();
     fs::write(paths.root.join("subdir/bar.txt"), b"bar\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
+    let watch_root = watch_path(&watch);
+
+    for (label, spec) in [
+        (
+            "iname_string",
+            json!({"expression": ["iname", "FOO.c"], "fields": ["name"]}),
+        ),
+        (
+            "iname_array",
+            json!({"expression": ["iname", ["FOO.c", "INVALID.txt"]], "fields": ["name"]}),
+        ),
+        (
+            "name_string",
+            json!({"expression": ["name", "foo.c"], "fields": ["name"]}),
+        ),
+        (
+            "name_array",
+            json!({"expression": ["name", ["foo.c", "invalid"]], "fields": ["name"]}),
+        ),
+        (
+            "name_wholename",
+            json!({"expression": ["name", "foo.c", "wholename"], "fields": ["name"]}),
+        ),
+        (
+            "name_wholename_miss",
+            json!({"expression": ["name", "bar.txt", "wholename"], "fields": ["name"]}),
+        ),
+        (
+            "name_relative_root_hit",
+            json!({
+                "expression": ["name", "bar.txt", "wholename"],
+                "relative_root": "subdir",
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "name_relative_root_miss",
+            json!({
+                "expression": ["name", "foo.c", "wholename"],
+                "relative_root": "subdir",
+                "fields": ["name"],
+            }),
+        ),
+    ] {
+        observed.record(
+            label,
+            normalize_name_query(query(&client, &watch_root, spec).await),
+        );
+    }
+
+    observed.record(
+        "malformed_name_expression",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"expression\":\"name\"}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
     );
 
-    let iname_string = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["iname", "FOO.c"], "fields": ["name"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "malformed_name_arity",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"expression\":[\"name\",\"one\",\"two\",\"three\"]}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
     );
 
-    let iname_array = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["iname", ["FOO.c", "INVALID.txt"]], "fields": ["name"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "invalid_name_arg2",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"expression\":[\"name\",2]}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
     );
 
-    let name_string = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["name", "foo.c"], "fields": ["name"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "invalid_name_arg3",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"expression\":[\"name\",\"one\",2]}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
     );
 
-    let name_array = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["name", ["foo.c", "invalid"]], "fields": ["name"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "invalid_name_scope",
+        normalize_error_presence(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"expression\":[\"name\",\"one\",\"invalid\"]}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
     );
 
-    let name_wholename = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["name", "foo.c", "wholename"], "fields": ["name"]}),
-            ],
-        )
-        .await,
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
     );
-
-    let name_wholename_miss = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["name", "bar.txt", "wholename"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let name_relative_root_hit = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["name", "bar.txt", "wholename"],
-                    "relative_root": "subdir",
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let name_relative_root_miss = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["name", "foo.c", "wholename"],
-                    "relative_root": "subdir",
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let malformed_name_expression = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"expression\":\"name\"}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
-
-    let malformed_name_arity = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"expression\":[\"name\",\"one\",\"two\",\"three\"]}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
-
-    let invalid_name_arg2 = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"expression\":[\"name\",2]}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
-
-    let invalid_name_arg3 = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"expression\":[\"name\",\"one\",2]}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
-
-    let invalid_name_scope = normalize_error_presence(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"expression\":[\"name\",\"one\",\"invalid\"]}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "iname_string": iname_string,
-            "iname_array": iname_array,
-            "name_string": name_string,
-            "name_array": name_array,
-            "name_wholename": name_wholename,
-            "name_wholename_miss": name_wholename_miss,
-            "name_relative_root_hit": name_relative_root_hit,
-            "name_relative_root_miss": name_relative_root_miss,
-            "malformed_name_expression": malformed_name_expression,
-            "malformed_name_arity": malformed_name_arity,
-            "invalid_name_arg2": invalid_name_arg2,
-            "invalid_name_arg3": invalid_name_arg3,
-            "invalid_name_scope": invalid_name_scope,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_match_expression_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("query-match-expression-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("foo")).unwrap();
     fs::write(paths.root.join("foo.c"), b"foo\n").unwrap();
     fs::write(paths.root.join("bar.txt"), b"bar\n").unwrap();
     fs::write(paths.root.join("foo/.bar.c"), b"dot\n").unwrap();
     fs::write(paths.root.join("foo/baz.c"), b"baz\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let match_basename = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["match", "*.c"], "fields": ["name"]}),
-            ],
-        )
-        .await,
+    for (label, spec) in [
+        (
+            "match_basename",
+            json!({"expression": ["match", "*.c"], "fields": ["name"]}),
+        ),
+        (
+            "match_wholename",
+            json!({"expression": ["match", "*.c", "wholename"], "fields": ["name"]}),
+        ),
+        (
+            "match_nested_wholename",
+            json!({"expression": ["match", "foo/*.c", "wholename"], "fields": ["name"]}),
+        ),
+        (
+            "match_recursive_wholename",
+            json!({"expression": ["match", "**/*.c", "wholename"], "fields": ["name"]}),
+        ),
+        (
+            "match_recursive_dotfiles",
+            json!({
+                "expression": ["match", "**/*.c", "wholename", {"includedotfiles": true}],
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "match_recursive_subdir",
+            json!({"expression": ["match", "foo/**/*.c", "wholename"], "fields": ["name"]}),
+        ),
+        (
+            "match_case_default",
+            json!({"expression": ["match", "FOO/*.c", "wholename"], "fields": ["name"]}),
+        ),
+        (
+            "match_case_sensitive_true",
+            json!({
+                "expression": ["match", "FOO/*.c", "wholename"],
+                "case_sensitive": true,
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "match_case_sensitive_false",
+            json!({
+                "expression": ["match", "FOO/*.c", "wholename"],
+                "case_sensitive": false,
+                "fields": ["name"],
+            }),
+        ),
+    ] {
+        observed.record(
+            label,
+            normalize_name_query(query(&client, &watch_root, spec).await),
+        );
+    }
+
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
     );
-
-    let match_wholename = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["match", "*.c", "wholename"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let match_nested_wholename = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["match", "foo/*.c", "wholename"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let match_recursive_wholename = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["match", "**/*.c", "wholename"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let match_recursive_dotfiles = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["match", "**/*.c", "wholename", {"includedotfiles": true}],
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let match_recursive_subdir = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["match", "foo/**/*.c", "wholename"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let match_case_default = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"expression": ["match", "FOO/*.c", "wholename"], "fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
-
-    let match_case_sensitive_true = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["match", "FOO/*.c", "wholename"],
-                    "case_sensitive": true,
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let match_case_sensitive_false = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "expression": ["match", "FOO/*.c", "wholename"],
-                    "case_sensitive": false,
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "match_basename": match_basename,
-            "match_wholename": match_wholename,
-            "match_nested_wholename": match_nested_wholename,
-            "match_recursive_wholename": match_recursive_wholename,
-            "match_recursive_dotfiles": match_recursive_dotfiles,
-            "match_recursive_subdir": match_recursive_subdir,
-            "match_case_default": match_case_default,
-            "match_case_sensitive_true": match_case_sensitive_true,
-            "match_case_sensitive_false": match_case_sensitive_false,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_option_validation_scenario(implementation: Implementation) -> serde_json::Value {
@@ -10156,74 +6642,71 @@ async fn run_query_option_validation_scenario(implementation: Implementation) ->
         "query-option-validation-{}",
         implementation.name()
     ));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("file.txt"), b"file\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
+    let watch_root = watch_path(&watch_project);
+
+    observed.record(
+        "invalid_sync_timeout",
+        normalize_error_message(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"sync_timeout\":-1}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
     );
 
-    let invalid_sync_timeout = normalize_error_message(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"sync_timeout\":-1}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
+    observed.record(
+        "invalid_lock_timeout",
+        normalize_error_message(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"lock_timeout\":-1}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
+    );
 
-    let invalid_lock_timeout = normalize_error_message(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"lock_timeout\":-1}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
+    observed.record(
+        "invalid_always_include_directories",
+        normalize_error_message(run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"always_include_directories\":1}}]",
+                watch_root.display()
+            )
+            .as_bytes(),
+        )),
+    );
 
-    let invalid_always_include_directories = normalize_error_message(run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            "[\"query\",\"{}\",{{\"fields\":[\"name\"],\"always_include_directories\":1}}]",
-            watch_root.display()
-        )
-        .as_bytes(),
-    ));
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "invalid_sync_timeout": invalid_sync_timeout,
-            "invalid_lock_timeout": invalid_lock_timeout,
-            "invalid_always_include_directories": invalid_always_include_directories,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_invalid_expression_scenario(
@@ -10233,50 +6716,34 @@ async fn run_query_invalid_expression_scenario(
         "query-invalid-expression-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     fs::write(paths.root.join("tracked.txt"), b"tracked\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let invalid_expr = normalize_error_message(run_cli_json_command(
-        implementation.bin(),
-        &[
-            "-j",
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-        ],
-        format!(
+    observed.record("invalid_expr", normalize_error_message(run_json_command(&implementation, &paths, format!(
             "[\"query\",\"{}\",{{\"expression\":[\"allof\",\"dont-implement-this-term\",[\"anyof\",[\"suffix\",\"apcarc\"]]]}}]",
             watch_root.display()
         )
         .as_bytes(),
-    ));
+    )));
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "invalid_expr": invalid_expr,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_exists_and_multislash_scenario(
@@ -10286,81 +6753,57 @@ async fn run_query_exists_and_multislash_scenario(
         "query-exists-multislash-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("foo/bar")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("tracked.txt"), b"tracked\n").unwrap();
     fs::write(paths.root.join("foo/bar/baz.txt"), b"tracked\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let exists_with_atime_fields = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    for (label, spec) in [
+        (
+            "exists_with_atime_fields",
             json!({
                 "fields": ["name", "atime", "atime_ms", "atime_us", "atime_ns", "atime_f"],
                 "path": [{"path": "tracked.txt", "depth": 0}],
                 "expression": "exists",
             }),
-        ],
-    )
-    .await;
-
-    let match_multislash = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+        ),
+        (
+            "match_multislash",
             json!({
                 "fields": ["name"],
                 "expression": ["match", "foo////bar//baz.txt", "wholename"],
             }),
-        ],
-    )
-    .await;
-
-    let glob_multislash = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+        ),
+        (
+            "glob_multislash",
             json!({
                 "fields": ["name"],
                 "glob": ["foo////bar//baz.txt"],
             }),
-        ],
-    )
-    .await;
+        ),
+    ] {
+        observed.record(label, query(&client, &watch_root, spec).await);
+    }
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "exists_with_atime_fields": exists_with_atime_fields,
-            "match_multislash": match_multislash,
-            "glob_multislash": glob_multislash,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_local_saved_state_config_validation_scenario(
@@ -10370,10 +6813,11 @@ async fn run_local_saved_state_config_validation_scenario(
         "local-saved-state-config-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     let storage = paths.base.join("saved-state");
     fs::create_dir_all(&paths.root).unwrap();
     fs::create_dir_all(&storage).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("base.txt"), b"base\n").unwrap();
 
     git_run(&paths.root, &["init", "-b", "main"]);
@@ -10386,327 +6830,271 @@ async fn run_local_saved_state_config_validation_scenario(
     git_run(&paths.root, &["commit", "-m", "base"]);
     git_run(&paths.root, &["checkout", "-b", "feature"]);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let watch_project = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "watch-project",
-            paths.root.to_str().unwrap(),
-        ],
+    let watch_project = observed.record(
+        "watch_project",
+        run_cli_json_request(
+            implementation.bin(),
+            &[
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "watch-project",
+                paths.root.to_str().unwrap(),
+            ],
+        ),
     );
     let watch_root = watch_project["watch"]
         .as_str()
         .expect("watch-project should report watch root");
 
-    let missing_local_storage_path = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
+    for (label, request) in [
+        (
+            "missing_local_storage_path",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let non_string_local_storage_path = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
-                                "local-storage-path": 7,
+            ]),
+        ),
+        (
+            "non_string_local_storage_path",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                    "local-storage-path": 7,
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let relative_local_storage_path = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
-                                "local-storage-path": "relative/cache",
+            ]),
+        ),
+        (
+            "relative_local_storage_path",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                    "local-storage-path": "relative/cache",
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let missing_project = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "local-storage-path": storage.display().to_string(),
+            ]),
+        ),
+        (
+            "missing_project",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "local-storage-path": storage.display().to_string(),
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let non_string_project = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": 5,
-                                "local-storage-path": storage.display().to_string(),
+            ]),
+        ),
+        (
+            "non_string_project",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": 5,
+                                    "local-storage-path": storage.display().to_string(),
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let absolute_project = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": paths.root.display().to_string(),
-                                "local-storage-path": storage.display().to_string(),
+            ]),
+        ),
+        (
+            "absolute_project",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": paths.root.display().to_string(),
+                                    "local-storage-path": storage.display().to_string(),
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let non_string_project_metadata = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
-                                "local-storage-path": storage.display().to_string(),
-                                "project-metadata": 5,
+            ]),
+        ),
+        (
+            "non_string_project_metadata",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                    "local-storage-path": storage.display().to_string(),
+                                    "project-metadata": 5,
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let string_max_commits = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
-                                "local-storage-path": storage.display().to_string(),
-                                "max-commits": "ten",
+            ]),
+        ),
+        (
+            "string_max_commits",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                    "local-storage-path": storage.display().to_string(),
+                                    "max-commits": "ten",
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let zero_max_commits = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
-                                "local-storage-path": storage.display().to_string(),
-                                "max-commits": 0,
+            ]),
+        ),
+        (
+            "zero_max_commits",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                    "local-storage-path": storage.display().to_string(),
+                                    "max-commits": 0,
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let valid_metadata_and_max_commits = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "expression": ["name", "base.txt", "wholename"],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
-                                "local-storage-path": storage.display().to_string(),
-                                "project-metadata": "meta",
-                                "max-commits": 1,
+            ]),
+        ),
+        (
+            "valid_metadata_and_max_commits",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "expression": ["name", "base.txt", "wholename"],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                    "local-storage-path": storage.display().to_string(),
+                                    "project-metadata": "meta",
+                                    "max-commits": 1,
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
+            ]),
+        ),
+    ] {
+        observed.record(label, run_json_request(&implementation, &paths, &request));
+    }
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
-    daemon.wait(Duration::from_secs(5));
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "missing_local_storage_path": missing_local_storage_path,
-            "non_string_local_storage_path": non_string_local_storage_path,
-            "relative_local_storage_path": relative_local_storage_path,
-            "missing_project": missing_project,
-            "non_string_project": non_string_project,
-            "absolute_project": absolute_project,
-            "non_string_project_metadata": non_string_project_metadata,
-            "string_max_commits": string_max_commits,
-            "zero_max_commits": zero_max_commits,
-            "valid_metadata_and_max_commits": valid_metadata_and_max_commits,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_watch_del_all_teardown_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("watch-del-all-teardown-{}", implementation.name()));
+    let mut observed = Observations::default();
     let other_root = paths.base.join("other-root");
     fs::create_dir_all(paths.root.join("src")).unwrap();
     fs::create_dir_all(other_root.join("lib")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
-    fs::write(other_root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
+    write_watchmanconfig(&other_root, b"{}\n");
     fs::write(paths.root.join("src/a.txt"), b"a\n").unwrap();
     fs::write(other_root.join("lib/b.txt"), b"b\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
@@ -10716,21 +7104,13 @@ async fn run_watch_del_all_teardown_scenario(implementation: Implementation) -> 
         &mut read_buffer,
         &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
     );
-    let watch_root = PathBuf::from(
-        watch_root["watch"]
-            .as_str()
-            .expect("watch-project should contain watch path"),
-    );
+    let watch_root = watch_path(&watch_root);
     let watch_other = socket_json_request(
         &mut stream,
         &mut read_buffer,
         &serde_json::to_vec(&json!(["watch-project", other_root.clone()])).unwrap(),
     );
-    let watch_other = PathBuf::from(
-        watch_other["watch"]
-            .as_str()
-            .expect("watch-project should contain watch path"),
-    );
+    let watch_other = watch_path(&watch_other);
 
     let subscribe_before = socket_json_request(
         &mut stream,
@@ -10747,44 +7127,65 @@ async fn run_watch_del_all_teardown_scenario(implementation: Implementation) -> 
             .unwrap_or(false)
     });
 
-    let trigger_before = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!([
-            "trigger",
-            watch_root.clone(),
-            {
-                "name": "teardown-trigger",
-                "command": ["/bin/true"],
-            }
-        ]))
-        .unwrap(),
+    observed.record(
+        "trigger_before",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!([
+                "trigger",
+                watch_root.clone(),
+                {
+                    "name": "teardown-trigger",
+                    "command": ["/bin/true"],
+                }
+            ]))
+            .unwrap(),
+        ),
     );
-    let trigger_list_before = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["trigger-list", watch_root.clone()])).unwrap(),
+    observed.record(
+        "trigger_list_before",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["trigger-list", watch_root.clone()])).unwrap(),
+        ),
     );
     let watch_list_before =
         socket_json_request(&mut stream, &mut read_buffer, br#"["watch-list"]"#);
 
-    let watch_del_all = socket_json_request(&mut stream, &mut read_buffer, br#"["watch-del-all"]"#);
-    let watch_list_after = socket_json_request(&mut stream, &mut read_buffer, br#"["watch-list"]"#);
-    let watch_del_after = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["watch-del", watch_root.clone()])).unwrap(),
+    observed.record(
+        "watch_del_all",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["watch-del-all"]"#),
+    );
+    observed.record(
+        "watch_list_after",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["watch-list"]"#),
+    );
+    observed.record(
+        "watch_del_after",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["watch-del", watch_root.clone()])).unwrap(),
+        ),
     );
 
-    let rewatch = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
+    observed.record(
+        "rewatch",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
+        ),
     );
-    let trigger_list_after_rewatch = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["trigger-list", watch_root.clone()])).unwrap(),
+    observed.record(
+        "trigger_list_after_rewatch",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["trigger-list", watch_root.clone()])).unwrap(),
+        ),
     );
     let subscribe_after = socket_json_request(
         &mut stream,
@@ -10801,30 +7202,36 @@ async fn run_watch_del_all_teardown_scenario(implementation: Implementation) -> 
             .unwrap_or(false)
     });
 
-    let shutdown = socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#);
+    observed.record(
+        "shutdown_server",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#),
+    );
     drop(stream);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_root": watch_root,
-            "watch_other": watch_other,
-            "subscribe_before": normalize_subscription_name(subscribe_before, "sub_teardown"),
-            "initial_before": normalize_subscription_name(initial_before, "sub_teardown"),
-            "trigger_before": trigger_before,
-            "trigger_list_before": trigger_list_before,
-            "watch_list_before": watch_list_before,
-            "watch_del_all": watch_del_all,
-            "watch_list_after": watch_list_after,
-            "watch_del_after": watch_del_after,
-            "rewatch": rewatch,
-            "trigger_list_after_rewatch": trigger_list_after_rewatch,
-            "subscribe_after": normalize_subscription_name(subscribe_after, "sub_teardown"),
-            "initial_after": normalize_subscription_name(initial_after, "sub_teardown"),
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("watch_root", json!(watch_root));
+    observed.record("watch_other", json!(watch_other));
+    observed.record(
+        "subscribe_before",
+        json!(normalize_subscription_name(
+            subscribe_before,
+            "sub_teardown"
+        )),
+    );
+    observed.record(
+        "initial_before",
+        json!(normalize_subscription_name(initial_before, "sub_teardown")),
+    );
+    observed.record("watch_list_before", json!(watch_list_before));
+    observed.record(
+        "subscribe_after",
+        json!(normalize_subscription_name(subscribe_after, "sub_teardown")),
+    );
+    observed.record(
+        "initial_after",
+        json!(normalize_subscription_name(initial_after, "sub_teardown")),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_trigger_definition_surface_scenario(
@@ -10834,154 +7241,154 @@ async fn run_trigger_definition_surface_scenario(
         "trigger-definition-surface-{}",
         implementation.name()
     ));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
-
-    let extended_trigger = normalize_trigger_response(
+    let watch_project = observed.record(
+        "watch_project",
         request_json(
             &client,
-            vec![
-                json!("trigger"),
-                json!(watch_root.clone()),
-                json!({
-                    "name": "extended-trigger",
-                    "command": ["/bin/true"],
-                    "expression": ["suffix", "txt"],
-                    "stdin": "/dev/null",
-                }),
-            ],
+            vec![json!("watch-project"), json!(paths.root.clone())],
         )
         .await,
     );
+    let watch_root = watch_path(&watch_project);
 
-    let simple_trigger = normalize_trigger_response(
-        request_json(
-            &client,
-            vec![
-                json!("trigger"),
-                json!(watch_root.clone()),
-                json!("legacy-trigger"),
-                json!("*.rs"),
-                json!("--"),
-                json!("echo"),
-                json!("ok"),
-            ],
-        )
-        .await,
+    observed.record(
+        "extended_trigger",
+        normalize_trigger_response(
+            request_json(
+                &client,
+                vec![
+                    json!("trigger"),
+                    json!(watch_root.clone()),
+                    json!({
+                        "name": "extended-trigger",
+                        "command": ["/bin/true"],
+                        "expression": ["suffix", "txt"],
+                        "stdin": "/dev/null",
+                    }),
+                ],
+            )
+            .await,
+        ),
     );
 
-    let trigger_list = normalize_trigger_list_subset(
-        request_json(
-            &client,
-            vec![json!("trigger-list"), json!(watch_root.clone())],
-        )
-        .await,
+    observed.record(
+        "simple_trigger",
+        normalize_trigger_response(
+            request_json(
+                &client,
+                vec![
+                    json!("trigger"),
+                    json!(watch_root.clone()),
+                    json!("legacy-trigger"),
+                    json!("*.rs"),
+                    json!("--"),
+                    json!("echo"),
+                    json!("ok"),
+                ],
+            )
+            .await,
+        ),
     );
 
-    let delete_legacy = normalize_trigger_delete_response(
-        request_json(
-            &client,
-            vec![
-                json!("trigger-del"),
-                json!(watch_root.clone()),
-                json!("legacy-trigger"),
-            ],
-        )
-        .await,
+    observed.record(
+        "trigger_list",
+        normalize_trigger_list_subset(
+            request_json(
+                &client,
+                vec![json!("trigger-list"), json!(watch_root.clone())],
+            )
+            .await,
+        ),
     );
 
-    let trigger_list_after_delete = normalize_trigger_list_subset(
-        request_json(
-            &client,
-            vec![json!("trigger-list"), json!(watch_root.clone())],
-        )
-        .await,
+    observed.record(
+        "delete_legacy",
+        normalize_trigger_delete_response(
+            request_json(
+                &client,
+                vec![
+                    json!("trigger-del"),
+                    json!(watch_root.clone()),
+                    json!("legacy-trigger"),
+                ],
+            )
+            .await,
+        ),
     );
 
-    let delete_extended = normalize_trigger_delete_response(
-        request_json(
-            &client,
-            vec![
-                json!("trigger-del"),
-                json!(watch_root.clone()),
-                json!("extended-trigger"),
-            ],
-        )
-        .await,
+    observed.record(
+        "trigger_list_after_delete",
+        normalize_trigger_list_subset(
+            request_json(
+                &client,
+                vec![json!("trigger-list"), json!(watch_root.clone())],
+            )
+            .await,
+        ),
     );
 
-    let trigger_list_after_all_delete = normalize_trigger_list_subset(
-        request_json(&client, vec![json!("trigger-list"), json!(watch_root)]).await,
+    observed.record(
+        "delete_extended",
+        normalize_trigger_delete_response(
+            request_json(
+                &client,
+                vec![
+                    json!("trigger-del"),
+                    json!(watch_root.clone()),
+                    json!("extended-trigger"),
+                ],
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "trigger_list_after_all_delete",
+        normalize_trigger_list_subset(
+            request_json(&client, vec![json!("trigger-list"), json!(watch_root)]).await,
+        ),
+    );
+
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "extended_trigger": extended_trigger,
-            "simple_trigger": simple_trigger,
-            "trigger_list": trigger_list,
-            "delete_legacy": delete_legacy,
-            "trigger_list_after_delete": trigger_list_after_delete,
-            "delete_extended": delete_extended,
-            "trigger_list_after_all_delete": trigger_list_after_all_delete,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_trigger_since_env_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("trigger-since-env-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("nested/existing.rs"), b"fn main() {}\n").unwrap();
 
     let output = paths.base.join("trigger-output.txt");
     let script = write_trigger_script(&paths.base, &output);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.join("nested"))],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.join("nested"))],
+        )
+        .await,
     );
+    let watch_root = watch_path(&watch_project);
 
     let trigger_create = request_json(
         &client,
@@ -10999,15 +7406,21 @@ async fn run_trigger_since_env_scenario(implementation: Implementation) -> serde
     .await;
 
     wait_for_file_contains(&paths.base.join("trigger-output.txt"), "since_set=");
-    let first_invocation = parse_trigger_since_lines(
-        &fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
+    observed.record(
+        "first_invocation",
+        parse_trigger_since_lines(
+            &fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
+        ),
     );
 
     fs::write(paths.root.join("nested/updated.rs"), b"fn updated() {}\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "nested/updated.rs").await;
     wait_for_file_contains(&paths.base.join("trigger-output.txt"), "since_set=true");
-    let all_invocations = parse_trigger_since_lines(
-        &fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
+    observed.record(
+        "all_invocations",
+        parse_trigger_since_lines(
+            &fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
+        ),
     );
 
     let trigger_delete = request_json(
@@ -11019,21 +7432,22 @@ async fn run_trigger_since_env_scenario(implementation: Implementation) -> serde
         ],
     )
     .await;
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "trigger_create": normalize_trigger_response(trigger_create),
-            "first_invocation": first_invocation,
-            "all_invocations": all_invocations,
-            "trigger_delete": normalize_trigger_delete_response(trigger_delete),
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "trigger_create",
+        json!(normalize_trigger_response(trigger_create)),
+    );
+    observed.record(
+        "trigger_delete",
+        json!(normalize_trigger_delete_response(trigger_delete)),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_trigger_registration_validation_scenario(
@@ -11043,53 +7457,42 @@ async fn run_trigger_registration_validation_scenario(
         "trigger-registration-validation-{}",
         implementation.name()
     ));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let not_enough_arguments = normalize_error_contains(
-        request_json(&client, vec![json!("trigger"), json!(watch_root.clone())]).await,
-        "not enough arguments",
-    );
-    let missing_command = normalize_error_contains(
-        request_json(
-            &client,
+    for (label, request, expected) in [
+        (
+            "not_enough_arguments",
+            vec![json!("trigger"), json!(watch_root.clone())],
+            "not enough arguments",
+        ),
+        (
+            "missing_command",
             vec![json!("trigger"), json!(watch_root.clone()), json!("oink")],
-        )
-        .await,
-        "no command was specified",
-    );
-    let missing_command_after_separator = normalize_error_contains(
-        request_json(
-            &client,
+            "no command was specified",
+        ),
+        (
+            "missing_command_after_separator",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!("oink"),
                 json!("--"),
             ],
-        )
-        .await,
-        "no command was specified",
-    );
-    let malformed_legacy_command = normalize_error_contains(
-        request_json(
-            &client,
+            "no command was specified",
+        ),
+        (
+            "malformed_legacy_command",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
@@ -11097,161 +7500,117 @@ async fn run_trigger_registration_validation_scenario(
                 json!("--"),
                 json!(123),
             ],
-        )
-        .await,
-        "failed to parse query: rule @ position 4 is not a string value",
-    );
-    let invalid_name_number = normalize_error_contains(
-        request_json(
-            &client,
+            "failed to parse query: rule @ position 4 is not a string value",
+        ),
+        (
+            "invalid_name_number",
             vec![json!("trigger"), json!(watch_root.clone()), json!(123)],
-        )
-        .await,
-        "invalid or missing name",
-    );
-    let invalid_name_array = normalize_error_contains(
-        request_json(
-            &client,
+            "invalid or missing name",
+        ),
+        (
+            "invalid_name_array",
             vec![json!("trigger"), json!(watch_root.clone()), json!([])],
-        )
-        .await,
-        "invalid or missing name",
-    );
-    let invalid_name_in_object = normalize_error_contains(
-        request_json(
-            &client,
+            "invalid or missing name",
+        ),
+        (
+            "invalid_name_in_object",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({"name": 123}),
             ],
-        )
-        .await,
-        "invalid or missing name",
-    );
-    let missing_command_array = normalize_error_contains(
-        request_json(
-            &client,
+            "invalid or missing name",
+        ),
+        (
+            "missing_command_array",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({"name": "oink"}),
             ],
-        )
-        .await,
-        "invalid command array",
-    );
-    let empty_command_array = normalize_error_contains(
-        request_json(
-            &client,
+            "invalid command array",
+        ),
+        (
+            "empty_command_array",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({"name": "oink", "command": []}),
             ],
-        )
-        .await,
-        "invalid command array",
-    );
-    let invalid_stdin_string = normalize_error_contains(
-        request_json(
-            &client,
+            "invalid command array",
+        ),
+        (
+            "invalid_stdin_string",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({"name": "oink", "command": ["cat"], "stdin": "lemon"}),
             ],
-        )
-        .await,
-        "invalid stdin value lemon",
-    );
-    let invalid_stdin_type = normalize_error_contains(
-        request_json(
-            &client,
+            "invalid stdin value lemon",
+        ),
+        (
+            "invalid_stdin_type",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({"name": "oink", "command": ["cat"], "stdin": 13}),
             ],
-        )
-        .await,
-        "invalid value for stdin",
-    );
-    let invalid_max_files = normalize_error_contains(
-        request_json(
-            &client,
+            "invalid value for stdin",
+        ),
+        (
+            "invalid_max_files",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({"name": "oink", "command": ["cat"], "max_files_stdin": -1}),
             ],
-        )
-        .await,
-        "max_files_stdin must be >= 0",
-    );
-    let invalid_stdout = normalize_error_contains(
-        request_json(
-            &client,
+            "max_files_stdin must be >= 0",
+        ),
+        (
+            "invalid_stdout",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({"name": "oink", "command": ["cat"], "stdout": "out"}),
             ],
-        )
-        .await,
-        "stdout: must be prefixed with either > or >>, got out",
-    );
-    let invalid_stderr = normalize_error_contains(
-        request_json(
-            &client,
+            "stdout: must be prefixed with either > or >>, got out",
+        ),
+        (
+            "invalid_stderr",
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({"name": "oink", "command": ["cat"], "stderr": "out"}),
             ],
-        )
-        .await,
-        "stderr: must be prefixed with either > or >>, got out",
+            "stderr: must be prefixed with either > or >>, got out",
+        ),
+    ] {
+        observed.record(
+            label,
+            normalize_error_contains(request_json(&client, request).await, expected),
+        );
+    }
+
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
     );
-
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "not_enough_arguments": not_enough_arguments,
-            "missing_command": missing_command,
-            "missing_command_after_separator": missing_command_after_separator,
-            "malformed_legacy_command": malformed_legacy_command,
-            "invalid_name_number": invalid_name_number,
-            "invalid_name_array": invalid_name_array,
-            "invalid_name_in_object": invalid_name_in_object,
-            "missing_command_array": missing_command_array,
-            "empty_command_array": empty_command_array,
-            "invalid_stdin_string": invalid_stdin_string,
-            "invalid_stdin_type": invalid_stdin_type,
-            "invalid_max_files": invalid_max_files,
-            "invalid_stdout": invalid_stdout,
-            "invalid_stderr": invalid_stderr,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_auth_drop_privs_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("auth-drop-privs-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("existing")).unwrap();
     fs::write(paths.root.join("existing/file.txt"), b"hello\n").unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     let alt_root = paths.base.join("alt-root");
     fs::create_dir_all(&alt_root).unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
@@ -11261,11 +7620,7 @@ async fn run_auth_drop_privs_scenario(implementation: Implementation) -> serde_j
         &mut read_buffer,
         &serde_json::to_vec(&json!(["watch", paths.root.clone()])).unwrap(),
     );
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
-    );
+    let watch_root = watch_path(&watch);
 
     let drop_privs = socket_json_request(&mut stream, &mut read_buffer, br#"["debug-drop-privs"]"#);
     let rewatch_existing = socket_json_request(
@@ -11298,73 +7653,79 @@ async fn run_auth_drop_privs_scenario(implementation: Implementation) -> serde_j
     );
 
     drop(stream);
-    let _ = daemon.child.kill();
-    daemon.wait(Duration::from_secs(5));
+    daemon.child.kill().expect("daemon should be killable");
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": summarize_absolute_root_watch_response(watch, Some(paths.root.as_path())),
-            "drop_privs": normalize_drop_privs(drop_privs),
-            "rewatch_existing": summarize_absolute_root_watch_response(
-                rewatch_existing,
-                Some(paths.root.as_path())
-            ),
-            "watch_new_root": normalize_error_presence(watch_new_root),
-            "watch_del": normalize_error_presence(watch_del),
-            "trigger": normalize_error_presence(trigger),
-        }),
-        &paths,
-    )
+    observed.record(
+        "watch",
+        json!(summarize_absolute_root_watch_response(
+            watch,
+            Some(paths.root.as_path())
+        )),
+    );
+    observed.record("drop_privs", json!(normalize_drop_privs(drop_privs)));
+    observed.record(
+        "rewatch_existing",
+        json!(summarize_absolute_root_watch_response(
+            rewatch_existing,
+            Some(paths.root.as_path())
+        )),
+    );
+    observed.record(
+        "watch_new_root",
+        json!(normalize_error_presence(watch_new_root)),
+    );
+    observed.record("watch_del", json!(normalize_error_presence(watch_del)));
+    observed.record("trigger", json!(normalize_error_presence(trigger)));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_trigger_contract_surface_scenario(
     implementation: Implementation,
 ) -> serde_json::Value {
     let paths = scenario_paths(&format!("trigger-contract-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("sub1/sub2")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
     let chdir_output = paths.base.join("trigger-chdir.txt");
     let chdir_script = write_contract_trigger_script(&paths.base);
     let overflow_output = paths.base.join("trigger-overflow.txt");
     let overflow_script = write_contract_trigger_script(&paths.base);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
+    let watch_root = watch_path(&watch_project);
 
-    let chdir_trigger = request_json(
-        &client,
-        vec![
-            json!("trigger"),
-            json!(watch_root.clone()),
-            json!({
-                "name": "contract-env",
-                "command": [chdir_script, chdir_output],
-                "expression": ["suffix", "txt"],
-                "relative_root": "sub1",
-                "chdir": "sub2",
-                "stdin": "/dev/null",
-            }),
-        ],
-    )
-    .await;
+    observed.record(
+        "chdir_trigger",
+        request_json(
+            &client,
+            vec![
+                json!("trigger"),
+                json!(watch_root.clone()),
+                json!({
+                    "name": "contract-env",
+                    "command": [chdir_script, chdir_output],
+                    "expression": ["suffix", "txt"],
+                    "relative_root": "sub1",
+                    "chdir": "sub2",
+                    "stdin": "/dev/null",
+                }),
+            ],
+        )
+        .await,
+    );
 
     fs::write(paths.root.join("sub1/new.txt"), b"hello\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "sub1/new.txt").await;
@@ -11372,23 +7733,26 @@ async fn run_trigger_contract_surface_scenario(
         &paths.base.join("trigger-chdir.txt"),
         "trigger=contract-env",
     );
-    let chdir_probe = parse_trigger_probe_output(&chdir_output);
+    observed.record("chdir_probe", parse_trigger_probe_output(&chdir_output));
 
-    let overflow_trigger = request_json(
-        &client,
-        vec![
-            json!("trigger"),
-            json!(watch_root.clone()),
-            json!({
-                "name": "contract-overflow",
-                "command": [overflow_script, overflow_output],
-                "expression": ["suffix", "txt"],
-                "stdin": ["name"],
-                "max_files_stdin": 2,
-            }),
-        ],
-    )
-    .await;
+    observed.record(
+        "overflow_trigger",
+        request_json(
+            &client,
+            vec![
+                json!("trigger"),
+                json!(watch_root.clone()),
+                json!({
+                    "name": "contract-overflow",
+                    "command": [overflow_script, overflow_output],
+                    "expression": ["suffix", "txt"],
+                    "stdin": ["name"],
+                    "max_files_stdin": 2,
+                }),
+            ],
+        )
+        .await,
+    );
 
     for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
         fs::write(paths.root.join(name), b"x\n").unwrap();
@@ -11398,48 +7762,42 @@ async fn run_trigger_contract_surface_scenario(
         &paths.base.join("trigger-overflow.txt"),
         "trigger=contract-overflow",
     );
-    let overflow_probe = summarize_trigger_overflow_probe(
-        parse_trigger_probe_output(&overflow_output),
-        &["a.txt", "b.txt", "c.txt", "d.txt"],
+    observed.record(
+        "overflow_probe",
+        summarize_trigger_overflow_probe(
+            parse_trigger_probe_output(&overflow_output),
+            &["a.txt", "b.txt", "c.txt", "d.txt"],
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "chdir_trigger": chdir_trigger,
-            "chdir_probe": chdir_probe,
-            "overflow_trigger": overflow_trigger,
-            "overflow_probe": overflow_probe,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_since_command_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("since-surface-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("changed.txt"), b"before\n").unwrap();
     fs::write(paths.root.join("changed.rs"), b"before\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap();
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
+    let client = connect_client(&implementation, &paths).await;
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
     let watch_root = PathBuf::from(watch_project["watch"].as_str().unwrap());
 
     let initial_clock = request_json(
@@ -11454,102 +7812,82 @@ async fn run_since_command_surface_scenario(implementation: Implementation) -> s
     wait_for_name_in_query(&client, &watch_root, "changed.txt").await;
     wait_for_name_in_query(&client, &watch_root, "changed.rs").await;
 
-    let since_null_clock = request_json(
-        &client,
-        vec![
-            json!("since"),
-            json!(watch_root.clone()),
-            json!("c:0:0:0:0"),
-        ],
-    )
-    .await;
-    let since_pattern = request_json(
-        &client,
-        vec![
-            json!("since"),
-            json!(watch_root.clone()),
-            initial_clock_value,
-            json!("*.txt"),
-        ],
-    )
-    .await;
-
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+    observed.record(
+        "since_null_clock",
+        request_json(
+            &client,
+            vec![
+                json!("since"),
+                json!(watch_root.clone()),
+                json!("c:0:0:0:0"),
+            ],
+        )
+        .await,
     );
-    daemon.wait(Duration::from_secs(5));
+    observed.record(
+        "since_pattern",
+        request_json(
+            &client,
+            vec![
+                json!("since"),
+                json!(watch_root.clone()),
+                initial_clock_value,
+                json!("*.txt"),
+            ],
+        )
+        .await,
+    );
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "since_null_clock": since_null_clock,
-            "since_pattern": since_pattern,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    daemon.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_since_fresh_instance_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("since-fresh-instance-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
+    let client = connect_client(&implementation, &paths).await;
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
     let watch_root = PathBuf::from(watch["watch"].as_str().unwrap());
 
     fs::write(paths.root.join("111"), b"one\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "111").await;
 
-    let initial_query = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"fields": ["name"]}),
-            ],
-        )
-        .await,
-    );
+    let initial_query =
+        normalize_name_query(query(&client, &watch_root, json!({"fields": ["name"]})).await);
 
-    let relative_clock_fresh = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "relative_clock_fresh",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": "c:0:1:0:1", "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     let pid = request_json(&client, vec![json!("get-pid")]).await["pid"]
         .as_i64()
         .expect("get-pid should return pid");
-    let old_style_clock_fresh = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "old_style_clock_fresh",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": format!("c:{pid}:1"), "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     let clock = request_json(
@@ -11567,70 +7905,54 @@ async fn run_since_fresh_instance_scenario(implementation: Implementation) -> se
         "clock should have upstream c:time:pid:root:ticks shape"
     );
 
-    let replaced_start_time = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "since": format!("c:0:{}:{}:{}", parts[2], parts[3], parts[4]),
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let replaced_pid = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "since": format!("c:{}:1:{}:{}", parts[1], parts[3], parts[4]),
-                    "fields": ["name"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let replaced_root_number_empty = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({
-                    "since": format!("c:{}:{}:0:{}", parts[1], parts[2], parts[4]),
-                    "fields": ["name"],
-                    "empty_on_fresh_instance": true,
-                }),
-            ],
-        )
-        .await,
-    );
+    for (label, spec) in [
+        (
+            "replaced_start_time",
+            json!({
+                "since": format!("c:0:{}:{}:{}", parts[2], parts[3], parts[4]),
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "replaced_pid",
+            json!({
+                "since": format!("c:{}:1:{}:{}", parts[1], parts[3], parts[4]),
+                "fields": ["name"],
+            }),
+        ),
+        (
+            "replaced_root_number_empty",
+            json!({
+                "since": format!("c:{}:{}:0:{}", parts[1], parts[2], parts[4]),
+                "fields": ["name"],
+                "empty_on_fresh_instance": true,
+            }),
+        ),
+    ] {
+        observed.record(
+            label,
+            normalize_name_query(query(&client, &watch_root, spec).await),
+        );
+    }
 
     fs::write(paths.root.join("222"), b"two\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "222").await;
 
-    let non_fresh_empty = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "non_fresh_empty",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "since": clock.clone(),
                     "fields": ["name"],
                     "empty_on_fresh_instance": true,
                     "sync_timeout": 60000,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::remove_file(paths.root.join("111")).unwrap();
@@ -11650,109 +7972,97 @@ async fn run_since_fresh_instance_scenario(implementation: Implementation) -> se
     )
     .await;
 
-    let deleted_omitted = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "deleted_omitted",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "since": "c:0:1:0:1",
                     "fields": ["name"],
                     "sync_timeout": 60000,
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "initial_query": initial_query,
-            "relative_clock_fresh": relative_clock_fresh,
-            "old_style_clock_fresh": old_style_clock_fresh,
-            "replaced_start_time": replaced_start_time,
-            "replaced_pid": replaced_pid,
-            "replaced_root_number_empty": replaced_root_number_empty,
-            "non_fresh_empty": non_fresh_empty,
-            "deleted_omitted": deleted_omitted,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("initial_query", json!(initial_query));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_named_cursor_contract_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("named-cursor-contract-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
     let watch_root = PathBuf::from(watch["watch"].as_str().unwrap());
 
-    let initial_fresh_cursor = normalize_name_new_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "initial_fresh_cursor",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": "n:testCursor", "fields": ["name", "new"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::write(paths.root.join("one"), b"one\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "one").await;
-    let first_touch = normalize_name_new_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "first_touch",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": "n:testCursor", "fields": ["name", "new"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let unchanged = normalize_name_new_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "unchanged",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": "n:testCursor", "fields": ["name", "new"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::write(paths.root.join("one"), b"one-again\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "one").await;
-    let second_touch = normalize_name_new_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "second_touch",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": "n:testCursor", "fields": ["name", "new"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::write(paths.root.join("two"), b"two\n").unwrap();
@@ -11777,16 +8087,16 @@ async fn run_named_cursor_contract_scenario(implementation: Implementation) -> s
         },
     )
     .await;
-    let fresh_cursor_omits_deleted = normalize_name_new_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    let fresh_cursor_omits_deleted = observed.record(
+        "fresh_cursor_omits_deleted",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": "n:testCursor2", "fields": ["name", "new", "exists"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::remove_file(paths.root.join("two")).unwrap();
@@ -11809,186 +8119,156 @@ async fn run_named_cursor_contract_scenario(implementation: Implementation) -> s
         },
     )
     .await;
-    let deleted_after_cursor = normalize_name_new_exists_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "deleted_after_cursor",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": "n:testCursor2", "fields": ["name", "new", "exists"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "initial_fresh_cursor": initial_fresh_cursor,
-            "first_touch": first_touch,
-            "unchanged": unchanged,
-            "second_touch": second_touch,
-            "fresh_cursor_omits_deleted": fresh_cursor_omits_deleted,
-            "deleted_after_cursor": deleted_after_cursor,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_recrawl_warning_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("query-recrawl-warning-{}", implementation.name()));
+    let mut observed = Observations::default();
     let suppressed_root = paths.base.join("suppressed-root");
     fs::create_dir_all(&paths.root).unwrap();
     fs::create_dir_all(&suppressed_root).unwrap();
     fs::write(paths.root.join("111"), b"one\n").unwrap();
-    fs::write(
-        suppressed_root.join(".watchmanconfig"),
-        br#"{"suppress_recrawl_warnings": true}"#,
-    )
-    .unwrap();
+    write_watchmanconfig(&suppressed_root, br#"{"suppress_recrawl_warnings": true}"#);
     fs::write(suppressed_root.join("111"), b"one\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
     let watch_root = PathBuf::from(watch["watch"].as_str().unwrap());
-    let initial = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
-            json!({"fields": ["name"]}),
-        ],
-    )
-    .await;
+    let initial = query(&client, &watch_root, json!({"fields": ["name"]})).await;
     let clock = initial["clock"].clone();
 
     fs::remove_file(paths.root.join("111")).unwrap();
-    let debug_recrawl = request_json(
-        &client,
-        vec![json!("debug-recrawl"), json!(watch_root.clone())],
-    )
-    .await;
-    fs::write(paths.root.join("222"), b"two\n").unwrap();
-    wait_for_name_in_query(&client, &watch_root, "222").await;
-    let recrawl_query = normalize_recrawl_warning_query(
+    observed.record(
+        "debug_recrawl",
         request_json(
             &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
-                json!({"since": clock, "fields": ["name"]}),
-            ],
+            vec![json!("debug-recrawl"), json!(watch_root.clone())],
         )
         .await,
     );
+    fs::write(paths.root.join("222"), b"two\n").unwrap();
+    wait_for_name_in_query(&client, &watch_root, "222").await;
+    observed.record(
+        "recrawl_query",
+        normalize_recrawl_warning_query(
+            query(
+                &client,
+                &watch_root,
+                json!({"since": clock, "fields": ["name"]}),
+            )
+            .await,
+        ),
+    );
 
-    let suppressed_watch = request_json(
-        &client,
-        vec![json!("watch"), json!(suppressed_root.clone())],
-    )
-    .await;
+    let suppressed_watch = observed.record(
+        "suppressed_watch",
+        request_json(
+            &client,
+            vec![json!("watch"), json!(suppressed_root.clone())],
+        )
+        .await,
+    );
     let suppressed_watch_root = PathBuf::from(suppressed_watch["watch"].as_str().unwrap());
-    let suppressed_initial = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(suppressed_watch_root.clone()),
-            json!({"fields": ["name"]}),
-        ],
-    )
-    .await;
+    let suppressed_initial =
+        query(&client, &suppressed_watch_root, json!({"fields": ["name"]})).await;
     let suppressed_clock = suppressed_initial["clock"].clone();
 
     fs::remove_file(suppressed_root.join("111")).unwrap();
-    let suppressed_debug_recrawl = request_json(
-        &client,
-        vec![json!("debug-recrawl"), json!(suppressed_watch_root.clone())],
-    )
-    .await;
-    fs::write(suppressed_root.join("222"), b"two\n").unwrap();
-    wait_for_name_in_query(&client, &suppressed_watch_root, "222").await;
-    let suppressed_query = normalize_recrawl_warning_query(
+    observed.record(
+        "suppressed_debug_recrawl",
         request_json(
             &client,
-            vec![
-                json!("query"),
-                json!(suppressed_watch_root.clone()),
-                json!({"since": suppressed_clock, "fields": ["name"]}),
-            ],
+            vec![json!("debug-recrawl"), json!(suppressed_watch_root.clone())],
         )
         .await,
     );
+    fs::write(suppressed_root.join("222"), b"two\n").unwrap();
+    wait_for_name_in_query(&client, &suppressed_watch_root, "222").await;
+    observed.record(
+        "suppressed_query",
+        normalize_recrawl_warning_query(
+            query(
+                &client,
+                &suppressed_watch_root,
+                json!({"since": suppressed_clock, "fields": ["name"]}),
+            )
+            .await,
+        ),
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "initial_query": normalize_recrawl_warning_query(initial),
-            "debug_recrawl": debug_recrawl,
-            "recrawl_query": recrawl_query,
-            "suppressed_watch": suppressed_watch,
-            "suppressed_initial_query": normalize_recrawl_warning_query(suppressed_initial),
-            "suppressed_debug_recrawl": suppressed_debug_recrawl,
-            "suppressed_query": suppressed_query,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "initial_query",
+        json!(normalize_recrawl_warning_query(initial)),
+    );
+    observed.record(
+        "suppressed_initial_query",
+        json!(normalize_recrawl_warning_query(suppressed_initial)),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_force_recrawl_recovery_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("force-recrawl-recovery-{}", implementation.name()));
+    let mut observed = Observations::default();
     let burst_dir = paths.root.join("foo");
     fs::create_dir_all(&burst_dir).unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
-    let watch_root = PathBuf::from(
-        watch["watch"]
-            .as_str()
-            .expect("watch response should contain watch path"),
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
     );
+    let watch_root = watch_path(&watch);
 
-    let initial_query = normalize_named_file_listing(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "initial_query",
+        normalize_named_file_listing(
+            query(
+                &client,
+                &watch_root,
                 json!({"fields": ["name"], "sync_timeout": 60000}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(daemon.child.id() as i32, libc::SIGSTOP);
-    }
+    signal_daemon(&daemon, Signal::SIGSTOP);
 
     let file_count = 20_000usize;
     let mut expected_names = Vec::with_capacity(file_count + 1);
@@ -11999,10 +8279,7 @@ async fn run_force_recrawl_recovery_scenario(implementation: Implementation) -> 
         expected_names.push(relative);
     }
 
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(daemon.child.id() as i32, libc::SIGCONT);
-    }
+    signal_daemon(&daemon, Signal::SIGCONT);
 
     wait_for_query_shape(
         &client,
@@ -12012,110 +8289,78 @@ async fn run_force_recrawl_recovery_scenario(implementation: Implementation) -> 
     )
     .await;
 
-    let after_resume_query = summarize_expected_named_listing(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "after_resume_query",
+        summarize_expected_named_listing(
+            query(
+                &client,
+                &watch_root,
                 json!({"fields": ["name"], "sync_timeout": 60000}),
-            ],
-        )
-        .await,
-        &expected_names,
+            )
+            .await,
+            &expected_names,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "initial_query": initial_query,
-            "after_resume_query": after_resume_query,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_request_id_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("request-id-{}", implementation.name()));
+    let mut observed = Observations::default();
     let mergebase_main = "1111111111111111111111111111111111111111";
     let log_request_id = "f13bd3bc02c27afe2413932c6fa6c4942b0574b3";
     let scm_request_id = "4c05a798ea1acc7c97b75e61fec5f640d90f8209";
 
     fs::create_dir_all(paths.root.join(".hg/watchman-shim")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("tracked.txt"), b"tracked\n").unwrap();
     write_fake_hg_mergebase(&paths.root, "main", mergebase_main);
     write_fake_hg_changed_files(&paths.root, mergebase_main, &["tracked.txt"]);
     touch_fake_hg_dirstate(&paths.root, "initial");
 
     let fake_hg = write_fake_hg_script(&paths.base);
-    let fake_hg_dir = fake_hg.parent().expect("fake hg should have a parent");
-    let inherited_path = std::env::var_os("PATH")
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let path_env = if inherited_path.is_empty() {
-        PathBuf::from(fake_hg_dir)
-    } else {
-        PathBuf::from(format!("{}:{inherited_path}", fake_hg_dir.display()))
-    };
-    let envs = [
-        ("PATH", path_env.as_path()),
-        ("EDEN_HG_BINARY", fake_hg.as_path()),
-    ];
+    let mut daemon = start_daemon_with_fake_hg(&implementation, &paths, &fake_hg);
 
-    let mut daemon = spawn_daemon_with_env(
-        &implementation,
-        &paths,
-        implementation.daemon_args(&paths),
-        &envs,
+    let client = connect_client(&implementation, &paths).await;
+
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
-    wait_for_socket(&mut daemon, &paths.sock);
+    let watch_root = watch_path(&watch_project);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
-
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    observed.record(
+        "log_level",
+        request_json(&client, vec![json!("log-level"), json!("debug")]).await,
     );
-
-    let log_level = request_json(&client, vec![json!("log-level"), json!("debug")]).await;
-    let log_query = request_json(
+    let log_query = query(
         &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
-            json!({"fields": ["name"], "since": "c:0:0", "request_id": log_request_id}),
-        ],
+        &watch_root,
+        json!({"fields": ["name"], "since": "c:0:0", "request_id": log_request_id}),
     )
     .await;
 
-    let scm_query = request_json(
+    let scm_query = query(
         &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
-            json!({
-                "fields": ["name"],
-                "request_id": scm_request_id,
-                "expression": ["not", ["anyof", ["name", ".hg"], ["dirname", ".hg"]]],
-                "since": {"scm": {"mergebase-with": "main"}},
-            }),
-        ],
+        &watch_root,
+        json!({
+            "fields": ["name"],
+            "request_id": scm_request_id,
+            "expression": ["not", ["anyof", ["name", ".hg"], ["dirname", ".hg"]]],
+            "since": {"scm": {"mergebase-with": "main"}},
+        }),
     )
     .await;
     let hg_request_ids = paths.root.join(".hg/watchman-shim/request-ids.log");
@@ -12128,106 +8373,78 @@ async fn run_request_id_surface_scenario(implementation: Implementation) -> serd
     let invalid_request_id =
         wait_for_socket_json_response(&paths.sock, invalid_request_id_request.as_bytes());
 
-    let _shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
+    let _shutdown = shutdown_via_cli(&implementation, &paths);
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "log_level": log_level,
-            "log_query": normalize_name_query(log_query),
-            "scm_query": normalize_name_query(scm_query),
-            "hg_request_id_seen": fs::read_to_string(&hg_request_ids)
-                .map(|contents| contents.contains(scm_request_id))
-                .unwrap_or(false),
-            "invalid_request_id": json!({
-                "has_error": invalid_request_id.get("error").is_some(),
-                "error_mentions_request_id": invalid_request_id
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|error| error.contains("'request_id' must be a string")),
-            }),
-        }),
-        &paths,
-    )
+    observed.record("log_query", json!(normalize_name_query(log_query)));
+    observed.record("scm_query", json!(normalize_name_query(scm_query)));
+    observed.record(
+        "hg_request_id_seen",
+        json!(
+            fs::read_to_string(&hg_request_ids)
+                .is_ok_and(|contents| contents.contains(scm_request_id))
+        ),
+    );
+    observed.record(
+        "invalid_request_id",
+        json!(json!({
+            "has_error": invalid_request_id.get("error").is_some(),
+            "error_mentions_request_id": invalid_request_id
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|error| error.contains("'request_id' must be a string")),
+        })),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_query_debug_cookie_surface_scenario(
     implementation: Implementation,
 ) -> serde_json::Value {
     let paths = scenario_paths(&format!("query-debug-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("tracked.txt"), b"tracked\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap();
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
+    let client = connect_client(&implementation, &paths).await;
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
     let watch_root = PathBuf::from(watch_project["watch"].as_str().unwrap());
 
-    let query_default = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
-            json!({"fields": ["name"]}),
-        ],
-    )
-    .await;
-    let query_sync_disabled = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
-            json!({"fields": ["name"], "sync_timeout": 0}),
-        ],
-    )
-    .await;
-
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+    observed.record(
+        "query_default",
+        query(&client, &watch_root, json!({"fields": ["name"]})).await,
     );
-    daemon.wait(Duration::from_secs(5));
+    observed.record(
+        "query_sync_disabled",
+        query(
+            &client,
+            &watch_root,
+            json!({"fields": ["name"], "sync_timeout": 0}),
+        )
+        .await,
+    );
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "query_default": query_default,
-            "query_sync_disabled": query_sync_disabled,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    daemon.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_git_always_include_directories_scope_scenario(
     implementation: Implementation,
 ) -> serde_json::Value {
     let paths = scenario_paths(&format!("git-always-include-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
 
     init_git_repo(&paths.root);
     git_run(&paths.root, &["checkout", "-b", "feature"]);
@@ -12236,66 +8453,56 @@ async fn run_git_always_include_directories_scope_scenario(
     git_run(&paths.root, &["add", "."]);
     git_run(&paths.root, &["commit", "-m", "add nested file"]);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let watch_project = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "watch-project",
-            paths.root.to_str().unwrap(),
-        ],
+    let watch_project = observed.record(
+        "watch_project",
+        run_cli_json_request(
+            implementation.bin(),
+            &[
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "watch-project",
+                paths.root.to_str().unwrap(),
+            ],
+        ),
     );
     let watch_root = watch_project["watch"]
         .as_str()
         .expect("watch-project response should contain watch path");
 
-    let response = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "expression": [
-                    "anyof",
-                    ["match", "adir", "basename"],
-                    ["dirname", "adir"],
-                ],
-                "fields": ["name", "type"],
-                "since": {"scm": {"mergebase-with": "main"}},
-                "sync_timeout": 0,
-                "always_include_directories": true,
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
+    observed.record(
+        "response",
+        run_json_request(
+            &implementation,
+            &paths,
+            &json!([
+                "query",
+                watch_root,
+                {
+                    "expression": [
+                        "anyof",
+                        ["match", "adir", "basename"],
+                        ["dirname", "adir"],
+                    ],
+                    "fields": ["name", "type"],
+                    "since": {"scm": {"mergebase-with": "main"}},
+                    "sync_timeout": 0,
+                    "always_include_directories": true,
+                }
+            ]),
+        ),
     );
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
-    daemon.wait(Duration::from_secs(5));
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "response": response,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_cli_request_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("cli-request-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
     fs::write(
         paths.root.join(".watchmanconfig"),
@@ -12305,143 +8512,174 @@ async fn run_cli_request_scenario(implementation: Implementation) -> serde_json:
     fs::write(paths.root.join("nested/existing.txt"), b"existing\n").unwrap();
     let missing_sock = paths.base.join("missing.sock");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let watch_project = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "watch-project",
-            paths.root.join("nested").to_str().unwrap(),
-        ],
+    observed.record(
+        "watch_project",
+        run_cli_json_request(
+            implementation.bin(),
+            &[
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "watch-project",
+                paths.root.join("nested").to_str().unwrap(),
+            ],
+        ),
     );
 
-    let get_config = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "get-config",
-            paths.root.to_str().unwrap(),
-        ],
+    observed.record(
+        "get_config",
+        run_cli_json_request(
+            implementation.bin(),
+            &[
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "get-config",
+                paths.root.to_str().unwrap(),
+            ],
+        ),
     );
 
-    let no_pretty_output = run_cli_raw_request(
-        implementation.bin(),
-        &[
-            "--no-pretty",
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "get-sockname",
-        ],
+    observed.record(
+        "no_pretty_output",
+        run_cli_raw_request(
+            implementation.bin(),
+            &[
+                "--no-pretty",
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "get-sockname",
+            ],
+        ),
     );
 
-    let server_encoding_json = run_cli_bser_request(
-        implementation.bin(),
-        &[
-            "--server-encoding",
-            "json",
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "--output-encoding",
-            "bser-v2",
-            "get-sockname",
-        ],
-        false,
+    observed.record(
+        "server_encoding_json",
+        run_cli_bser_request(
+            implementation.bin(),
+            &[
+                "--server-encoding",
+                "json",
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "--output-encoding",
+                "bser-v2",
+                "get-sockname",
+            ],
+            false,
+        ),
     );
 
-    let server_encoding_bser_v2 = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--server-encoding",
-            "bser-v2",
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "get-sockname",
-        ],
+    observed.record(
+        "server_encoding_bser_v2",
+        run_cli_json_request(
+            implementation.bin(),
+            &[
+                "--server-encoding",
+                "bser-v2",
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "get-sockname",
+            ],
+        ),
     );
 
     let bser_stdin_request = serde_bser::ser::serialize(Vec::new(), vec![json!("get-sockname")])
         .expect("BSER stdin request should serialize");
-    let json_command_bser_stdin = run_cli_bser_stdin_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        &bser_stdin_request,
+    observed.record(
+        "json_command_bser_stdin",
+        run_cli_bser_stdin_command(
+            implementation.bin(),
+            &["-j", "--sockname", paths.sock.to_str().unwrap()],
+            &bser_stdin_request,
+        ),
     );
 
-    let json_command = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        br#"["get-sockname"]"#,
+    observed.record(
+        "json_command",
+        run_json_command(&implementation, &paths, br#"["get-sockname"]"#),
     );
 
-    let no_spawn = run_cli_bser_request(
-        implementation.bin(),
-        &[
-            "--no-spawn",
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "--output-encoding",
-            "bser-v2",
-            "get-sockname",
-        ],
-        false,
+    observed.record(
+        "no_spawn",
+        run_cli_bser_request(
+            implementation.bin(),
+            &[
+                "--no-spawn",
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "--output-encoding",
+                "bser-v2",
+                "get-sockname",
+            ],
+            false,
+        ),
     );
 
-    let no_spawn_client_mode_query = run_cli_json_command(
-        implementation.bin(),
-        &[
-            "-j",
-            "--no-spawn",
-            "--sockname",
-            missing_sock.to_str().unwrap(),
-        ],
-        format!(
-            r#"["query","{}",{{"fields":["name"]}}]"#,
-            paths.root.display()
-        )
-        .as_bytes(),
+    observed.record(
+        "no_spawn_client_mode_query",
+        run_cli_json_command(
+            implementation.bin(),
+            &[
+                "-j",
+                "--no-spawn",
+                "--sockname",
+                missing_sock.to_str().unwrap(),
+            ],
+            format!(
+                r#"["query","{}",{{"fields":["name"]}}]"#,
+                paths.root.display()
+            )
+            .as_bytes(),
+        ),
     );
 
-    let no_local = run_cli_json_command_failure(
-        implementation.bin(),
-        &[
-            "-j",
-            "--no-spawn",
-            "--no-local",
-            "--sockname",
-            missing_sock.to_str().unwrap(),
-        ],
-        format!(
-            r#"["query","{}",{{"fields":["name"]}}]"#,
-            paths.root.display()
-        )
-        .as_bytes(),
+    observed.record(
+        "no_local",
+        run_cli_json_command_failure(
+            implementation.bin(),
+            &[
+                "-j",
+                "--no-spawn",
+                "--no-local",
+                "--sockname",
+                missing_sock.to_str().unwrap(),
+            ],
+            format!(
+                r#"["query","{}",{{"fields":["name"]}}]"#,
+                paths.root.display()
+            )
+            .as_bytes(),
+        ),
     );
 
-    let bser_v1 = run_cli_request_failure(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "--output-encoding",
-            "bser-v1",
-            "get-sockname",
-        ],
+    observed.record(
+        "bser_v1",
+        run_cli_request_failure(
+            implementation.bin(),
+            &[
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "--output-encoding",
+                "bser-v1",
+                "get-sockname",
+            ],
+        ),
     );
 
-    let bser_alias = run_cli_bser_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "--output-encoding",
-            "bser",
-            "get-sockname",
-        ],
-        true,
+    observed.record(
+        "bser_alias",
+        run_cli_bser_request(
+            implementation.bin(),
+            &[
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "--output-encoding",
+                "bser",
+                "get-sockname",
+            ],
+            true,
+        ),
     );
 
     let mut persistent = Command::new(implementation.bin())
@@ -12454,20 +8692,16 @@ async fn run_cli_request_scenario(implementation: Implementation) -> serde_json:
         .stdout(Stdio::piped())
         .spawn()
         .unwrap_or_else(|err| panic!("persistent CLI request failed to launch: {err}"));
-    std::thread::sleep(Duration::from_millis(250));
-    let persistent_running_before_shutdown = persistent
-        .try_wait()
-        .expect("persistent request wait should succeed")
-        .is_none();
-
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    observed.record(
+        "persistent_running_before_shutdown",
+        persistent
+            .try_wait()
+            .expect("persistent request wait should succeed")
+            .is_none(),
     );
+
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
     let persistent_output = persistent
         .wait_with_output()
         .expect("persistent CLI request should finish after shutdown");
@@ -12476,88 +8710,76 @@ async fn run_cli_request_scenario(implementation: Implementation) -> serde_json:
         "stdout": serde_json::from_slice::<serde_json::Value>(&persistent_output.stdout)
             .expect("persistent CLI output should decode as JSON"),
     });
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "get_config": get_config,
-            "no_pretty_output": no_pretty_output,
-            "server_encoding_json": server_encoding_json,
-            "server_encoding_bser_v2": server_encoding_bser_v2,
-            "json_command_bser_stdin": json_command_bser_stdin,
-            "json_command": json_command,
-            "no_spawn": no_spawn,
-            "no_spawn_client_mode_query": no_spawn_client_mode_query,
-            "no_local": no_local,
-            "bser_v1": bser_v1,
-            "bser_alias": bser_alias,
-            "persistent_running_before_shutdown": persistent_running_before_shutdown,
-            "persistent_output": persistent_output,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("persistent_output", json!(persistent_output));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_json_command_stdin_surface_scenario(
     implementation: Implementation,
 ) -> serde_json::Value {
     let paths = scenario_paths(&format!("json-command-stdin-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let sockname = paths.sock.to_str().unwrap();
     let args = ["-j", "--sockname", sockname];
 
-    let json_no_newline = summarize_sockname_response(run_cli_json_command(
-        implementation.bin(),
-        &args,
-        br#"["get-sockname"]"#,
-    ));
+    observed.record(
+        "json_no_newline",
+        summarize_sockname_response(run_cli_json_command(
+            implementation.bin(),
+            &args,
+            br#"["get-sockname"]"#,
+        )),
+    );
 
-    let json_with_newline = summarize_sockname_response(run_cli_json_command(
-        implementation.bin(),
-        &args,
-        b"[\"get-sockname\"]\n",
-    ));
+    observed.record(
+        "json_with_newline",
+        summarize_sockname_response(run_cli_json_command(
+            implementation.bin(),
+            &args,
+            b"[\"get-sockname\"]\n",
+        )),
+    );
 
-    let json_pretty = summarize_sockname_response(run_cli_json_command(
-        implementation.bin(),
-        &args,
-        b"[\n\"get-sockname\"\n]\n",
-    ));
+    observed.record(
+        "json_pretty",
+        summarize_sockname_response(run_cli_json_command(
+            implementation.bin(),
+            &args,
+            b"[\n\"get-sockname\"\n]\n",
+        )),
+    );
 
     let bser_stdin_request = serde_bser::ser::serialize(Vec::new(), vec![json!("get-sockname")])
         .expect("BSER stdin request should serialize");
-    let bser_input = summarize_bser_sockname_response(run_cli_bser_stdin_command(
-        implementation.bin(),
-        &args,
-        &bser_stdin_request,
-    ));
-
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &["--sockname", sockname, "shutdown-server"],
+    observed.record(
+        "bser_input",
+        summarize_bser_sockname_response(run_cli_bser_stdin_command(
+            implementation.bin(),
+            &args,
+            &bser_stdin_request,
+        )),
     );
-    daemon.wait(Duration::from_secs(5));
 
-    normalize_snapshot(
-        json!({
-            "json_no_newline": json_no_newline,
-            "json_with_newline": json_with_newline,
-            "json_pretty": json_pretty,
-            "bser_input": bser_input,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "shutdown_server",
+        run_cli_json_request(
+            implementation.bin(),
+            &["--sockname", sockname, "shutdown-server"],
+        ),
+    );
+    daemon.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_cli_autospawn_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("cli-autospawn-{}", implementation.name()));
+    let mut observed = Observations::default();
     prepare_socket_parent(&paths);
     let runtime_dir = paths
         .sock
@@ -12594,65 +8816,60 @@ async fn run_cli_autospawn_scenario(implementation: Implementation) -> serde_jso
     wait_for_file(&paths.sock);
     wait_for_daemon_ready_for_path(&paths.sock);
     wait_for_file(&paths.pid);
-    let pidfile = fs::read_to_string(&paths.pid).expect("pidfile should be readable");
-
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
+    observed.record(
+        "pidfile",
+        fs::read_to_string(&paths.pid).expect("pidfile should be readable"),
     );
 
-    normalize_snapshot(
-        json!({
-            "get_sockname": get_sockname,
-            "pidfile": pidfile,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+
+    observed.record("get_sockname", json!(get_sockname));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_short_alias_cli_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("short-alias-cli-{}", implementation.name()));
+    let mut observed = Observations::default();
 
-    let mut daemon = spawn_daemon_with_args(
+    let mut daemon = spawn_daemon_with(
         &implementation,
         &paths,
         implementation.short_alias_daemon_args(&paths),
+        &[],
     );
     wait_for_socket(&mut daemon, &paths.sock);
 
-    let get_sockname = run_cli_json_request(
-        implementation.bin(),
-        &["-U", paths.sock.to_str().unwrap(), "get-sockname"],
+    observed.record(
+        "get_sockname",
+        run_cli_json_request(
+            implementation.bin(),
+            &["-U", paths.sock.to_str().unwrap(), "get-sockname"],
+        ),
     );
 
-    let json_command = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "-U", paths.sock.to_str().unwrap()],
-        br#"["get-sockname"]"#,
+    observed.record(
+        "json_command",
+        run_cli_json_command(
+            implementation.bin(),
+            &["-j", "-U", paths.sock.to_str().unwrap()],
+            br#"["get-sockname"]"#,
+        ),
     );
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &["-U", paths.sock.to_str().unwrap(), "shutdown-server"],
+    observed.record(
+        "shutdown_server",
+        run_cli_json_request(
+            implementation.bin(),
+            &["-U", paths.sock.to_str().unwrap(), "shutdown-server"],
+        ),
     );
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "get_sockname": get_sockname,
-            "json_command": json_command,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
-fn run_version_flag_scenario(bin: &Path) -> serde_json::Value {
+async fn run_version_flag_scenario(implementation: Implementation) -> serde_json::Value {
+    let bin = implementation.bin();
     let long = Command::new(bin)
         .arg("--version")
         .output()
@@ -12686,7 +8903,8 @@ fn run_version_flag_scenario(bin: &Path) -> serde_json::Value {
     })
 }
 
-fn run_unknown_command_cli_scenario(bin: &Path) -> serde_json::Value {
+async fn run_unknown_command_cli_scenario(implementation: Implementation) -> serde_json::Value {
+    let bin = implementation.bin();
     let output = Command::new(bin)
         .arg("unknown-command")
         .output()
@@ -12713,18 +8931,16 @@ fn run_unknown_command_cli_scenario(bin: &Path) -> serde_json::Value {
 
 async fn run_since_relative_root_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("since-relative-root-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch = request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await;
+    let watch = observed.record(
+        "watch",
+        request_json(&client, vec![json!("watch"), json!(paths.root.clone())]).await,
+    );
     let watch_root = PathBuf::from(watch["watch"].as_str().unwrap());
     let clock = request_json(&client, vec![json!("clock"), json!(watch_root.clone())]).await;
     let clock_value = clock["clock"]
@@ -12753,34 +8969,34 @@ async fn run_since_relative_root_scenario(implementation: Implementation) -> ser
     fs::write(paths.root.join("subdir/foo"), b"foo\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "subdir/foo").await;
 
-    let before_clock_relative = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    let before_clock_relative = observed.record(
+        "before_clock_relative",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({"since": before_clock, "relative_root": "subdir", "fields": ["name"]}),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::write(paths.root.join("b"), b"b\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "b").await;
-    let outside_relative_root = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    let outside_relative_root = observed.record(
+        "outside_relative_root",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "since": before_clock_relative["clock"].clone(),
                     "relative_root": "subdir",
                     "fields": ["name"],
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     touch_path(&paths.root.join("subdir"));
@@ -12796,80 +9012,82 @@ async fn run_since_relative_root_scenario(implementation: Implementation) -> ser
         |response| {
             response["files"]
                 .as_array()
-                .is_some_and(|files| files.is_empty())
+                .is_some_and(std::vec::Vec::is_empty)
         },
     )
     .await;
-    let subdir_touch_no_delta = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    let subdir_touch_no_delta = observed.record(
+        "subdir_touch_no_delta",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "since": outside_relative_root["clock"].clone(),
                     "relative_root": "subdir",
                     "fields": ["name"],
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
     fs::create_dir_all(paths.root.join("subdir/dir2")).unwrap();
     fs::write(paths.root.join("subdir/dir2/bar"), b"bar\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "subdir/dir2/bar").await;
-    let inside_relative_root = normalize_name_query(
-        request_json(
-            &client,
-            vec![
-                json!("query"),
-                json!(watch_root.clone()),
+    observed.record(
+        "inside_relative_root",
+        normalize_name_query(
+            query(
+                &client,
+                &watch_root,
                 json!({
                     "since": subdir_touch_no_delta["clock"].clone(),
                     "relative_root": "subdir",
                     "fields": ["name"],
                 }),
-            ],
-        )
-        .await,
+            )
+            .await,
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch": watch,
-            "before_clock_relative": before_clock_relative,
-            "outside_relative_root": outside_relative_root,
-            "subdir_touch_no_delta": subdir_touch_no_delta,
-            "inside_relative_root": inside_relative_root,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_daemon_lifecycle_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("daemon-lifecycle-{}", implementation.name()));
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut observed = Observations::default();
+    let mut daemon = start_daemon(&implementation, &paths);
     wait_for_file(&paths.pid);
 
-    let pidfile = fs::read_to_string(&paths.pid).expect("pidfile should be readable");
+    observed.record(
+        "pidfile",
+        fs::read_to_string(&paths.pid).expect("pidfile should be readable"),
+    );
 
     let suppressed =
         wait_for_socket_json_response(&paths.sock, br#"["log","debug","startup-suppressed"]"#);
     let log_after_suppressed = fs::read_to_string(&paths.log).unwrap_or_default();
-    let set_level = wait_for_socket_json_response(&paths.sock, br#"["log-level","debug"]"#);
+    observed.record(
+        "runtime_log_level_response",
+        wait_for_socket_json_response(&paths.sock, br#"["log-level","debug"]"#),
+    );
     let enabled =
         wait_for_socket_json_response(&paths.sock, br#"["log","debug","enabled-after-update"]"#);
 
-    let get_pid = run_cli_json_request(
-        implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "get-pid"],
+    observed.record(
+        "get_pid",
+        run_cli_json_request(
+            implementation.bin(),
+            &["--sockname", paths.sock.to_str().unwrap(), "get-pid"],
+        ),
     );
 
     let shutdown = Command::new(implementation.bin())
@@ -12888,25 +9106,22 @@ async fn run_daemon_lifecycle_scenario(implementation: Implementation) -> serde_
     );
     let shutdown: serde_json::Value = serde_json::from_slice(&shutdown.stdout)
         .expect("daemon lifecycle shutdown JSON decode should succeed");
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "startup_status": 0,
-            "pidfile": pidfile,
-            "startup_log_suppressed_response": suppressed,
-            "startup_log_suppressed_absent": !log_after_suppressed.contains("startup-suppressed"),
-            "runtime_log_level_response": set_level,
-            "runtime_log_enabled_response": enabled,
-            "get_pid": get_pid,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("startup_status", json!(0));
+    observed.record("startup_log_suppressed_response", json!(suppressed));
+    observed.record(
+        "startup_log_suppressed_absent",
+        json!(!log_after_suppressed.contains("startup-suppressed")),
+    );
+    observed.record("runtime_log_enabled_response", json!(enabled));
+    observed.record("shutdown_server", json!(shutdown));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_inetd_lifecycle_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("inetd-lifecycle-{}", implementation.name()));
+    let mut observed = Observations::default();
     prepare_socket_parent(&paths);
     let runtime_dir = paths
         .sock
@@ -12917,14 +9132,14 @@ async fn run_inetd_lifecycle_scenario(implementation: Implementation) -> serde_j
     let listener = UnixListener::bind(&paths.sock).unwrap();
     fs::set_permissions(&paths.sock, fs::Permissions::from_mode(0o600))
         .expect("inherited listener should be owner-only");
-    let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
-    assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
-    let stdin_file = unsafe { fs::File::from_raw_fd(stdin_fd) };
+    let stdin_listener = listener
+        .try_clone()
+        .expect("inetd listener should be duplicable");
 
     let child = Command::new(implementation.bin())
         .args(implementation.inetd_daemon_args(&paths))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
-        .stdin(Stdio::from(stdin_file))
+        .stdin(Stdio::from(OwnedFd::from(stdin_listener)))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -12944,125 +9159,116 @@ async fn run_inetd_lifecycle_scenario(implementation: Implementation) -> serde_j
     drop(listener);
 
     wait_for_file(&paths.pid);
-    wait_for_daemon_ready(&mut daemon, &paths.sock);
+    wait_for_socket(&mut daemon, &paths.sock);
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
-    let get_sockname = socket_json_request(&mut stream, &mut read_buffer, br#"["get-sockname"]"#);
+    observed.record(
+        "get_sockname",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["get-sockname"]"#),
+    );
     drop(stream);
-    let shutdown = wait_for_socket_json_response(&paths.sock, br#"["shutdown-server"]"#);
-    daemon.wait(Duration::from_secs(5));
+    observed.record(
+        "shutdown_server",
+        wait_for_socket_json_response(&paths.sock, br#"["shutdown-server"]"#),
+    );
+    daemon.wait_for_shutdown();
 
-    let socket_exists_after_shutdown = paths.sock.exists();
+    observed.record("socket_exists_after_shutdown", paths.sock.exists());
 
-    let _ = fs::remove_file(&paths.sock);
-    let _ = fs::remove_dir_all(&runtime_dir);
-
-    normalize_snapshot(
-        json!({
-            "get_sockname": get_sockname,
-            "shutdown_server": shutdown,
-            "socket_exists_after_shutdown": socket_exists_after_shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_no_save_state_restart_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("no-save-state-restart-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("src")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
     let output = paths.base.join("trigger-output.txt");
     let script = write_trigger_script(&paths.base, &output);
 
     let mut first_args = implementation.daemon_args(&paths);
     first_args.push("--no-save-state".to_string());
-    let mut daemon = spawn_daemon_with_args(&implementation, &paths, first_args);
+    let mut daemon = spawn_daemon_with(&implementation, &paths, first_args, &[]);
     wait_for_socket(&mut daemon, &paths.sock);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
+    let watch_root = watch_path(&watch_project);
+
+    observed.record(
+        "trigger_create",
+        request_json(
+            &client,
+            vec![
+                json!("trigger"),
+                json!(watch_root.clone()),
+                json!({
+                    "name": "no-save-state-trigger",
+                    "command": [script, output],
+                    "append_files": true,
+                    "stdin": "NAME_PER_LINE",
+                    "expression": ["suffix", "txt"],
+                }),
+            ],
+        )
+        .await,
     );
 
-    let trigger_create = request_json(
-        &client,
-        vec![
-            json!("trigger"),
-            json!(watch_root.clone()),
-            json!({
-                "name": "no-save-state-trigger",
-                "command": [script, output],
-                "append_files": true,
-                "stdin": "NAME_PER_LINE",
-                "expression": ["suffix", "txt"],
-            }),
-        ],
-    )
-    .await;
-
-    let first_shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "first_shutdown",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    let statefile_absent_after_first_shutdown = !paths.state.exists();
+    observed.record(
+        "statefile_absent_after_first_shutdown",
+        !paths.state.exists(),
+    );
 
-    let mut restarted = spawn_daemon(&implementation, &paths);
-    wait_for_daemon_ready(&mut restarted, &paths.sock);
+    let mut restarted = start_daemon(&implementation, &paths);
 
-    let restarted_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} restarted client connect failed: {err}",
-                implementation.name()
-            )
-        });
+    let restarted_client = connect_named_client(&implementation, &paths, "restarted client").await;
 
-    let watch_list_after_restart = request_json(&restarted_client, vec![json!("watch-list")]).await;
-    let rewatch = request_json(
-        &restarted_client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let trigger_list_after_rewatch = request_json(
-        &restarted_client,
-        vec![json!("trigger-list"), json!(watch_root)],
-    )
-    .await;
+    observed.record(
+        "watch_list_after_restart",
+        request_json(&restarted_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "rewatch",
+        request_json(
+            &restarted_client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "trigger_list_after_rewatch",
+        request_json(
+            &restarted_client,
+            vec![json!("trigger-list"), json!(watch_root)],
+        )
+        .await,
+    );
 
-    let second_shutdown = request_json(&restarted_client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "second_shutdown",
+        request_json(&restarted_client, vec![json!("shutdown-server")]).await,
+    );
     drop(restarted_client);
-    restarted.wait(Duration::from_secs(5));
+    restarted.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "trigger_create": trigger_create,
-            "first_shutdown": first_shutdown,
-            "statefile_absent_after_first_shutdown": statefile_absent_after_first_shutdown,
-            "watch_list_after_restart": watch_list_after_restart,
-            "rewatch": rewatch,
-            "trigger_list_after_rewatch": trigger_list_after_rewatch,
-            "second_shutdown": second_shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_watch_del_no_save_state_persistence_scenario(
@@ -13072,121 +9278,107 @@ async fn run_watch_del_no_save_state_persistence_scenario(
         "watch-del-no-save-state-persistence-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("src")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut seeded = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut seeded, &paths.sock);
+    let mut seeded = start_daemon(&implementation, &paths);
 
-    let seeded_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} seeded client connect failed: {err}",
-                implementation.name()
-            )
-        });
+    let seeded_client = connect_named_client(&implementation, &paths, "seeded client").await;
 
-    let initial_watch_project = request_json(
-        &seeded_client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        initial_watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let initial_watch_project = observed.record(
+        "initial_watch_project",
+        request_json(
+            &seeded_client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
-    let initial_trigger_create = request_json(
-        &seeded_client,
-        vec![
-            json!("trigger"),
-            json!(watch_root.clone()),
-            json!({
-                "name": "persisted-watch-del-trigger",
-                "command": ["/bin/true"],
-            }),
-        ],
-    )
-    .await;
-    let initial_shutdown = request_json(&seeded_client, vec![json!("shutdown-server")]).await;
+    let watch_root = watch_path(&initial_watch_project);
+    observed.record(
+        "initial_trigger_create",
+        request_json(
+            &seeded_client,
+            vec![
+                json!("trigger"),
+                json!(watch_root.clone()),
+                json!({
+                    "name": "persisted-watch-del-trigger",
+                    "command": ["/bin/true"],
+                }),
+            ],
+        )
+        .await,
+    );
+    observed.record(
+        "initial_shutdown",
+        request_json(&seeded_client, vec![json!("shutdown-server")]).await,
+    );
     drop(seeded_client);
-    seeded.wait(Duration::from_secs(5));
+    seeded.wait_for_shutdown();
 
     let mut no_save_state_args = implementation.daemon_args(&paths);
     no_save_state_args.push("--no-save-state".to_string());
-    let mut transient = spawn_daemon_with_args(&implementation, &paths, no_save_state_args);
-    wait_for_daemon_ready(&mut transient, &paths.sock);
+    let mut transient = spawn_daemon_with(&implementation, &paths, no_save_state_args, &[]);
+    wait_for_socket(&mut transient, &paths.sock);
 
-    let transient_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} transient client connect failed: {err}",
-                implementation.name()
-            )
-        });
+    let transient_client = connect_named_client(&implementation, &paths, "transient client").await;
 
-    let watch_list_before_delete = request_json(&transient_client, vec![json!("watch-list")]).await;
-    let trigger_list_before_delete = request_json(
-        &transient_client,
-        vec![json!("trigger-list"), json!(watch_root.clone())],
-    )
-    .await;
-    let watch_del = request_json(
-        &transient_client,
-        vec![json!("watch-del"), json!(watch_root.clone())],
-    )
-    .await;
-    let watch_list_after_delete = request_json(&transient_client, vec![json!("watch-list")]).await;
-    let transient_shutdown = request_json(&transient_client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "watch_list_before_delete",
+        request_json(&transient_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "trigger_list_before_delete",
+        request_json(
+            &transient_client,
+            vec![json!("trigger-list"), json!(watch_root.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "watch_del",
+        request_json(
+            &transient_client,
+            vec![json!("watch-del"), json!(watch_root.clone())],
+        )
+        .await,
+    );
+    observed.record(
+        "watch_list_after_delete",
+        request_json(&transient_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "transient_shutdown",
+        request_json(&transient_client, vec![json!("shutdown-server")]).await,
+    );
     drop(transient_client);
-    transient.wait(Duration::from_secs(5));
+    transient.wait_for_shutdown();
 
-    let mut restarted = spawn_daemon(&implementation, &paths);
-    wait_for_daemon_ready(&mut restarted, &paths.sock);
+    let mut restarted = start_daemon(&implementation, &paths);
 
-    let restarted_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} restarted client connect failed: {err}",
-                implementation.name()
-            )
-        });
+    let restarted_client = connect_named_client(&implementation, &paths, "restarted client").await;
 
-    let watch_list_after_restart = request_json(&restarted_client, vec![json!("watch-list")]).await;
-    let trigger_list_after_restart = request_json(
-        &restarted_client,
-        vec![json!("trigger-list"), json!(watch_root)],
-    )
-    .await;
-    let final_shutdown = request_json(&restarted_client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "watch_list_after_restart",
+        request_json(&restarted_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "trigger_list_after_restart",
+        request_json(
+            &restarted_client,
+            vec![json!("trigger-list"), json!(watch_root)],
+        )
+        .await,
+    );
+    observed.record(
+        "final_shutdown",
+        request_json(&restarted_client, vec![json!("shutdown-server")]).await,
+    );
     drop(restarted_client);
-    restarted.wait(Duration::from_secs(5));
+    restarted.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "initial_watch_project": initial_watch_project,
-            "initial_trigger_create": initial_trigger_create,
-            "initial_shutdown": initial_shutdown,
-            "watch_list_before_delete": watch_list_before_delete,
-            "trigger_list_before_delete": trigger_list_before_delete,
-            "watch_del": watch_del,
-            "watch_list_after_delete": watch_list_after_delete,
-            "transient_shutdown": transient_shutdown,
-            "watch_list_after_restart": watch_list_after_restart,
-            "trigger_list_after_restart": trigger_list_after_restart,
-            "final_shutdown": final_shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_watch_del_all_no_save_state_persistence_scenario(
@@ -13196,166 +9388,153 @@ async fn run_watch_del_all_no_save_state_persistence_scenario(
         "watch-del-all-no-save-state-persistence-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     let other_root = paths.base.join("other-root");
     fs::create_dir_all(paths.root.join("src")).unwrap();
     fs::create_dir_all(other_root.join("lib")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
-    fs::write(other_root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
+    write_watchmanconfig(&other_root, b"{}\n");
 
-    let mut seeded = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut seeded, &paths.sock);
+    let mut seeded = start_daemon(&implementation, &paths);
 
-    let seeded_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} seeded client connect failed: {err}",
-                implementation.name()
-            )
-        });
+    let seeded_client = connect_named_client(&implementation, &paths, "seeded client").await;
 
-    let initial_watch_project = request_json(
-        &seeded_client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        initial_watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let initial_watch_project = observed.record(
+        "initial_watch_project",
+        request_json(
+            &seeded_client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
-    let other_watch_project = request_json(
-        &seeded_client,
-        vec![json!("watch-project"), json!(other_root.clone())],
-    )
-    .await;
-    let other_watch_root = PathBuf::from(
-        other_watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_root = watch_path(&initial_watch_project);
+    let other_watch_project = observed.record(
+        "other_watch_project",
+        request_json(
+            &seeded_client,
+            vec![json!("watch-project"), json!(other_root.clone())],
+        )
+        .await,
     );
+    let other_watch_root = watch_path(&other_watch_project);
 
-    let first_trigger_create = request_json(
-        &seeded_client,
-        vec![
-            json!("trigger"),
-            json!(watch_root.clone()),
-            json!({
-                "name": "persisted-watch-del-all-trigger-a",
-                "command": ["/bin/true"],
-            }),
-        ],
-    )
-    .await;
-    let second_trigger_create = request_json(
-        &seeded_client,
-        vec![
-            json!("trigger"),
-            json!(other_watch_root.clone()),
-            json!({
-                "name": "persisted-watch-del-all-trigger-b",
-                "command": ["/bin/true"],
-            }),
-        ],
-    )
-    .await;
-    let initial_shutdown = request_json(&seeded_client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "first_trigger_create",
+        request_json(
+            &seeded_client,
+            vec![
+                json!("trigger"),
+                json!(watch_root.clone()),
+                json!({
+                    "name": "persisted-watch-del-all-trigger-a",
+                    "command": ["/bin/true"],
+                }),
+            ],
+        )
+        .await,
+    );
+    observed.record(
+        "second_trigger_create",
+        request_json(
+            &seeded_client,
+            vec![
+                json!("trigger"),
+                json!(other_watch_root.clone()),
+                json!({
+                    "name": "persisted-watch-del-all-trigger-b",
+                    "command": ["/bin/true"],
+                }),
+            ],
+        )
+        .await,
+    );
+    observed.record(
+        "initial_shutdown",
+        request_json(&seeded_client, vec![json!("shutdown-server")]).await,
+    );
     drop(seeded_client);
-    seeded.wait(Duration::from_secs(5));
+    seeded.wait_for_shutdown();
 
     let mut no_save_state_args = implementation.daemon_args(&paths);
     no_save_state_args.push("--no-save-state".to_string());
-    let mut transient = spawn_daemon_with_args(&implementation, &paths, no_save_state_args);
-    wait_for_daemon_ready(&mut transient, &paths.sock);
+    let mut transient = spawn_daemon_with(&implementation, &paths, no_save_state_args, &[]);
+    wait_for_socket(&mut transient, &paths.sock);
 
-    let transient_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} transient client connect failed: {err}",
-                implementation.name()
-            )
-        });
+    let transient_client = connect_named_client(&implementation, &paths, "transient client").await;
 
-    let watch_list_before_delete = request_json(&transient_client, vec![json!("watch-list")]).await;
-    let watch_del_all = request_json(&transient_client, vec![json!("watch-del-all")]).await;
-    let watch_list_after_delete = request_json(&transient_client, vec![json!("watch-list")]).await;
-    let transient_shutdown = request_json(&transient_client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "watch_list_before_delete",
+        request_json(&transient_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "watch_del_all",
+        request_json(&transient_client, vec![json!("watch-del-all")]).await,
+    );
+    observed.record(
+        "watch_list_after_delete",
+        request_json(&transient_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "transient_shutdown",
+        request_json(&transient_client, vec![json!("shutdown-server")]).await,
+    );
     drop(transient_client);
-    transient.wait(Duration::from_secs(5));
+    transient.wait_for_shutdown();
 
-    let mut restarted = spawn_daemon(&implementation, &paths);
-    wait_for_daemon_ready(&mut restarted, &paths.sock);
+    let mut restarted = start_daemon(&implementation, &paths);
 
-    let restarted_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} restarted client connect failed: {err}",
-                implementation.name()
-            )
-        });
+    let restarted_client = connect_named_client(&implementation, &paths, "restarted client").await;
 
-    let watch_list_after_restart = request_json(&restarted_client, vec![json!("watch-list")]).await;
-    let trigger_list_after_restart = request_json(
-        &restarted_client,
-        vec![json!("trigger-list"), json!(watch_root)],
-    )
-    .await;
-    let other_trigger_list_after_restart = request_json(
-        &restarted_client,
-        vec![json!("trigger-list"), json!(other_watch_root)],
-    )
-    .await;
-    let final_shutdown = request_json(&restarted_client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "watch_list_after_restart",
+        request_json(&restarted_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "trigger_list_after_restart",
+        request_json(
+            &restarted_client,
+            vec![json!("trigger-list"), json!(watch_root)],
+        )
+        .await,
+    );
+    observed.record(
+        "other_trigger_list_after_restart",
+        request_json(
+            &restarted_client,
+            vec![json!("trigger-list"), json!(other_watch_root)],
+        )
+        .await,
+    );
+    observed.record(
+        "final_shutdown",
+        request_json(&restarted_client, vec![json!("shutdown-server")]).await,
+    );
     drop(restarted_client);
-    restarted.wait(Duration::from_secs(5));
+    restarted.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "initial_watch_project": initial_watch_project,
-            "other_watch_project": other_watch_project,
-            "first_trigger_create": first_trigger_create,
-            "second_trigger_create": second_trigger_create,
-            "initial_shutdown": initial_shutdown,
-            "watch_list_before_delete": watch_list_before_delete,
-            "watch_del_all": watch_del_all,
-            "watch_list_after_delete": watch_list_after_delete,
-            "transient_shutdown": transient_shutdown,
-            "watch_list_after_restart": watch_list_after_restart,
-            "trigger_list_after_restart": trigger_list_after_restart,
-            "other_trigger_list_after_restart": other_trigger_list_after_restart,
-            "final_shutdown": final_shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_error_surface_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("error-surface-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let unknown_command = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        br#"["unknown-command"]"#,
+    observed.record(
+        "unknown_command",
+        run_json_command(&implementation, &paths, br#"["unknown-command"]"#),
     );
 
-    let required_capability = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        br#"["version", {"required": ["cmd-unknown-capability"]}]"#,
+    observed.record(
+        "required_capability",
+        run_json_command(
+            &implementation,
+            &paths,
+            br#"["version", {"required": ["cmd-unknown-capability"]}]"#,
+        ),
     );
 
     let _watch_root = run_cli_json_request(
@@ -13368,24 +9547,30 @@ async fn run_error_surface_scenario(implementation: Implementation) -> serde_jso
         ],
     );
 
-    let malformed_query = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            r#"["query", "{}", {{"fields": ["name", "unknown_field"]}}]"#,
-            paths.root.display()
-        )
-        .as_bytes(),
+    observed.record(
+        "malformed_query",
+        run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                r#"["query", "{}", {{"fields": ["name", "unknown_field"]}}]"#,
+                paths.root.display()
+            )
+            .as_bytes(),
+        ),
     );
 
-    let unwatched_root = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            r#"["query", "{}", {{"fields": ["name"]}}]"#,
-            paths.root.join("nested").display()
-        )
-        .as_bytes(),
+    observed.record(
+        "unwatched_root",
+        run_json_command(
+            &implementation,
+            &paths,
+            format!(
+                r#"["query", "{}", {{"fields": ["name"]}}]"#,
+                paths.root.join("nested").display()
+            )
+            .as_bytes(),
+        ),
     );
 
     let malformed_bser_v1 =
@@ -13394,32 +9579,21 @@ async fn run_error_surface_scenario(implementation: Implementation) -> serde_jso
     let malformed_bser_v2 =
         run_socket_bser_command(&paths.sock, &[0, 2, 0, 0, 0, 0, 0x03, 1, 0xff], false);
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
-    daemon.wait(Duration::from_secs(5));
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "unknown_command": unknown_command,
-            "required_capability": required_capability,
-            "malformed_query": malformed_query,
-            "unwatched_root": unwatched_root,
-            "malformed_bser_v1": malformed_bser_v1,
-            "malformed_bser_v2": malformed_bser_v2,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record("malformed_bser_v1", json!(malformed_bser_v1));
+    observed.record("malformed_bser_v2", json!(malformed_bser_v2));
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_scm_saved_state_scenario(implementation: Implementation) -> serde_json::Value {
+    assert!(
+        git_available(),
+        "PARITY_SKIP: required SCM scenario needs git"
+    );
     let paths = scenario_paths(&format!("scm-saved-state-{}", implementation.name()));
+    let mut observed = Observations::default();
     let storage = paths.base.join("storage");
     fs::create_dir_all(&paths.root).unwrap();
     fs::create_dir_all(&storage).unwrap();
@@ -13453,224 +9627,191 @@ async fn run_scm_saved_state_scenario(implementation: Implementation) -> serde_j
     git_run(&paths.root, &["add", "."]);
     git_run(&paths.root, &["commit", "-m", "after"]);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let watch_project = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "watch-project",
-            paths.root.to_str().unwrap(),
-        ],
+    let watch_project = observed.record(
+        "watch_project",
+        run_cli_json_request(
+            implementation.bin(),
+            &[
+                "--sockname",
+                paths.sock.to_str().unwrap(),
+                "watch-project",
+                paths.root.to_str().unwrap(),
+            ],
+        ),
     );
     let watch_root = watch_project["watch"].as_str().unwrap().to_string();
 
-    let scm_query = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            r#"["query", "{}", {{"fields": ["name"], "since": {{"scm": {{"mergebase-with": "main"}}}}}}]"#,
-            watch_root
+    let scm_query = observed.record("scm_query", run_json_command(&implementation, &paths, format!(
+            r#"["query", "{watch_root}", {{"fields": ["name"], "since": {{"scm": {{"mergebase-with": "main"}}}}}}]"#
         )
         .as_bytes(),
-    );
+    ));
 
-    let always_include_directories_git = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "expression": [
-                    "anyof",
-                    ["match", "a", "basename"],
-                    ["dirname", "a"],
-                ],
-                "fields": ["name", "type"],
-                "since": {"scm": {"mergebase-with": "main"}},
-                "always_include_directories": true,
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
+    observed.record(
+        "always_include_directories_git",
+        run_json_request(
+            &implementation,
+            &paths,
+            &json!([
+                "query",
+                watch_root,
+                {
+                    "expression": [
+                        "anyof",
+                        ["match", "a", "basename"],
+                        ["dirname", "a"],
+                    ],
+                    "fields": ["name", "type"],
+                    "since": {"scm": {"mergebase-with": "main"}},
+                    "always_include_directories": true,
+                }
+            ]),
+        ),
     );
 
     fs::write(paths.root.join("working.txt"), b"working\n").unwrap();
-    let fat_clock_followup = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
-                "since": scm_query["clock"].clone(),
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
+    let fat_clock_followup = observed.record(
+        "fat_clock_followup",
+        run_json_request(
+            &implementation,
+            &paths,
+            &json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
+                    "since": scm_query["clock"].clone(),
+                }
+            ]),
+        ),
     );
 
     git_run(&paths.root, &["checkout", "-f", "feature1"]);
-    let fat_clock_mergebase_change = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
-                "since": fat_clock_followup["clock"].clone(),
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-
-    let saved_state_hit = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
-                                "local-storage-path": storage.display().to_string(),
+    for (label, request) in [
+        (
+            "fat_clock_mergebase_change",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
+                    "since": fat_clock_followup["clock"].clone(),
+                }
+            ]),
+        ),
+        (
+            "saved_state_hit",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                    "local-storage-path": storage.display().to_string(),
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
-    let saved_state_hit_omit_changed_files = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "omit_changed_files": true,
-                "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "demo",
-                                "local-storage-path": storage.display().to_string(),
+            ]),
+        ),
+        (
+            "saved_state_hit_omit_changed_files",
+            json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "omit_changed_files": true,
+                    "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "demo",
+                                    "local-storage-path": storage.display().to_string(),
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
-    );
+            ]),
+        ),
+    ] {
+        observed.record(label, run_json_request(&implementation, &paths, &request));
+    }
 
-    let deleted_generator = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
-            r#"["query", "{}", {{"fields": ["name"], "path": ["unmatched"], "since": {{"scm": {{"mergebase-with": "main"}}}}}}]"#,
-            watch_root
+    observed.record("deleted_generator", run_json_command(&implementation, &paths, format!(
+            r#"["query", "{watch_root}", {{"fields": ["name"], "path": ["unmatched"], "since": {{"scm": {{"mergebase-with": "main"}}}}}}]"#
         )
         .as_bytes(),
-    );
+    ));
 
-    let saved_state_miss = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        format!(
+    observed.record("saved_state_miss", run_json_command(&implementation, &paths, format!(
             r#"["query", "{}", {{"fields": ["name"], "expression": ["name", "base.txt", "wholename"], "since": {{"scm": {{"mergebase-with": "main", "saved-state": {{"storage": "local", "config": {{"project": "missing", "local-storage-path": "{}"}}}}}}}}}}]"#,
             watch_root,
             storage.display()
         )
         .as_bytes(),
-    );
+    ));
 
-    let fail_if_no_saved_state = run_cli_json_command(
-        implementation.bin(),
-        &["-j", "--sockname", paths.sock.to_str().unwrap()],
-        serde_json::to_vec(&json!([
-            "query",
-            watch_root,
-            {
-                "fields": ["name"],
-                "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
-                "fail_if_no_saved_state": true,
-                "since": {
-                    "scm": {
-                        "mergebase-with": "main",
-                        "saved-state": {
-                            "storage": "local",
-                            "config": {
-                                "project": "missing",
-                                "local-storage-path": storage.display().to_string(),
+    observed.record(
+        "fail_if_no_saved_state",
+        run_json_request(
+            &implementation,
+            &paths,
+            &json!([
+                "query",
+                watch_root,
+                {
+                    "fields": ["name"],
+                    "expression": ["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]],
+                    "fail_if_no_saved_state": true,
+                    "since": {
+                        "scm": {
+                            "mergebase-with": "main",
+                            "saved-state": {
+                                "storage": "local",
+                                "config": {
+                                    "project": "missing",
+                                    "local-storage-path": storage.display().to_string(),
+                                }
                             }
                         }
                     }
                 }
-            }
-        ]))
-        .unwrap()
-        .as_slice(),
+            ]),
+        ),
     );
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
-    daemon.wait(Duration::from_secs(5));
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "scm_query": scm_query,
-            "always_include_directories_git": always_include_directories_git,
-            "fat_clock_followup": fat_clock_followup,
-            "fat_clock_mergebase_change": fat_clock_mergebase_change,
-            "saved_state_hit": saved_state_hit,
-            "saved_state_hit_omit_changed_files": saved_state_hit_omit_changed_files,
-            "deleted_generator": deleted_generator,
-            "saved_state_miss": saved_state_miss,
-            "fail_if_no_saved_state": fail_if_no_saved_state,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_hg_scm_query_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("hg-scm-query-{}", implementation.name()));
+    let mut observed = Observations::default();
     let mergebase_main = "1111111111111111111111111111111111111111";
     let mergebase_rebased = "2222222222222222222222222222222222222222";
 
     fs::create_dir_all(paths.root.join(".hg/watchman-shim")).unwrap();
     fs::create_dir_all(paths.root.join("a/b/c")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("a/b/c/f1"), b"f1\n").unwrap();
 
     write_fake_hg_mergebase(&paths.root, "main", mergebase_main);
@@ -13678,64 +9819,39 @@ async fn run_hg_scm_query_scenario(implementation: Implementation) -> serde_json
     touch_fake_hg_dirstate(&paths.root, "initial");
 
     let fake_hg = write_fake_hg_script(&paths.base);
-    let fake_hg_dir = fake_hg.parent().expect("fake hg should have a parent");
-    let inherited_path = std::env::var_os("PATH")
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let path_env = if inherited_path.is_empty() {
-        PathBuf::from(fake_hg_dir)
-    } else {
-        PathBuf::from(format!("{}:{inherited_path}", fake_hg_dir.display()))
-    };
-    let envs = [
-        ("PATH", path_env.as_path()),
-        ("EDEN_HG_BINARY", fake_hg.as_path()),
-    ];
+    let mut daemon = start_daemon_with_fake_hg(&implementation, &paths, &fake_hg);
 
-    let mut daemon = spawn_daemon_with_env(
-        &implementation,
-        &paths,
-        implementation.daemon_args(&paths),
-        &envs,
+    let client = connect_client(&implementation, &paths).await;
+
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
-    wait_for_socket(&mut daemon, &paths.sock);
+    let watch_root = watch_path(&watch_project);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
-
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
-
-    let scm_query = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    let scm_query = observed.record(
+        "scm_query",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name"],
                 "expression": ["not", ["anyof", ["name", ".hg"], ["dirname", ".hg"]]],
                 "since": {"scm": {"mergebase-with": "main"}},
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
-    let always_include_directories_hg = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    observed.record(
+        "always_include_directories_hg",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "expression": [
                     "anyof",
@@ -13746,68 +9862,62 @@ async fn run_hg_scm_query_scenario(implementation: Implementation) -> serde_json
                 "since": {"scm": {"mergebase-with": "main"}},
                 "always_include_directories": true,
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
     fs::write(paths.root.join("working.txt"), b"working\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "working.txt").await;
-    let fat_clock_followup = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    let fat_clock_followup = observed.record(
+        "fat_clock_followup",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name"],
                 "expression": ["not", ["anyof", ["name", ".hg"], ["dirname", ".hg"]]],
                 "since": scm_query["clock"].clone(),
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
     write_fake_hg_mergebase(&paths.root, "main", mergebase_rebased);
     write_fake_hg_changed_files(&paths.root, mergebase_rebased, &["rebased.txt"]);
     fs::write(paths.root.join("rebased.txt"), b"rebased\n").unwrap();
     touch_fake_hg_dirstate(&paths.root, "rebased");
     wait_for_name_in_query(&client, &watch_root, "rebased.txt").await;
-    let fat_clock_mergebase_change = request_json(
-        &client,
-        vec![
-            json!("query"),
-            json!(watch_root.clone()),
+    observed.record(
+        "fat_clock_mergebase_change",
+        query(
+            &client,
+            &watch_root,
             json!({
                 "fields": ["name"],
                 "expression": ["not", ["anyof", ["name", ".hg"], ["dirname", ".hg"]]],
                 "since": fat_clock_followup["clock"].clone(),
             }),
-        ],
-    )
-    .await;
+        )
+        .await,
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "scm_query": scm_query,
-            "always_include_directories_hg": always_include_directories_hg,
-            "fat_clock_followup": fat_clock_followup,
-            "fat_clock_mergebase_change": fat_clock_mergebase_change,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_hg_scm_subscription_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("hg-scm-subscription-{}", implementation.name()));
+    let mut observed = Observations::default();
     let mergebase_main = "3333333333333333333333333333333333333333";
 
     fs::create_dir_all(paths.root.join(".hg/watchman-shim")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("changed.txt"), b"changed\n").unwrap();
 
     write_fake_hg_mergebase(&paths.root, "main", mergebase_main);
@@ -13815,47 +9925,22 @@ async fn run_hg_scm_subscription_scenario(implementation: Implementation) -> ser
     touch_fake_hg_dirstate(&paths.root, "initial-subscription");
 
     let fake_hg = write_fake_hg_script(&paths.base);
-    let fake_hg_dir = fake_hg.parent().expect("fake hg should have a parent");
-    let inherited_path = std::env::var_os("PATH")
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let path_env = if inherited_path.is_empty() {
-        PathBuf::from(fake_hg_dir)
-    } else {
-        PathBuf::from(format!("{}:{inherited_path}", fake_hg_dir.display()))
-    };
-    let envs = [
-        ("PATH", path_env.as_path()),
-        ("EDEN_HG_BINARY", fake_hg.as_path()),
-    ];
+    let mut daemon = start_daemon_with_fake_hg(&implementation, &paths, &fake_hg);
 
-    let mut daemon = spawn_daemon_with_env(
-        &implementation,
-        &paths,
-        implementation.daemon_args(&paths),
-        &envs,
-    );
-    wait_for_socket(&mut daemon, &paths.sock);
-
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
 
-    let watch_project = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
+    let watch_project = observed.record(
+        "watch_project",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
+        ),
     );
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
+    let watch_root = watch_path(&watch_project);
 
     let (subscribe_ack, subscribe_packets) = socket_json_request_collect_packets(
         &mut stream,
@@ -13882,37 +9967,31 @@ async fn run_hg_scm_subscription_scenario(implementation: Implementation) -> ser
         })
         .unwrap_or(serde_json::Value::Null);
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
     drop(stream);
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "subscribe_ack": summarize_scm_subscription_response(subscribe_ack),
-            "initial_event": summarize_scm_subscription_response(initial_event),
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "subscribe_ack",
+        json!(summarize_scm_subscription_response(subscribe_ack)),
+    );
+    observed.record(
+        "initial_event",
+        json!(summarize_scm_subscription_response(initial_event)),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_hg_scm_state_notification_scenario(
     implementation: Implementation,
 ) -> serde_json::Value {
     let paths = scenario_paths(&format!("hg-scm-state-{}", implementation.name()));
+    let mut observed = Observations::default();
     let mergebase_main = "5555555555555555555555555555555555555555";
 
     fs::create_dir_all(paths.root.join(".hg/watchman-shim")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("changed.txt"), b"changed\n").unwrap();
 
     write_fake_hg_mergebase(&paths.root, "main", mergebase_main);
@@ -13920,47 +9999,22 @@ async fn run_hg_scm_state_notification_scenario(
     touch_fake_hg_dirstate(&paths.root, "state-notification");
 
     let fake_hg = write_fake_hg_script(&paths.base);
-    let fake_hg_dir = fake_hg.parent().expect("fake hg should have a parent");
-    let inherited_path = std::env::var_os("PATH")
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let path_env = if inherited_path.is_empty() {
-        PathBuf::from(fake_hg_dir)
-    } else {
-        PathBuf::from(format!("{}:{inherited_path}", fake_hg_dir.display()))
-    };
-    let envs = [
-        ("PATH", path_env.as_path()),
-        ("EDEN_HG_BINARY", fake_hg.as_path()),
-    ];
+    let mut daemon = start_daemon_with_fake_hg(&implementation, &paths, &fake_hg);
 
-    let mut daemon = spawn_daemon_with_env(
-        &implementation,
-        &paths,
-        implementation.daemon_args(&paths),
-        &envs,
-    );
-    wait_for_socket(&mut daemon, &paths.sock);
-
-    let owner = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} owner connect failed: {err}", implementation.name()));
+    let owner = connect_named_client(&implementation, &paths, "owner").await;
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
 
-    let watch_project = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
+    let watch_project = observed.record(
+        "watch_project",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
+        ),
     );
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
+    let watch_root = watch_path(&watch_project);
 
     let subscribe_ack = socket_json_request(
         &mut stream,
@@ -14010,24 +10064,45 @@ async fn run_hg_scm_state_notification_scenario(
         value.get("state-leave").and_then(serde_json::Value::as_str) == Some("busy")
     });
 
-    let shutdown = request_json(&owner, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&owner, vec![json!("shutdown-server")]).await,
+    );
     drop(owner);
     drop(stream);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "subscribe_ack": summarize_scm_subscription_response(subscribe_ack),
-            "initial_event": summarize_scm_subscription_response(initial_event),
-            "state_enter": normalize_state_transition_response(state_enter, "state-enter"),
-            "state_enter_event": summarize_scm_state_event(state_enter_event),
-            "state_leave": normalize_state_transition_response(state_leave, "state-leave"),
-            "state_leave_event": summarize_scm_state_event(state_leave_event),
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "subscribe_ack",
+        json!(summarize_scm_subscription_response(subscribe_ack)),
+    );
+    observed.record(
+        "initial_event",
+        json!(summarize_scm_subscription_response(initial_event)),
+    );
+    observed.record(
+        "state_enter",
+        json!(normalize_state_transition_response(
+            state_enter,
+            "state-enter"
+        )),
+    );
+    observed.record(
+        "state_enter_event",
+        json!(summarize_scm_state_event(state_enter_event)),
+    );
+    observed.record(
+        "state_leave",
+        json!(normalize_state_transition_response(
+            state_leave,
+            "state-leave"
+        )),
+    );
+    observed.record(
+        "state_leave_event",
+        json!(summarize_scm_state_event(state_leave_event)),
+    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_subscription_disconnect_cleanup_scenario(
@@ -14037,22 +10112,13 @@ async fn run_subscription_disconnect_cleanup_scenario(
         "subscription-disconnect-{}",
         implementation.name()
     ));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(
-        paths.root.join(".watchmanconfig"),
-        br#"{"idle_reap_age_seconds":2}"#,
-    )
-    .unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, br#"{"idle_reap_age_seconds":2}"#);
     fs::write(paths.root.join("tracked.txt"), b"tracked\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
     let resolved = client
         .resolve_root(CanonicalPath::canonicalize(&paths.root).unwrap())
         .await
@@ -14063,7 +10129,10 @@ async fn run_subscription_disconnect_cleanup_scenario(
         .await
         .unwrap();
 
-    let before_disconnect = request_json(&client, vec![json!("watch-list")]).await;
+    observed.record(
+        "before_disconnect",
+        request_json(&client, vec![json!("watch-list")]).await,
+    );
 
     let idle_keeper = StdUnixStream::connect(&paths.sock)
         .unwrap_or_else(|err| panic!("{} idle keeper failed: {err}", implementation.name()));
@@ -14071,32 +10140,25 @@ async fn run_subscription_disconnect_cleanup_scenario(
     drop(sub);
     drop(client);
 
+    // Blocking on purpose: the runtime cannot close the dropped client's
+    // connection while this thread sleeps, so the daemon observes it as open
+    // for the whole idle-reap window. Yielding to the runtime here changes
+    // what the daemon reaps.
     std::thread::sleep(Duration::from_secs(3));
-    let after_disconnect = run_cli_json_request(
-        implementation.bin(),
-        &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
+    observed.record(
+        "after_disconnect",
+        run_cli_json_request(
+            implementation.bin(),
+            &["--sockname", paths.sock.to_str().unwrap(), "watch-list"],
+        ),
     );
 
     drop(idle_keeper);
 
-    let shutdown = run_cli_json_request(
-        implementation.bin(),
-        &[
-            "--sockname",
-            paths.sock.to_str().unwrap(),
-            "shutdown-server",
-        ],
-    );
-    daemon.wait(Duration::from_secs(5));
+    observed.record("shutdown_server", shutdown_via_cli(&implementation, &paths));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "before_disconnect": before_disconnect,
-            "after_disconnect": after_disconnect,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_subscription_recrawl_warning_scenario(
@@ -14106,294 +10168,171 @@ async fn run_subscription_recrawl_warning_scenario(
         "subscription-recrawl-warning-{}",
         implementation.name()
     ));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("a")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("a/lemon.txt"), b"lemon\n").unwrap();
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
     let mut stream = connect_json_socket(&paths.sock);
     let mut read_buffer = Vec::new();
 
-    let watch_project = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
-    );
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
-
-    let subscribe = normalize_subscription_name(
+    let watch_project = observed.record(
+        "watch_project",
         socket_json_request(
             &mut stream,
             &mut read_buffer,
-            &serde_json::to_vec(&json!([
-                "subscribe",
-                watch_root.clone(),
-                "recrawl_sub",
-                {"fields": ["name"]}
-            ]))
-            .unwrap(),
+            &serde_json::to_vec(&json!(["watch-project", paths.root.clone()])).unwrap(),
         ),
-        "recrawl_sub",
     );
-    let initial_event = normalize_subscription_name(
-        read_next_json_matching(&mut stream, &mut read_buffer, |value| {
-            value
-                .get("unilateral")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        }),
-        "recrawl_sub",
+    let watch_root = watch_path(&watch_project);
+
+    observed.record(
+        "subscribe",
+        normalize_subscription_name(
+            socket_json_request(
+                &mut stream,
+                &mut read_buffer,
+                &serde_json::to_vec(&json!([
+                    "subscribe",
+                    watch_root.clone(),
+                    "recrawl_sub",
+                    {"fields": ["name"]}
+                ]))
+                .unwrap(),
+            ),
+            "recrawl_sub",
+        ),
+    );
+    observed.record(
+        "initial_event",
+        normalize_subscription_name(
+            read_next_json_matching(&mut stream, &mut read_buffer, |value| {
+                value
+                    .get("unilateral")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            }),
+            "recrawl_sub",
+        ),
     );
 
-    let debug_recrawl = socket_json_request(
-        &mut stream,
-        &mut read_buffer,
-        &serde_json::to_vec(&json!(["debug-recrawl", watch_root.clone()])).unwrap(),
+    observed.record(
+        "debug_recrawl",
+        socket_json_request(
+            &mut stream,
+            &mut read_buffer,
+            &serde_json::to_vec(&json!(["debug-recrawl", watch_root.clone()])).unwrap(),
+        ),
     );
 
     fs::write(paths.root.join("a/after-recrawl.txt"), b"after\n").unwrap();
-    let warning_event = normalize_subscription_warning_event(normalize_subscription_name(
-        read_next_json_matching(&mut stream, &mut read_buffer, |value| {
-            value
-                .get("unilateral")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-                && value.get("warning").is_some()
-        }),
-        "recrawl_sub",
-    ));
+    observed.record(
+        "warning_event",
+        normalize_subscription_warning_event(normalize_subscription_name(
+            read_next_json_matching(&mut stream, &mut read_buffer, |value| {
+                value
+                    .get("unilateral")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    && value.get("warning").is_some()
+            }),
+            "recrawl_sub",
+        )),
+    );
 
     fs::write(paths.root.join("a/still-alive.txt"), b"alive\n").unwrap();
-    let followup_event = normalize_subscription_warning_event(normalize_subscription_name(
-        read_next_json_matching(&mut stream, &mut read_buffer, |value| {
-            value
-                .get("unilateral")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-                && value
-                    .get("files")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|files| {
-                        files
-                            .iter()
-                            .any(|entry| entry.as_str() == Some("a/still-alive.txt"))
-                    })
-        }),
-        "recrawl_sub",
-    ));
+    observed.record(
+        "followup_event",
+        normalize_subscription_warning_event(normalize_subscription_name(
+            read_next_json_matching(&mut stream, &mut read_buffer, |value| {
+                value
+                    .get("unilateral")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    && value
+                        .get("files")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|files| {
+                            files
+                                .iter()
+                                .any(|entry| entry.as_str() == Some("a/still-alive.txt"))
+                        })
+            }),
+            "recrawl_sub",
+        )),
+    );
 
-    let shutdown = socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#);
+    observed.record(
+        "shutdown_server",
+        socket_json_request(&mut stream, &mut read_buffer, br#"["shutdown-server"]"#),
+    );
     drop(stream);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "subscribe": subscribe,
-            "initial_event": initial_event,
-            "debug_recrawl": debug_recrawl,
-            "warning_event": warning_event,
-            "followup_event": followup_event,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_trigger_restart_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("trigger-restart-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("src")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
     let output = paths.base.join("trigger-output.txt");
     let script = write_trigger_script(&paths.base, &output);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
+    let watch_root = watch_path(&watch_project);
 
-    let trigger_create = request_json(
-        &client,
-        vec![
-            json!("trigger"),
-            json!(watch_root.clone()),
-            json!({
-                "name": "restart-trigger",
-                "command": [script, output],
-                "append_files": true,
-                "stdin": "NAME_PER_LINE",
-                "expression": ["suffix", "txt"],
-            }),
-        ],
-    )
-    .await;
-
-    let first_shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
-    drop(client);
-    daemon.wait(Duration::from_secs(5));
-
-    let mut restarted = spawn_daemon(&implementation, &paths);
-    wait_for_daemon_ready(&mut restarted, &paths.sock);
-
-    let restarted_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} restarted client connect failed: {err}",
-                implementation.name()
-            )
-        });
-
-    let watch_list = request_json(&restarted_client, vec![json!("watch-list")]).await;
-    let trigger_list = request_json(
-        &restarted_client,
-        vec![json!("trigger-list"), json!(watch_root.clone())],
-    )
-    .await;
-
-    fs::write(paths.root.join("src/after-restart.txt"), b"after\n").unwrap();
-    wait_for_name_in_query(&restarted_client, &watch_root, "src/after-restart.txt").await;
-    wait_for_file_contains(
-        &paths.base.join("trigger-output.txt"),
-        "src/after-restart.txt",
-    );
-    let trigger_output = fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap();
-
-    let second_shutdown = request_json(&restarted_client, vec![json!("shutdown-server")]).await;
-    drop(restarted_client);
-    restarted.wait(Duration::from_secs(5));
-
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "trigger_create": trigger_create,
-            "first_shutdown": first_shutdown,
-            "watch_list_after_restart": watch_list,
-            "trigger_list_after_restart": trigger_list,
-            "trigger_output": trigger_output,
-            "second_shutdown": second_shutdown,
-        }),
-        &paths,
-    )
-}
-
-async fn run_trigger_del_persistence_scenario(implementation: Implementation) -> serde_json::Value {
-    let paths = scenario_paths(&format!(
-        "trigger-del-persistence-{}",
-        implementation.name()
-    ));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
-
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
-
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
-
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
-
-    let trigger_create = normalize_trigger_response(
+    observed.record(
+        "trigger_create",
         request_json(
             &client,
             vec![
                 json!("trigger"),
                 json!(watch_root.clone()),
                 json!({
-                    "name": "persisted-trigger",
-                    "command": ["/bin/true"],
+                    "name": "restart-trigger",
+                    "command": [script, output],
+                    "append_files": true,
+                    "stdin": "NAME_PER_LINE",
                     "expression": ["suffix", "txt"],
-                    "stdin": "/dev/null",
                 }),
             ],
         )
         .await,
     );
 
-    let trigger_list_before_delete = normalize_trigger_list_subset(
-        request_json(
-            &client,
-            vec![json!("trigger-list"), json!(watch_root.clone())],
-        )
-        .await,
+    observed.record(
+        "first_shutdown",
+        request_json(&client, vec![json!("shutdown-server")]).await,
     );
-
-    let trigger_delete = normalize_trigger_delete_response(
-        request_json(
-            &client,
-            vec![
-                json!("trigger-del"),
-                json!(watch_root.clone()),
-                json!("persisted-trigger"),
-            ],
-        )
-        .await,
-    );
-
-    let trigger_list_after_delete = normalize_trigger_list_subset(
-        request_json(
-            &client,
-            vec![json!("trigger-list"), json!(watch_root.clone())],
-        )
-        .await,
-    );
-
-    let first_shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    let mut restarted = spawn_daemon(&implementation, &paths);
-    wait_for_daemon_ready(&mut restarted, &paths.sock);
+    let mut restarted = start_daemon(&implementation, &paths);
 
-    let restarted_client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} restarted client connect failed: {err}",
-                implementation.name()
-            )
-        });
+    let restarted_client = connect_named_client(&implementation, &paths, "restarted client").await;
 
-    let watch_list_after_restart = request_json(&restarted_client, vec![json!("watch-list")]).await;
-    let trigger_list_after_restart = normalize_trigger_list_subset(
+    observed.record(
+        "watch_list_after_restart",
+        request_json(&restarted_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "trigger_list_after_restart",
         request_json(
             &restarted_client,
             vec![json!("trigger-list"), json!(watch_root.clone())],
@@ -14401,30 +10340,146 @@ async fn run_trigger_del_persistence_scenario(implementation: Implementation) ->
         .await,
     );
 
-    let second_shutdown = request_json(&restarted_client, vec![json!("shutdown-server")]).await;
-    drop(restarted_client);
-    restarted.wait(Duration::from_secs(5));
+    fs::write(paths.root.join("src/after-restart.txt"), b"after\n").unwrap();
+    wait_for_name_in_query(&restarted_client, &watch_root, "src/after-restart.txt").await;
+    wait_for_file_contains(
+        &paths.base.join("trigger-output.txt"),
+        "src/after-restart.txt",
+    );
+    observed.record(
+        "trigger_output",
+        fs::read_to_string(paths.base.join("trigger-output.txt")).unwrap(),
+    );
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "trigger_create": trigger_create,
-            "trigger_list_before_delete": trigger_list_before_delete,
-            "trigger_delete": trigger_delete,
-            "trigger_list_after_delete": trigger_list_after_delete,
-            "first_shutdown": first_shutdown,
-            "watch_list_after_restart": watch_list_after_restart,
-            "trigger_list_after_restart": trigger_list_after_restart,
-            "second_shutdown": second_shutdown,
-        }),
-        &paths,
-    )
+    observed.record(
+        "second_shutdown",
+        request_json(&restarted_client, vec![json!("shutdown-server")]).await,
+    );
+    drop(restarted_client);
+    restarted.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
+}
+
+async fn run_trigger_del_persistence_scenario(implementation: Implementation) -> serde_json::Value {
+    let paths = scenario_paths(&format!(
+        "trigger-del-persistence-{}",
+        implementation.name()
+    ));
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
+
+    let mut daemon = start_daemon(&implementation, &paths);
+
+    let client = connect_client(&implementation, &paths).await;
+
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
+    let watch_root = watch_path(&watch_project);
+
+    observed.record(
+        "trigger_create",
+        normalize_trigger_response(
+            request_json(
+                &client,
+                vec![
+                    json!("trigger"),
+                    json!(watch_root.clone()),
+                    json!({
+                        "name": "persisted-trigger",
+                        "command": ["/bin/true"],
+                        "expression": ["suffix", "txt"],
+                        "stdin": "/dev/null",
+                    }),
+                ],
+            )
+            .await,
+        ),
+    );
+
+    observed.record(
+        "trigger_list_before_delete",
+        normalize_trigger_list_subset(
+            request_json(
+                &client,
+                vec![json!("trigger-list"), json!(watch_root.clone())],
+            )
+            .await,
+        ),
+    );
+
+    observed.record(
+        "trigger_delete",
+        normalize_trigger_delete_response(
+            request_json(
+                &client,
+                vec![
+                    json!("trigger-del"),
+                    json!(watch_root.clone()),
+                    json!("persisted-trigger"),
+                ],
+            )
+            .await,
+        ),
+    );
+
+    observed.record(
+        "trigger_list_after_delete",
+        normalize_trigger_list_subset(
+            request_json(
+                &client,
+                vec![json!("trigger-list"), json!(watch_root.clone())],
+            )
+            .await,
+        ),
+    );
+
+    observed.record(
+        "first_shutdown",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
+    drop(client);
+    daemon.wait_for_shutdown();
+
+    let mut restarted = start_daemon(&implementation, &paths);
+
+    let restarted_client = connect_named_client(&implementation, &paths, "restarted client").await;
+
+    observed.record(
+        "watch_list_after_restart",
+        request_json(&restarted_client, vec![json!("watch-list")]).await,
+    );
+    observed.record(
+        "trigger_list_after_restart",
+        normalize_trigger_list_subset(
+            request_json(
+                &restarted_client,
+                vec![json!("trigger-list"), json!(watch_root.clone())],
+            )
+            .await,
+        ),
+    );
+
+    observed.record(
+        "second_shutdown",
+        request_json(&restarted_client, vec![json!("shutdown-server")]).await,
+    );
+    drop(restarted_client);
+    restarted.wait_for_shutdown();
+
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_trigger_recrawl_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("trigger-recrawl-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let mut observed = Observations::default();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("existing.c"), b"int existing;\n").unwrap();
 
     let legacy_output = paths.base.join("legacy-trigger-output.txt");
@@ -14432,80 +10487,89 @@ async fn run_trigger_recrawl_scenario(implementation: Implementation) -> serde_j
     let legacy_script = write_trigger_script(&paths.base, &legacy_output);
     let extended_script = write_trigger_script(&paths.base, &extended_output);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
-    );
-
-    let legacy_trigger = normalize_trigger_response(
+    let watch_project = observed.record(
+        "watch_project",
         request_json(
             &client,
-            vec![
-                json!("trigger"),
-                json!(watch_root.clone()),
-                json!("legacy-recrawl-trigger"),
-                json!("*.c"),
-                json!("--"),
-                json!(legacy_script),
-                json!(legacy_output),
-            ],
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
+    );
+    let watch_root = watch_path(&watch_project);
+
+    observed.record(
+        "legacy_trigger",
+        normalize_trigger_response(
+            request_json(
+                &client,
+                vec![
+                    json!("trigger"),
+                    json!(watch_root.clone()),
+                    json!("legacy-recrawl-trigger"),
+                    json!("*.c"),
+                    json!("--"),
+                    json!(legacy_script),
+                    json!(legacy_output),
+                ],
+            )
+            .await,
+        ),
+    );
+
+    observed.record(
+        "extended_trigger",
+        normalize_trigger_response(
+            request_json(
+                &client,
+                vec![
+                    json!("trigger"),
+                    json!(watch_root.clone()),
+                    json!({
+                        "name": "extended-recrawl-trigger",
+                        "command": [extended_script, extended_output],
+                        "append_files": true,
+                        "stdin": "NAME_PER_LINE",
+                        "expression": ["suffix", "c"],
+                    }),
+                ],
+            )
+            .await,
+        ),
+    );
+
+    observed.record(
+        "trigger_list_before_recrawl",
+        normalize_trigger_list_subset(
+            request_json(
+                &client,
+                vec![json!("trigger-list"), json!(watch_root.clone())],
+            )
+            .await,
+        ),
+    );
+
+    observed.record(
+        "debug_recrawl",
+        request_json(
+            &client,
+            vec![json!("debug-recrawl"), json!(watch_root.clone())],
         )
         .await,
     );
 
-    let extended_trigger = normalize_trigger_response(
-        request_json(
-            &client,
-            vec![
-                json!("trigger"),
-                json!(watch_root.clone()),
-                json!({
-                    "name": "extended-recrawl-trigger",
-                    "command": [extended_script, extended_output],
-                    "append_files": true,
-                    "stdin": "NAME_PER_LINE",
-                    "expression": ["suffix", "c"],
-                }),
-            ],
-        )
-        .await,
-    );
-
-    let trigger_list_before_recrawl = normalize_trigger_list_subset(
-        request_json(
-            &client,
-            vec![json!("trigger-list"), json!(watch_root.clone())],
-        )
-        .await,
-    );
-
-    let debug_recrawl = request_json(
-        &client,
-        vec![json!("debug-recrawl"), json!(watch_root.clone())],
-    )
-    .await;
-
-    let trigger_list_after_recrawl = normalize_trigger_list_subset(
-        request_json(
-            &client,
-            vec![json!("trigger-list"), json!(watch_root.clone())],
-        )
-        .await,
+    observed.record(
+        "trigger_list_after_recrawl",
+        normalize_trigger_list_subset(
+            request_json(
+                &client,
+                vec![json!("trigger-list"), json!(watch_root.clone())],
+            )
+            .await,
+        ),
     );
 
     let after_recrawl = paths.root.join("after-recrawl.c");
@@ -14513,73 +10577,65 @@ async fn run_trigger_recrawl_scenario(implementation: Implementation) -> serde_j
     wait_for_name_in_query(&client, &watch_root, "after-recrawl.c").await;
     wait_for_file_contains(&extended_output, "after-recrawl.c");
 
-    let extended_trigger_output = summarize_trigger_recording(
-        &fs::read_to_string(&extended_output).unwrap(),
-        &["existing.c", "after-recrawl.c"],
+    observed.record(
+        "extended_trigger_output",
+        summarize_trigger_recording(
+            &fs::read_to_string(&extended_output).unwrap(),
+            &["existing.c", "after-recrawl.c"],
+        ),
     );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "legacy_trigger": legacy_trigger,
-            "extended_trigger": extended_trigger,
-            "trigger_list_before_recrawl": trigger_list_before_recrawl,
-            "debug_recrawl": debug_recrawl,
-            "trigger_list_after_recrawl": trigger_list_after_recrawl,
-            "extended_trigger_output": extended_trigger_output,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 async fn run_trigger_overlap_scenario(implementation: Implementation) -> serde_json::Value {
     let paths = scenario_paths(&format!("trigger-overlap-{}", implementation.name()));
+    let mut observed = Observations::default();
     fs::create_dir_all(paths.root.join("src")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+    write_watchmanconfig(&paths.root, b"{}\n");
 
     let output = paths.base.join("trigger-overlap.txt");
     let script = write_sleepy_trigger_script(&paths.base, &output);
 
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
+    let mut daemon = start_daemon(&implementation, &paths);
 
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap_or_else(|err| panic!("{} client connect failed: {err}", implementation.name()));
+    let client = connect_client(&implementation, &paths).await;
 
-    let watch_project = request_json(
-        &client,
-        vec![json!("watch-project"), json!(paths.root.clone())],
-    )
-    .await;
-    let watch_root = PathBuf::from(
-        watch_project["watch"]
-            .as_str()
-            .expect("watch-project response should contain watch path"),
+    let watch_project = observed.record(
+        "watch_project",
+        request_json(
+            &client,
+            vec![json!("watch-project"), json!(paths.root.clone())],
+        )
+        .await,
     );
+    let watch_root = watch_path(&watch_project);
 
-    let trigger_create = request_json(
-        &client,
-        vec![
-            json!("trigger"),
-            json!(watch_root.clone()),
-            json!({
-                "name": "overlap-trigger",
-                "command": [script, output],
-                "append_files": true,
-                "stdin": "NAME_PER_LINE",
-                "expression": ["suffix", "txt"],
-            }),
-        ],
-    )
-    .await;
+    observed.record(
+        "trigger_create",
+        request_json(
+            &client,
+            vec![
+                json!("trigger"),
+                json!(watch_root.clone()),
+                json!({
+                    "name": "overlap-trigger",
+                    "command": [script, output],
+                    "append_files": true,
+                    "stdin": "NAME_PER_LINE",
+                    "expression": ["suffix", "txt"],
+                }),
+            ],
+        )
+        .await,
+    );
 
     fs::write(paths.root.join("src/one.txt"), b"one\n").unwrap();
     wait_for_file_contains(&paths.base.join("trigger-overlap.txt"), "start");
@@ -14587,773 +10643,25 @@ async fn run_trigger_overlap_scenario(implementation: Implementation) -> serde_j
     fs::write(paths.root.join("src/two.txt"), b"two\n").unwrap();
     wait_for_name_in_query(&client, &watch_root, "src/two.txt").await;
     wait_for_file_contains(&paths.base.join("trigger-overlap.txt"), "end");
-    std::thread::sleep(Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let trigger_output = fs::read_to_string(paths.base.join("trigger-overlap.txt")).unwrap();
+    observed.record(
+        "trigger_output",
+        fs::read_to_string(paths.base.join("trigger-overlap.txt")).unwrap(),
+    );
 
-    let shutdown = request_json(&client, vec![json!("shutdown-server")]).await;
+    observed.record(
+        "shutdown_server",
+        request_json(&client, vec![json!("shutdown-server")]).await,
+    );
     drop(client);
-    daemon.wait(Duration::from_secs(5));
+    daemon.wait_for_shutdown();
 
-    normalize_snapshot(
-        json!({
-            "watch_project": watch_project,
-            "trigger_create": trigger_create,
-            "trigger_output": trigger_output,
-            "shutdown_server": shutdown,
-        }),
-        &paths,
-    )
-}
-
-fn spawn_daemon(implementation: &Implementation, paths: &ScenarioPaths) -> ChildGuard {
-    spawn_daemon_with_args(implementation, paths, implementation.daemon_args(paths))
-}
-
-fn spawn_daemon_with_env(
-    implementation: &Implementation,
-    paths: &ScenarioPaths,
-    args: Vec<String>,
-    envs: &[(&str, &Path)],
-) -> ChildGuard {
-    begin_parity_trace(implementation, paths);
-    prepare_socket_parent(paths);
-    let child = Command::new(implementation.bin())
-        .args(args)
-        .envs(envs.iter().map(|(key, value)| (*key, value.as_os_str())))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap_or_else(|err| {
-            panic!(
-                "failed to spawn {} watchman at {}: {err}",
-                implementation.name(),
-                implementation.bin().display()
-            )
-        });
-
-    ChildGuard {
-        implementation: implementation.name(),
-        log: paths.log.clone(),
-        child,
-    }
-}
-
-fn spawn_daemon_with_args(
-    implementation: &Implementation,
-    paths: &ScenarioPaths,
-    args: Vec<String>,
-) -> ChildGuard {
-    begin_parity_trace(implementation, paths);
-    prepare_socket_parent(paths);
-    let child = Command::new(implementation.bin())
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap_or_else(|err| {
-            panic!(
-                "failed to spawn {} watchman at {}: {err}",
-                implementation.name(),
-                implementation.bin().display()
-            )
-        });
-
-    ChildGuard {
-        implementation: implementation.name(),
-        log: paths.log.clone(),
-        child,
-    }
-}
-
-fn prepare_socket_parent(paths: &ScenarioPaths) {
-    let parent = paths
-        .sock
-        .parent()
-        .expect("socket path should have a parent");
-    fs::create_dir_all(parent).expect("socket parent should be creatable");
-    let mut permissions = fs::metadata(parent)
-        .expect("socket parent should be readable")
-        .permissions();
-    permissions.set_mode(0o700);
-    fs::set_permissions(parent, permissions).expect("socket parent permissions should be settable");
-
-    // Rust only mutates an existing explicit socket parent when it carries
-    // its owner-only runtime marker. The marker is inert to the C++ oracle,
-    // so both implementations still receive the same listener location.
-    let marker = parent.join(".watchman-runtime");
-    fs::write(&marker, b"").expect("runtime marker should be creatable");
-    let mut permissions = fs::metadata(&marker)
-        .expect("runtime marker should be readable")
-        .permissions();
-    permissions.set_mode(0o600);
-    fs::set_permissions(marker, permissions)
-        .expect("runtime marker permissions should be settable");
-}
-
-fn run_cli_json_request(bin: &Path, args: &[&str]) -> serde_json::Value {
-    let output = Command::new(bin)
-        .args(args)
-        .output()
-        .unwrap_or_else(|err| panic!("CLI request {:?} failed to launch: {err}", args));
-    record_parity_trace(
-        "cli.json_request.wire",
-        json!({"args": args}),
-        json!({
-            "status": output.status.code(),
-            "stdout": trace_bytes(&output.stdout),
-            "stderr": trace_bytes(&output.stderr),
-        }),
-    );
-    assert!(
-        output.status.success(),
-        "CLI request {:?} failed: stdout={:?} stderr={:?}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|err| panic!("CLI JSON decode failed for {:?}: {err}", args));
-    record_parity_trace("cli.json_request", json!({"args": args}), value.clone());
-    value
-}
-
-fn run_cli_json_request_in_dir(bin: &Path, args: &[&str], cwd: &Path) -> serde_json::Value {
-    let output = Command::new(bin)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .unwrap_or_else(|err| {
-            panic!(
-                "CLI request {:?} in {} failed to launch: {err}",
-                args,
-                cwd.display()
-            )
-        });
-    record_parity_trace(
-        "cli.json_request_in_dir.wire",
-        json!({"args": args, "cwd": cwd.display().to_string()}),
-        json!({
-            "status": output.status.code(),
-            "stdout": trace_bytes(&output.stdout),
-            "stderr": trace_bytes(&output.stderr),
-        }),
-    );
-    assert!(
-        output.status.success(),
-        "CLI request {:?} in {} failed: stdout={:?} stderr={:?}",
-        args,
-        cwd.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "CLI JSON decode failed for {:?} in {}: {err}",
-            args,
-            cwd.display()
-        )
-    });
-    record_parity_trace(
-        "cli.json_request_in_dir",
-        json!({"args": args, "cwd": cwd.display().to_string()}),
-        value.clone(),
-    );
-    value
-}
-
-fn run_cli_raw_request(bin: &Path, args: &[&str]) -> serde_json::Value {
-    let output = Command::new(bin)
-        .args(args)
-        .output()
-        .unwrap_or_else(|err| panic!("CLI raw request {:?} failed to launch: {err}", args));
-    record_parity_trace(
-        "cli.raw_request.wire",
-        json!({"args": args}),
-        json!({
-            "status": output.status.code(),
-            "stdout": trace_bytes(&output.stdout),
-            "stderr": trace_bytes(&output.stderr),
-        }),
-    );
-    assert!(
-        output.status.success(),
-        "CLI raw request {:?} failed: stdout={:?} stderr={:?}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let stdout = String::from_utf8(output.stdout).expect("CLI raw output should be UTF-8");
-    let value = json!({
-        "compact": !stdout.contains("\n  "),
-        "decoded": serde_json::from_str::<serde_json::Value>(stdout.trim())
-            .expect("CLI raw JSON decode should succeed"),
-    });
-    record_parity_trace("cli.raw_request", json!({"args": args}), value.clone());
-    value
-}
-
-fn run_cli_json_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|err| panic!("CLI json-command {:?} failed to launch: {err}", args));
-
-    child
-        .stdin
-        .take()
-        .expect("stdin pipe should exist")
-        .write_all(stdin)
-        .expect("json-command stdin write should succeed");
-    let output = child
-        .wait_with_output()
-        .expect("json-command wait_with_output should succeed");
-    record_parity_trace(
-        "cli.json_command.wire",
-        json!({"args": args, "stdin": trace_bytes(stdin)}),
-        json!({
-            "status": output.status.code(),
-            "stdout": trace_bytes(&output.stdout),
-            "stderr": trace_bytes(&output.stderr),
-        }),
-    );
-    assert!(
-        output.status.success(),
-        "CLI json-command {:?} failed: stdout={:?} stderr={:?}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|err| panic!("CLI json-command decode failed for {:?}: {err}", args));
-    record_parity_trace(
-        "cli.json_command",
-        json!({"args": args, "stdin": String::from_utf8_lossy(stdin)}),
-        value.clone(),
-    );
-    value
-}
-
-fn run_cli_bser_stdin_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|err| panic!("CLI BSER stdin command {:?} failed to launch: {err}", args));
-
-    child
-        .stdin
-        .take()
-        .expect("stdin pipe should exist")
-        .write_all(stdin)
-        .expect("BSER stdin write should succeed");
-    let output = child
-        .wait_with_output()
-        .expect("BSER stdin command wait_with_output should succeed");
-    record_parity_trace(
-        "cli.bser_stdin.wire",
-        json!({"args": args, "stdin": trace_bytes(stdin)}),
-        json!({
-            "status": output.status.code(),
-            "stdout": trace_bytes(&output.stdout),
-            "stderr": trace_bytes(&output.stderr),
-        }),
-    );
-    assert!(
-        output.status.success(),
-        "CLI BSER stdin command {:?} failed: stdout={:?} stderr={:?}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-
-    let value = json!({
-        "uses_v1_framing": output.stdout.starts_with(&[0, 1]),
-        "uses_v2_framing": output.stdout.starts_with(&[0, 2]),
-        "decoded": if output.stdout.starts_with(&[0, 1]) {
-            decode_bser_v1_response(&output.stdout)
-        } else {
-            decode_bser_response(&output.stdout).expect("BSER stdin response should decode")
-        },
-    });
-    record_parity_trace("cli.bser_stdin", json!({"args": args}), value.clone());
-    value
-}
-
-fn run_cli_json_command_failure(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|err| panic!("CLI json-command {:?} failed to launch: {err}", args));
-
-    child
-        .stdin
-        .take()
-        .expect("stdin pipe should exist")
-        .write_all(stdin)
-        .expect("json-command stdin write should succeed");
-    let output = child
-        .wait_with_output()
-        .expect("json-command wait_with_output should succeed");
-    record_parity_trace(
-        "cli.json_command_failure.wire",
-        json!({"args": args, "stdin": trace_bytes(stdin)}),
-        json!({
-            "status": output.status.code(),
-            "stdout": trace_bytes(&output.stdout),
-            "stderr": trace_bytes(&output.stderr),
-        }),
-    );
-    assert!(
-        !output.status.success(),
-        "CLI json-command failure {:?} unexpectedly succeeded: stdout={:?} stderr={:?}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    json!({
-        "status": output.status.code(),
-        "contains_invalid_encoding": stderr.contains("Invalid encoding 'bser-v1'"),
-        "contains_supported_encodings": stderr.contains("json, bser or bser-v2"),
-    })
-}
-
-fn run_cli_bser_request(bin: &Path, args: &[&str], v1: bool) -> serde_json::Value {
-    let output = Command::new(bin)
-        .args(args)
-        .output()
-        .unwrap_or_else(|err| panic!("CLI BSER request {:?} failed to launch: {err}", args));
-    record_parity_trace(
-        "cli.bser_request.wire",
-        json!({"args": args, "v1": v1}),
-        json!({
-            "status": output.status.code(),
-            "stdout": trace_bytes(&output.stdout),
-            "stderr": trace_bytes(&output.stderr),
-        }),
-    );
-    assert!(
-        output.status.success(),
-        "CLI BSER request {:?} failed: stdout={:?} stderr={:?}",
-        args,
-        output.stdout,
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let value = if v1 {
-        decode_bser_v1_response(&output.stdout)
-    } else {
-        decode_bser_response(&output.stdout)
-            .unwrap_or_else(|err| panic!("CLI BSER decode failed for {:?}: {err}", args))
-    };
-    record_parity_trace("cli.bser_request", json!({"args": args}), value.clone());
-    value
-}
-
-fn run_cli_request_failure(bin: &Path, args: &[&str]) -> serde_json::Value {
-    let output = Command::new(bin)
-        .args(args)
-        .output()
-        .unwrap_or_else(|err| panic!("CLI failure request {:?} failed to launch: {err}", args));
-    record_parity_trace(
-        "cli.failure_request.wire",
-        json!({"args": args}),
-        json!({
-            "status": output.status.code(),
-            "stdout": trace_bytes(&output.stdout),
-            "stderr": trace_bytes(&output.stderr),
-        }),
-    );
-    assert!(
-        !output.status.success(),
-        "CLI failure request {:?} unexpectedly succeeded: stdout={:?} stderr={:?}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    json!({
-        "status": output.status.code(),
-        "contains_invalid_encoding": stderr.contains("Invalid encoding 'bser-v1'"),
-        "contains_supported_encodings": stderr.contains("json, bser or bser-v2"),
-    })
-}
-
-fn run_socket_bser_command(sock: &Path, request: &[u8], v1: bool) -> serde_json::Value {
-    let mut stream =
-        StdUnixStream::connect(sock).unwrap_or_else(|err| panic!("socket connect failed: {err}"));
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    stream
-        .write_all(request)
-        .unwrap_or_else(|err| panic!("socket BSER write failed: {err}"));
-
-    match read_bser_frame(&mut stream) {
-        Some(response) => {
-            let value = json!({
-            "closed_without_response": false,
-            "uses_v1_framing": response.starts_with(&[0, 1]),
-            "uses_v2_framing": response.starts_with(&[0, 2]),
-            "decoded": if v1 {
-                decode_bser_v1_response(&response)
-            } else {
-                decode_bser_response(&response).expect("BSER response should decode")
-            },
-            });
-            record_parity_trace(
-                "socket.bser_request",
-                trace_bytes(request),
-                json!({"wire_response": trace_bytes(&response), "decoded": value.clone()}),
-            );
-            value
-        }
-        None => {
-            let value = json!({"closed_without_response": true});
-            record_parity_trace("socket.bser_request", trace_bytes(request), value.clone());
-            value
-        }
-    }
-}
-
-fn wait_for_socket(daemon: &mut ChildGuard, sock: &Path) {
-    let deadline = Instant::now() + parity_wait_timeout();
-    while Instant::now() < deadline {
-        if sock.exists() && StdUnixStream::connect(sock).is_ok() {
-            return;
-        }
-        if let Some(status) = daemon.try_wait() {
-            let log = fs::read_to_string(&daemon.log).unwrap_or_else(|_| "<log unreadable>".into());
-            panic!(
-                "{} daemon exited before becoming connectable with status {}. log {}:\n{}",
-                daemon.implementation,
-                status,
-                daemon.log.display(),
-                log
-            );
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    let log = fs::read_to_string(&daemon.log).unwrap_or_else(|_| "<log unreadable>".into());
-    panic!(
-        "{} daemon did not become connectable on {} within timeout. log {}:\n{}",
-        daemon.implementation,
-        sock.display(),
-        daemon.log.display(),
-        log
-    );
-}
-
-fn wait_for_daemon_ready(daemon: &mut ChildGuard, sock: &Path) {
-    let deadline = Instant::now() + parity_wait_timeout();
-    while Instant::now() < deadline {
-        if let Some(status) = daemon.try_wait() {
-            let log = fs::read_to_string(&daemon.log).unwrap_or_else(|_| "<log unreadable>".into());
-            panic!(
-                "{} daemon exited before becoming connectable with status {}. log {}:\n{}",
-                daemon.implementation,
-                status,
-                daemon.log.display(),
-                log
-            );
-        }
-        if sock.exists() && StdUnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    let log = fs::read_to_string(&daemon.log).unwrap_or_else(|_| "<log unreadable>".into());
-    panic!(
-        "{} daemon did not become connectable on {} within timeout. log {}:\n{}",
-        daemon.implementation,
-        sock.display(),
-        daemon.log.display(),
-        log
-    );
-}
-
-fn wait_for_file(path: &Path) {
-    wait_for_file_with_timeout(path, parity_wait_timeout());
-}
-
-fn wait_for_socket_json_response(path: &Path, request: &[u8]) -> serde_json::Value {
-    let deadline = Instant::now() + parity_socket_response_timeout();
-    while Instant::now() < deadline {
-        if let Ok(mut stream) = StdUnixStream::connect(path) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-            if stream.write_all(request).is_ok() && stream.write_all(b"\n").is_ok() {
-                let mut read_buffer = Vec::new();
-                while Instant::now() < deadline {
-                    match try_read_next_non_unilateral_json(&mut stream, &mut read_buffer) {
-                        Ok(Some(value)) => return value,
-                        Ok(None) => {}
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    panic!(
-        "timed out waiting for socket response on {}",
-        path.display()
-    );
-}
-
-fn connect_json_socket(path: &Path) -> StdUnixStream {
-    let mut last_err = None;
-    let deadline = Instant::now() + parity_wait_timeout();
-    while Instant::now() < deadline {
-        match StdUnixStream::connect(path) {
-            Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-                return stream;
-            }
-            Err(err) => last_err = Some(err),
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    panic!(
-        "timed out connecting persistent socket {}: {}",
-        path.display(),
-        last_err
-            .map(|err| err.to_string())
-            .unwrap_or_else(|| "unknown error".to_string())
-    );
-}
-
-fn socket_json_request(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    request: &[u8],
-) -> serde_json::Value {
-    stream
-        .write_all(request)
-        .expect("socket request write should succeed");
-    stream
-        .write_all(b"\n")
-        .expect("socket request newline write should succeed");
-    let response = read_next_non_unilateral_json(stream, read_buffer);
-    record_parity_trace(
-        "socket.json_request",
-        json!({
-            "raw_request": String::from_utf8_lossy(request),
-            "wire_request": trace_bytes(request),
-        }),
-        response.clone(),
-    );
-    response
-}
-
-fn socket_json_request_collect_packets(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    request: &[u8],
-) -> (serde_json::Value, Vec<serde_json::Value>) {
-    stream
-        .write_all(request)
-        .expect("socket request write should succeed");
-    stream
-        .write_all(b"\n")
-        .expect("socket request newline write should succeed");
-
-    let mut packets = Vec::new();
-    let response = loop {
-        let value = read_next_json_matching(stream, read_buffer, |_| true);
-        if !value
-            .get("unilateral")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            break value;
-        }
-        packets.push(value);
-    };
-    while let Some(value) =
-        try_wait_for_json_matching(stream, read_buffer, |_| true, Duration::from_millis(250))
-    {
-        packets.push(value);
-    }
-    record_parity_trace(
-        "socket.json_request_collect_packets",
-        json!({
-            "raw_request": String::from_utf8_lossy(request),
-            "wire_request": trace_bytes(request),
-        }),
-        json!({"response": response.clone(), "packets": packets.clone()}),
-    );
-    (response, packets)
-}
-
-fn wait_for_watch_list(
-    bin: &Path,
-    sock: &Path,
-    predicate: impl Fn(&[serde_json::Value]) -> bool,
-    description: &str,
-) -> serde_json::Value {
-    let deadline = Instant::now() + parity_wait_timeout();
-    let mut last = serde_json::Value::Null;
-    while Instant::now() < deadline {
-        let value = normalize_watch_list_response(run_cli_json_request(
-            bin,
-            &["--sockname", sock.to_str().unwrap(), "watch-list"],
-        ));
-        let roots = value
-            .get("roots")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if predicate(&roots) {
-            return value;
-        }
-        last = value;
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    panic!(
-        "timed out waiting for {description}; last watch-list: {}",
-        serde_json::to_string_pretty(&last).unwrap()
-    );
-}
-
-fn read_next_non_unilateral_json(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-) -> serde_json::Value {
-    read_next_json_matching(stream, read_buffer, |value| {
-        !value
-            .get("unilateral")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    })
-}
-
-fn read_next_json_matching(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    predicate: impl Fn(&serde_json::Value) -> bool,
-) -> serde_json::Value {
-    let deadline = Instant::now() + parity_wait_timeout();
-    loop {
-        match try_read_next_json_matching(stream, read_buffer, &predicate) {
-            Ok(Some(value)) => return value,
-            Ok(None) => {}
-            Err(err) => panic!("{err}"),
-        }
-
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for persistent socket JSON response"
-        );
-    }
-}
-
-fn try_read_next_non_unilateral_json(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-) -> Result<Option<serde_json::Value>, String> {
-    try_read_next_json_matching(stream, read_buffer, |value| {
-        !value
-            .get("unilateral")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    })
-}
-
-fn try_wait_for_json_matching(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    predicate: impl Fn(&serde_json::Value) -> bool,
-    timeout: Duration,
-) -> Option<serde_json::Value> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        match try_read_next_json_matching(stream, read_buffer, &predicate) {
-            Ok(Some(value)) => return Some(value),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
-fn try_read_next_json_matching(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    predicate: impl Fn(&serde_json::Value) -> bool,
-) -> Result<Option<serde_json::Value>, String> {
-    loop {
-        while let Some(newline) = read_buffer.iter().position(|byte| *byte == b'\n') {
-            let line = read_buffer.drain(..=newline).collect::<Vec<_>>();
-            let trimmed = line
-                .split_last()
-                .map(|(_, rest)| rest)
-                .unwrap_or_else(|| line.as_slice());
-            if trimmed.is_empty() {
-                continue;
-            }
-            let value: serde_json::Value = serde_json::from_slice(trimmed)
-                .map_err(|err| format!("socket JSON decode failed: {err}; bytes={trimmed:?}"))?;
-            if !predicate(&value) {
-                continue;
-            }
-            return Ok(Some(value));
-        }
-
-        let mut chunk = [0; 4096];
-        match stream.read(&mut chunk) {
-            Ok(0) => return Err("persistent socket closed while waiting for response".into()),
-            Ok(n) => read_buffer.extend_from_slice(&chunk[..n]),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Ok(None);
-            }
-            Err(err) => return Err(format!("persistent socket read failed: {err}")),
-        }
-    }
-}
-
-fn wait_for_file_with_timeout(path: &Path, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if path.exists() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("timed out waiting for {}", path.display());
-}
-
-fn wait_for_daemon_ready_for_path(sock: &Path) {
-    let deadline = Instant::now() + parity_wait_timeout();
-    while Instant::now() < deadline {
-        if sock.exists() && StdUnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!(
-        "timed out waiting for {} to become connectable",
-        sock.display()
-    );
+    normalize_snapshot(observed.into_snapshot(), &paths)
 }
 
 // Keep support items in the test crate's root scope so Cargo reports the same test names.
+include!("cpp_smoketest/process_support.rs");
 include!("cpp_smoketest/comparison_support.rs");
 include!("cpp_smoketest/live_cli.rs");
 include!("cpp_smoketest/query_inventory.rs");

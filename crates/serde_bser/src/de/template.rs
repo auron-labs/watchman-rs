@@ -6,17 +6,17 @@
  */
 
 use std::borrow::Cow;
-use std::rc::Rc;
 
 use serde::Deserialize;
 use serde::de;
+use serde::de::value::BorrowedStrDeserializer;
+use serde::de::value::StrDeserializer;
 use serde::forward_to_deserialize_any;
 
 use super::Deserializer;
 use super::read::DeRead;
-use super::reentrant::ReentrantGuard;
-use crate::errors::*;
-use crate::header::*;
+use crate::errors::{Error, Result};
+use crate::header::{BSER_NULL, BSER_SKIP};
 
 // This is ugly because #[serde(borrow)] can't be used with collections directly
 // at the moment. See
@@ -62,23 +62,15 @@ pub fn validate_keys(keys: &[Key<'_>]) -> Result<()> {
 /// key.
 pub struct Template<'a, 'de, R> {
     de: &'a mut Deserializer<R>,
-    keys: Rc<Vec<Key<'de>>>,
+    keys: Vec<Key<'de>>,
     remaining: usize,
 }
 
 impl<'a, 'de, R: 'a> Template<'a, 'de, R> {
-    /// Create a new `Template`.
-    ///
-    /// `_guard` makes sure the caller is accounting for the recursion limit.
-    pub fn new(
-        de: &'a mut Deserializer<R>,
-        keys: Vec<Key<'de>>,
-        nitems: usize,
-        _guard: &ReentrantGuard,
-    ) -> Self {
+    pub fn new(de: &'a mut Deserializer<R>, keys: Vec<Key<'de>>, nitems: usize) -> Self {
         Template {
             de,
-            keys: Rc::new(keys),
+            keys,
             remaining: nitems,
         }
     }
@@ -100,7 +92,7 @@ where
             self.remaining -= 1;
             let obj_de = ObjectDeserializer {
                 de: &mut *self.de,
-                keys: self.keys.clone(),
+                keys: &self.keys,
             };
             let value = seed.deserialize(obj_de)?;
             Ok(Some(value))
@@ -108,12 +100,12 @@ where
     }
 }
 
-struct ObjectDeserializer<'a, 'de, R> {
+struct ObjectDeserializer<'a, 'k, 'de, R> {
     de: &'a mut Deserializer<R>,
-    keys: Rc<Vec<Key<'de>>>,
+    keys: &'k [Key<'de>],
 }
 
-impl<'a, 'de, R> de::Deserializer<'de> for ObjectDeserializer<'a, 'de, R>
+impl<'a, 'de, R> de::Deserializer<'de> for ObjectDeserializer<'a, '_, 'de, R>
 where
     R: 'a + DeRead<'de>,
 {
@@ -132,7 +124,6 @@ where
     where
         V: de::Visitor<'de>,
     {
-        // This is e.g. E(T). Ignore the E.
         visitor.visit_newtype_struct(self)
     }
 
@@ -155,22 +146,22 @@ where
     }
 }
 
-struct TemplateObject<'a, 'de, R> {
+struct TemplateObject<'a, 'k, 'de, R> {
     de: &'a mut Deserializer<R>,
-    keys: Rc<Vec<Key<'de>>>,
+    keys: &'k [Key<'de>],
     cur: usize,
 }
 
-impl<'a, 'de, R> TemplateObject<'a, 'de, R>
+impl<'a, 'k, 'de, R> TemplateObject<'a, 'k, 'de, R>
 where
     R: 'a + DeRead<'de>,
 {
-    fn new(de: &'a mut Deserializer<R>, keys: Rc<Vec<Key<'de>>>) -> Self {
+    fn new(de: &'a mut Deserializer<R>, keys: &'k [Key<'de>]) -> Self {
         TemplateObject { de, keys, cur: 0 }
     }
 }
 
-impl<'a, 'de, R> de::MapAccess<'de> for TemplateObject<'a, 'de, R>
+impl<'a, 'de, R> de::MapAccess<'de> for TemplateObject<'a, '_, 'de, R>
 where
     R: 'a + DeRead<'de>,
 {
@@ -187,11 +178,11 @@ where
                 self.de.bunser.discard();
                 continue;
             }
-            let obj_de = KeyDeserializer {
-                key: &self.keys[cur],
-            };
-            let value = seed.deserialize(obj_de)?;
-            return Ok(Some(value));
+            let key = match &self.keys[cur].0 {
+                Cow::Borrowed(key) => seed.deserialize(BorrowedStrDeserializer::<Error>::new(key)),
+                Cow::Owned(key) => seed.deserialize(StrDeserializer::<Error>::new(key)),
+            }?;
+            return Ok(Some(key));
         }
         Ok(None)
     }
@@ -201,31 +192,6 @@ where
         V: de::DeserializeSeed<'de>,
     {
         seed.deserialize(ValueDeserializer { de: &mut *self.de })
-    }
-}
-
-struct KeyDeserializer<'a, 'de> {
-    key: &'a Key<'de>,
-}
-
-impl<'a, 'de: 'a> de::Deserializer<'de> for KeyDeserializer<'a, 'de> {
-    type Error = Error;
-
-    #[inline]
-    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value>
-    where
-        V: de::Visitor<'de>,
-    {
-        match self.key.0 {
-            Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
-            Cow::Owned(ref s) => visitor.visit_str(s),
-        }
-    }
-
-    forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
-        byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
-        ignored_any option enum newtype_struct
     }
 }
 
@@ -276,15 +242,25 @@ where
     where
         V: de::Visitor<'de>,
     {
-        // This is e.g. E(T). Ignore the E.
         visitor.visit_newtype_struct(self)
     }
 
-    // TODO: do we also need to do enum here?
+    #[inline]
+    fn deserialize_enum<V>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        self.de.deserialize_enum(name, variants, visitor)
+    }
 
     forward_to_deserialize_any! {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
         byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
-        ignored_any enum
+        ignored_any
     }
 }

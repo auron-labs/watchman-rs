@@ -2,10 +2,10 @@
 name = "watchman"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.100"
 description = "Standalone Rust Watchman-compatible daemon, client API, and diagnostics CLI"
 documentation = "https://docs.rs/watchman"
 readme = "../../README.md"
-homepage = "https://github.com/auron-labs/watchman-rs"
 repository = "https://github.com/auron-labs/watchman-rs"
 license = "MIT"
 keywords = ["bser", "cli", "daemon", "filesystem", "watchman"]
@@ -18,40 +18,28 @@ path = "src/main.rs"
 [dependencies]
 ahash = "0.8.11"
 anyhow = "1.0"
-bytes = { version = "1.9", features = ["serde"] }
 clap = { version = "4.5.7", features = ["derive"] }
-duct = "1.1.2"
 futures = { version = "0.3.13", features = ["async-await", "compat"] }
 jwalk = "0.9.0"
 libc = "0.2"
+lru = "0.19.0"
 notify = "8.2.0"
 pcre2 = "0.2"
+regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_bser = { path = "../serde_bser", version = "0.5.0" }
 serde_json = "1.0"
 sha1 = "0.11"
-sysinfo = "0.39.6"
-tabular = "0.2.0"
-thiserror = "2.0"
+tempfile = "3"
 tokio = { version = "1.45", features = ["full", "test-util"] }
-tokio-util = { version = "0.7", features = ["full"] }
+wait-timeout = "0.2"
 watchman-client = { path = "../watchman-client", version = "0.2.0" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31.3", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-nix = { version = "0.31.3", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
-
 [target."cfg(unix)".dependencies]
-nix = { version = "0.31.3", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
+nix = { version = "0.31.3", features = ["fs", "hostname", "signal", "user"] }
 
 [target."cfg(windows)".dependencies]
 winapi = { version = "0.3", features = ["fileapi", "handleapi", "namedpipeapi", "winbase", "winerror", "winuser"] }
 
-[features]
-default = []
-fb = []
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"] }
+[lints]
+workspace = true

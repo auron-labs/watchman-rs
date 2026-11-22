@@ -1,14 +1,10 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 use crate::protocol::ProtocolError;
 
-/// An opaque backend-owned watch handle. It is only valid for the backend that
-/// created it and must be passed back unchanged for cleanup.
+/// A watch handle valid only for the backend that issued it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BackendWatch(pub u64);
 
@@ -26,7 +22,6 @@ pub struct WatchRequest {
 pub enum BackendEvent {
     Changed(PathBuf),
     RescanRequired(PathBuf),
-    WatchFailed(PathBuf),
     Failed,
 }
 
@@ -49,9 +44,9 @@ pub struct TaggedBackendEvent {
     pub event: BackendEvent,
 }
 
-/// Backend operations may perform asynchronous I/O. Backends deliver events
-/// separately to the process task, which owns protocol state and stdout.
-#[allow(async_fn_in_trait)]
+/// The process task owns protocol state and stdout; it pulls events through
+/// `next_event` while commands call the other operations.
+#[expect(async_fn_in_trait)]
 pub trait Backend: Send {
     async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError>;
     async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError>;
@@ -60,19 +55,32 @@ pub trait Backend: Send {
     /// carries a `generation` at or below this value. Used to record what a
     /// newly joined owner may still receive.
     fn event_generation(&self) -> u64;
+    /// The next event, or `None` once the event source has stopped.
+    async fn next_event(&mut self) -> Option<TaggedBackendEvent>;
 }
 
-/// Runtime bounds that can be reduced in deterministic tests.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The nearest ancestor of `path`, itself included, that is a directory.
+pub(crate) fn nearest_existing_dir(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|ancestor| ancestor.is_dir())
+}
+
+/// Maps a backend failure to the generic error the peer sees, keeping the
+/// cause in the log.
+pub(crate) fn backend_error<E: Display>(
+    operation: &'static str,
+) -> impl FnOnce(E) -> ProtocolError {
+    move |error| {
+        tracing::warn!(%error, operation, "backend operation failed");
+        ProtocolError::Backend
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackendLimits {
-    pub callback_channel_capacity: usize,
     pub max_pending_paths: usize,
-    /// Reconnect back-off schedule exhausted before a backend reports
-    /// terminal failure.
-    pub recovery_delays: [Duration; 3],
-    /// Bounded number of reconnect attempts, capped at the length of
-    /// `recovery_delays`.
-    pub recovery_attempts: usize,
+    /// Reconnect back-off schedule: one attempt per entry before a backend
+    /// reports terminal failure.
+    pub recovery_delays: Vec<Duration>,
     /// Bound on each reconnect's connect-plus-version probe.
     pub recovery_connect_timeout: Duration,
 }
@@ -80,54 +88,13 @@ pub struct BackendLimits {
 impl Default for BackendLimits {
     fn default() -> Self {
         Self {
-            callback_channel_capacity: 256,
             max_pending_paths: 4_096,
-            recovery_delays: [
+            recovery_delays: vec![
                 Duration::from_millis(100),
                 Duration::from_millis(500),
                 Duration::from_secs(2),
             ],
-            recovery_attempts: 3,
             recovery_connect_timeout: Duration::from_secs(2),
         }
-    }
-}
-
-/// Deliver without back-pressuring a backend callback. A burst that
-/// exceeds the bounded queue is represented by a conservative whole-replica
-/// rescan; a terminal loss remains terminal even if the queue was already
-/// full.
-pub(crate) fn queue_event(
-    event_tx: &mpsc::Sender<TaggedBackendEvent>,
-    overflowed: &AtomicBool,
-    failed: &Mutex<HashMap<Option<BackendWatch>, TaggedBackendEvent>>,
-    generation: &AtomicU64,
-    watch: Option<BackendWatch>,
-    event: BackendEvent,
-) -> bool {
-    let tagged = TaggedBackendEvent {
-        watch,
-        generation: generation.fetch_add(1, Ordering::AcqRel),
-        event,
-    };
-    match event_tx.try_send(tagged) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(tagged))
-            if matches!(tagged.event, BackendEvent::Failed) =>
-        {
-            // A terminal loss remains terminal even if the queue was already
-            // full, and it keeps its ownership tag so a watch removed before
-            // consumption is dropped as a late event, not a global exit.
-            failed
-                .lock()
-                .expect("failed slot")
-                .insert(tagged.watch, tagged);
-            true
-        }
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            overflowed.store(true, Ordering::Release);
-            true
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
 }

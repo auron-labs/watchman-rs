@@ -5,32 +5,48 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use watchman::view::{InMemoryView, QueryableView};
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
+mod common;
+
 #[test]
-fn state_model_waits_until_ready() {
+fn wait_until_ready_blocks_until_the_view_is_marked_ready() {
     let view = Arc::new(InMemoryView::new_pending(
         PathBuf::from("/tmp/test"),
         "test",
         1,
     ));
-    let (tx, rx) = mpsc::channel();
-    let waiter = Arc::clone(&view);
+    let marked_ready = Arc::new(AtomicBool::new(false));
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
 
-    std::thread::spawn(move || {
-        waiter.wait_until_ready();
-        tx.send(()).unwrap();
-    });
+    let waiter = {
+        let view = Arc::clone(&view);
+        let marked_ready = Arc::clone(&marked_ready);
+        std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            view.wait_until_ready();
+            done_tx.send(marked_ready.load(Ordering::SeqCst)).unwrap();
+        })
+    };
 
-    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    marked_ready.store(true, Ordering::SeqCst);
     view.mark_ready();
-    rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "wait_until_ready returned before the view was marked ready"
+    );
+    waiter.join().unwrap();
 }
 
 #[test]
@@ -61,8 +77,8 @@ fn state_model_recrawl_metadata_is_visible_through_view_contract() {
 
 #[test]
 fn recrawl_invalidates_clock_identity_cursors_and_age_out_boundary() {
-    let root = temp_root("recrawl-boundaries");
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
 
     let view = InMemoryView::new_pending(root, "test", 1);
@@ -93,8 +109,8 @@ fn recrawl_invalidates_clock_identity_cursors_and_age_out_boundary() {
 
 #[test]
 fn state_model_tracks_pending_changes_and_file_records() {
-    let root = temp_root("pending");
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
     std::fs::write(root.join("hello.txt"), b"hello").unwrap();
 
     let view = InMemoryView::new_pending(root.clone(), "test", 1);
@@ -131,7 +147,8 @@ fn state_model_tracks_pending_changes_and_file_records() {
 
 #[test]
 fn state_model_touches_parent_directory_on_child_create() {
-    let root = temp_root("parent-touch");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
     std::fs::create_dir_all(root.join("a")).unwrap();
     std::fs::write(root.join("a/existing.txt"), b"existing").unwrap();
 
@@ -165,7 +182,8 @@ fn state_model_touches_parent_directory_on_child_create() {
 
 #[test]
 fn state_model_materializes_descendants_when_directory_is_created() {
-    let root = temp_root("dir-create");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
     std::fs::create_dir_all(root.join("a/b/c")).unwrap();
     std::fs::write(root.join("a/b/c/f1"), b"f1").unwrap();
 
@@ -192,8 +210,8 @@ fn state_model_materializes_descendants_when_directory_is_created() {
 
 #[test]
 fn recrawl_rebuilds_snapshot_from_disk() {
-    let root = temp_root("recrawl-rebuild");
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
     std::fs::write(root.join("before.txt"), b"before").unwrap();
 
     let view = InMemoryView::new_pending(root.clone(), "test", 1);
@@ -220,8 +238,8 @@ fn recrawl_rebuilds_snapshot_from_disk() {
 
 #[test]
 fn escaped_parent_dir_paths_are_ignored_by_view_state() {
-    let root = temp_root("escape-path");
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
 
     let view = InMemoryView::new_pending(root.clone(), "test", 1);
     view.mark_ready();
@@ -246,36 +264,37 @@ fn escaped_parent_dir_paths_are_ignored_by_view_state() {
 }
 
 #[test]
-fn consider_age_out_throttles_by_gc_interval() {
-    let root = temp_root("ageout-throttle");
-    std::fs::create_dir_all(&root).unwrap();
+fn consider_age_out_does_nothing_inside_the_gc_interval() {
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
 
     let view = InMemoryView::new_pending(root.clone(), "test", 1);
     view.mark_ready();
-
     view.apply_watcher_outcome(&WatcherOutcome::ApplyEvents(vec![FileChange {
         path: root.join("deleted.txt"),
         kind: FileChangeKind::Delete,
     }]));
-
-    assert!(
+    let has_deleted_record = || {
         view.snapshot_files()
             .iter()
             .any(|entry| entry.path == Path::new("deleted.txt"))
-    );
+    };
+    assert!(has_deleted_record());
 
+    // Both a long interval and a disabled one (`0`) skip the pass.
     view.consider_age_out(0, 3600);
-    assert!(
-        view.snapshot_files()
-            .iter()
-            .any(|entry| entry.path == Path::new("deleted.txt"))
-    );
+    view.consider_age_out(0, 0);
+    assert!(has_deleted_record());
+
+    // The record is old enough for an unthrottled pass to drop it.
+    view.perform_age_out(0);
+    assert!(!has_deleted_record());
 }
 
 #[test]
 fn perform_age_out_prunes_deleted_records_and_stale_named_cursors() {
-    let root = temp_root("ageout-prune");
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
 
     let view = InMemoryView::new_pending(root.clone(), "test", 1);
     view.mark_ready();
@@ -309,14 +328,4 @@ fn recrawl_metadata_preserves_warning_text() {
     let recrawl = view.recrawl_info().unwrap();
     assert_eq!(recrawl.reason, "recrawl-test");
     assert_eq!(recrawl.warning.as_deref(), Some("watch root warning"));
-}
-
-fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "watchman-server-state-model-{}-{}",
-        std::process::id(),
-        name
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    root
 }

@@ -64,12 +64,10 @@ impl std::ops::DerefMut for ByteString {
 }
 
 impl ByteString {
-    /// Returns the raw bytes as a slice.
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_slice()
     }
 
-    /// Consumes ByteString yielding bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
     }
@@ -78,43 +76,23 @@ impl ByteString {
     /// string, with invalid sequences escaped using `\xXX` hex notation.
     /// This is for diagnostic and display purposes.
     pub fn as_escaped_string(&self) -> String {
-        let mut input = self.0.as_slice();
         let mut output = String::new();
-
-        loop {
-            match ::std::str::from_utf8(input) {
-                Ok(valid) => {
-                    output.push_str(valid);
-                    break;
-                }
-                Err(error) => {
-                    let (valid, after_valid) = input.split_at(error.valid_up_to());
-                    unsafe { output.push_str(::std::str::from_utf8_unchecked(valid)) }
-
-                    if let Some(invalid_sequence_length) = error.error_len() {
-                        for b in &after_valid[..invalid_sequence_length] {
-                            write!(output, "\\x{:x}", b).unwrap();
-                        }
-                        input = &after_valid[invalid_sequence_length..];
-                    } else {
-                        break;
-                    }
-                }
+        for chunk in self.0.utf8_chunks() {
+            output.push_str(chunk.valid());
+            for byte in chunk.invalid() {
+                let _ = write!(output, "\\x{byte:x}");
             }
         }
-
         output
     }
 }
 
-/// Guaranteed conversion from an owned byte vector to a ByteString
 impl From<Vec<u8>> for ByteString {
     fn from(vec: Vec<u8>) -> Self {
         Self(vec)
     }
 }
 
-/// Guaranteed conversion from a UTF-8 string to a ByteString
 impl From<String> for ByteString {
     fn from(s: String) -> Self {
         Self(s.into_bytes())
@@ -127,69 +105,67 @@ impl From<&str> for ByteString {
     }
 }
 
-/// Attempt to convert a ByteString into a UTF-8 String
-impl TryInto<String> for ByteString {
+impl TryFrom<ByteString> for String {
     type Error = std::string::FromUtf8Error;
 
-    fn try_into(self) -> Result<String, Self::Error> {
-        String::from_utf8(self.0)
+    fn try_from(bytes: ByteString) -> Result<String, Self::Error> {
+        String::from_utf8(bytes.0)
     }
 }
 
 /// Conversion to OsString is guaranteed to succeed on unix systems
 /// but can potentially fail on Windows systems.
-impl TryInto<OsString> for ByteString {
+impl TryFrom<ByteString> for OsString {
     type Error = std::string::FromUtf8Error;
 
     #[cfg(unix)]
-    fn try_into(self) -> Result<OsString, Self::Error> {
-        Ok(std::os::unix::ffi::OsStringExt::from_vec(self.0))
+    fn try_from(bytes: ByteString) -> Result<OsString, Self::Error> {
+        Ok(std::os::unix::ffi::OsStringExt::from_vec(bytes.0))
     }
 
     #[cfg(windows)]
-    fn try_into(self) -> Result<OsString, Self::Error> {
-        let s = String::from_utf8(self.0)?;
+    fn try_from(bytes: ByteString) -> Result<OsString, Self::Error> {
+        let s = String::from_utf8(bytes.0)?;
         Ok(s.into())
     }
 }
 
 /// Conversion to PathBuf is subject to the same rules as conversion
 /// to OsString
-impl TryInto<PathBuf> for ByteString {
+impl TryFrom<ByteString> for PathBuf {
     type Error = std::string::FromUtf8Error;
 
-    fn try_into(self) -> Result<PathBuf, Self::Error> {
-        let os: OsString = self.try_into()?;
-        Ok(os.into())
+    fn try_from(bytes: ByteString) -> Result<PathBuf, Self::Error> {
+        Ok(OsString::try_from(bytes)?.into())
     }
 }
 
 /// Conversion from OsString -> ByteString is guaranteed to succeed on unix
 /// systems but can potentially fail on Windows systems.
-impl TryInto<ByteString> for OsString {
+impl TryFrom<OsString> for ByteString {
     type Error = &'static str;
 
     #[cfg(unix)]
-    fn try_into(self) -> Result<ByteString, Self::Error> {
-        Ok(ByteString(std::os::unix::ffi::OsStringExt::into_vec(self)))
+    fn try_from(os: OsString) -> Result<ByteString, Self::Error> {
+        Ok(ByteString(std::os::unix::ffi::OsStringExt::into_vec(os)))
     }
 
     #[cfg(windows)]
-    fn try_into(self) -> Result<ByteString, Self::Error> {
-        let s = self
+    fn try_from(os: OsString) -> Result<ByteString, Self::Error> {
+        let s = os
             .into_string()
-            .map_err(|_| "OsString is not representible as UTF-8")?;
+            .map_err(|_| "OsString is not representable as UTF-8")?;
         Ok(ByteString(s.into_bytes()))
     }
 }
 
 /// Conversion from PathBuf -> ByteString is subject to the same rules
 /// as conversion from OsString
-impl TryInto<ByteString> for PathBuf {
+impl TryFrom<PathBuf> for ByteString {
     type Error = &'static str;
 
-    fn try_into(self) -> Result<ByteString, Self::Error> {
-        self.into_os_string().try_into()
+    fn try_from(path: PathBuf) -> Result<ByteString, Self::Error> {
+        path.into_os_string().try_into()
     }
 }
 
@@ -211,5 +187,23 @@ mod tests {
 
         let got: ByteString = from_slice(&out).unwrap();
         assert_eq!(bs, got);
+    }
+
+    #[test]
+    fn escapes_invalid_utf8_as_hex() {
+        assert_eq!(
+            ByteString::from("h\u{e9}llo").as_escaped_string(),
+            "h\u{e9}llo"
+        );
+        assert_eq!(
+            ByteString::from(b"a\xffb\xc0\xafc".to_vec()).as_escaped_string(),
+            "a\\xffb\\xc0\\xafc"
+        );
+        assert_eq!(ByteString::from(Vec::new()).as_escaped_string(), "");
+        // A sequence cut off at the end is escaped rather than dropped.
+        assert_eq!(
+            ByteString::from(b"ab\xe2\x82".to_vec()).as_escaped_string(),
+            "ab\\xe2\\x82"
+        );
     }
 }

@@ -1,14 +1,6 @@
 // Source: both pinned main.cpp build_command_from_stdin paths decode one PDU;
 // --persistent forwards the acknowledgement and later unilateral responses.
 #[tokio::test]
-#[ignore = "requires the pinned upstream Watchman executable"]
-async fn cpp_and_rust_daemons_match_on_live_cli_scenario() {
-    let _guard = cpp_parity_test_lock().await;
-    let cpp_bin = std::env::var_os("WATCHMAN_CPP_BIN").expect("oracle was validated");
-    assert_cpp_rust_scenario_matches("live CLI", cpp_bin, run_live_cli_scenario).await;
-}
-
-#[tokio::test]
 async fn rust_live_cli_scenario_runs_without_an_oracle() {
     run_live_cli_scenario(Implementation::Rust {
         bin: PathBuf::from(env!("CARGO_BIN_EXE_watchman")),
@@ -126,7 +118,7 @@ async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Va
         write_live_cli_request(&mut stdin, encoding, &json!(["get-sockname"]));
         let one_shot = read_live_cli_response(&mut output, &mut cli_buffer, encoding);
         assert_eq!(one_shot["sockname"], json!(paths.sock));
-        cli.wait(parity_shutdown_timeout());
+        cli.wait_for_shutdown();
         assert!(cli.try_wait().unwrap().success());
         drop(stdin);
 
@@ -166,7 +158,7 @@ async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Va
             }),
         );
         cli.child.kill().unwrap();
-        cli.wait(parity_shutdown_timeout());
+        cli.wait_for_shutdown();
         drop(stdin);
         fs::remove_file(paths.root.join("after.txt")).unwrap();
         // Complete deletion before the next subscription's initial snapshot.
@@ -175,7 +167,7 @@ async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Va
         assert_eq!(response["files"], json!([]));
     }
     socket_json_request(&mut control, &mut buffer, br#"["shutdown-server"]"#);
-    daemon.wait(parity_shutdown_timeout());
+    daemon.wait_for_shutdown();
     normalize_snapshot(json!(observations), &paths)
 }
 

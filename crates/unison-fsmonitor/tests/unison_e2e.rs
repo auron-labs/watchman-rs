@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use tokio::process::Command;
 
 mod common;
 
-use common::{prepend_path, start_daemon, stop, watchman_binary, workspace_base};
+use common::{DaemonFixture, prepend_path, stop, watchman_binary};
 
 /// A real Unison acceptance test. It is ignored by default because CI must
 /// deliberately provide a compatible Unison binary through `UNISON_BIN`.
@@ -24,14 +25,7 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
         "real acceptance requires a forced notify or watchman backend"
     );
     let mut daemon = if backend == "watchman" {
-        Some(
-            start_daemon(
-                fixture.socket.as_ref().expect("Watchman fixture socket"),
-                &fixture.log,
-                &fixture.pid,
-            )
-            .await,
-        )
+        Some(fixture.daemon.start_daemon().await)
     } else {
         None
     };
@@ -53,12 +47,15 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(socket) = fixture.socket.as_ref() {
-        command.env("WATCHMAN_SOCK", socket);
+    if backend == "watchman" {
+        command.env("WATCHMAN_SOCK", &fixture.daemon.socket);
     } else {
         // A successful native run must not be explained by a daemon selected
         // through the ambient environment.
-        command.env("WATCHMAN_SOCK", fixture.base.join("no-watchman.sock"));
+        command.env(
+            "WATCHMAN_SOCK",
+            fixture.daemon.base.join("no-watchman.sock"),
+        );
     }
     let mut child = command.spawn().expect("start Unison repeat watch");
 
@@ -96,10 +93,7 @@ async fn assert_watchman_backend_selected(fixture: &Fixture) {
         .expect("canonicalize Watchman fixture root");
     let output = Command::new(watchman_binary())
         .args(["--no-spawn", "--output-encoding=json", "watch-list"])
-        .env(
-            "WATCHMAN_SOCK",
-            fixture.socket.as_ref().expect("Watchman fixture socket"),
-        )
+        .env("WATCHMAN_SOCK", &fixture.daemon.socket)
         .output()
         .await
         .expect("query isolated Watchman daemon");
@@ -116,23 +110,20 @@ async fn assert_watchman_backend_selected(fixture: &Fixture) {
 }
 
 struct Fixture {
-    base: PathBuf,
+    daemon: DaemonFixture,
     bin: PathBuf,
     home: PathBuf,
     left: PathBuf,
     right: PathBuf,
-    socket: Option<PathBuf>,
-    log: PathBuf,
-    pid: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let base = workspace_base("unison");
-        let bin = base.join("bin");
-        let home = base.join("home");
-        let left = base.join("left");
-        let right = base.join("right");
+        let daemon = DaemonFixture::new();
+        let bin = daemon.base.join("bin");
+        let home = daemon.base.join("home");
+        let left = daemon.base.join("left");
+        let right = daemon.base.join("right");
         for path in [&bin, &home, &left, &right] {
             std::fs::create_dir_all(path).expect("create fixture directory");
         }
@@ -145,26 +136,12 @@ impl Fixture {
         std::fs::create_dir_all(home.join(".unison")).expect("create Unison state directory");
         std::fs::write(left.join(".watchmanconfig"), "{}\n").expect("write left root marker");
         std::fs::write(right.join(".watchmanconfig"), "{}\n").expect("write right root marker");
-        let watchman =
-            std::env::var("UNISON_FSMONITOR_BACKEND").ok().as_deref() == Some("watchman");
-        let socket = watchman.then(|| base.join("runtime").join("watchman.sock"));
-        let log = base.join("watchman.log");
-        let pid = base.join("watchman.pid");
         Self {
-            base,
+            daemon,
             bin,
             home,
             left,
             right,
-            socket,
-            log,
-            pid,
         }
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ignored = std::fs::remove_dir_all(&self.base);
     }
 }

@@ -8,35 +8,20 @@
 use std::io;
 use std::path::Path;
 
-pub fn detect_filesystem_type(path: &Path) -> io::Result<String> {
-    #[cfg(target_os = "linux")]
-    {
-        detect_linux_filesystem_type(path)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        detect_non_linux_filesystem_type(path)
-    }
-}
-
 /// Reports the filesystem label exposed by the pinned Watchman compatibility
 /// profile. Linux Watchman 4.9 reports `unknown` for the profile's ext4 and
 /// tmpfs roots, so protocol root status and `illegal_fstypes` admission use
-/// that label while [`detect_filesystem_type`] remains the native detector for
-/// non-contract callers.
+/// that label; other platforms report the native filesystem type name.
 pub fn detect_watchman_filesystem_type(path: &Path) -> io::Result<String> {
-    let native_type = detect_filesystem_type(path)?;
-
     #[cfg(target_os = "linux")]
     {
-        let _ = native_type;
+        std::fs::canonicalize(path)?;
         Ok("unknown".to_string())
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(native_type)
+        detect_non_linux_filesystem_type(path)
     }
 }
 
@@ -74,50 +59,6 @@ pub fn detect_case_sensitivity(path: &Path) -> io::Result<bool> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn detect_linux_filesystem_type(path: &Path) -> io::Result<String> {
-    let canonical = std::fs::canonicalize(path)?;
-    let canonical_text = canonical.to_string_lossy();
-    let mounts = std::fs::read_to_string("/proc/self/mounts")?;
-
-    let mut best_mount = "";
-    let mut best_fs = "unknown";
-    for line in mounts.lines() {
-        let mut parts = line.split_whitespace();
-        let _device = parts.next();
-        let Some(mount_point) = parts.next() else {
-            continue;
-        };
-        let Some(fs_type) = parts.next() else {
-            continue;
-        };
-
-        let is_prefix = canonical_text == mount_point
-            || canonical_text
-                .strip_prefix(mount_point)
-                .is_some_and(|tail| mount_point.ends_with('/') || tail.starts_with('/'));
-
-        if is_prefix && mount_point.len() >= best_mount.len() {
-            best_mount = mount_point;
-            best_fs = fs_type;
-        }
-    }
-
-    Ok(best_fs.to_string())
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::{detect_filesystem_type, detect_watchman_filesystem_type};
-
-    #[test]
-    fn linux_profile_maps_native_filesystem_type_to_unknown() {
-        let path = std::env::current_dir().unwrap();
-        assert!(!detect_filesystem_type(&path).unwrap().is_empty());
-        assert_eq!(detect_watchman_filesystem_type(&path).unwrap(), "unknown");
-    }
-}
-
 #[cfg(target_os = "macos")]
 fn detect_non_linux_filesystem_type(path: &Path) -> io::Result<String> {
     use std::ffi::CStr;
@@ -145,7 +86,28 @@ fn detect_non_linux_filesystem_type(path: &Path) -> io::Result<String> {
 }
 
 #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "shares its signature with the macOS variant"
+)]
 fn detect_non_linux_filesystem_type(path: &Path) -> io::Result<String> {
     let _ = path;
     Ok("unknown".to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::detect_watchman_filesystem_type;
+
+    #[test]
+    fn linux_profile_reports_unknown_for_existing_roots_and_rejects_missing_ones() {
+        let dir = crate::test_support::tempdir();
+        assert_eq!(
+            detect_watchman_filesystem_type(dir.path()).unwrap(),
+            "unknown"
+        );
+
+        let err = detect_watchman_filesystem_type(&dir.path().join("missing")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 }

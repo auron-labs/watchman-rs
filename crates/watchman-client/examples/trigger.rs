@@ -6,6 +6,7 @@
  */
 
 //! This example shows how to setup and remove a persistent trigger.
+#![expect(clippy::print_stdout, reason = "examples report to the terminal")]
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -44,24 +45,13 @@ enum Cli {
 impl Cli {
     fn path(&self) -> &Path {
         match self {
-            Self::Register { path, .. } => path,
-            Self::Del { path, .. } => path,
-            Self::List { path, .. } => path,
+            Self::Register { path, .. } | Self::Del { path, .. } | Self::List { path, .. } => path,
         }
     }
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if let Err(err) = run().await {
-        // Print a prettier error than the default
-        eprintln!("{}", err);
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> anyhow::Result<()> {
     let command = Cli::parse();
     let client = Connector::new().connect().await?;
 
@@ -72,11 +62,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Cli::Del { name, .. } => {
             let result = client.remove_trigger(&resolved, &name).await?;
-            println!("{:?}", result);
+            println!("{result:?}");
         }
         Cli::List { .. } => {
             let result = client.list_triggers(&resolved).await?;
-            println!("{:?}", result);
+            println!("{result:?}");
         }
         Cli::Register {
             name, output_file, ..
@@ -93,7 +83,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )
                 .await?;
-            println!("{:?}", result);
+            println!("{result:?}");
         }
     }
 

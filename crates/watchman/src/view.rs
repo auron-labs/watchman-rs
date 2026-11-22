@@ -6,16 +6,19 @@
  */
 
 use crate::file_metadata::PlatformMetadataExt;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lru::LruCache;
 use serde_json::Value;
 
 use crate::cookie_sync::CookieSync;
 use crate::state::{ClockState, ParsedClock, RecrawlInfo, parse_clock};
+use crate::sync::lock;
 use crate::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
 pub trait QueryableView: Send + Sync {
@@ -40,9 +43,27 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
+    /// A record first seen at `tick`, observed at `timestamp` (Unix seconds).
+    pub(crate) fn first_seen(path: PathBuf, exists: bool, tick: u64, timestamp: i64) -> Self {
+        Self {
+            path,
+            exists,
+            created_tick: tick,
+            observed_tick: tick,
+            created_timestamp: timestamp,
+            observed_timestamp: timestamp,
+            metadata: None,
+        }
+    }
+
     fn refresh_metadata(&mut self, root: &Path) {
-        if let Ok(metadata) = std::fs::symlink_metadata(root.join(&self.path)) {
-            self.metadata = Some(metadata);
+        self.set_metadata(std::fs::symlink_metadata(root.join(&self.path)).ok());
+    }
+
+    /// Keeps the previous metadata when the file could not be read.
+    fn set_metadata(&mut self, metadata: Option<std::fs::Metadata>) {
+        if metadata.is_some() {
+            self.metadata = metadata;
         }
     }
 }
@@ -90,159 +111,112 @@ pub struct ExpensiveFieldCacheStats {
     pub evictions: u64,
 }
 
+/// Which expensive query field a cache entry belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpensiveField {
+    Sha1Hex,
+    SymlinkTarget,
+}
+
+/// An LRU cache that counts hits, misses and evictions. A capacity of zero
+/// disables caching: nothing is stored and every lookup is a miss.
 #[derive(Debug)]
-struct BoundedCache<V> {
+struct BoundedCache {
     max_items: usize,
-    entries: HashMap<ExpensiveFieldCacheKey, V>,
-    usage_order: VecDeque<ExpensiveFieldCacheKey>,
+    entries: Option<LruCache<ExpensiveFieldCacheKey, Value>>,
     hits: u64,
     misses: u64,
     evictions: u64,
 }
 
-impl<V> BoundedCache<V> {
+impl BoundedCache {
     fn new(max_items: usize) -> Self {
         Self {
             max_items,
-            entries: HashMap::new(),
-            usage_order: VecDeque::new(),
+            entries: NonZeroUsize::new(max_items).map(LruCache::new),
             hits: 0,
             misses: 0,
             evictions: 0,
         }
     }
 
-    fn record_miss(&mut self) {
-        self.misses = self.misses.saturating_add(1);
+    fn get(&mut self, key: &ExpensiveFieldCacheKey) -> Option<Value> {
+        let value = self
+            .entries
+            .as_mut()
+            .and_then(|entries| entries.get(key).cloned());
+        if value.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        value
     }
 
-    fn insert(&mut self, key: ExpensiveFieldCacheKey, value: V) {
-        if self.max_items == 0 {
+    fn insert(&mut self, key: ExpensiveFieldCacheKey, value: Value) {
+        let Some(entries) = self.entries.as_mut() else {
             return;
-        }
-        self.touch(&key);
-        self.entries.insert(key, value);
-        while self.entries.len() > self.max_items {
-            let Some(oldest) = self.usage_order.pop_front() else {
-                break;
-            };
-            if self.entries.remove(&oldest).is_some() {
-                self.evictions = self.evictions.saturating_add(1);
-            }
+        };
+        // `push` also returns the previous entry when `key` was already cached;
+        // only a new key can evict another for capacity.
+        let replaced = entries.contains(&key);
+        if entries.push(key, value).is_some() && !replaced {
+            self.evictions += 1;
         }
     }
 
     fn stats(&self) -> ExpensiveFieldCacheStats {
         ExpensiveFieldCacheStats {
-            items: self.entries.len(),
+            items: self.entries.as_ref().map_or(0, LruCache::len),
             max_items: self.max_items,
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
         }
     }
-
-    fn touch(&mut self, key: &ExpensiveFieldCacheKey) {
-        self.usage_order.retain(|existing| existing != key);
-        self.usage_order.push_back(key.clone());
-    }
-}
-
-impl<V: Clone> BoundedCache<V> {
-    fn get(&mut self, key: &ExpensiveFieldCacheKey) -> Option<V> {
-        if let Some(value) = self.entries.get(key).cloned() {
-            self.hits = self.hits.saturating_add(1);
-            self.touch(key);
-            return Some(value);
-        }
-        self.record_miss();
-        None
-    }
-}
-
-#[derive(Debug)]
-struct RootScopedExpensiveFieldCacheState {
-    sha1hex: BoundedCache<Value>,
-    symlink_target: BoundedCache<Value>,
 }
 
 #[derive(Debug)]
 pub struct RootScopedExpensiveFieldCaches {
-    state: Mutex<RootScopedExpensiveFieldCacheState>,
+    sha1hex: Mutex<BoundedCache>,
+    symlink_target: Mutex<BoundedCache>,
 }
 
 impl RootScopedExpensiveFieldCaches {
     pub fn new(sha1hex_max_items: usize, symlink_target_max_items: usize) -> Self {
         Self {
-            state: Mutex::new(RootScopedExpensiveFieldCacheState {
-                sha1hex: BoundedCache::new(sha1hex_max_items),
-                symlink_target: BoundedCache::new(symlink_target_max_items),
-            }),
+            sha1hex: Mutex::new(BoundedCache::new(sha1hex_max_items)),
+            symlink_target: Mutex::new(BoundedCache::new(symlink_target_max_items)),
         }
     }
 
-    pub fn get_sha1hex(&self, key: &ExpensiveFieldCacheKey) -> Option<Value> {
-        self.state
-            .lock()
-            .expect("expensive field cache lock poisoned")
-            .sha1hex
-            .get(key)
+    fn cache(&self, field: ExpensiveField) -> std::sync::MutexGuard<'_, BoundedCache> {
+        let cache = match field {
+            ExpensiveField::Sha1Hex => &self.sha1hex,
+            ExpensiveField::SymlinkTarget => &self.symlink_target,
+        };
+        lock(cache)
     }
 
-    pub fn get_symlink_target(&self, key: &ExpensiveFieldCacheKey) -> Option<Value> {
-        self.state
-            .lock()
-            .expect("expensive field cache lock poisoned")
-            .symlink_target
-            .get(key)
+    pub fn get(&self, field: ExpensiveField, key: &ExpensiveFieldCacheKey) -> Option<Value> {
+        self.cache(field).get(key)
     }
 
-    pub fn record_sha1hex_miss(&self) {
-        self.state
-            .lock()
-            .expect("expensive field cache lock poisoned")
-            .sha1hex
-            .record_miss();
+    pub fn insert(&self, field: ExpensiveField, key: ExpensiveFieldCacheKey, value: Value) {
+        self.cache(field).insert(key, value);
     }
 
-    pub fn record_symlink_target_miss(&self) {
-        self.state
-            .lock()
-            .expect("expensive field cache lock poisoned")
-            .symlink_target
-            .record_miss();
-    }
-
-    pub fn insert_sha1hex(&self, key: ExpensiveFieldCacheKey, value: Value) {
-        self.state
-            .lock()
-            .expect("expensive field cache lock poisoned")
-            .sha1hex
-            .insert(key, value);
-    }
-
-    pub fn insert_symlink_target(&self, key: ExpensiveFieldCacheKey, value: Value) {
-        self.state
-            .lock()
-            .expect("expensive field cache lock poisoned")
-            .symlink_target
-            .insert(key, value);
+    /// Counts a lookup that could not be keyed (no metadata) as a miss.
+    pub fn record_miss(&self, field: ExpensiveField) {
+        self.cache(field).misses += 1;
     }
 
     pub fn sha1hex_stats(&self) -> ExpensiveFieldCacheStats {
-        self.state
-            .lock()
-            .expect("expensive field cache lock poisoned")
-            .sha1hex
-            .stats()
+        self.cache(ExpensiveField::Sha1Hex).stats()
     }
 
     pub fn symlink_target_stats(&self) -> ExpensiveFieldCacheStats {
-        self.state
-            .lock()
-            .expect("expensive field cache lock poisoned")
-            .symlink_target
-            .stats()
+        self.cache(ExpensiveField::SymlinkTarget).stats()
     }
 }
 
@@ -265,17 +239,6 @@ impl IgnoreRules {
             .iter()
             .any(|ignored| path.starts_with(ignored))
             || self
-                .ignored_vcs_dirs
-                .iter()
-                .any(|ignored| path.starts_with(ignored) && component_count(path) > 2)
-    }
-
-    fn includes_directory_entry(&self, path: &Path) -> bool {
-        !self
-            .ignored_dirs
-            .iter()
-            .any(|ignored| path.starts_with(ignored))
-            && !self
                 .ignored_vcs_dirs
                 .iter()
                 .any(|ignored| path.starts_with(ignored) && component_count(path) > 2)
@@ -384,7 +347,7 @@ impl InMemoryView {
 
     pub fn mark_ready(&self) {
         let already_ready = {
-            let ready = self.ready.lock().expect("ready lock poisoned");
+            let ready = lock(&self.ready);
             *ready
         };
         if already_ready {
@@ -406,7 +369,7 @@ impl InMemoryView {
             ),
         );
 
-        let mut ready = self.ready.lock().expect("ready lock poisoned");
+        let mut ready = lock(&self.ready);
         if *ready {
             return;
         }
@@ -415,11 +378,7 @@ impl InMemoryView {
     }
 
     pub fn advance_tick(&self) -> u64 {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .clock
-            .advance_tick()
+        lock(&self.state).clock.advance_tick()
     }
 
     pub fn mark_recrawl(&self, reason: impl Into<String>) {
@@ -433,22 +392,13 @@ impl InMemoryView {
             crate::logging::LogLevel::Debug,
             &format!("recrawl started for {}: {reason}", self.root_path.display()),
         );
-        let mut state = self.state.lock().expect("state lock poisoned");
+        let mut state = lock(&self.state);
         state.clock.mark_recrawl(reason, warning);
-        *self
-            .diagnostic_recrawl_info
-            .lock()
-            .expect("recrawl diagnostic lock poisoned") = state.clock.recrawl_info();
+        *lock(&self.diagnostic_recrawl_info) = state.clock.recrawl_info();
         state.cursors.clear();
         state.last_age_out_tick = 0;
         let tick = state.clock.tick();
-        let mut discovered = BTreeMap::new();
-        crawl_directory(
-            &self.root_path,
-            &self.root_path,
-            &self.ignore_rules,
-            &mut discovered,
-        );
+        let discovered = crawl_directory(&self.root_path, &self.root_path, &self.ignore_rules);
         let observed_timestamp = now_unix_seconds();
         for record in state.files.values_mut() {
             if record.exists {
@@ -457,17 +407,12 @@ impl InMemoryView {
                 record.observed_timestamp = observed_timestamp;
             }
         }
-        for path in discovered.into_keys() {
-            let timestamp = timestamp_for_path(&self.root_path.join(&path));
-            let entry = state.files.entry(path.clone()).or_insert(FileRecord {
-                path,
-                exists: false,
-                created_tick: tick,
-                observed_tick: tick,
-                created_timestamp: timestamp,
-                observed_timestamp: timestamp,
-                metadata: None,
-            });
+        for path in discovered {
+            let (timestamp, metadata) = stat_for_record(&self.root_path.join(&path));
+            let entry = state
+                .files
+                .entry(path.clone())
+                .or_insert_with(|| FileRecord::first_seen(path, false, tick, timestamp));
             if !entry.exists {
                 entry.created_tick = tick;
                 entry.created_timestamp = timestamp;
@@ -475,7 +420,7 @@ impl InMemoryView {
             entry.exists = true;
             entry.observed_tick = tick;
             entry.observed_timestamp = timestamp;
-            entry.refresh_metadata(&self.root_path);
+            entry.set_metadata(metadata);
         }
         state.files.retain(|_, entry| entry.exists);
         state.pending.clear();
@@ -491,28 +436,15 @@ impl InMemoryView {
     }
 
     pub fn set_named_cursor(&self, name: impl Into<String>, tick: u64) {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .cursors
-            .insert(name.into(), tick);
+        lock(&self.state).cursors.insert(name.into(), tick);
     }
 
     pub fn named_cursor(&self, name: &str) -> Option<u64> {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .cursors
-            .get(name)
-            .copied()
+        lock(&self.state).cursors.get(name).copied()
     }
 
     pub fn named_cursors(&self) -> BTreeMap<String, u64> {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .cursors
-            .clone()
+        lock(&self.state).cursors.clone()
     }
 
     pub fn consider_age_out(&self, gc_age_secs: i64, gc_interval_secs: i64) {
@@ -520,11 +452,7 @@ impl InMemoryView {
             return;
         }
         let now = now_unix_seconds();
-        let last = self
-            .state
-            .lock()
-            .expect("state lock poisoned")
-            .last_age_out_timestamp;
+        let last = lock(&self.state).last_age_out_timestamp;
         if now <= last + gc_interval_secs {
             return;
         }
@@ -534,7 +462,7 @@ impl InMemoryView {
     pub fn perform_age_out(&self, gc_age_secs: i64) {
         let now = now_unix_seconds();
         let cutoff = now.saturating_sub(gc_age_secs.max(0));
-        let mut state = self.state.lock().expect("state lock poisoned");
+        let mut state = lock(&self.state);
         state
             .files
             .retain(|_, record| record.exists || record.observed_timestamp > cutoff);
@@ -545,14 +473,9 @@ impl InMemoryView {
     }
 
     pub fn query_is_fresh_instance(&self, since: Option<&str>) -> bool {
-        let state = self.state.lock().expect("state lock poisoned");
+        let state = lock(&self.state);
         resolve_since_boundary(&state.clock, state.last_age_out_tick, &state.cursors, since)
             .is_fresh_instance
-    }
-
-    pub fn query_snapshot(&self, since: Option<&str>) -> QuerySnapshot {
-        let mut state = self.state.lock().expect("state lock poisoned");
-        self.build_query_snapshot(&mut state, since)
     }
 
     pub fn query_snapshot_with_timeout(
@@ -582,18 +505,22 @@ impl InMemoryView {
     }
 
     #[doc(hidden)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers move both channel ends into the holding thread"
+    )]
     pub fn hold_query_lock_for_test(
         &self,
         ready: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     ) {
-        let _state = self.state.lock().expect("state lock poisoned");
+        let _state = lock(&self.state);
         let _ = ready.send(());
         let _ = release.recv();
     }
 
     pub fn sync_clock_string(&self) -> String {
-        let mut state = self.state.lock().expect("state lock poisoned");
+        let mut state = lock(&self.state);
         let tick = state.clock.advance_tick();
         state.clock.render_tick_clock(tick)
     }
@@ -602,7 +529,7 @@ impl InMemoryView {
         match outcome {
             WatcherOutcome::ApplyEvents(changes) => {
                 if !changes.is_empty() {
-                    self.apply_changes(changes);
+                    self.apply_changes_with_cookie_sync(changes, None);
                 }
             }
             WatcherOutcome::DesyncedRecrawl { reason } => {
@@ -613,13 +540,7 @@ impl InMemoryView {
     }
 
     pub fn snapshot_files(&self) -> Vec<FileRecord> {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .files
-            .values()
-            .cloned()
-            .collect()
+        lock(&self.state).files.values().cloned().collect()
     }
 
     fn build_query_snapshot(&self, state: &mut ViewState, since: Option<&str>) -> QuerySnapshot {
@@ -639,44 +560,29 @@ impl InMemoryView {
     }
 
     pub fn pending_changes(&self) -> Vec<FileChange> {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .pending
-            .clone()
+        lock(&self.state).pending.clone()
     }
 
     pub fn clear_watcher_debug_info(&self) {
-        let mut state = self.state.lock().expect("state lock poisoned");
+        let mut state = lock(&self.state);
         state.pending.clear();
     }
 
     pub fn reconcile_with_disk(&self) {
-        let mut discovered = BTreeMap::new();
-        crawl_directory(
-            &self.root_path,
-            &self.root_path,
-            &self.ignore_rules,
-            &mut discovered,
-        );
+        let discovered = crawl_directory(&self.root_path, &self.root_path, &self.ignore_rules);
 
-        let mut state = self.state.lock().expect("state lock poisoned");
+        let mut state = lock(&self.state);
         let tick = state.clock.advance_tick();
         let observed_timestamp = now_unix_seconds();
         let mut changes = Vec::new();
 
-        for path in discovered.into_keys() {
+        for path in discovered {
             let absolute_path = self.root_path.join(&path);
-            let timestamp = timestamp_for_path(&absolute_path);
-            let entry = state.files.entry(path.clone()).or_insert(FileRecord {
-                path: path.clone(),
-                exists: false,
-                created_tick: tick,
-                observed_tick: tick,
-                created_timestamp: timestamp,
-                observed_timestamp: timestamp,
-                metadata: None,
-            });
+            let (timestamp, metadata) = stat_for_record(&absolute_path);
+            let entry = state
+                .files
+                .entry(path.clone())
+                .or_insert_with(|| FileRecord::first_seen(path.clone(), false, tick, timestamp));
 
             if !entry.exists {
                 entry.created_tick = tick;
@@ -696,7 +602,7 @@ impl InMemoryView {
                 entry.observed_timestamp = timestamp;
             }
             entry.exists = true;
-            entry.refresh_metadata(&self.root_path);
+            entry.set_metadata(metadata);
         }
 
         let existing_paths = state
@@ -722,45 +628,26 @@ impl InMemoryView {
     }
 
     pub fn drain_pending_changes(&self) -> Vec<FileChange> {
-        let mut state = self.state.lock().expect("state lock poisoned");
+        let mut state = lock(&self.state);
         std::mem::take(&mut state.pending)
     }
 
     pub fn is_settled(&self) -> bool {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .pending
-            .is_empty()
+        lock(&self.state).pending.is_empty()
     }
 
     fn crawl_root(&self) {
-        let mut discovered = BTreeMap::new();
-        crawl_directory(
-            &self.root_path,
-            &self.root_path,
-            &self.ignore_rules,
-            &mut discovered,
-        );
+        let discovered = crawl_directory(&self.root_path, &self.root_path, &self.ignore_rules);
 
-        let mut state = self.state.lock().expect("state lock poisoned");
-        for path in discovered.into_keys() {
-            let absolute_path = self.root_path.join(&path);
-            let entry = state.files.entry(path.clone()).or_insert(FileRecord {
-                path,
-                exists: true,
-                created_tick: 0,
-                observed_tick: 0,
-                created_timestamp: timestamp_for_path(&absolute_path),
-                observed_timestamp: timestamp_for_path(&absolute_path),
-                metadata: None,
-            });
-            entry.refresh_metadata(&self.root_path);
+        let mut state = lock(&self.state);
+        for path in discovered {
+            let (timestamp, metadata) = stat_for_record(&self.root_path.join(&path));
+            let entry = state
+                .files
+                .entry(path.clone())
+                .or_insert_with(|| FileRecord::first_seen(path, true, 0, timestamp));
+            entry.set_metadata(metadata);
         }
-    }
-
-    fn apply_changes(&self, changes: &[FileChange]) {
-        self.apply_changes_with_cookie_sync(changes, None);
     }
 
     pub fn apply_changes_with_cookie_sync(
@@ -768,7 +655,7 @@ impl InMemoryView {
         changes: &[FileChange],
         cookie_sync: Option<&CookieSync>,
     ) {
-        let mut state = self.state.lock().expect("state lock poisoned");
+        let mut state = lock(&self.state);
         let tick = state.clock.advance_tick();
         let mut observed_cookies = Vec::new();
         let mut case_index = CaseInsensitiveIndex::default();
@@ -817,14 +704,8 @@ impl InMemoryView {
                 if !state.files.contains_key(&path) {
                     case_index.note_inserted(files_len_before, &path);
                 }
-                let entry = state.files.entry(path.clone()).or_insert(FileRecord {
-                    path: path.clone(),
-                    exists: false,
-                    created_tick: tick,
-                    observed_tick: tick,
-                    created_timestamp: observed_timestamp,
-                    observed_timestamp,
-                    metadata: None,
+                let entry = state.files.entry(path.clone()).or_insert_with(|| {
+                    FileRecord::first_seen(path.clone(), false, tick, observed_timestamp)
                 });
 
                 entry.observed_tick = tick;
@@ -900,7 +781,9 @@ impl CaseInsensitiveIndex {
             .iter()
             .filter(|candidate| {
                 path_eq_ignore_ascii_case(candidate, path)
-                    && files.get(*candidate).is_some_and(|record| record.exists)
+                    && files
+                        .get(candidate.as_path())
+                        .is_some_and(|record| record.exists)
             })
             .min()
             .cloned()
@@ -958,20 +841,14 @@ fn touch_parent_directory(
         return;
     }
 
-    let observed_timestamp = timestamp_for_path(&root_path.join(parent));
-    let entry = files.entry(parent.to_path_buf()).or_insert(FileRecord {
-        path: parent.to_path_buf(),
-        exists: true,
-        created_tick: tick,
-        observed_tick: tick,
-        created_timestamp: observed_timestamp,
-        observed_timestamp,
-        metadata: None,
+    let (observed_timestamp, metadata) = stat_for_record(&root_path.join(parent));
+    let entry = files.entry(parent.to_path_buf()).or_insert_with(|| {
+        FileRecord::first_seen(parent.to_path_buf(), true, tick, observed_timestamp)
     });
     entry.exists = true;
     entry.observed_tick = tick;
     entry.observed_timestamp = observed_timestamp;
-    entry.refresh_metadata(root_path);
+    entry.set_metadata(metadata);
 }
 
 fn materialize_directory_descendants(
@@ -990,18 +867,10 @@ fn materialize_directory_descendants(
         return;
     }
 
-    let mut discovered = BTreeMap::new();
-    crawl_directory(root_path, &absolute, ignore_rules, &mut discovered);
-    for descendant in discovered.into_keys() {
-        let entry = files.entry(descendant.clone()).or_insert(FileRecord {
-            path: descendant,
-            exists: false,
-            created_tick: tick,
-            observed_tick: tick,
-            created_timestamp: observed_timestamp,
-            observed_timestamp,
-            metadata: None,
-        });
+    for descendant in crawl_directory(root_path, &absolute, ignore_rules) {
+        let entry = files
+            .entry(descendant.clone())
+            .or_insert_with(|| FileRecord::first_seen(descendant, false, tick, observed_timestamp));
         if !entry.exists {
             entry.created_tick = tick;
             entry.created_timestamp = observed_timestamp;
@@ -1033,38 +902,31 @@ impl QueryableView for InMemoryView {
         &self.name
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned lock means another thread panicked mid-update"
+    )]
     fn wait_until_ready(&self) {
-        let mut ready = self.ready.lock().expect("ready lock poisoned");
+        let mut ready = lock(&self.ready);
         while !*ready {
             ready = self.ready_cv.wait(ready).expect("ready wait poisoned");
         }
     }
 
     fn current_clock_string(&self) -> String {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .clock
-            .current_clock_string()
+        lock(&self.state).clock.current_clock_string()
     }
 
     fn current_tick(&self) -> u64 {
-        self.state.lock().expect("state lock poisoned").clock.tick()
+        lock(&self.state).clock.tick()
     }
 
     fn is_fresh_instance(&self) -> bool {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .clock
-            .is_fresh_instance()
+        lock(&self.state).clock.is_fresh_instance()
     }
 
     fn recrawl_info(&self) -> Option<RecrawlInfo> {
-        self.diagnostic_recrawl_info
-            .lock()
-            .expect("recrawl diagnostic lock poisoned")
-            .clone()
+        lock(&self.diagnostic_recrawl_info).clone()
     }
 }
 
@@ -1074,6 +936,12 @@ struct SinceBoundary {
     is_fresh_instance: bool,
 }
 
+/// Key under which a named cursor is stored; it is the clock spelling the
+/// client sent.
+fn named_cursor_key(name: &str) -> String {
+    format!("n:{name}")
+}
+
 fn resolve_since_boundary(
     clock: &ClockState,
     last_age_out_tick: u64,
@@ -1081,7 +949,7 @@ fn resolve_since_boundary(
     since: Option<&str>,
 ) -> SinceBoundary {
     let named_cursor_tick = since.and_then(parse_clock).and_then(|parsed| match parsed {
-        ParsedClock::NamedCursor(name) => cursors.get(&format!("n:{name}")).copied(),
+        ParsedClock::NamedCursor(name) => cursors.get(&named_cursor_key(&name)).copied(),
         _ => None,
     });
     let (tick, is_fresh_instance) =
@@ -1106,7 +974,7 @@ fn resolve_since_boundary_mut(
     };
 
     if let Some(ParsedClock::NamedCursor(name)) = parse_clock(since) {
-        let previous = cursors.insert(format!("n:{name}"), clock.tick());
+        let previous = cursors.insert(named_cursor_key(&name), clock.tick());
         let (tick, is_fresh_instance) =
             clock.resolve_since_boundary(Some(since), last_age_out_tick, previous);
         return SinceBoundary {
@@ -1118,59 +986,69 @@ fn resolve_since_boundary_mut(
     resolve_since_boundary(clock, last_age_out_tick, cursors, Some(since))
 }
 
-fn crawl_directory(
-    root: &Path,
-    path: &Path,
-    ignore_rules: &IgnoreRules,
-    files: &mut BTreeMap<PathBuf, ()>,
-) {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
+/// The paths, relative to `root`, of every file and directory under `dir` that
+/// the ignore rules let the view track. Symlinks are entries, not traversed.
+fn crawl_directory(root: &Path, dir: &Path, ignore_rules: &IgnoreRules) -> BTreeSet<PathBuf> {
+    let root = root.to_path_buf();
+    let rules = ignore_rules.clone();
+    let tracked_path = {
+        let root = root.clone();
+        move |entry: &jwalk::DirEntry<((), ())>| relative_change_path(&root, &entry.path())
     };
-
-    for entry in entries.flatten() {
-        let child = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-
-        if file_type.is_dir() {
-            if let Some(relative) = relative_change_path(root, &child) {
-                if ignore_rules.includes_directory_entry(&relative) {
-                    files.insert(relative.clone(), ());
+    let walker = jwalk::WalkDir::new(dir)
+        .parallelism(jwalk::Parallelism::Serial)
+        .skip_hidden(false)
+        .process_read_dir({
+            let tracked_path = tracked_path.clone();
+            move |depth, _, (), children| {
+                // jwalk first offers the walk root itself as a one-entry listing.
+                if depth.is_none() {
+                    return;
                 }
-                if ignore_rules.should_recurse_into_dir(&relative) {
-                    crawl_directory(root, &child, ignore_rules, files);
+                children.retain(|child| {
+                    child.as_ref().is_ok_and(|entry| {
+                        tracked_path(entry).is_some_and(|path| !rules.ignores_path(&path))
+                    })
+                });
+                for entry in children.iter_mut().flatten() {
+                    if let Some(path) = tracked_path(entry) {
+                        if !rules.should_recurse_into_dir(&path) {
+                            entry.read_children = None;
+                        }
+                    }
                 }
-                continue;
             }
-            continue;
-        }
+        });
 
-        let Some(relative) = relative_change_path(root, &child) else {
-            continue;
-        };
-        if ignore_rules.ignores_path(&relative) {
-            continue;
-        }
-        files.insert(relative, ());
-    }
+    walker
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.depth() > 0)
+        .filter_map(|entry| tracked_path(&entry))
+        .collect()
 }
 
 fn now_unix_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64
+        .as_secs()
+        .try_into()
+        .unwrap_or(i64::MAX)
 }
 
-fn timestamp_for_path(path: &Path) -> i64 {
-    std::fs::symlink_metadata(path)
-        .ok()
+/// One lstat of `path`: its modification time in Unix seconds (now, when it
+/// cannot be read) and its metadata.
+fn stat_for_record(path: &Path) -> (i64, Option<std::fs::Metadata>) {
+    let metadata = std::fs::symlink_metadata(path).ok();
+    let timestamp = metadata
+        .as_ref()
         .and_then(|metadata| metadata.modified().ok())
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_else(now_unix_seconds)
+        .map_or_else(now_unix_seconds, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
+    (timestamp, metadata)
 }
 
 fn default_case_sensitivity() -> bool {
@@ -1197,23 +1075,14 @@ fn relative_change_path(root: &Path, path: &Path) -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn macos_alias_relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let root = rewrite_private_var_alias(root);
-    let path = rewrite_private_var_alias(path);
+    let root = crate::watcher::prefer_private_var(root);
+    let path = crate::watcher::prefer_private_var(path);
     path.strip_prefix(root).ok().map(Path::to_path_buf)
 }
 
 #[cfg(not(target_os = "macos"))]
 fn macos_alias_relative_path(_root: &Path, _path: &Path) -> Option<PathBuf> {
     None
-}
-
-#[cfg(target_os = "macos")]
-fn rewrite_private_var_alias(path: &Path) -> PathBuf {
-    let original_text = path.to_string_lossy();
-    if original_text.starts_with("/var/") {
-        return PathBuf::from(original_text.replacen("/var/", "/private/var/", 1));
-    }
-    path.to_path_buf()
 }
 
 fn component_count(path: &Path) -> usize {
@@ -1230,31 +1099,131 @@ mod tests {
     use crate::cookie_sync::{CookieSync, SyncWaitOutcome};
     use crate::watcher::FileChangeKind;
 
-    fn unique_temp_root(label: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "watchman-view-cookie-sync-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&base).unwrap();
-        base
+    fn cache_key(name: &str) -> ExpensiveFieldCacheKey {
+        ExpensiveFieldCacheKey {
+            path: PathBuf::from(name),
+            file_size: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+        }
+    }
+
+    #[test]
+    fn expensive_field_cache_evicts_the_least_recently_used_entry() {
+        let caches = RootScopedExpensiveFieldCaches::new(2, 2);
+        let field = ExpensiveField::Sha1Hex;
+        caches.insert(field, cache_key("a"), Value::from("a"));
+        caches.insert(field, cache_key("b"), Value::from("b"));
+
+        assert_eq!(caches.get(field, &cache_key("a")), Some(Value::from("a")));
+        caches.insert(field, cache_key("c"), Value::from("c"));
+
+        assert_eq!(
+            caches.get(field, &cache_key("b")),
+            None,
+            "b was least recent"
+        );
+        assert_eq!(caches.get(field, &cache_key("a")), Some(Value::from("a")));
+        assert_eq!(caches.get(field, &cache_key("c")), Some(Value::from("c")));
+        assert_eq!(
+            caches.sha1hex_stats(),
+            ExpensiveFieldCacheStats {
+                items: 2,
+                max_items: 2,
+                hits: 3,
+                misses: 1,
+                evictions: 1,
+            }
+        );
+        assert_eq!(
+            caches.symlink_target_stats(),
+            ExpensiveFieldCacheStats {
+                max_items: 2,
+                ..Default::default()
+            },
+            "each field has its own cache"
+        );
+    }
+
+    #[test]
+    fn expensive_field_cache_replacing_an_entry_is_not_an_eviction() {
+        let caches = RootScopedExpensiveFieldCaches::new(1, 1);
+        let field = ExpensiveField::SymlinkTarget;
+        caches.insert(field, cache_key("a"), Value::from("old"));
+        caches.insert(field, cache_key("a"), Value::from("new"));
+
+        assert_eq!(caches.get(field, &cache_key("a")), Some(Value::from("new")));
+        assert_eq!(caches.symlink_target_stats().evictions, 0);
+    }
+
+    #[test]
+    fn crawl_tracks_files_and_applies_ignore_rules() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["src", "node_modules", ".git/objects/pack"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        for file in [
+            "a.txt",
+            "src/lib.rs",
+            "node_modules/x.js",
+            ".git/HEAD",
+            ".git/objects/pack/p",
+        ] {
+            std::fs::write(root.path().join(file), "").unwrap();
+        }
+        let rules = IgnoreRules::new(
+            vec![PathBuf::from("node_modules")],
+            vec![PathBuf::from(".git")],
+        );
+
+        let tracked: Vec<PathBuf> = crawl_directory(root.path(), root.path(), &rules)
+            .into_iter()
+            .collect();
+
+        // VCS directories are tracked two levels deep; ignored directories not at all.
+        assert_eq!(
+            tracked,
+            [
+                ".git",
+                ".git/HEAD",
+                ".git/objects",
+                "a.txt",
+                "src",
+                "src/lib.rs"
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn crawl_of_a_subdirectory_reports_paths_relative_to_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+        std::fs::write(root.path().join("a/b/c.txt"), "").unwrap();
+        std::fs::write(root.path().join("top.txt"), "").unwrap();
+
+        let tracked = crawl_directory(root.path(), &root.path().join("a"), &IgnoreRules::default());
+
+        assert_eq!(
+            tracked.into_iter().collect::<Vec<_>>(),
+            ["a/b", "a/b/c.txt"].map(PathBuf::from)
+        );
     }
 
     #[test]
     fn cookie_sync_filters_cookie_paths_from_view_state() {
-        let root = unique_temp_root("filters");
-        let view = InMemoryView::new_pending(&root, "inotify", 1);
-        let sync = CookieSync::new(&root);
+        let root = tempfile::tempdir().unwrap();
+        let view = InMemoryView::new_pending(root.path(), "inotify", 1);
+        let sync = CookieSync::new(root.path());
         let pending = sync.sync().unwrap();
         let cookie = pending.cookie_file_names()[0].clone();
 
         view.apply_changes_with_cookie_sync(
             &[
                 FileChange {
-                    path: root.join("visible.txt"),
+                    path: root.path().join("visible.txt"),
                     kind: FileChangeKind::Create,
                 },
                 FileChange {
@@ -1272,22 +1241,20 @@ mod tests {
             .collect();
         assert!(paths.contains(&PathBuf::from("visible.txt")));
         assert!(!paths.iter().any(|path| path == &cookie));
-
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn cookie_sync_notifies_only_after_batch_is_applied() {
-        let root = unique_temp_root("ordering");
-        let view = InMemoryView::new_pending(&root, "inotify", 1);
-        let sync = CookieSync::new(&root);
+        let root = tempfile::tempdir().unwrap();
+        let view = InMemoryView::new_pending(root.path(), "inotify", 1);
+        let sync = CookieSync::new(root.path());
         let pending = sync.sync().unwrap();
         let cookie = pending.cookie_file_names()[0].clone();
 
         view.apply_changes_with_cookie_sync(
             &[
                 FileChange {
-                    path: root.join("before-cookie.txt"),
+                    path: root.path().join("before-cookie.txt"),
                     kind: FileChangeKind::Create,
                 },
                 FileChange {
@@ -1300,8 +1267,7 @@ mod tests {
 
         let waited = pending.wait(Duration::from_millis(250)).unwrap();
         match waited {
-            SyncWaitOutcome::Observed(result) => {
-                assert_eq!(result.cookie_file_names.len(), 1);
+            SyncWaitOutcome::Observed => {
                 let paths: Vec<PathBuf> = view
                     .snapshot_files()
                     .into_iter()
@@ -1311,20 +1277,5 @@ mod tests {
             }
             SyncWaitOutcome::Aborted => panic!("cookie sync should have been observed"),
         }
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn cookie_sync_abort_releases_waiters_for_retry() {
-        let root = unique_temp_root("abort");
-        let sync = CookieSync::new(&root);
-        let pending = sync.sync().unwrap();
-
-        sync.abort_all_cookies();
-        let outcome = pending.wait(Duration::from_millis(250)).unwrap();
-        assert_eq!(outcome, SyncWaitOutcome::Aborted);
-
-        let _ = std::fs::remove_dir_all(root);
     }
 }

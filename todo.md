@@ -90,7 +90,7 @@ Do not normalize away errors, omitted/null distinctions, byte paths, or freshnes
   - Tests: positive and negative cases per expression/field; file/directory/link
     and removed-path fixtures; hash races and permission failures; JSON and BSER
     byte filenames, Unicode, literal Unix backslashes, hard links, and deep paths.
-  - Run: `query_semantics`, `byte_paths`, `protocol_fixtures`, `cpp_smoketest`.
+  - Run: `query_semantics`, `protocol_fixtures`, `cpp_smoketest`.
 - [ ] **Clocks, cursors, and history.** Verify timestamp and clock-string queries,
   named cursor advancement, `empty_on_fresh_instance`, creation/observation clocks,
   history age-out, recrawl, restart, watch removal/re-addition, and root replacement.
@@ -327,9 +327,8 @@ python3 tests/compatibility-consumers/downstream/test_runner.py
 python3 tests/compatibility-consumers/downstream/test_trace_socket.py
 python3 scripts/run-downstream-boat.py
 
-# Existing bounded fuzz regressions; these do not replace longer campaigns.
+# Existing bounded codec fuzz regression; it does not replace longer campaigns.
 mise exec -- cargo test --locked -p serde_bser --lib bounded_codec_fuzz_regression -- --ignored
-mise exec -- cargo test --locked -p watchman-client --test framing bounded_framing_fuzz_regression -- --ignored
 
 # Packaging guardrails and exact candidate archives, without publishing.
 bash scripts/check-release-publication-order.sh

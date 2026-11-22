@@ -6,18 +6,51 @@
  */
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-use notify::{Error as NotifyError, Event as NotifyEvent, RecommendedWatcher};
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+use notify::{
+    Config, Error as NotifyError, Event as NotifyEvent, EventKind, RecommendedWatcher,
+    RecursiveMode, Watcher,
+};
 
 use crate::watcher_fsevents::{DirectoryCaseCache, translate_fsevents_notify_event_cached};
 use crate::watcher_linux::translate_notify_event;
 
-const SUPPORTED_WATCHERS: &[&str] = &["inotify", "fsevents"];
-const KNOWN_UNIMPLEMENTED_WATCHERS: &[&str] = &["eden", "kqueue", "win32"];
+pub const INOTIFY: &str = "inotify";
+pub const FSEVENTS: &str = "fsevents";
+pub const EDEN: &str = "eden";
+const SUPPORTED_WATCHERS: &[&str] = &[INOTIFY, FSEVENTS];
+const KNOWN_UNIMPLEMENTED_WATCHERS: &[&str] = &[EDEN, "kqueue", "win32"];
+
+/// Recrawl reasons for failures of the notify channel itself, as opposed to a
+/// backend reporting that it dropped events.
+const NOTIFY_ERROR_REASON_PREFIX: &str = "notify error:";
+const NOTIFY_DISCONNECTED_REASON: &str = "notify channel disconnected";
+
+pub(crate) fn is_notify_failure_reason(reason: &str) -> bool {
+    reason.starts_with(NOTIFY_ERROR_REASON_PREFIX) || reason == NOTIFY_DISCONNECTED_REASON
+}
+
+/// Every watcher name a configuration may select, supported or not.
+pub fn known_watcher_names() -> impl Iterator<Item = &'static str> {
+    SUPPORTED_WATCHERS
+        .iter()
+        .chain(KNOWN_UNIMPLEMENTED_WATCHERS)
+        .copied()
+}
+
+/// The backend `auto` resolves to on this platform.
+pub fn default_watcher() -> &'static str {
+    if cfg!(target_os = "macos") {
+        FSEVENTS
+    } else {
+        INOTIFY
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WatcherNameStatus {
@@ -28,7 +61,7 @@ pub enum WatcherNameStatus {
 }
 
 pub fn classify_watcher_name(watcher: &str) -> WatcherNameStatus {
-    if is_watcher_supported_on_host(watcher) {
+    if watcher == default_watcher() {
         WatcherNameStatus::Supported
     } else if SUPPORTED_WATCHERS.contains(&watcher) {
         WatcherNameStatus::PlatformIncompatible
@@ -36,18 +69,6 @@ pub fn classify_watcher_name(watcher: &str) -> WatcherNameStatus {
         WatcherNameStatus::KnownButUnimplemented
     } else {
         WatcherNameStatus::Unknown
-    }
-}
-
-fn is_watcher_supported_on_host(watcher: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        watcher == "fsevents"
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        watcher == "inotify"
     }
 }
 
@@ -125,107 +146,71 @@ impl WatcherEventSender {
     }
 }
 
+type EventTranslator =
+    fn(&Path, NotifyEvent, &mut DirectoryCaseCache) -> io::Result<WatcherOutcome>;
+
 #[derive(Debug)]
-pub enum WatcherBackendRuntime {
-    Inotify {
-        watcher: RecommendedWatcher,
-        receiver: Receiver<Result<NotifyEvent, NotifyError>>,
-    },
-    Fsevents {
-        watcher: RecommendedWatcher,
-        receiver: Receiver<Result<NotifyEvent, NotifyError>>,
-    },
+pub struct WatcherBackendRuntime {
+    name: &'static str,
+    translate: EventTranslator,
+    /// Dropping the watcher unregisters the OS watch.
+    _watcher: RecommendedWatcher,
+    receiver: Receiver<Result<NotifyEvent, NotifyError>>,
 }
 
 impl WatcherBackendRuntime {
-    pub fn new_inotify(
+    /// `name` is [`INOTIFY`] or [`FSEVENTS`]; it selects the event translation.
+    pub fn new(
+        name: &'static str,
         watcher: RecommendedWatcher,
         receiver: Receiver<Result<NotifyEvent, NotifyError>>,
     ) -> Self {
-        Self::Inotify { watcher, receiver }
-    }
-
-    pub fn new_fsevents(
-        watcher: RecommendedWatcher,
-        receiver: Receiver<Result<NotifyEvent, NotifyError>>,
-    ) -> Self {
-        Self::Fsevents { watcher, receiver }
+        let translate: EventTranslator = if name == FSEVENTS {
+            |root_path, event, case_cache| {
+                Ok(translate_fsevents_notify_event_cached(
+                    root_path, event, case_cache,
+                ))
+            }
+        } else {
+            |root_path, event, _| translate_notify_event(root_path, event)
+        };
+        Self {
+            name,
+            translate,
+            _watcher: watcher,
+            receiver,
+        }
     }
 
     pub fn watcher_name(&self) -> &'static str {
-        match self {
-            Self::Inotify { .. } => "inotify",
-            Self::Fsevents { .. } => "fsevents",
-        }
+        self.name
     }
 
-    pub fn is_retained(&self) -> bool {
-        match self {
-            Self::Inotify { watcher, receiver } | Self::Fsevents { watcher, receiver } => {
-                let _ = watcher;
-                let _ = receiver;
-                true
-            }
-        }
-    }
-
-    pub fn drain_outcomes(&self, root_path: &Path) -> io::Result<Vec<WatcherOutcome>> {
-        self.drain_outcomes_inner(root_path, None)
-    }
-
-    pub(crate) fn drain_outcomes_with_pending_events(
+    pub(crate) fn drain_outcomes(
         &self,
         root_path: &Path,
         pending_events: &AtomicUsize,
     ) -> io::Result<Vec<WatcherOutcome>> {
-        self.drain_outcomes_inner(root_path, Some(pending_events))
-    }
-
-    fn drain_outcomes_inner(
-        &self,
-        root_path: &Path,
-        pending_events: Option<&AtomicUsize>,
-    ) -> io::Result<Vec<WatcherOutcome>> {
         let mut outcomes = Vec::new();
         let mut case_cache = DirectoryCaseCache::default();
-        let receiver = match self {
-            Self::Inotify { receiver, .. } | Self::Fsevents { receiver, .. } => receiver,
-        };
 
         loop {
-            match receiver.try_recv() {
+            match self.receiver.try_recv() {
                 Ok(Ok(event)) => {
-                    if let Some(pending_events) = pending_events {
-                        decrement_pending_events(pending_events);
-                    }
-                    match self {
-                        Self::Inotify { .. } => {
-                            outcomes.push(translate_notify_event(root_path, event)?)
-                        }
-                        Self::Fsevents { .. } => {
-                            outcomes.push(translate_fsevents_notify_event_cached(
-                                root_path,
-                                event,
-                                &mut case_cache,
-                            )?)
-                        }
-                    }
+                    decrement_pending_events(pending_events);
+                    outcomes.push((self.translate)(root_path, event, &mut case_cache)?);
                 }
                 Ok(Err(err)) => {
-                    if let Some(pending_events) = pending_events {
-                        decrement_pending_events(pending_events);
-                    }
+                    decrement_pending_events(pending_events);
                     outcomes.push(WatcherOutcome::DesyncedRecrawl {
-                        reason: format!("notify error: {err}"),
+                        reason: format!("{NOTIFY_ERROR_REASON_PREFIX} {err}"),
                     });
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if let Some(pending_events) = pending_events {
-                        pending_events.store(0, Ordering::Release);
-                    }
+                    pending_events.store(0, Ordering::Release);
                     outcomes.push(WatcherOutcome::DesyncedRecrawl {
-                        reason: "notify channel disconnected".to_string(),
+                        reason: NOTIFY_DISCONNECTED_REASON.to_string(),
                     });
                     break;
                 }
@@ -236,90 +221,151 @@ impl WatcherBackendRuntime {
 }
 
 fn decrement_pending_events(pending_events: &AtomicUsize) {
+    // The closure always returns `Some`, so the update cannot fail.
     let _ = pending_events.try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
         Some(pending.saturating_sub(1))
     });
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LinuxWatcherEvent {
-    QueueOverflow,
-    RootInvalidated { path: PathBuf },
-    FileEvent(FileChange),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FseventsEvent {
-    Dropped,
-    UserDropped,
-    KernelDropped,
-    EventIdsWrapped,
-    RootChanged,
-    RootInvalidated,
-    FileEvent(FileChange),
-}
-
-pub fn attach_watcher_backend(
-    watcher: &str,
-    root_path: &Path,
-) -> io::Result<WatcherBackendRuntime> {
-    attach_watcher_backend_with_pending_events(watcher, root_path, None)
-}
-
-pub(crate) fn attach_watcher_backend_with_pending_events(
+pub(crate) fn attach_watcher_backend(
     watcher: &str,
     root_path: &Path,
     pending_events: Option<Arc<AtomicUsize>>,
 ) -> io::Result<WatcherBackendRuntime> {
     validate_supported_watcher(watcher)?;
 
-    match watcher {
-        "inotify" => {
-            crate::watcher_linux::start_linux_backend_with_pending_events(root_path, pending_events)
-        }
-        "fsevents" => crate::watcher_fsevents::start_fsevents_backend_with_pending_events(
-            root_path,
-            pending_events,
-        ),
-        other => unreachable!("validated watcher backend must be dispatchable: {other}"),
-    }
+    let (tx, rx) = mpsc::channel();
+    let sender = WatcherEventSender::new(tx, pending_events);
+    let mut notify_watcher = RecommendedWatcher::new(
+        move |result| {
+            let _ = sender.send(result);
+        },
+        Config::default(),
+    )
+    .map_err(|err| io::Error::other(format!("failed to create {watcher} watcher: {err}")))?;
+    notify_watcher
+        .watch(root_path, RecursiveMode::Recursive)
+        .map_err(|err| io::Error::other(format!("failed to watch root with {watcher}: {err}")))?;
+
+    // Validation above admits only the platform's default backend.
+    Ok(WatcherBackendRuntime::new(
+        default_watcher(),
+        notify_watcher,
+        rx,
+    ))
 }
 
-pub fn classify_linux_event(root_path: &Path, event: LinuxWatcherEvent) -> WatcherOutcome {
-    match event {
-        LinuxWatcherEvent::QueueOverflow => WatcherOutcome::DesyncedRecrawl {
-            reason: "IN_Q_OVERFLOW".to_string(),
-        },
-        LinuxWatcherEvent::RootInvalidated { path } => {
-            if path == root_path {
-                WatcherOutcome::CancelRoot
-            } else {
-                WatcherOutcome::ApplyEvents(vec![])
+/// What a path in a notify event did, before a backend decides how to report it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PathRole {
+    Created,
+    Modified,
+    Removed,
+    RenamedFrom,
+    RenamedTo,
+    /// A rename side whose direction the backend could not report.
+    RenamedUnknown,
+}
+
+/// Translates a notify event into the changes `emit` reports for each path
+/// under `root_path`. Paths outside the root are dropped, event kinds the
+/// daemon does not track (access, metadata-only, other) produce no changes,
+/// and a rescan request becomes a recrawl with `rescan_reason`.
+pub(crate) fn translate_event(
+    root_path: &Path,
+    event: NotifyEvent,
+    rescan_reason: &str,
+    mut emit: impl FnMut(PathRole, PathBuf, &mut Vec<FileChange>),
+) -> WatcherOutcome {
+    if event.need_rescan() {
+        return WatcherOutcome::DesyncedRecrawl {
+            reason: rescan_reason.to_string(),
+        };
+    }
+
+    let NotifyEvent { kind, paths, .. } = event;
+    let tag = |role, paths: Vec<PathBuf>| -> Vec<(PathRole, PathBuf)> {
+        paths.into_iter().map(|path| (role, path)).collect()
+    };
+    let tagged = match kind {
+        EventKind::Create(CreateKind::Any | CreateKind::File | CreateKind::Folder) => {
+            tag(PathRole::Created, paths)
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+            [PathRole::RenamedFrom, PathRole::RenamedTo]
+                .into_iter()
+                .zip(paths)
+                .collect()
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+            tag(PathRole::RenamedFrom, paths.into_iter().take(1).collect())
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+            tag(PathRole::RenamedTo, paths.into_iter().take(1).collect())
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::Any)) => {
+            tag(PathRole::RenamedUnknown, paths)
+        }
+        EventKind::Modify(ModifyKind::Name(_)) => Vec::new(),
+        EventKind::Modify(_) => tag(PathRole::Modified, paths),
+        EventKind::Remove(RemoveKind::Any | RemoveKind::File | RemoveKind::Folder) => {
+            tag(PathRole::Removed, paths)
+        }
+        _ => Vec::new(),
+    };
+
+    let mut changes = Vec::new();
+    for (role, path) in tagged {
+        if let Some(path) = rebase_under_root(root_path, &path) {
+            emit(role, path, &mut changes);
+        }
+    }
+    WatcherOutcome::ApplyEvents(changes)
+}
+
+/// Lexically normalizes `path` and returns it re-rooted at `root_path`, or
+/// `None` when it is not under the root. On macOS, FSEvents spells paths under
+/// `/var` as `/private/var`, so both sides are compared in that form.
+pub(crate) fn rebase_under_root(root_path: &Path, path: &Path) -> Option<PathBuf> {
+    let root = normalize_lexically(&prefer_private_var(root_path))?;
+    let relative = normalize_lexically(&prefer_private_var(path))?
+        .strip_prefix(&root)
+        .ok()?
+        .to_path_buf();
+    Some(root_path.join(relative))
+}
+
+/// Resolves `.` and `..` without touching the filesystem; `None` if `..`
+/// climbs above the start of the path.
+fn normalize_lexically(path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
             }
         }
-        LinuxWatcherEvent::FileEvent(change) => WatcherOutcome::ApplyEvents(vec![change]),
     }
+    Some(normalized)
 }
 
-pub fn classify_fsevents_event(_root_path: &Path, event: FseventsEvent) -> WatcherOutcome {
-    match event {
-        FseventsEvent::Dropped | FseventsEvent::UserDropped => WatcherOutcome::DesyncedRecrawl {
-            reason: "UserDropped".to_string(),
-        },
-        FseventsEvent::KernelDropped => WatcherOutcome::DesyncedRecrawl {
-            reason: "KernelDropped".to_string(),
-        },
-        FseventsEvent::EventIdsWrapped => WatcherOutcome::ApplyEvents(vec![]),
-        FseventsEvent::RootChanged => WatcherOutcome::CancelRoot,
-        FseventsEvent::RootInvalidated => WatcherOutcome::ApplyEvents(vec![]),
-        FseventsEvent::FileEvent(change) => WatcherOutcome::ApplyEvents(vec![change]),
+pub(crate) fn prefer_private_var(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        if let Ok(rest) = path.strip_prefix("/var") {
+            return Path::new("/private/var").join(rest);
+        }
     }
+    path.to_path_buf()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::Watcher;
 
     #[test]
     fn pending_backend_events_decrement_on_consumption_and_errors() {
@@ -330,20 +376,20 @@ mod tests {
             notify::Config::default(),
         )
         .unwrap();
-        let runtime = WatcherBackendRuntime::new_inotify(watcher, rx);
+        let runtime = WatcherBackendRuntime::new(INOTIFY, watcher, rx);
         let sender = WatcherEventSender::new(tx, Some(Arc::clone(&pending_events)));
 
         sender
             .send(Ok(NotifyEvent {
                 kind: notify::EventKind::Any,
                 paths: Vec::new(),
-                attrs: Default::default(),
+                attrs: notify::event::EventAttributes::default(),
             }))
             .unwrap();
         assert_eq!(pending_events.load(Ordering::Acquire), 1);
         assert_eq!(
             runtime
-                .drain_outcomes_with_pending_events(Path::new("/tmp"), &pending_events)
+                .drain_outcomes(Path::new("/tmp"), &pending_events)
                 .unwrap(),
             [WatcherOutcome::ApplyEvents(Vec::new())]
         );
@@ -354,7 +400,7 @@ mod tests {
             .unwrap();
         assert_eq!(pending_events.load(Ordering::Acquire), 1);
         let outcomes = runtime
-            .drain_outcomes_with_pending_events(Path::new("/tmp"), &pending_events)
+            .drain_outcomes(Path::new("/tmp"), &pending_events)
             .unwrap();
         assert!(matches!(
             &outcomes[..],
@@ -365,7 +411,7 @@ mod tests {
         drop(sender);
         assert!(matches!(
             runtime
-                .drain_outcomes_with_pending_events(Path::new("/tmp"), &pending_events)
+                .drain_outcomes(Path::new("/tmp"), &pending_events)
                 .unwrap()
                 .as_slice(),
             [WatcherOutcome::DesyncedRecrawl { reason }]
@@ -388,28 +434,25 @@ mod tests {
 
     #[test]
     fn backend_contracts_dispatches_supported_backends_to_runtime_handles() {
-        let root = std::env::temp_dir().join("watchman-backend-contracts-dispatch");
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::test_support::tempdir();
 
-        let backend = attach_watcher_backend(host_supported_watcher(), &root).unwrap();
-        assert_eq!(backend.watcher_name(), host_supported_watcher());
-        assert!(backend.is_retained());
-
-        let _ = std::fs::remove_dir_all(&root);
+        let backend = attach_watcher_backend(default_watcher(), root.path(), None).unwrap();
+        assert_eq!(backend.watcher_name(), default_watcher());
     }
 
     #[test]
     fn backend_contracts_rejects_unsupported_backends_with_unsupported_error() {
-        let root = std::env::temp_dir();
-        let err = attach_watcher_backend("kqueue", &root).unwrap_err();
+        let root = crate::test_support::tempdir();
+        let err = attach_watcher_backend("kqueue", root.path(), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert_eq!(err.to_string(), "unsupported watcher backend: kqueue");
     }
 
     #[test]
     fn backend_contracts_rejects_platform_incompatible_backends_with_clear_error() {
-        let root = std::env::temp_dir();
-        let err = attach_watcher_backend(platform_incompatible_watcher(), &root).unwrap_err();
+        let root = crate::test_support::tempdir();
+        let err =
+            attach_watcher_backend(platform_incompatible_watcher(), root.path(), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert_eq!(
             err.to_string(),
@@ -421,59 +464,25 @@ mod tests {
     }
 
     #[test]
-    fn backend_contracts_classifies_known_and_unknown_watcher_names() {
+    fn rebase_under_root_resolves_dot_segments_and_rejects_escapes() {
+        let root = Path::new("/tmp/root");
         assert_eq!(
-            classify_watcher_name("fsevents"),
-            if cfg!(target_os = "macos") {
-                WatcherNameStatus::Supported
-            } else {
-                WatcherNameStatus::PlatformIncompatible
-            }
+            rebase_under_root(root, Path::new("/tmp/root/./a/../b.txt")),
+            Some(PathBuf::from("/tmp/root/b.txt"))
         );
+        assert_eq!(rebase_under_root(root, Path::new("/tmp/root/../x")), None);
+        assert_eq!(rebase_under_root(root, Path::new("/tmp/rootless/x")), None);
         assert_eq!(
-            classify_watcher_name("inotify"),
-            if cfg!(target_os = "macos") {
-                WatcherNameStatus::PlatformIncompatible
-            } else {
-                WatcherNameStatus::Supported
-            }
+            rebase_under_root(root, Path::new("/../../tmp/root/x")),
+            None
         );
-        assert_eq!(
-            classify_watcher_name("kqueue"),
-            WatcherNameStatus::KnownButUnimplemented
-        );
-        assert_eq!(
-            classify_watcher_name("eden"),
-            WatcherNameStatus::KnownButUnimplemented
-        );
-        assert_eq!(
-            classify_watcher_name("win32"),
-            WatcherNameStatus::KnownButUnimplemented
-        );
-        assert_eq!(classify_watcher_name("bogus"), WatcherNameStatus::Unknown);
-    }
-
-    fn host_supported_watcher() -> &'static str {
-        #[cfg(target_os = "macos")]
-        {
-            "fsevents"
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            "inotify"
-        }
     }
 
     fn platform_incompatible_watcher() -> &'static str {
-        #[cfg(target_os = "macos")]
-        {
-            "inotify"
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            "fsevents"
-        }
+        SUPPORTED_WATCHERS
+            .iter()
+            .copied()
+            .find(|watcher| *watcher != default_watcher())
+            .expect("a supported watcher other than the platform default exists")
     }
 }

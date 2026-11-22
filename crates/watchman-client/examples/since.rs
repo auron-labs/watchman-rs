@@ -7,6 +7,11 @@
 
 //! This example shows how to send a query to watchman and print out the files
 //! changed since the given timestamp.
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "examples report to the terminal"
+)]
 
 use std::path::PathBuf;
 
@@ -30,16 +35,7 @@ struct Cli {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if let Err(err) = run().await {
-        // Print a prettier error than the default
-        eprintln!("{}", err);
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> anyhow::Result<()> {
     let opt = Cli::parse();
     let client = Connector::new().connect().await?;
     let resolved = client
@@ -48,7 +44,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let clock_spec = if opt.unix_timestamp {
         // it is better to use watchman's clock rather than Unix timestamp.
-        // see `watchman_client::pdu::ClockSpec::unix_timestamp` for details.
         ClockSpec::UnixTimestamp(opt.clock.parse()?)
     } else {
         ClockSpec::StringClock(opt.clock)
@@ -67,11 +62,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Clock is now: {:?}", result.clock);
 
     if let Some(files) = result.files {
-        for file in files.iter() {
+        for file in &files {
             println!("{}", file.name.display());
         }
     } else {
-        eprintln!("no file changed since {:?}", clock_spec);
+        eprintln!("no file changed since {clock_spec:?}");
     }
 
     Ok(())

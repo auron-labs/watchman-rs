@@ -7,6 +7,8 @@
 
 //! This example shows how to initiate a subscription and print out
 //! file changes as they are reported
+#![expect(clippy::print_stdout, reason = "examples report to the terminal")]
+
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -20,15 +22,7 @@ struct Cli {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    if let Err(err) = run().await {
-        // Print a prettier error than the default
-        eprintln!("{}", err);
-        std::process::exit(1);
-    }
-}
-
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> anyhow::Result<()> {
     let opt = Cli::parse();
     let client = Connector::new().connect().await?;
     let resolved = client
@@ -42,6 +36,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("{} {:#?}", sub.name(), initial);
     loop {
         let item = sub.next().await?;
-        println!("{:#?}", item);
+        println!("{item:#?}");
     }
 }

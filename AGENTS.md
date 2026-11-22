@@ -40,6 +40,24 @@ must not be edited manually.
   must match the profile and executed evidence; configured CI jobs or skipped
   tests alone do not establish qualification.
 
+## Reuse before adding
+
+| Need | Use |
+| --- | --- |
+| Atomic file write | `persistence::write_file_atomically` (`crates/watchman/src/persistence.rs`) |
+| Path to and from bytes | `unison_fsmonitor::path_codec::{path_to_bytes, path_from_bytes}`; in the daemon, `protocol_value::{path_from_bytes, byte_string_value, path_value}` |
+| Nearest existing ancestor | `Path::ancestors` |
+| VCS marker directories | `config::VCS_DIRS` |
+| Default socket path | `daemon::default_socket_path` |
+| BSER capability bits, opcodes, magic, versions | the `BSER_*` constants exported by `serde_bser` |
+| Diagnostic redaction | `redact_*` in `crates/watchman/src/diag.rs` |
+| Watcher names, `auto` resolution, notify failure reasons | `watcher::{INOTIFY, FSEVENTS, default_watcher, known_watcher_names, is_notify_failure_reason}` |
+| Temporary directories in tests | `tempfile` (short `wm-` prefix when a Unix socket path lives inside) |
+| Environment and global-config guards, temp dirs, `wait_until`/`wait_for_socket`, daemon and git fixtures, fake `watchman` CLI and daemon in tests | `crates/watchman/tests/common/` (`mod common;`) for integration tests; `watchman::test_support` for unit tests |
+| Hex fixtures in tests | `watchman_client::test_support::decode_hex_fixture` |
+| Mutex/RwLock acquisition in the daemon (poison is fatal) | `crate::sync::{lock, read, write}` (`crates/watchman/src/sync.rs`) |
+| Test-only `unwrap`/`expect`/`panic` in integration-test helpers | start the test crate with `#![cfg(test)]` so `clippy.toml`'s test allowances apply |
+
 ## Validate the change
 
 Run commands from the repository root with stable Rust. If using `mise`,
@@ -61,7 +79,7 @@ alongside [CI](.github/workflows/rust.yml).
   when missing, so `cargo test -p unison-fsmonitor` alone can use stale code.
 - Tests that mutate process environment need serialization and restoration.
   Reuse `env_lock_guard` and `EnvVarGuard` in
-  [daemon test support](crates/watchman/tests/common.rs), or the local suite's
+  [daemon test support](crates/watchman/tests/common/mod.rs), or the local suite's
   existing locking pattern; retain `--test-threads=1` for process suites.
 - Use isolated roots, sockets, and state paths for daemon tests. Root-discovery
   fixtures need their own `.watchmanconfig`. Reuse the

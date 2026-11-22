@@ -5,38 +5,62 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![cfg(test)]
+use std::path::{Path, PathBuf};
+
 use serde_json::json;
+use tempfile::TempDir;
 use watchman::protocol::ProtocolState;
 use watchman::session::ClientSession;
-use watchman::subscription::SubscriptionAction;
 use watchman::subscription::SubscriptionEntry;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
+mod common;
+
 #[test]
-fn drop_action_fast_forwards_since_and_suppresses_delivery() {
-    let root = temp_root("drop");
+fn drop_policy_discards_changes_made_while_the_state_is_asserted() {
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "root");
     let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let _ = state.handle_request(
-        &[
-            json!("subscribe"),
-            json!(root),
-            json!("sub_drop"),
-            json!({"fields": ["name"], "drop": ["defer_vcs"]}),
-        ],
-        "/tmp/sock",
+    let mut session = ClientSession::default();
+    send(&mut state, &mut session, &json!(["watch", root]));
+    send(
+        &mut state,
+        &mut session,
+        &json!(["subscribe", root, "sub_drop", {"fields": ["name"], "drop": ["busy"]}]),
+    );
+    send(
+        &mut state,
+        &mut session,
+        &json!(["state-enter", root, {"name": "busy"}]),
     );
 
-    state.apply_subscription_action_for_test("sub_drop", SubscriptionAction::Drop, "c:1:5");
+    create_file(&mut state, &root, "dropped.txt");
+    let flush = json!(["flush-subscriptions", root, {"sync_timeout": 0}]);
+    let while_busy = send(&mut state, &mut session, &flush);
     assert_eq!(
-        state.subscription_since_for_test("sub_drop").as_deref(),
-        Some("c:1:5")
+        while_busy.len(),
+        1,
+        "no delivery while busy: {while_busy:?}"
     );
+    assert_eq!(while_busy[0]["dropped"], json!(["sub_drop"]));
+
+    send(
+        &mut state,
+        &mut session,
+        &json!(["state-leave", root, {"name": "busy"}]),
+    );
+    create_file(&mut state, &root, "kept.txt");
+    let after_leave = send(&mut state, &mut session, &flush);
+    assert_eq!(after_leave[0]["files"], json!(["kept.txt"]));
+    // Dropping fast-forwarded the subscription past the discarded change.
+    assert_eq!(after_leave[0]["since"], while_busy[0]["clock"]);
 }
 
 #[test]
 fn flush_subscriptions_bypasses_defer_and_reports_dropped() {
-    let root = temp_root("flush-subscriptions");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "flush-subscriptions");
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
     let _ = state.handle_request_for_session(
@@ -100,7 +124,8 @@ fn flush_subscriptions_bypasses_defer_and_reports_dropped() {
 
 #[test]
 fn subscription_delivery_uses_query_freshness_for_initial_and_empty_recrawl_batches() {
-    let root = temp_root("fresh-recrawl");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "fresh-recrawl");
     std::fs::write(
         root.join(".watchmanconfig"),
         br#"{"suppress_recrawl_warnings":true}"#,
@@ -162,7 +187,8 @@ fn subscription_delivery_uses_query_freshness_for_initial_and_empty_recrawl_batc
 
 #[test]
 fn state_enter_leave_and_asserted_states_are_exposed() {
-    let root = temp_root("asserted-states");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "asserted-states");
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
     let _ = state.handle_request_for_session(
@@ -194,7 +220,7 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
     let asserted = subscribe[0]["asserted-states"].as_array().unwrap();
     assert_eq!(asserted, &vec![json!("busy")]);
 
-    let other_root = temp_root("asserted-states-other");
+    let other_root = common::subdir(&dir, "asserted-states-other");
     let _ = state.handle_request_for_session(
         &mut session,
         &[json!("watch"), json!(other_root.clone())],
@@ -213,7 +239,7 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
         )
         .envelopes();
     let other_asserted = other_subscribe[0]["asserted-states"].as_array().unwrap();
-    assert!(other_asserted.is_empty());
+    assert_eq!(*other_asserted, Vec::<serde_json::Value>::new());
 
     let asserted_states = state
         .handle_request_for_session(
@@ -224,7 +250,7 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
         .envelopes();
     assert_eq!(asserted_states[0]["states"], json!(["busy"]));
 
-    let defer_root = temp_root("asserted-states-defer");
+    let defer_root = common::subdir(&dir, "asserted-states-defer");
     let _ = state.handle_request_for_session(
         &mut session,
         &[json!("watch"), json!(defer_root.clone())],
@@ -284,7 +310,8 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
 
 #[test]
 fn state_enter_leave_accept_bare_string_and_drive_subscription_pdus() {
-    let root = temp_root("asserted-states-string");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "asserted-states-string");
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
     let _ = state.handle_request_for_session(
@@ -337,7 +364,8 @@ fn state_enter_leave_accept_bare_string_and_drive_subscription_pdus() {
 
 #[test]
 fn duplicate_subscription_names_must_be_unique_and_unsubscribe_cleanup_do_not_leave_zombies() {
-    let root = temp_root("dup");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "dup");
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
     let _ = state.handle_request(
@@ -369,7 +397,9 @@ fn duplicate_subscription_names_must_be_unique_and_unsubscribe_cleanup_do_not_le
 
 #[test]
 fn duplicate_subscribe_warns_and_replaces_the_query_with_initial_results() {
+    let dir = common::temp_dir();
     let root = configured_temp_root(
+        &dir,
         "duplicate-warning-default",
         br#"{"enforce_unique_subscription_names":false}
 "#,
@@ -426,7 +456,8 @@ fn duplicate_subscribe_warns_and_replaces_the_query_with_initial_results() {
 
 #[test]
 fn invalid_subscribe_is_rejected_before_registration_and_same_name_can_retry() {
-    let root = temp_root("invalid-retry");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "invalid-retry");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
@@ -458,7 +489,7 @@ fn invalid_subscribe_is_rejected_before_registration_and_same_name_can_retry() {
     assert!(invalid[0].get("unilateral").is_none());
     assert!(!session.has_seen_subscription("retry"));
     assert!(session.subscriptions().subscriptions.is_empty());
-    assert!(session.poll_unilateral().is_empty());
+    assert_eq!(session.poll_unilateral(), [] as [serde_json::Value; 0]);
 
     let valid = state
         .handle_request_for_session(
@@ -526,7 +557,9 @@ fn invalid_subscribe_is_rejected_before_registration_and_same_name_can_retry() {
 
 #[test]
 fn duplicate_subscribe_with_enforcement_returns_error_and_preserves_original_subscription() {
+    let dir = common::temp_dir();
     let root = configured_temp_root(
+        &dir,
         "duplicate-warning-enforced",
         br#"{"enforce_unique_subscription_names":true}
 "#,
@@ -573,7 +606,9 @@ fn duplicate_subscribe_with_enforcement_returns_error_and_preserves_original_sub
 
 #[test]
 fn duplicate_subscribe_with_wrong_type_config_returns_error_and_preserves_original_subscription() {
+    let dir = common::temp_dir();
     let root = configured_temp_root(
+        &dir,
         "duplicate-warning-wrong-type",
         br#"{"enforce_unique_subscription_names":"yes"}
 "#,
@@ -622,7 +657,8 @@ fn duplicate_subscribe_with_wrong_type_config_returns_error_and_preserves_origin
 
 #[test]
 fn flush_validates_sync_timeout_and_subscription_selection() {
-    let root = temp_root("flush-validate");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "flush-validate");
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
     let _ = state.handle_request(
@@ -698,7 +734,8 @@ fn flush_validates_sync_timeout_and_subscription_selection() {
 
 #[test]
 fn flush_subscriptions_rejects_non_object_third_arg_with_upstream_message() {
-    let root = temp_root("flush-third-arg-shape");
+    let dir = common::temp_dir();
+    let root = common::subdir(&dir, "flush-third-arg-shape");
     let mut state = ProtocolState::default();
     let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
     let response = state.handle_request(
@@ -717,8 +754,9 @@ fn flush_subscriptions_rejects_non_object_third_arg_with_upstream_message() {
 
 #[test]
 fn flush_subscriptions_cross_root_error_matches_upstream() {
-    let first_root = temp_root("flush-cross-root-first");
-    let second_root = temp_root("flush-cross-root-second");
+    let dir = common::temp_dir();
+    let first_root = common::subdir(&dir, "first-root");
+    let second_root = common::subdir(&dir, "second-root");
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
     let _ = state.handle_request_for_session(
@@ -762,27 +800,31 @@ fn flush_subscriptions_cross_root_error_matches_upstream() {
     );
 }
 
-fn temp_root(name: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "watchman-server-subscription-semantics-{}-{}-{}",
-        std::process::id(),
-        name,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    // The daemon canonicalizes watched roots, so fixtures compare against the
-    // canonical path on platforms where the temp dir is a symlink.
-    std::fs::canonicalize(&root).unwrap()
-}
-
-fn configured_temp_root(name: &str, config: &[u8]) -> std::path::PathBuf {
-    let root = temp_root(name);
+fn configured_temp_root(dir: &TempDir, name: &str, config: &[u8]) -> PathBuf {
+    let root = common::subdir(dir, name);
     std::fs::write(root.join(".watchmanconfig"), config).unwrap();
     root
+}
+
+fn send(
+    state: &mut ProtocolState,
+    session: &mut ClientSession,
+    request: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    state
+        .handle_request_for_session(session, request.as_array().unwrap(), "/tmp/sock")
+        .envelopes()
+}
+
+fn create_file(state: &mut ProtocolState, root: &Path, name: &str) {
+    std::fs::write(root.join(name), b"x").unwrap();
+    assert!(state.apply_watcher_outcome_for_test(
+        root,
+        WatcherOutcome::ApplyEvents(vec![FileChange {
+            path: root.join(name),
+            kind: FileChangeKind::Create,
+        }]),
+    ));
 }
 
 fn subscribe_with_query(
@@ -815,8 +857,5 @@ fn assert_subscription_preserved(session: &ClientSession, original: &Subscriptio
         .get("sub")
         .expect("duplicate subscribe must preserve original subscription");
     assert_eq!(session.subscriptions().subscriptions.len(), 1);
-    assert_eq!(current.root, original.root);
-    assert_eq!(current.query, original.query);
-    assert_eq!(current.since, original.since);
-    assert_eq!(current.since_clock, original.since_clock);
+    assert_eq!(current, original);
 }

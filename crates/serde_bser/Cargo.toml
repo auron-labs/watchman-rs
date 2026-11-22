@@ -3,24 +3,18 @@ name = "serde_bser"
 version = "0.5.0"
 authors = ["Rain <rain1@fb.com>", "Wez Furlong"]
 edition = "2021"
+rust-version = "1.100"
 description = "Implements the Watchman BSER encoding for serde. https://facebook.github.io/watchman/docs/bser.html"
 documentation = "https://docs.rs/serde_bser"
 license = "MIT"
 
 [dependencies]
-anyhow = "1.0"
-byteorder = "1.3"
-bytes = { version = "1.9", features = ["serde"] }
-serde = { version = "1.0.126", features = ["derive", "rc"] }
+serde = { version = "1.0.126", features = ["derive"] }
 serde_bytes = "0.11"
 thiserror = "2.0"
 
 [dev-dependencies]
-maplit = "1.0"
+hex = "0.4"
 
-[features]
-default = []
-debug_bytes = []
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"] }
+[lints]
+workspace = true

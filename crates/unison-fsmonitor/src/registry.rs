@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use crate::backend::{Backend, BackendWatch, WatchRequest};
 use crate::protocol::ProtocolError;
 
-/// One logical owner of a shared physical watch.
 #[derive(Debug)]
 struct OwnerEntry {
     /// The backend's next event generation at the moment this owner
@@ -72,19 +71,14 @@ impl WatchRegistry {
         let Some(path) = self.logical_to_physical.remove(&logical_id) else {
             return Ok(());
         };
-        let remove_physical = {
-            let physical = self
-                .physical
-                .get_mut(&path)
-                .expect("logical watch always has a physical watch");
-            physical.owners.remove(&logical_id);
-            physical.owners.is_empty()
+        let Some(physical) = self.physical.get_mut(&path) else {
+            return Ok(());
         };
-        if remove_physical {
-            let physical = self
-                .physical
-                .remove(&path)
-                .expect("physical watch exists until its final owner is removed");
+        physical.owners.remove(&logical_id);
+        if !physical.owners.is_empty() {
+            return Ok(());
+        }
+        if let Some(physical) = self.physical.remove(&path) {
             backend.unwatch(physical.handle).await?;
         }
         Ok(())
@@ -101,44 +95,20 @@ impl WatchRegistry {
         Ok(())
     }
 
-    /// Whether events carrying this handle are still meaningful: a handle is
-    /// live while at least one logical owner keeps its physical watch open.
+    /// A handle is live while at least one logical owner keeps its physical
+    /// watch open.
     pub fn is_live(&self, handle: BackendWatch) -> bool {
         self.physical.values().any(|watch| watch.handle == handle)
     }
 
-    /// The event generation `logical_id` joined its physical watch after,
-    /// when the logical watch is mapped. Staleness is judged by this owner's
-    /// own membership: an event produced before the owner joined must not
-    /// reach it through any route, including a fallback route belonging to a
-    /// different physical watch.
-    pub fn owner_join_own(&self, logical_id: u64) -> Option<u64> {
+    /// The event generation `logical_id` joined its physical watch after, or
+    /// `None` when the logical watch is unmapped.
+    pub fn joined_after(&self, logical_id: u64) -> Option<u64> {
         let path = self.logical_to_physical.get(&logical_id)?;
         self.physical
             .get(path)?
             .owners
             .get(&logical_id)
             .map(|owner| owner.joined_after)
-    }
-
-    /// The event generation `logical_id` joined `handle` after, when that
-    /// logical watch owns a share of the physical watch. `None` means the
-    /// logical watch maps to a different physical watch (or is unmapped), so
-    /// deliveries tagged with this handle do not apply to it.
-    pub fn owner_join(&self, logical_id: u64, handle: BackendWatch) -> Option<u64> {
-        let path = self.logical_to_physical.get(&logical_id)?;
-        let watch = self.physical.get(path)?;
-        if watch.handle != handle {
-            return None;
-        }
-        watch
-            .owners
-            .get(&logical_id)
-            .map(|owner| owner.joined_after)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn physical_count(&self) -> usize {
-        self.physical.len()
     }
 }

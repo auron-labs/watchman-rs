@@ -38,7 +38,7 @@ network access, host mounts, or elevated privileges.
 
 Inputs are the current working-tree source, including uncommitted edits,
 selected by an allowlist. `source.json` records every uploaded file's SHA-256.
-The image builds our daemon with Rust 1.98.1 and locked Cargo dependencies;
+The image builds our daemon with Rust 1.100.0 and locked Cargo dependencies;
 original Watchman is the existing checksum-pinned Ubuntu 4.9.0 package for Git,
 Jest, Django, and Mercurial. Metro uses a separate `original_modern` baseline,
 the checksum-pinned [Meta v2026.07.27.00 Linux release](https://github.com/facebook/watchman/releases/tag/v2026.07.27.00).

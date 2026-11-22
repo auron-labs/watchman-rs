@@ -5,19 +5,21 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![cfg(test)]
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::path::Path;
 #[cfg(unix)]
-use std::fs;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 
-pub mod common;
+mod common;
 
+use common::{CLOCK_SYNC_TIMEOUT_MS, process_state, temp_root, wait_until};
 use watchman::protocol::ProtocolState;
-use watchman::root::RootRegistry;
 use watchman::session::ClientSession;
 use watchman::signals;
 
@@ -31,58 +33,29 @@ fn string_set(value: &serde_json::Value) -> BTreeSet<String> {
 }
 
 #[test]
-fn public_debug_status_helper_keeps_legacy_entrypoint() {
-    let roots = RootRegistry::default();
-    let session = ClientSession::default();
-    let status = watchman::debug_cmds::debug_status(&roots, &session);
+fn debug_status_of_an_idle_daemon_reports_no_roots_or_connections() {
+    let _state = process_state();
+    let mut state = ProtocolState::default();
+    let status = state.handle_request(&[json!("debug-status")], "/tmp/sock");
 
-    assert_eq!(status["roots"], json!([]));
-    assert_eq!(status["connections"], json!(0));
-    assert_eq!(status["current_global_lock_hold_ms"], json!(0.0));
+    assert_eq!(status[0]["roots"], json!([]));
+    assert_eq!(status[0]["connections"], json!(0));
+    assert_eq!(status[0]["current_global_lock_hold_ms"], json!(0.0));
 }
-
-/// A positive sync timeout must leave the platform watcher enough time to
-/// observe the cookie. FSEvents is not guaranteed to report within the
-/// minimum sync interval, so the witness uses a time budget that is large
-/// enough to absorb watcher scheduling without weakening the observation.
-const CLOCK_SYNC_TIMEOUT_MS: u64 = 2_000;
 
 #[test]
 fn shutdown_server_sets_stop_state() {
-    let _guard = protocol_surface_test_lock();
-    signals::reset_stop_state_for_test();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!("shutdown-server")], "/tmp/sock");
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0]["shutdown-server"], true);
     assert!(signals::should_stop());
-    signals::reset_stop_state_for_test();
-}
-
-#[test]
-fn list_capabilities_includes_shutdown_server() {
-    let _guard = protocol_surface_test_lock();
-    let mut state = ProtocolState::default();
-    let responses = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
-    assert_eq!(responses.len(), 1);
-    let caps = responses[0]["capabilities"].as_array().unwrap();
-    assert!(caps.iter().any(|value| value == "cmd-shutdown-server"));
-
-    let version = state.handle_request(
-        &[
-            json!("version"),
-            json!({
-                "required": ["cmd-shutdown-server"]
-            }),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(version[0]["capabilities"]["cmd-shutdown-server"], true);
 }
 
 #[test]
 fn json_get_sockname_surface() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!("get-sockname")], "/tmp/sock");
     assert_eq!(responses.len(), 1);
@@ -92,7 +65,7 @@ fn json_get_sockname_surface() {
 
 #[test]
 fn unknown_command_surface() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!("unknown-command")], "/tmp/sock");
     assert_eq!(responses.len(), 1);
@@ -102,7 +75,7 @@ fn unknown_command_surface() {
 
 #[test]
 fn empty_request_surface_matches_upstream_invalid_command_shape() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[], "/tmp/sock");
     assert_eq!(responses.len(), 1);
@@ -114,7 +87,7 @@ fn empty_request_surface_matches_upstream_invalid_command_shape() {
 
 #[test]
 fn non_string_command_surface_matches_upstream_invalid_command_shape() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!({"not":"a command"})], "/tmp/sock");
     assert_eq!(responses.len(), 1);
@@ -125,10 +98,8 @@ fn non_string_command_surface_matches_upstream_invalid_command_shape() {
 }
 #[test]
 fn unwatched_root_errors_match_upstream_root_resolve_shape() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-unwatched-root-surface");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
 
     let mut state = ProtocolState::default();
     let responses = state.handle_request(
@@ -149,10 +120,8 @@ fn unwatched_root_errors_match_upstream_root_resolve_shape() {
 
 #[test]
 fn subscribe_initial_and_unilateral_surface() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-subscribe-surface");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
 
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
@@ -197,7 +166,7 @@ fn subscribe_initial_and_unilateral_surface() {
 
 #[test]
 fn version_with_capability_negotiation_surface() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(
         &[
@@ -212,7 +181,12 @@ fn version_with_capability_negotiation_surface() {
 
     assert_eq!(responses.len(), 1);
     // Legacy consumers such as Django gate Watchman support on >= 4.9.
-    assert_eq!(responses[0]["version"], "4.9.0");
+    let version = responses[0]["version"].as_str().unwrap();
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().unwrap());
+    assert!(
+        (parts.next().unwrap(), parts.next().unwrap()) >= (4, 9),
+        "unexpected protocol version {version}"
+    );
     assert!(responses[0].get("buildinfo").is_none());
     assert_eq!(responses[0]["capabilities"]["cmd-get-pid"], true);
     assert_eq!(
@@ -223,123 +197,9 @@ fn version_with_capability_negotiation_surface() {
     assert!(err.contains("client required capabilities ["));
 }
 
-#[test]
-fn advertised_command_query_and_watcher_capabilities_execute() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-advertised-capabilities-execute");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-    std::fs::write(root.join("capability.txt"), b"present").unwrap();
-
-    let mut state = ProtocolState::default();
-    let capabilities = [
-        "cmd-get-pid",
-        "cmd-query",
-        "term-name",
-        "field-name",
-        expected_watcher_capability(),
-    ];
-    let negotiation = state.handle_request(
-        &[json!("version"), json!({"optional": capabilities})],
-        "/tmp/sock",
-    );
-    for capability in capabilities {
-        assert_eq!(negotiation[0]["capabilities"][capability], true);
-    }
-
-    let pid = state.handle_request(&[json!("get-pid")], "/tmp/sock");
-    assert!(pid[0]["pid"].as_u64().is_some());
-
-    let watch = state.handle_request(&[json!("watch-project"), json!(&root)], "/tmp/sock");
-    assert_eq!(watch[0]["watcher"], expected_watcher_name());
-
-    let query = state.handle_request(
-        &[
-            json!("query"),
-            json!(&root),
-            json!({"fields": ["name"], "expression": ["name", "capability.txt"]}),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(query[0]["files"], json!(["capability.txt"]));
-}
-
-#[test]
-fn unavailable_backends_and_debug_capabilities_are_not_advertised() {
-    let _guard = protocol_surface_test_lock();
-    let unavailable = [
-        "watcher-eden",
-        "watcher-kqueue",
-        "watcher-kqueue+fsevents",
-        "watcher-win32",
-        "cmd-debug-fsevents-inject-drop",
-        "cmd-debug-kqueue-and-fsevents-recrawl",
-    ];
-    let mut state = ProtocolState::default();
-    let listed = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
-    let capabilities = listed[0]["capabilities"].as_array().unwrap();
-    for capability in unavailable {
-        assert!(!capabilities.iter().any(|value| value == capability));
-    }
-
-    let negotiated = state.handle_request(
-        &[json!("version"), json!({"optional": unavailable})],
-        "/tmp/sock",
-    );
-    for capability in unavailable {
-        assert_eq!(negotiated[0]["capabilities"][capability], false);
-    }
-
-    let required = state.handle_request(
-        &[json!("version"), json!({"required": ["watcher-eden"]})],
-        "/tmp/sock",
-    );
-    assert_eq!(required[0]["capabilities"]["watcher-eden"], false);
-    assert_eq!(
-        required[0]["error"],
-        "client required capabilities [watcher-eden] not supported by this server"
-    );
-}
-
-#[test]
-fn listed_capabilities_match_the_compatibility_profile() {
-    let _guard = protocol_surface_test_lock();
-    let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../../docs/compatibility-profile.json")).unwrap();
-    let protocol = &profile["protocol"];
-    let mut expected = string_set(&protocol["advertised_capabilities"]);
-    expected.extend(
-        protocol["platform_native_watcher_capabilities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|watcher| watcher["os"] == std::env::consts::OS)
-            .map(|watcher| watcher["capability"].as_str().unwrap().to_owned()),
-    );
-
-    let mut state = ProtocolState::default();
-    let listed = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
-    assert_eq!(string_set(&listed[0]["capabilities"]), expected);
-
-    for omitted in string_set(&protocol["omitted_optional_capabilities"]) {
-        let negotiated = state.handle_request(
-            &[json!("version"), json!({"optional": [omitted]})],
-            "/tmp/sock",
-        );
-        assert_eq!(negotiated[0]["capabilities"][omitted], false);
-    }
-}
-
-#[test]
-fn every_advertised_capability_has_an_executable_witness() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-capability-witnesses");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("sub")).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-    std::fs::write(root.join("sub/capability.txt"), b"present").unwrap();
-
+/// Capabilities the daemon advertises on this OS according to the
+/// compatibility profile.
+fn advertised_capabilities() -> BTreeSet<String> {
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../docs/compatibility-profile.json")).unwrap();
     let protocol = &profile["protocol"];
@@ -352,6 +212,40 @@ fn every_advertised_capability_has_an_executable_witness() {
             .filter(|watcher| watcher["os"] == std::env::consts::OS)
             .map(|watcher| watcher["capability"].as_str().unwrap().to_owned()),
     );
+    advertised
+}
+
+#[test]
+fn listed_capabilities_match_the_compatibility_profile() {
+    let _state = process_state();
+    let profile: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/compatibility-profile.json")).unwrap();
+
+    let mut state = ProtocolState::default();
+    let listed = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
+    assert_eq!(
+        string_set(&listed[0]["capabilities"]),
+        advertised_capabilities()
+    );
+
+    for omitted in string_set(&profile["protocol"]["omitted_optional_capabilities"]) {
+        let negotiated = state.handle_request(
+            &[json!("version"), json!({"optional": [omitted]})],
+            "/tmp/sock",
+        );
+        assert_eq!(negotiated[0]["capabilities"][omitted], false);
+    }
+}
+
+#[test]
+fn every_advertised_capability_has_an_executable_witness() {
+    let _state = process_state();
+    let (_dir, root) = temp_root();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(root.join("sub/capability.txt"), b"present").unwrap();
+
+    let advertised = advertised_capabilities();
 
     let mut state = ProtocolState::default();
     let capability_names: Vec<_> = advertised.iter().cloned().collect();
@@ -364,8 +258,8 @@ fn every_advertised_capability_has_an_executable_witness() {
     }
 
     let watch = state.handle_request(&[json!("watch-project"), json!(&root)], "/tmp/sock");
-    assert_eq!(watch[0]["watcher"], expected_watcher_name());
-    let mut witnessed = BTreeSet::from([expected_watcher_capability().to_owned()]);
+    assert_eq!(watch[0]["watcher"], common::PLATFORM_WATCHER);
+    let mut witnessed = BTreeSet::from([common::PLATFORM_WATCHER_CAPABILITY.to_owned()]);
 
     witness_query_capabilities(&mut state, &root, &mut witnessed);
     witness_commands(&mut state, &root, &mut witnessed);
@@ -443,7 +337,6 @@ fn witness_commands(
 
     let shutdown = state.handle_request(&[json!("shutdown-server")], "/tmp/sock");
     assert_eq!(shutdown[0]["shutdown-server"], true);
-    signals::reset_stop_state_for_test();
     witnessed.insert("cmd-shutdown-server".to_owned());
 }
 
@@ -571,7 +464,7 @@ fn successful_query(state: &mut ProtocolState, root: &std::path::Path, query: se
 
 #[test]
 fn version_required_capability_error_matches_upstream_spacing() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(
         &[
@@ -590,7 +483,7 @@ fn version_required_capability_error_matches_upstream_spacing() {
 }
 #[test]
 fn version_without_capability_queries_omit_capabilities_and_buildinfo() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!("version")], "/tmp/sock");
 
@@ -601,50 +494,8 @@ fn version_without_capability_queries_omit_capabilities_and_buildinfo() {
 }
 
 #[test]
-fn list_capabilities_phase2_slice() {
-    let _guard = protocol_surface_test_lock();
-    let mut state = ProtocolState::default();
-    let responses = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
-    assert_eq!(responses.len(), 1);
-    let caps = responses[0]["capabilities"].as_array().unwrap();
-    let expected = vec![
-        "bser-v2",
-        "clock-sync-timeout",
-        "cmd-clock",
-        "cmd-find",
-        "cmd-get-config",
-        "cmd-get-pid",
-        "cmd-get-sockname",
-        "cmd-list-capabilities",
-        "cmd-shutdown-server",
-        "cmd-query",
-        "cmd-trigger",
-        "cmd-trigger-del",
-        "cmd-trigger-list",
-        "cmd-version",
-        "cmd-watch-del",
-        "cmd-watch-del-all",
-        "cmd-watch-list",
-        "cmd-watch-project",
-        "dedup_results",
-        "field-name",
-        "field-size",
-        "glob_generator",
-        "relative_root",
-        "suffix-set",
-        "term-match",
-        "term-pcre",
-        "term-suffix",
-        expected_watcher_capability(),
-    ];
-    for cap in expected {
-        assert!(caps.iter().any(|v| v == cap));
-    }
-}
-
-#[test]
 fn global_log_level_matches_upstream_surface() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     watchman::logging::reset_for_test();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!("global-log-level"), json!("off")], "/tmp/sock");
@@ -657,66 +508,9 @@ fn global_log_level_matches_upstream_surface() {
 }
 
 #[test]
-fn list_capabilities_reports_supported_query_features() {
-    let _guard = protocol_surface_test_lock();
-    let mut state = ProtocolState::default();
-    let responses = state.handle_request(&[json!("list-capabilities")], "/tmp/sock");
-    let caps = responses[0]["capabilities"].as_array().unwrap();
-
-    for capability in [
-        "clock-sync-timeout",
-        "dedup_results",
-        "wildmatch",
-        "glob_generator",
-        "relative_root",
-        "suffix-set",
-    ] {
-        assert!(caps.iter().any(|value| value == capability));
-    }
-}
-
-#[test]
-fn version_reports_term_field_and_watcher_capabilities() {
-    let _guard = protocol_surface_test_lock();
-    let mut state = ProtocolState::default();
-    let responses = state.handle_request(
-        &[
-            json!("version"),
-            json!({
-                "optional": [
-                    "term-match",
-                    "term-pcre",
-                    "term-exists",
-                    "field-name",
-                    "field-size",
-                    "field-atime",
-                    expected_watcher_capability()
-                ]
-            }),
-        ],
-        "/tmp/sock",
-    );
-
-    assert_eq!(responses.len(), 1);
-    for capability in [
-        "term-match",
-        "term-pcre",
-        "term-exists",
-        "field-name",
-        "field-size",
-        "field-atime",
-        expected_watcher_capability(),
-    ] {
-        assert_eq!(responses[0]["capabilities"][capability], true);
-    }
-}
-
-#[test]
 fn find_wraps_query_engine_for_default_and_pattern_queries() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-find-surface");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::fs::write(root.join("foo.c"), b"int main() {}\n").unwrap();
     std::fs::write(root.join("bar.txt"), b"hello\n").unwrap();
@@ -742,15 +536,11 @@ fn find_wraps_query_engine_for_default_and_pattern_queries() {
 
 #[test]
 fn get_config_returns_only_local_watchmanconfig_or_empty_object() {
-    let _guard = protocol_surface_test_lock();
-    let empty_root = unique_temp_root("watchman-get-config-empty");
-    let _ = std::fs::remove_dir_all(&empty_root);
-    std::fs::create_dir_all(&empty_root).unwrap();
+    let _state = process_state();
+    let (_empty_root_dir, empty_root) = temp_root();
     std::fs::write(empty_root.join(".watchmanconfig"), b"{}\n").unwrap();
 
-    let configured_root = unique_temp_root("watchman-get-config-local");
-    let _ = std::fs::remove_dir_all(&configured_root);
-    std::fs::create_dir_all(&configured_root).unwrap();
+    let (_configured_root_dir, configured_root) = temp_root();
     std::fs::write(
         configured_root.join(".watchmanconfig"),
         br#"{"test-key":"test-value","ignore_dirs":["buck-out"]}"#,
@@ -796,9 +586,10 @@ fn get_config_returns_only_local_watchmanconfig_or_empty_object() {
 
 #[test]
 fn log_commands_validate_and_write_to_the_configured_logfile() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     watchman::logging::reset_for_test();
-    let log_path = unique_temp_root("watchman-log-surface");
+    let (_dir, log_dir) = temp_root();
+    let log_path = log_dir.join("watchman.log");
     watchman::logging::initialize(Some(&log_path), watchman::logging::LogLevel::Err, false)
         .unwrap();
 
@@ -831,12 +622,12 @@ fn log_commands_validate_and_write_to_the_configured_logfile() {
     assert_eq!(get_log[0]["log"], json!(log_path.display().to_string()));
 
     let logged = state.handle_request(
-        &[json!("log"), json!("debug"), json!("phase10 test line")],
+        &[json!("log"), json!("debug"), json!("log surface test line")],
         "/tmp/sock",
     );
     assert_eq!(logged[0]["logged"], true);
     let contents = std::fs::read_to_string(&log_path).unwrap();
-    assert!(contents.contains("phase10 test line"));
+    assert!(contents.contains("log surface test line"));
 
     let off = state.handle_request(&[json!("log-level"), json!("off")], "/tmp/sock");
     assert_eq!(off[0]["log_level"], "off");
@@ -856,7 +647,7 @@ fn log_commands_validate_and_write_to_the_configured_logfile() {
 
 #[test]
 fn global_log_level_errors_use_global_command_name() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     watchman::logging::reset_for_test();
 
     let mut state = ProtocolState::default();
@@ -877,7 +668,7 @@ fn global_log_level_errors_use_global_command_name() {
 
 #[test]
 fn verbose_flag_implies_debug_level_when_no_logfile_is_set() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     watchman::logging::reset_for_test();
     watchman::logging::initialize(None, watchman::logging::LogLevel::Err, true).unwrap();
 
@@ -892,9 +683,10 @@ fn verbose_flag_implies_debug_level_when_no_logfile_is_set() {
 
 #[test]
 fn verbose_flag_keeps_explicit_log_level_when_logfile_is_set() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     watchman::logging::reset_for_test();
-    let log_path = unique_temp_root("watchman-verbose-logfile");
+    let (_dir, log_dir) = temp_root();
+    let log_path = log_dir.join("watchman.log");
     watchman::logging::initialize(Some(&log_path), watchman::logging::LogLevel::Err, true).unwrap();
 
     assert!(watchman::logging::is_verbose());
@@ -909,32 +701,18 @@ fn verbose_flag_keeps_explicit_log_level_when_logfile_is_set() {
     assert!(contents.contains("verbose-with-logfile"));
 
     watchman::logging::reset_for_test();
-    let _ = std::fs::remove_file(&log_path);
 }
 
 #[test]
 fn poll_runtime_activity_runs_age_out_on_configured_cadence() {
-    let _guard = protocol_surface_test_lock();
-    let root = std::env::temp_dir().join(format!(
-        "watchman-protocol-age-out-surface-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_dir, root) = temp_root();
     std::fs::write(
         root.join(".watchmanconfig"),
         br#"{"gc_age_seconds":0,"gc_interval_seconds":1}"#,
     )
     .unwrap();
-
-    // The registered root is canonicalized (\\?\ + long names on Windows),
-    // so watcher events arrive under the canonical path.
-    let canonical_root = std::fs::canonicalize(&root).unwrap();
-    let deleted = canonical_root.join("deleted.txt");
+    let deleted = root.join("deleted.txt");
     std::fs::write(&deleted, b"gone soon").unwrap();
 
     let mut state = ProtocolState::default();
@@ -966,32 +744,19 @@ fn poll_runtime_activity_runs_age_out_on_configured_cadence() {
     );
     assert_eq!(view.named_cursor("stale"), Some(0));
 
-    std::thread::sleep(Duration::from_secs(2));
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors: {errors:?}");
-
-    assert!(
+    poll_until(&mut state, "the delete record to age out", |_| {
         !view
             .snapshot_files()
             .iter()
             .any(|record| record.path == std::path::Path::new("deleted.txt"))
-    );
+    });
     assert_eq!(view.named_cursor("stale"), None);
 }
 
 #[test]
 fn daemon_session_subscriptions_prevent_idle_reap() {
-    let _guard = protocol_surface_test_lock();
-    let root = std::env::temp_dir().join(format!(
-        "watchman-protocol-daemon-subscriptions-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_dir, root) = temp_root();
     std::fs::write(
         root.join(".watchmanconfig"),
         br#"{"idle_reap_age_seconds":1}"#,
@@ -1020,44 +785,20 @@ fn daemon_session_subscriptions_prevent_idle_reap() {
     assert_eq!(subscribe.envelopes().len(), 2);
     state.sync_daemon_session_subscriptions(1, &session);
 
-    std::thread::sleep(Duration::from_secs(2));
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors: {errors:?}");
-
-    let root_resolution = state
-        .roots_for_test()
-        .resolve_existing(&root)
-        .unwrap()
-        .expect("root should remain watched while subscribed");
-    assert!(!root_resolution.root.is_canceled());
+    assert_retained_past_idle_reap(&mut state, &root);
 
     state.clear_daemon_session_subscriptions(1);
-    std::thread::sleep(Duration::from_secs(1));
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors after cleanup: {errors:?}");
-    assert!(
-        state
-            .roots_for_test()
-            .resolve_existing(&root)
-            .unwrap()
-            .is_none(),
-        "root should be reaped after daemon session cleanup"
+    poll_until(
+        &mut state,
+        "the root to be reaped after session cleanup",
+        |state| !is_watched(state, &root),
     );
 }
 
 #[test]
 fn watch_del_purges_daemon_subscription_tracking_for_rewatched_root() {
-    let _guard = protocol_surface_test_lock();
-    let root = std::env::temp_dir().join(format!(
-        "watchman-protocol-watch-del-cleanup-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_dir, root) = temp_root();
     std::fs::write(
         root.join(".watchmanconfig"),
         br#"{"idle_reap_age_seconds":1}"#,
@@ -1088,151 +829,60 @@ fn watch_del_purges_daemon_subscription_tracking_for_rewatched_root() {
     state.reconcile_daemon_session_subscriptions(1, &mut session);
     let _ = state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
 
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(
-        poll_until_root_reaped(&mut state, &root),
-        "re-watched root should be reaped once watch-del purges stale daemon subscriptions"
+    poll_until(
+        &mut state,
+        "the re-watched root to be reaped once watch-del purged stale subscriptions",
+        |state| !is_watched(state, &root),
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn poll_runtime_activity_reloads_global_config_after_sighup() {
-    let _guard = protocol_surface_test_lock();
-    let _env_guard = common::env_lock().lock().unwrap();
-    signals::reset_stop_state_for_test();
-    signals::reset_reload_state_for_test();
-
-    let root = unique_temp_root("watchman-sighup-reload-root");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-
-    let config = unique_temp_root("watchman-sighup-reload-config");
-    fs::write(&config, b"{\"idle_reap_age_seconds\": 60}\n").unwrap();
-
-    let previous_config = std::env::var_os("WATCHMAN_CONFIG_FILE");
-    let previous_home = std::env::var_os("HOME");
-    std::env::set_var("WATCHMAN_CONFIG_FILE", &config);
-    std::env::remove_var("HOME");
-    watchman::config::reload_global_config().unwrap();
-
-    let mut state = ProtocolState::default();
-    let watch = state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
-    assert_eq!(watch.len(), 1);
-
-    std::thread::sleep(Duration::from_secs(2));
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors before reload: {errors:?}");
-    assert!(
-        state
-            .roots_for_test()
-            .resolve_existing(&root)
-            .unwrap()
-            .is_some(),
-        "root should remain watched before reload"
-    );
-
-    fs::write(&config, b"{\"idle_reap_age_seconds\": 1}\n").unwrap();
-    signals::handle_signal_for_test(libc::SIGHUP);
-    assert!(signals::should_reload());
-    assert!(!signals::should_stop());
-
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors during reload: {errors:?}");
-    assert!(!signals::should_reload());
-
-    std::thread::sleep(Duration::from_secs(2));
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors after reload: {errors:?}");
-    assert!(
-        state
-            .roots_for_test()
-            .resolve_existing(&root)
-            .unwrap()
-            .is_none(),
-        "root should be reaped after reloading idle_reap_age_seconds"
-    );
-
-    if let Some(value) = previous_config {
-        std::env::set_var("WATCHMAN_CONFIG_FILE", value);
-    } else {
-        std::env::remove_var("WATCHMAN_CONFIG_FILE");
+fn sighup_reload_applies_global_idle_reap_age_but_keeps_local_override() {
+    let _state = process_state();
+    let (_dir, base) = temp_root();
+    let reloaded = base.join("reloaded-root");
+    let overridden = base.join("overridden-root");
+    for root in [&reloaded, &overridden] {
+        std::fs::create_dir(root).unwrap();
     }
-    if let Some(value) = previous_home {
-        std::env::set_var("HOME", value);
-    } else {
-        std::env::remove_var("HOME");
-    }
-    let _ = watchman::config::reload_global_config();
-    signals::reset_reload_state_for_test();
-    signals::reset_stop_state_for_test();
-}
-
-#[cfg(unix)]
-#[test]
-fn poll_runtime_activity_preserves_local_idle_reap_override_after_sighup() {
-    let _guard = protocol_surface_test_lock();
-    let _env_guard = common::env_lock().lock().unwrap();
-    signals::reset_stop_state_for_test();
-    signals::reset_reload_state_for_test();
-
-    let root = unique_temp_root("watchman-sighup-local-override-root");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(
-        root.join(".watchmanconfig"),
+    std::fs::write(reloaded.join(".watchmanconfig"), b"{}\n").unwrap();
+    std::fs::write(
+        overridden.join(".watchmanconfig"),
         b"{\"idle_reap_age_seconds\":60}\n",
     )
     .unwrap();
 
-    let config = unique_temp_root("watchman-sighup-local-override-config");
-    fs::write(&config, b"{\"idle_reap_age_seconds\":60}\n").unwrap();
-
-    let previous_config = std::env::var_os("WATCHMAN_CONFIG_FILE");
-    let previous_home = std::env::var_os("HOME");
-    std::env::set_var("WATCHMAN_CONFIG_FILE", &config);
-    std::env::remove_var("HOME");
-    watchman::config::reload_global_config().unwrap();
+    let config = base.join("global.json");
+    std::fs::write(&config, b"{\"idle_reap_age_seconds\": 60}\n").unwrap();
+    let _config = common::GlobalConfig::load(&config);
 
     let mut state = ProtocolState::default();
-    let watch = state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
-    assert_eq!(watch.len(), 1);
+    for root in [&reloaded, &overridden] {
+        let watch = state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
+        assert_eq!(watch.len(), 1);
+    }
 
-    fs::write(&config, b"{\"idle_reap_age_seconds\":1}\n").unwrap();
+    std::fs::write(&config, b"{\"idle_reap_age_seconds\": 1}\n").unwrap();
     signals::handle_signal_for_test(libc::SIGHUP);
+    assert!(signals::should_reload());
+    assert!(!signals::should_stop());
 
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors during reload: {errors:?}");
-
-    std::thread::sleep(Duration::from_secs(2));
-    let errors = state.poll_runtime_activity();
-    assert!(errors.is_empty(), "poll errors after reload: {errors:?}");
-    assert!(
-        state
-            .roots_for_test()
-            .resolve_existing(&root)
-            .unwrap()
-            .is_some(),
-        "root-local idle_reap_age_seconds should override reloaded global config"
+    poll_until(
+        &mut state,
+        "the root without an override to be reaped under the reloaded age",
+        |state| !is_watched(state, &reloaded),
     );
-
-    if let Some(value) = previous_config {
-        std::env::set_var("WATCHMAN_CONFIG_FILE", value);
-    } else {
-        std::env::remove_var("WATCHMAN_CONFIG_FILE");
-    }
-    if let Some(value) = previous_home {
-        std::env::set_var("HOME", value);
-    } else {
-        std::env::remove_var("HOME");
-    }
-    let _ = watchman::config::reload_global_config();
-    signals::reset_reload_state_for_test();
-    signals::reset_stop_state_for_test();
+    assert!(!signals::should_reload());
+    assert!(
+        is_watched(&state, &overridden),
+        "root-local idle_reap_age_seconds should override the reloaded global config"
+    );
 }
 
 #[test]
 fn get_pid_returns_numeric_pid() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     let mut state = ProtocolState::default();
     let responses = state.handle_request(&[json!("get-pid")], "/tmp/sock");
     assert_eq!(responses.len(), 1);
@@ -1241,10 +891,8 @@ fn get_pid_returns_numeric_pid() {
 
 #[test]
 fn clock_and_watch_delete_follow_shared_state_model() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-protocol-surface");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let mut state = ProtocolState::default();
@@ -1269,10 +917,8 @@ fn clock_and_watch_delete_follow_shared_state_model() {
 
 #[test]
 fn watch_project_query_clock_and_watch_list_reflect_live_watcher_mutations() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-protocol-live-surface");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let mut state = ProtocolState::default();
@@ -1280,13 +926,13 @@ fn watch_project_query_clock_and_watch_list_reflect_live_watcher_mutations() {
     assert_eq!(watch.len(), 1);
     assert_eq!(
         watch[0]["watcher"].as_str().unwrap(),
-        expected_watcher_name()
+        common::PLATFORM_WATCHER
     );
 
     let created = root.join("live-created.txt");
     std::fs::write(&created, b"first").unwrap();
 
-    wait_until(40, || {
+    wait_until("the created file to be queryable", || {
         let queried = state.handle_request(
             &[
                 json!("query"),
@@ -1327,11 +973,9 @@ fn watch_project_query_clock_and_watch_list_reflect_live_watcher_mutations() {
 
 #[test]
 fn watcher_identity_is_consistent_across_watch_and_debug_surfaces() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-protocol-watcher-identity");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    let configured_watcher = expected_watcher_name();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
+    let configured_watcher = common::PLATFORM_WATCHER;
     std::fs::write(
         root.join(".watchmanconfig"),
         format!("{{\n  \"watcher\": \"{configured_watcher}\"\n}}\n"),
@@ -1362,10 +1006,9 @@ fn watcher_identity_is_consistent_across_watch_and_debug_surfaces() {
 
 #[test]
 fn unimplemented_configured_watcher_is_not_advertised() {
-    let _guard = protocol_surface_test_lock();
-    let _env_guard = common::env_lock().lock().unwrap();
-    let config = unique_temp_root("watchman-protocol-capability-platform-driven");
-    let previous_config = std::env::var_os("WATCHMAN_CONFIG_FILE");
+    let _state = process_state();
+    let (_config_dir, config_dir) = temp_root();
+    let config = config_dir.join("global.json");
     std::fs::write(
         &config,
         format!(
@@ -1374,8 +1017,7 @@ fn unimplemented_configured_watcher_is_not_advertised() {
         ),
     )
     .unwrap();
-    std::env::set_var("WATCHMAN_CONFIG_FILE", &config);
-    watchman::config::reload_global_config().unwrap();
+    let _config = common::GlobalConfig::load(&config);
 
     let mut state = ProtocolState::default();
     let before = state.handle_request(
@@ -1383,7 +1025,7 @@ fn unimplemented_configured_watcher_is_not_advertised() {
             json!("version"),
             json!({
                 "optional": [
-                    expected_watcher_capability(),
+                    common::PLATFORM_WATCHER_CAPABILITY,
                     configured_extra_watcher_capability(),
                 ]
             }),
@@ -1391,7 +1033,7 @@ fn unimplemented_configured_watcher_is_not_advertised() {
         "/tmp/sock",
     );
     assert_eq!(
-        before[0]["capabilities"][expected_watcher_capability()],
+        before[0]["capabilities"][common::PLATFORM_WATCHER_CAPABILITY],
         true
     );
     assert_eq!(
@@ -1399,9 +1041,7 @@ fn unimplemented_configured_watcher_is_not_advertised() {
         false
     );
 
-    let root = unique_temp_root("watchman-protocol-capability-platform-driven-root");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     let watch = state.handle_request(&[json!("watch-project"), json!(root.clone())], "/tmp/sock");
     let error = watch[0]["error"].as_str().unwrap();
@@ -1414,7 +1054,7 @@ fn unimplemented_configured_watcher_is_not_advertised() {
     let caps = listed[0]["capabilities"].as_array().unwrap();
     assert!(
         caps.iter()
-            .any(|value| value == expected_watcher_capability())
+            .any(|value| value == common::PLATFORM_WATCHER_CAPABILITY)
     );
     assert!(
         !caps
@@ -1427,7 +1067,7 @@ fn unimplemented_configured_watcher_is_not_advertised() {
             json!("version"),
             json!({
                 "optional": [
-                    expected_watcher_capability(),
+                    common::PLATFORM_WATCHER_CAPABILITY,
                     configured_extra_watcher_capability(),
                 ]
             }),
@@ -1435,67 +1075,13 @@ fn unimplemented_configured_watcher_is_not_advertised() {
         "/tmp/sock",
     );
     assert_eq!(
-        after[0]["capabilities"][expected_watcher_capability()],
+        after[0]["capabilities"][common::PLATFORM_WATCHER_CAPABILITY],
         true
     );
     assert_eq!(
         after[0]["capabilities"][configured_extra_watcher_capability()],
         false
     );
-
-    if let Some(value) = previous_config {
-        std::env::set_var("WATCHMAN_CONFIG_FILE", value);
-    } else {
-        std::env::remove_var("WATCHMAN_CONFIG_FILE");
-    }
-    let _ = watchman::config::reload_global_config();
-}
-
-fn wait_until(mut retries: usize, mut predicate: impl FnMut() -> bool) {
-    while retries > 0 {
-        if predicate() {
-            return;
-        }
-        retries -= 1;
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    panic!("condition was not met before timeout");
-}
-
-fn unique_temp_root(prefix: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
-}
-
-fn expected_watcher_name() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "fsevents"
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        "inotify"
-    }
-}
-
-fn expected_watcher_capability() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "watcher-fsevents"
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        "watcher-inotify"
-    }
 }
 
 fn configured_extra_watcher_name() -> &'static str {
@@ -1522,19 +1108,10 @@ fn configured_extra_watcher_capability() -> &'static str {
     }
 }
 
-fn protocol_surface_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-}
-
 #[test]
 fn poll_runtime_activity_reaps_idle_roots_without_triggers_or_subscribers() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-protocol-reap-surface");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_dir, root) = temp_root();
     std::fs::write(
         root.join(".watchmanconfig"),
         br#"{"idle_reap_age_seconds":1}"#,
@@ -1545,39 +1122,16 @@ fn poll_runtime_activity_reaps_idle_roots_without_triggers_or_subscribers() {
     let watch = state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
     assert_eq!(watch.len(), 1);
 
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(poll_until_root_reaped(&mut state, &root));
-
+    poll_until(&mut state, "the idle root to be reaped", |state| {
+        !is_watched(state, &root)
+    });
     let watch_list = state.handle_request(&[json!("watch-list")], "/tmp/sock");
     assert_eq!(watch_list[0]["roots"], json!([]));
 }
 
-/// Polls until the idle root is reaped. Native watchers such as FSEvents can
-/// deliver events for setup writes made just before the watch started; applying
-/// them counts as root activity, so the first poll may find the root busy.
-fn poll_until_root_reaped(state: &mut ProtocolState, root: &std::path::Path) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let errors = state.poll_runtime_activity();
-        assert!(errors.is_empty(), "poll errors: {errors:?}");
-        if state
-            .roots_for_test()
-            .resolve_existing(root)
-            .unwrap()
-            .is_none()
-        {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
 #[test]
 fn poison_state_blocks_non_lifecycle_requests_with_stable_message() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     watchman::poison::set_poison_state(
         "test-path",
         std::time::SystemTime::UNIX_EPOCH,
@@ -1604,7 +1158,7 @@ fn poison_state_blocks_non_lifecycle_requests_with_stable_message() {
 
 #[test]
 fn debug_poison_returns_message_string_not_boolean() {
-    let _guard = protocol_surface_test_lock();
+    let _state = process_state();
     watchman::poison::clear_poison_state_for_test();
 
     let mut state = ProtocolState::default();
@@ -1634,12 +1188,10 @@ fn debug_poison_returns_message_string_not_boolean() {
 
 #[test]
 fn non_owner_cannot_mutate_watch_state_or_shutdown() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("protocol-surface-non-owner");
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-    let alt_root = unique_temp_root("protocol-surface-non-owner-alt");
-    std::fs::create_dir_all(&alt_root).unwrap();
+    let (_alt_root_dir, alt_root) = temp_root();
 
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
@@ -1729,9 +1281,8 @@ fn non_owner_cannot_mutate_watch_state_or_shutdown() {
 
 #[test]
 fn socket_requests_require_absolute_root_paths() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("protocol-surface-absolute-root");
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
 
     let mut state = ProtocolState::default();
     let relative_watch = state.handle_request(&[json!("watch"), json!(".")], "/tmp/sock");
@@ -1748,9 +1299,8 @@ fn socket_requests_require_absolute_root_paths() {
 
 #[test]
 fn watch_del_errors_when_root_is_not_watched() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("protocol-surface-watch-del-unwatched");
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let mut state = ProtocolState::default();
@@ -1771,9 +1321,8 @@ fn watch_del_errors_when_root_is_not_watched() {
 
 #[test]
 fn type_query_reports_upstream_compatible_validation_errors() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("protocol-surface-type-errors");
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let mut state = ProtocolState::default();
@@ -1828,9 +1377,8 @@ fn type_query_reports_upstream_compatible_validation_errors() {
 
 #[test]
 fn invalid_query_sync_timeout_uses_query_parse_error_prefix() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("protocol-surface-query-parse");
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let mut state = ProtocolState::default();
@@ -1855,10 +1403,8 @@ fn invalid_query_sync_timeout_uses_query_parse_error_prefix() {
 
 #[test]
 fn root_inaccessible_and_warning_surfaces_are_reported_via_status() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-protocol-root-status-surface");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let mut state = ProtocolState::default();
@@ -1888,16 +1434,11 @@ fn root_inaccessible_and_warning_surfaces_are_reported_via_status() {
 }
 
 #[test]
-fn phase11_debug_commands_report_and_mutate_root_state() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-phase11-debug-root");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+fn debug_commands_report_and_mutate_root_state() {
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
     std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::fs::write(root.join("file.txt"), b"hello\n").unwrap();
-    // The daemon canonicalizes watched roots, so compare against the canonical
-    // fixture path on platforms where the temp dir is a symlink.
-    let root = std::fs::canonicalize(&root).unwrap();
 
     let mut state = ProtocolState::default();
     state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/sock");
@@ -1927,31 +1468,6 @@ fn phase11_debug_commands_report_and_mutate_root_state() {
     );
     assert_eq!(clear[0]["version"], watchman::PROTOCOL_VERSION);
 
-    let contenthash = state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
-    assert_eq!(contenthash[0]["cacheHit"], 0);
-    assert_eq!(contenthash[0]["cacheMiss"], 0);
-    assert_eq!(contenthash[0]["size"], 0);
-    assert_eq!(contenthash[0]["items"], 0);
-    assert_eq!(contenthash[0]["maxItems"], 131072);
-    assert_eq!(
-        contenthash[0]["negativeCacheItems"],
-        serde_json::Value::Null
-    );
-
-    let symlink_target_cache = state.handle_request(
-        &[json!("debug-symlink-target-cache"), json!(root)],
-        "/tmp/sock",
-    );
-    assert_eq!(symlink_target_cache[0]["cacheHit"], 0);
-    assert_eq!(symlink_target_cache[0]["cacheMiss"], 0);
-    assert_eq!(symlink_target_cache[0]["size"], 0);
-    assert_eq!(symlink_target_cache[0]["items"], 0);
-    assert_eq!(symlink_target_cache[0]["maxItems"], 32768);
-    assert_eq!(
-        symlink_target_cache[0]["negativeCacheItems"],
-        serde_json::Value::Null
-    );
-
     let parallel = state.handle_request(
         &[json!("debug-set-parallel-crawl"), json!(root), json!(false)],
         "/tmp/sock",
@@ -1959,304 +1475,148 @@ fn phase11_debug_commands_report_and_mutate_root_state() {
     assert_eq!(parallel[0]["enable_parallel_crawl"], false);
 }
 
+/// Upstream defaults for the two per-root caches reported by the debug
+/// commands: `(command, default max items)`.
 #[cfg(unix)]
-#[test]
-fn debug_contenthash_reports_root_scoped_cache_stats_after_queries() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-phase11-debug-cache-stats");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+const DEBUG_CACHES: [(&str, u64); 2] = [
+    ("debug-contenthash", 131_072),
+    ("debug-symlink-target-cache", 32768),
+];
+
+/// A root with one hashed file and one symlink, watched by `state`.
+#[cfg(unix)]
+fn watch_cache_fixture(state: &mut ProtocolState, config: &[u8]) -> (tempfile::TempDir, PathBuf) {
+    let (dir, root) = temp_root();
+    std::fs::write(root.join(".watchmanconfig"), config).unwrap();
     std::fs::write(root.join("hashed.txt"), b"one\n").unwrap();
     symlink("hashed.txt", root.join("link")).unwrap();
-
-    let mut state = ProtocolState::default();
     state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+    (dir, root)
+}
 
-    let contenthash_before =
-        state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
-    assert_eq!(contenthash_before[0]["cacheHit"], 0);
-    assert_eq!(contenthash_before[0]["cacheMiss"], 0);
-    assert_eq!(contenthash_before[0]["size"], 0);
-    assert_eq!(contenthash_before[0]["maxItems"], 131072);
-    assert_eq!(
-        contenthash_before[0]["negativeCacheItems"],
-        serde_json::Value::Null
-    );
+/// Runs one query that fills the content-hash cache and one that fills the
+/// symlink-target cache.
+#[cfg(unix)]
+fn query_hash_and_symlink_target(state: &mut ProtocolState, root: &Path) {
+    for (name, field) in [
+        ("hashed.txt", "content.sha1hex"),
+        ("link", "symlink_target"),
+    ] {
+        let response = state.handle_request(
+            &[
+                json!("query"),
+                json!(root),
+                json!({
+                    "expression": ["name", name],
+                    "fields": ["name", field],
+                    "sync_timeout": 0,
+                }),
+            ],
+            "/tmp/sock",
+        );
+        assert!(response[0].get("error").is_none(), "{response:?}");
+    }
+}
 
-    let symlink_before = state.handle_request(
-        &[json!("debug-symlink-target-cache"), json!(root)],
-        "/tmp/sock",
-    );
-    assert_eq!(symlink_before[0]["cacheHit"], 0);
-    assert_eq!(symlink_before[0]["cacheMiss"], 0);
-    assert_eq!(symlink_before[0]["size"], 0);
-    assert_eq!(symlink_before[0]["maxItems"], 32768);
-    assert_eq!(
-        symlink_before[0]["negativeCacheItems"],
-        serde_json::Value::Null
-    );
+/// Asserts every `expected` field of each debug cache command's stats.
+#[cfg(unix)]
+fn assert_cache_stats(state: &mut ProtocolState, root: &Path, expected: &serde_json::Value) {
+    for (command, default_max_items) in DEBUG_CACHES {
+        let stats = state.handle_request(&[json!(command), json!(root)], "/tmp/sock");
+        let mut expected = expected.clone();
+        if expected["maxItems"] == json!("default") {
+            expected["maxItems"] = json!(default_max_items);
+        }
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(stats[0][key], *value, "{command} {key}: {}", stats[0]);
+        }
+    }
+}
 
-    let _ = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "expression": ["name", "hashed.txt"],
-                "fields": ["name", "content.sha1hex"],
-                "sync_timeout": 0,
-            }),
-        ],
-        "/tmp/sock",
-    );
-    let _ = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "expression": ["name", "link"],
-                "fields": ["name", "symlink_target"],
-                "sync_timeout": 0,
-            }),
-        ],
-        "/tmp/sock",
-    );
+#[cfg(unix)]
+#[test]
+fn debug_cache_commands_report_root_scoped_stats_after_queries() {
+    let _state = process_state();
+    let mut state = ProtocolState::default();
+    let (_dir, root) = watch_cache_fixture(&mut state, b"{}\n");
 
-    let contenthash_after_first =
-        state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
-    assert_eq!(contenthash_after_first[0]["cacheHit"], 0);
-    assert_eq!(contenthash_after_first[0]["cacheMiss"], 1);
-    assert_eq!(contenthash_after_first[0]["cacheEvict"], 0);
-    assert_eq!(contenthash_after_first[0]["size"], 1);
-    assert_eq!(contenthash_after_first[0]["items"], 1);
-    assert_eq!(contenthash_after_first[0]["hits"], 0);
-    assert_eq!(contenthash_after_first[0]["misses"], 1);
-    assert_eq!(contenthash_after_first[0]["evictions"], 0);
-    assert_eq!(
-        contenthash_after_first[0]["negativeCacheItems"],
-        serde_json::Value::Null
+    assert_cache_stats(
+        &mut state,
+        &root,
+        &json!({
+            "cacheHit": 0, "cacheMiss": 0, "size": 0, "items": 0,
+            "maxItems": "default", "negativeCacheItems": null,
+        }),
     );
 
-    let symlink_after_first = state.handle_request(
-        &[json!("debug-symlink-target-cache"), json!(root)],
-        "/tmp/sock",
-    );
-    assert_eq!(symlink_after_first[0]["cacheHit"], 0);
-    assert_eq!(symlink_after_first[0]["cacheMiss"], 1);
-    assert_eq!(symlink_after_first[0]["cacheEvict"], 0);
-    assert_eq!(symlink_after_first[0]["size"], 1);
-    assert_eq!(symlink_after_first[0]["items"], 1);
-    assert_eq!(symlink_after_first[0]["hits"], 0);
-    assert_eq!(symlink_after_first[0]["misses"], 1);
-    assert_eq!(symlink_after_first[0]["evictions"], 0);
-    assert_eq!(
-        symlink_after_first[0]["negativeCacheItems"],
-        serde_json::Value::Null
+    query_hash_and_symlink_target(&mut state, &root);
+    assert_cache_stats(
+        &mut state,
+        &root,
+        &json!({
+            "cacheHit": 0, "cacheMiss": 1, "cacheEvict": 0, "size": 1, "items": 1,
+            "hits": 0, "misses": 1, "evictions": 0, "negativeCacheItems": null,
+        }),
     );
 
-    let _ = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "expression": ["name", "hashed.txt"],
-                "fields": ["name", "content.sha1hex"],
-                "sync_timeout": 0,
-            }),
-        ],
-        "/tmp/sock",
-    );
-    let _ = state.handle_request(
-        &[
-            json!("query"),
-            json!(root),
-            json!({
-                "expression": ["name", "link"],
-                "fields": ["name", "symlink_target"],
-                "sync_timeout": 0,
-            }),
-        ],
-        "/tmp/sock",
-    );
-
-    let contenthash_after_second =
-        state.handle_request(&[json!("debug-contenthash"), json!(root)], "/tmp/sock");
-    assert_eq!(contenthash_after_second[0]["cacheHit"], 1);
-    assert_eq!(contenthash_after_second[0]["cacheMiss"], 1);
-    assert_eq!(contenthash_after_second[0]["size"], 1);
-    assert_eq!(contenthash_after_second[0]["hits"], 1);
-    assert_eq!(contenthash_after_second[0]["misses"], 1);
-    assert_eq!(
-        contenthash_after_second[0]["negativeCacheItems"],
-        serde_json::Value::Null
-    );
-
-    let symlink_after_second = state.handle_request(
-        &[json!("debug-symlink-target-cache"), json!(root)],
-        "/tmp/sock",
-    );
-    assert_eq!(symlink_after_second[0]["cacheHit"], 1);
-    assert_eq!(symlink_after_second[0]["cacheMiss"], 1);
-    assert_eq!(symlink_after_second[0]["size"], 1);
-    assert_eq!(symlink_after_second[0]["hits"], 1);
-    assert_eq!(symlink_after_second[0]["misses"], 1);
-    assert_eq!(
-        symlink_after_second[0]["negativeCacheItems"],
-        serde_json::Value::Null
+    query_hash_and_symlink_target(&mut state, &root);
+    assert_cache_stats(
+        &mut state,
+        &root,
+        &json!({
+            "cacheHit": 1, "cacheMiss": 1, "size": 1,
+            "hits": 1, "misses": 1, "negativeCacheItems": null,
+        }),
     );
 }
 
 #[cfg(unix)]
 #[test]
 fn debug_cache_commands_respect_zero_item_cache_config() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-phase11-debug-cache-disabled");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(
-        root.join(".watchmanconfig"),
-        br#"{"content_hash_max_items":0,"symlink_target_max_items":0}"#,
-    )
-    .unwrap();
-    std::fs::write(root.join("hashed.txt"), b"one\n").unwrap();
-    symlink("hashed.txt", root.join("link")).unwrap();
-
+    let _state = process_state();
     let mut state = ProtocolState::default();
-    state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-
-    for _ in 0..2 {
-        let _ = state.handle_request(
-            &[
-                json!("query"),
-                json!(root.clone()),
-                json!({
-                    "expression": ["name", "hashed.txt"],
-                    "fields": ["name", "content.sha1hex"],
-                }),
-            ],
-            "/tmp/sock",
-        );
-        let _ = state.handle_request(
-            &[
-                json!("query"),
-                json!(root.clone()),
-                json!({
-                    "expression": ["name", "link"],
-                    "fields": ["name", "symlink_target"],
-                }),
-            ],
-            "/tmp/sock",
-        );
-    }
-
-    let contenthash = state.handle_request(
-        &[json!("debug-contenthash"), json!(root.clone())],
-        "/tmp/sock",
+    let (_dir, root) = watch_cache_fixture(
+        &mut state,
+        br#"{"content_hash_max_items":0,"symlink_target_max_items":0}"#,
     );
-    assert_eq!(contenthash[0]["cacheHit"], 0);
-    assert_eq!(contenthash[0]["cacheMiss"], 2);
-    assert_eq!(contenthash[0]["size"], 0);
-    assert_eq!(contenthash[0]["items"], 0);
-    assert_eq!(contenthash[0]["maxItems"], 0);
 
-    let symlink_stats = state.handle_request(
-        &[json!("debug-symlink-target-cache"), json!(root)],
-        "/tmp/sock",
+    query_hash_and_symlink_target(&mut state, &root);
+    query_hash_and_symlink_target(&mut state, &root);
+    assert_cache_stats(
+        &mut state,
+        &root,
+        &json!({"cacheHit": 0, "cacheMiss": 2, "size": 0, "items": 0, "maxItems": 0}),
     );
-    assert_eq!(symlink_stats[0]["cacheHit"], 0);
-    assert_eq!(symlink_stats[0]["cacheMiss"], 2);
-    assert_eq!(symlink_stats[0]["size"], 0);
-    assert_eq!(symlink_stats[0]["items"], 0);
-    assert_eq!(symlink_stats[0]["maxItems"], 0);
 }
 
 #[cfg(unix)]
 #[test]
 fn debug_cache_commands_reset_after_watch_del_and_rewatch() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-phase11-debug-cache-reset");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-    std::fs::write(root.join("hashed.txt"), b"one\n").unwrap();
-    symlink("hashed.txt", root.join("link")).unwrap();
-    // The daemon canonicalizes watched roots, so compare against the canonical
-    // fixture path on platforms where the temp dir is a symlink.
-    let root = std::fs::canonicalize(&root).unwrap();
-
+    let _state = process_state();
     let mut state = ProtocolState::default();
-    state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let (_dir, root) = watch_cache_fixture(&mut state, b"{}\n");
 
-    for _ in 0..2 {
-        let _ = state.handle_request(
-            &[
-                json!("query"),
-                json!(root.clone()),
-                json!({
-                    "expression": ["name", "hashed.txt"],
-                    "fields": ["name", "content.sha1hex"],
-                }),
-            ],
-            "/tmp/sock",
-        );
-        let _ = state.handle_request(
-            &[
-                json!("query"),
-                json!(root.clone()),
-                json!({
-                    "expression": ["name", "link"],
-                    "fields": ["name", "symlink_target"],
-                }),
-            ],
-            "/tmp/sock",
-        );
-    }
+    query_hash_and_symlink_target(&mut state, &root);
+    query_hash_and_symlink_target(&mut state, &root);
+    assert_cache_stats(&mut state, &root, &json!({"cacheHit": 1, "size": 1}));
 
-    let contenthash_before = state.handle_request(
-        &[json!("debug-contenthash"), json!(root.clone())],
-        "/tmp/sock",
-    );
-    assert_eq!(contenthash_before[0]["cacheHit"], 1);
-    assert_eq!(contenthash_before[0]["size"], 1);
-
-    let symlink_before = state.handle_request(
-        &[json!("debug-symlink-target-cache"), json!(root.clone())],
-        "/tmp/sock",
-    );
-    assert_eq!(symlink_before[0]["cacheHit"], 1);
-    assert_eq!(symlink_before[0]["size"], 1);
-
-    let deleted = state.handle_request(&[json!("watch-del"), json!(root.clone())], "/tmp/sock");
+    let deleted = state.handle_request(&[json!("watch-del"), json!(root)], "/tmp/sock");
     assert_eq!(deleted[0]["watch-del"], true);
 
-    let rewatches = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let rewatches = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
     assert_eq!(rewatches[0]["watch"], json!(root));
 
-    let contenthash_after = state.handle_request(
-        &[json!("debug-contenthash"), json!(root.clone())],
-        "/tmp/sock",
+    assert_cache_stats(
+        &mut state,
+        &root,
+        &json!({"cacheHit": 0, "cacheMiss": 0, "size": 0, "items": 0}),
     );
-    assert_eq!(contenthash_after[0]["cacheHit"], 0);
-    assert_eq!(contenthash_after[0]["cacheMiss"], 0);
-    assert_eq!(contenthash_after[0]["size"], 0);
-    assert_eq!(contenthash_after[0]["items"], 0);
-
-    let symlink_after = state.handle_request(
-        &[json!("debug-symlink-target-cache"), json!(root)],
-        "/tmp/sock",
-    );
-    assert_eq!(symlink_after[0]["cacheHit"], 0);
-    assert_eq!(symlink_after[0]["cacheMiss"], 0);
-    assert_eq!(symlink_after[0]["size"], 0);
-    assert_eq!(symlink_after[0]["items"], 0);
 }
 
 #[test]
-fn phase11_debug_commands_report_session_subscription_state() {
-    let _guard = protocol_surface_test_lock();
-    let root = unique_temp_root("watchman-phase11-debug-session");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+fn debug_commands_report_session_subscription_state() {
+    let _state = process_state();
+    let (_root_dir, root) = temp_root();
 
     let mut state = ProtocolState::default();
     let mut session = ClientSession::default();
@@ -2349,4 +1709,39 @@ fn phase11_debug_commands_report_session_subscription_state() {
             .unwrap()
             .contains("process owner")
     );
+}
+
+/// How long a root may sit idle before the `idle_reap_age_seconds: 1` fixtures
+/// make it eligible for reaping.
+const IDLE_REAP_AGE: Duration = Duration::from_secs(1);
+
+fn is_watched(state: &ProtocolState, root: &Path) -> bool {
+    state
+        .roots_for_test()
+        .resolve_existing(root)
+        .unwrap()
+        .is_some()
+}
+
+/// Polls runtime activity, failing on any poll error, until `done` holds.
+fn poll_until(state: &mut ProtocolState, what: &str, mut done: impl FnMut(&ProtocolState) -> bool) {
+    wait_until(what, || {
+        let errors = state.poll_runtime_activity();
+        assert!(errors.is_empty(), "poll errors: {errors:?}");
+        done(state)
+    });
+}
+
+/// Keeps polling past the idle-reap age and asserts the root is never reaped.
+fn assert_retained_past_idle_reap(state: &mut ProtocolState, root: &Path) {
+    let deadline = Instant::now() + IDLE_REAP_AGE + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        let errors = state.poll_runtime_activity();
+        assert!(errors.is_empty(), "poll errors: {errors:?}");
+        assert!(
+            is_watched(state, root),
+            "root should remain watched while it has a subscriber"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

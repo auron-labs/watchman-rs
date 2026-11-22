@@ -1,7 +1,6 @@
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
-
-use crate::protocol::ProtocolError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackendMode {
@@ -16,13 +15,22 @@ pub struct Config {
     pub watchman: Option<PathBuf>,
 }
 
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub enum ConfigError {
+    #[error("UNISON_FSMONITOR_BACKEND must be auto, watchman or notify, not {0:?}")]
+    UnknownBackend(OsString),
+}
+
 impl Config {
-    pub fn from_env() -> Result<Self, ProtocolError> {
-        let backend = match env::var("UNISON_FSMONITOR_BACKEND").ok().as_deref() {
-            None | Some("auto") => BackendMode::Auto,
-            Some("watchman") => BackendMode::Watchman,
-            Some("notify") => BackendMode::Notify,
-            Some(_) => return Err(ProtocolError::InvalidState),
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let backend = match env::var_os("UNISON_FSMONITOR_BACKEND") {
+            None => BackendMode::Auto,
+            Some(value) => match value.to_str() {
+                Some("auto") => BackendMode::Auto,
+                Some("watchman") => BackendMode::Watchman,
+                Some("notify") => BackendMode::Notify,
+                _ => return Err(ConfigError::UnknownBackend(value)),
+            },
         };
         Ok(Self {
             backend,
