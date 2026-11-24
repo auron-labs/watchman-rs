@@ -5,9 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::io;
+use std::io::{self, Read};
 
-pub trait DeRead<'de> {
+pub(crate) trait DeRead<'de> {
     /// Peek the next byte. It is returned again by `next_bytes` unless
     /// discarded.
     fn peek(&mut self) -> io::Result<u8>;
@@ -24,24 +24,23 @@ pub trait DeRead<'de> {
     ) -> io::Result<Reference<'de, 's, [u8]>>;
 }
 
-pub struct SliceRead<'a> {
+pub(crate) struct SliceRead<'a> {
     slice: &'a [u8],
     index: usize,
 }
 
 impl<'a> SliceRead<'a> {
-    pub fn new(slice: &'a [u8]) -> Self {
+    pub(crate) fn new(slice: &'a [u8]) -> Self {
         SliceRead { slice, index: 0 }
     }
 }
 
-pub struct IoRead<R>
+pub(crate) struct IoRead<R>
 where
     R: io::Read,
 {
     reader: R,
     read_count: usize,
-    /// Temporary storage of peeked byte.
     peeked: Option<u8>,
 }
 
@@ -49,7 +48,7 @@ impl<R> IoRead<R>
 where
     R: io::Read,
 {
-    pub fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         IoRead {
             reader,
             read_count: 0,
@@ -70,12 +69,10 @@ impl<'a> DeRead<'a> for SliceRead<'a> {
             .ok_or_else(|| eof("peeking next byte"))
     }
 
-    #[inline]
     fn read_count(&self) -> usize {
         self.index
     }
 
-    #[inline]
     fn discard(&mut self) {
         self.index += 1;
     }
@@ -114,7 +111,6 @@ where
         }
     }
 
-    #[inline]
     fn read_count(&self) -> usize {
         match self.peeked {
             Some(_) => self.read_count - 1,
@@ -122,7 +118,6 @@ where
         }
     }
 
-    #[inline]
     fn discard(&mut self) {
         self.peeked = None;
     }
@@ -132,24 +127,26 @@ where
         len: usize,
         scratch: &'s mut Vec<u8>,
     ) -> io::Result<Reference<'de, 's, [u8]>> {
-        scratch.resize(len, 0);
-        let mut idx = 0;
-        if self.peeked.is_some() {
-            idx += 1;
+        // `len` comes off the wire, so the buffer grows with the bytes that
+        // arrive instead of being sized from it up front.
+        scratch.clear();
+        if len > 0 {
+            scratch.extend(self.peeked.take());
         }
-        if idx < len {
-            self.reader.read_exact(&mut scratch[idx..len])?;
-            self.read_count += len - idx;
+        let wanted = len - scratch.len();
+        let got = (&mut self.reader)
+            .take(wanted as u64)
+            .read_to_end(scratch)?;
+        if got != wanted {
+            return Err(eof("reading bytes"));
         }
-        if let Some(peeked) = self.peeked.take() {
-            scratch[0] = peeked;
-        }
+        self.read_count += wanted;
         Ok(Reference::Copied(&scratch[0..len]))
     }
 }
 
 #[derive(Debug)]
-pub enum Reference<'b, 'c, T: ?Sized> {
+pub(crate) enum Reference<'b, 'c, T: ?Sized> {
     Borrowed(&'b T),
     Copied(&'c T),
 }
@@ -158,7 +155,7 @@ impl<'b, 'c, T> Reference<'b, 'c, T>
 where
     T: ?Sized,
 {
-    pub fn get_ref<'a>(&self) -> &'a T
+    pub(crate) fn get_ref<'a>(&self) -> &'a T
     where
         'b: 'a,
         'c: 'a,

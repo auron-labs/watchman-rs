@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real application parity scenarios; invoked in a fresh container per daemon."""
 
+import argparse
 import base64
 import io
 import json
@@ -16,75 +17,90 @@ import urllib.error
 import urllib.request
 import zipfile
 
+from contract import (ARTIFACT_PREFIX, BUCK2_BINARY, CONTROLS, DAEMON_UNREACHABLE, LANES, PROJECTS, RESULT_FILE,
+                      RESULTS, RUST_UNISON_FSMONITOR, SCENARIO_FILE, SCENARIOS, TRACE, WORK, cli_argv,
+                      isolation_flags, lanes_for, read_rows, succeeded, watchman_bin)
+
 SUITE = Path(__file__).resolve().parent
-WORK = Path("/work")
-RESULTS = WORK / "results"
 CHILDREN = []
-SCENARIOS = {
-    "git": ["cold", "warm", "edit-create-ignore", "rename-delete", "ignore-change", "nested-create", "nested-delete", "recovery"],
-    "jest": ["cold", "execute", "warm", "create", "rename-delete", "edit-execute", "nested-root", "recovery"],
-    "django": ["initial", "atomic-save", "syntax-error", "syntax-repair", "template-change"],
-    "metro": ["initial", "atomic-save", "create", "delete", "missing-import-recovery", "watch-folder", "daemon-recovery"],
-    "mercurial": [f"{mode}-{step}" for mode in ("paranoid", "on")
-                  for step in ("cold", "warm", "edit-create-ignore", "rename-delete", "ignore-change", "update", "recovery")],
-    "unison": ["initial", "left-create-edit", "right-create-edit", "atomic-save", "rename-delete",
-               "nested-create", "nested-delete", "daemon-recovery"],
-    "watchman-make": ["initial-run", "matching-edit", "nonmatching-edit", "nested-create", "atomic-save",
-                       "settled-burst"],
-    "buck2": ["cold", "warm", "edit", "create", "rename-delete", "directory-change", "daemon-recovery"],
-}
-
-
-def parse_result_name(stem):
-    parts = stem.rsplit("-", 2)
-    if len(parts) != 3:
-        raise ValueError(f"Invalid downstream result name: {stem}")
-    return tuple(parts)
+# Child interpreters start with this to record every pywatchman call into the trace.
+PYWATCHMAN_TRACE = (
+    "import sys\n"
+    f"sys.path.insert(0, {str(SUITE)!r})\n"
+    "import pywatchman, trace_clients\n"
+    "trace_clients.observe(pywatchman)\n"
+)
 
 
 def scenario(name, value):
-    path = RESULTS / "scenarios.json"
-    values = json.loads(path.read_text()) if path.exists() else {}
+    values = json.loads(SCENARIO_FILE.read_text()) if SCENARIO_FILE.exists() else {}
     if name in values:
         raise RuntimeError(f"Scenario executed twice: {name}")
     values[name] = value
-    path.write_text(json.dumps(values, indent=2) + "\n")
+    SCENARIO_FILE.write_text(json.dumps(values, indent=2) + "\n")
 
 
 def trace_rows():
-    return [json.loads(line) for line in Path(os.environ["WM_TRACE"]).read_text().splitlines()]
+    return read_rows(TRACE)
 
 
-def metro_restart_outage_errors(exit_code, restart_cursor, recovery_started, rows, log):
-    if exit_code in (None, 0) or restart_cursor is None or recovery_started:
-        return []
+def body_pid(body):
+    """The serving process id a Django response body ends with ("<text>:<pid>")."""
+    return body_pid(body)
+
+
+def metro_restart_outage_errors(rows, log):
+    """Connection failures after a requested daemon restart that explain Metro's native crash."""
     if "Unhandled 'error' event" not in log or "WatchmanWatcher" not in log:
         return []
-    return [row for row in rows[restart_cursor:]
-            if row.get("connection_error_code") in {"ENOENT", "ECONNREFUSED", "ECONNRESET"}]
+    return [row for row in rows
+            if row.get("connection_error_code") in DAEMON_UNREACHABLE | {"ECONNRESET"}]
 
 
 class BackendFailure(RuntimeError):
     pass
 
 
-def run(args, cwd=None):
+def reject_unreachable_daemon(rows):
+    """A negative control passes only when the client itself reported the missing daemon."""
+    if not any(row.get("connection_error_code") in DAEMON_UNREACHABLE for row in rows):
+        raise RuntimeError("Client exited without reporting that the Watchman daemon is unreachable")
+    raise BackendFailure("Client could not reach the absent Watchman daemon")
+
+
+def run(args, cwd=None, inspect=None):
+    """Run a command, log it, and return stdout; `inspect` may raise BackendFailure first."""
     result = subprocess.run([str(a) for a in args], cwd=cwd, env=os.environ,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     with (RESULTS / "commands.log").open("ab") as log:
         log.write((repr([str(a) for a in args]) + "\n").encode() + result.stderr + result.stdout + b"\n")
-    if args[0] == "node" and b"retrying once with node crawler" in result.stderr.lower():
+    if inspect:
+        inspect(result)
+    if result.returncode:
+        raise RuntimeError(f"Command failed ({result.returncode}): {args}; {result.stderr.decode(errors='replace')}")
+    return result.stdout
+
+
+def inspect_node(result):
+    if b"retrying once with node crawler" in result.stderr.lower():
         raise BackendFailure("Jest fell back to its Node crawler; see commands.log")
-    if args[0] == "hg" and any(b"fsmonitor" in line and any(message in line for message in
+    if result.returncode and any(row.get("connection_error") for row in trace_rows()):
+        raise BackendFailure("Node application's Watchman connection failed; see trace.jsonl")
+
+
+def inspect_hg(result):
+    if any(b"fsmonitor" in line and any(message in line for message in
             (b"fallback", b"unavailable", b"mismatch", b"differ"))
             for line in (result.stderr + result.stdout).lower().splitlines()):
         raise BackendFailure("Mercurial reported fsmonitor fallback or a scan mismatch; see commands.log")
-    if result.returncode:
-        if args[0] == "node" and any(json.loads(line).get("connection_error")
-                                    for line in Path(os.environ["WM_TRACE"]).read_text().splitlines()):
-            raise BackendFailure("Node application's Watchman connection failed; see trace.jsonl")
-        raise RuntimeError(f"Command failed ({result.returncode}): {args}; {result.stderr.decode(errors='replace')}")
-    return result.stdout
+
+
+def run_node(args, cwd=None):
+    return run(args, cwd, inspect_node)
+
+
+def run_hg(args, cwd=None):
+    return run(args, cwd, inspect_hg)
 
 
 def start(args, log, cwd=None, env=None):
@@ -107,10 +123,7 @@ def wait_for(check, description, timeout=15):
 
 
 def cli(*args):
-    response = json.loads(run([os.environ["WM_BIN"], "--no-spawn", "--no-local",
-        "--sockname=" + os.environ["WATCHMAN_SOCK"], "--statefile=" + str(WORK / "runtime/daemon/state"),
-        "--pidfile=" + str(WORK / "runtime/pid"), "--logfile=" + str(RESULTS / "watchman.log"),
-        "--no-save-state", "--output-encoding=json", *args]))
+    response = json.loads(run([os.environ["WM_BIN"], *cli_argv(os.environ["WATCHMAN_SOCK"], *args)]))
     if "error" in response:
         raise RuntimeError(response["error"])
     return response
@@ -142,9 +155,7 @@ def preflight():
 
 def evidence(required, live=False, incremental=False, since=0):
     rows = trace_rows()[since:]
-    successful = [r for r in rows if r.get("command") and not r.get("error")
-                  and not (isinstance(r.get("response"), dict) and r["response"].get("error"))
-                  and r.get("exit_code", 0) == 0 and "response" in r]
+    successful = [r for r in rows if succeeded(r)]
     seen = {r["command"][0] for r in successful}
     if not set(required) <= seen:
         raise BackendFailure(f"Missing successful Watchman calls: {set(required) - seen}; observed {seen}")
@@ -158,9 +169,11 @@ def evidence(required, live=False, incremental=False, since=0):
 
 
 def stop(process):
-    if process.poll() is not None:
+    """Terminate a child's whole process group, including members that outlive the leader."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
         return
-    os.killpg(process.pid, signal.SIGTERM)
     try:
         process.wait(timeout=3)
     except subprocess.TimeoutExpired:
@@ -169,29 +182,29 @@ def stop(process):
 
 
 def start_daemon(log="daemon.log"):
-    daemon = start([os.environ["WM_BIN"], "--foreground", "--no-save-state",
-        "--sockname=" + os.environ["WATCHMAN_SOCK"], "--pidfile=" + str(WORK / "runtime/pid"),
-        "--logfile=" + str(RESULTS / "watchman.log"),
-        "--statefile=" + str(WORK / "runtime/daemon/state")], log)
-    wait_for(lambda: Path(os.environ["WATCHMAN_SOCK"]).exists() or daemon.poll() is not None,
-             "daemon socket", 5)
+    sockname = os.environ["WATCHMAN_SOCK"]
+    daemon = start([os.environ["WM_BIN"], "--foreground", "--no-save-state", *isolation_flags(sockname)], log)
+    wait_for(lambda: Path(sockname).exists() or daemon.poll() is not None, "daemon socket", 5)
     if daemon.poll() is not None:
         raise RuntimeError("Daemon exited during startup: " + (RESULTS / log).read_text())
-    if cli("get-sockname")["sockname"] != os.environ["WATCHMAN_SOCK"] or cli("get-pid")["pid"] != daemon.pid:
+    if cli("get-sockname")["sockname"] != sockname or cli("get-pid")["pid"] != daemon.pid:
         raise RuntimeError("Unexpected daemon identity")
     return daemon
 
 
-def restart_daemon():
-    stop(DAEMON[0])
-    Path(os.environ["WATCHMAN_SOCK"]).unlink(missing_ok=True)
-    DAEMON[0] = start_daemon(f"daemon-restarted-{len(CHILDREN)}.log")
+class Daemon:
+    """The positive-control daemon under test; negative controls run without one."""
+
+    def __init__(self):
+        self.process = start_daemon()
+
+    def restart(self):
+        stop(self.process)
+        Path(os.environ["WATCHMAN_SOCK"]).unlink(missing_ok=True)
+        self.process = start_daemon(f"daemon-restarted-{len(CHILDREN)}.log")
 
 
-DAEMON = []
-
-
-def git(root):
+def git(root, control, daemon):
     run(["git", "init", "-q"], root)
     run(["git", "config", "user.email", "test@example.invalid"], root)
     run(["git", "config", "user.name", "sandbox"], root)
@@ -227,13 +240,13 @@ def git(root):
     status("nested-create")
     shutil.rmtree(root / "nested")
     status("nested-delete")
-    restart_daemon()
+    daemon.restart()
     (root / "recovered.txt").write_text("after restart\n")
     status("recovery")
     evidence(["query", "watch", "clock"], incremental=True)
 
 
-def jest(root):
+def jest(root, control, daemon):
     executable = SUITE / "node_modules/jest/bin/jest.js"
     (root / "jest.config.json").write_text(json.dumps({"rootDir": str(root),
         "testMatch": ["**/*.test.js"], "cacheDirectory": str(WORK / "cache")}))
@@ -243,7 +256,7 @@ def jest(root):
 
     def execute(arguments, directory, expected):
         cursor = len(trace_rows())
-        result = json.loads(run([*arguments, "--runInBand", "--json"], directory))
+        result = json.loads(run_node([*arguments, "--runInBand", "--json"], directory))
         tests = sorted([{"file": Path(test["name"]).name, "status": test["status"],
                          "assertions": sorted([{"name": assertion["fullName"], "status": assertion["status"]}
                                                for assertion in test["assertionResults"]], key=lambda item: item["name"])}
@@ -255,7 +268,7 @@ def jest(root):
 
     def listing(name, expected):
         cursor = len(trace_rows())
-        found = {Path(p).name for p in json.loads(run([*args, "--listTests", "--json", "--maxWorkers=1"], root))}
+        found = {Path(p).name for p in json.loads(run_node([*args, "--listTests", "--json", "--maxWorkers=1"], root))}
         if found != expected:
             raise RuntimeError(f"Jest discovered {found}, expected {expected}")
         evidence(["watch-project", "query"], since=cursor)
@@ -277,7 +290,7 @@ def jest(root):
     (nested / "jest.config.json").write_text(json.dumps({"rootDir": str(nested),
         "testMatch": ["**/*.test.js"], "cacheDirectory": str(WORK / "cache/nested")}))
     cursor = len(trace_rows())
-    found = json.loads(run(["node", executable, "--config", nested / "jest.config.json",
+    found = json.loads(run_node(["node", executable, "--config", nested / "jest.config.json",
                            "--watchman=true", "--listTests", "--json", "--maxWorkers=1"], nested))
     if [Path(p).name for p in found] != ["child.test.js"]:
         raise RuntimeError(f"Jest nested project discovered unexpected files: {found}")
@@ -289,7 +302,7 @@ def jest(root):
     tests = execute(["node", executable, "--config", nested / "jest.config.json", "--watchman=true"],
                     nested, {"child.test.js"})
     scenario("nested-root", {"discovered": ["child.test.js"], "test_results": tests, "relative_path": "nested"})
-    restart_daemon()
+    daemon.restart()
     (nested / "child.test.js").unlink()
     listing("recovery", {"renamed.test.js"})
     evidence(["watch-project", "query"], incremental=True)
@@ -304,10 +317,6 @@ def django_watches_ready(pid):
     rows = [row for row in trace_rows() if row.get("client_pid") == pid]
     finished = [i for i, row in enumerate(rows) if row.get("django_request_finished")]
     return bool(finished) and any(row.get("django_watches_ready") for row in rows[finished[-1] + 1:])
-
-
-def wait_for_django_watches(pid, description):
-    wait_for(lambda: django_watches_ready(pid), description)
 
 
 def django_received_change(path, since):
@@ -331,17 +340,12 @@ def wait_for_django_file_change(path, trace_cursor, log_offset, description):
     wait_for(processed, description)
 
 
-def django_log_count(message):
-    return (RESULTS / "django.log").read_text().count(message)
-
-
-def wait_for_django_restarted_server(reloader_count, description):
-    wait_for(lambda: django_log_count("Watching for file changes with WatchmanReloader") > reloader_count,
-             f"Django starts replacement WatchmanReloader after {description}")
+def django_reloader_count():
+    return (RESULTS / "django.log").read_text().count("Watching for file changes with WatchmanReloader")
 
 
 def watchman_make_invocations(path):
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    return read_rows(path)
 
 
 def watchman_make_connection_failure(row):
@@ -354,7 +358,7 @@ def watchman_make_connection_failure(row):
     ))
 
 
-def watchman_make(root, control):
+def watchman_make(root, control, daemon):
     utility = SUITE / "watchman-make"
     if not utility.is_file() or not os.access(utility, os.X_OK):
         raise FileNotFoundError(f"Upstream watchman-make is unavailable: {utility}")
@@ -381,10 +385,8 @@ def watchman_make(root, control):
     command.chmod(0o700)
 
     bootstrap = (
-        "import runpy, sys\n"
-        f"sys.path.insert(0, {str(SUITE)!r})\n"
-        "import pywatchman, trace_clients\n"
-        "trace_clients.observe(pywatchman)\n"
+        PYWATCHMAN_TRACE
+        + "import runpy\n"
         "script = sys.argv[1]\n"
         "sys.argv = [script, *sys.argv[2:]]\n"
         "runpy.run_path(script, run_name='__main__')\n"
@@ -442,7 +444,6 @@ def watchman_make(root, control):
         return wait_for(complete, f"watchman-make command completion after {description}")
 
     def wait_quiet(count, description):
-        # Use the utility's configured settle interval as the observation window.
         time.sleep(settle_seconds)
         require_running(description)
         rows = watchman_make_invocations(invocation_log)
@@ -578,11 +579,8 @@ def buck2_event_summary(text):
             versions.add(version)
         fresh_instances.append(bool(stats.get("fresh_instance")))
         for change in stats.get("events", []):
-            path = change.get("path", "")
-            if path.startswith("root//"):
-                path = path[len("root//"):]
             watcher_events.append({
-                "path": path,
+                "path": change.get("path", "").removeprefix("root//"),
                 "event": change.get("event"),
                 "kind": change.get("kind"),
             })
@@ -640,10 +638,8 @@ def buck2_build(binary, env, root, label):
     output_path = Path(output_name)
     if not output_path.is_absolute():
         output_path = root / output_path
-    try:
-        output_path.resolve().relative_to((root / "buck-out").resolve())
-    except ValueError as error:
-        raise RuntimeError(f"Buck2 output is outside the isolated build directory: {output_path}") from error
+    if not output_path.resolve().is_relative_to((root / "buck-out").resolve()):
+        raise RuntimeError(f"Buck2 output is outside the isolated build directory: {output_path}")
     if output_path.name != "combined.txt" or not output_path.is_file():
         raise RuntimeError(f"Buck2 combined output is missing: {output_path}")
 
@@ -655,7 +651,7 @@ def buck2_build(binary, env, root, label):
     return {"target": "//:combined", "outputs": {output_path.name: actual}}, summary
 
 
-def buck2(root, control):
+def buck2(root, control, daemon):
     shutil.copytree(SUITE / "buck2", root, dirs_exist_ok=True)
     (root / ".buckconfig").write_text(
         "[cells]\n  root = .\n\n[buck2]\n  file_watcher = watchman\n"
@@ -663,7 +659,7 @@ def buck2(root, control):
     (root / ".buckroot").touch()
     (root / ".watchmanconfig").write_text("{}\n")
     pin = json.loads((SUITE / "buck2.json").read_text())
-    binary = Path(os.environ.get("BUCK2_BIN_OVERRIDE", "/opt/buck2")).resolve()
+    binary = BUCK2_BINARY.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise FileNotFoundError(f"Pinned Buck2 executable is unavailable: {binary}")
 
@@ -748,7 +744,7 @@ def buck2(root, control):
             return value
 
         build("cold", expected_actions=1)
-        cold_output = json.loads((RESULTS / "scenarios.json").read_text())["cold"]
+        cold_output = json.loads(SCENARIO_FILE.read_text())["cold"]
         warm_output = build("warm", expected_actions=0)
         if warm_output != cold_output:
             raise RuntimeError("Buck2 warm build output changed without source mutations")
@@ -770,7 +766,7 @@ def buck2(root, control):
         build("directory-change", expected_actions=1,
               required_events=("inputs/nested", "inputs/nested/deep", "inputs/nested/deep/delta.txt"))
 
-        restart_daemon()
+        daemon.restart()
         (root / "inputs/renamed.txt").write_text("gamma after daemon recovery\n")
         build("daemon-recovery", expected_actions=1, require_fresh=True)
     finally:
@@ -785,9 +781,8 @@ def buck2(root, control):
                 raise RuntimeError(cleanup_error)
 
 
-def django(root):
-    (root / "sitecustomize.py").write_text(
-        f"import sys\nsys.path.insert(0, {str(SUITE)!r})\nimport trace_clients, pywatchman\ntrace_clients.observe(pywatchman)\ntrace_clients.observe_django()\n")
+def django(root, control, daemon):
+    (root / "sitecustomize.py").write_text(PYWATCHMAN_TRACE + "trace_clients.observe_django()\n")
     (root / "settings.py").write_text(
         "SECRET_KEY='sandbox'\nDEBUG=True\nALLOWED_HOSTS=['127.0.0.1']\nROOT_URLCONF='urls'\n"
         "INSTALLED_APPS=['fixture_app']\n"
@@ -834,28 +829,29 @@ def django(root):
         raise RuntimeError(f"Unexpected Django response: {before}")
     scenario("initial", {"body": "before", "backend": "WatchmanReloader"})
     # Subscribe must be established before the mutation, including module imports.
-    wait_for(lambda: subscription_ready(f"files:{root}", int(before.split(":")[1])), "Django subscribe")
-    before_pid = int(before.split(":")[1])
-    wait_for_django_watches(before_pid, "Django completes watch updates after the initial HTTP request")
+    wait_for(lambda: subscription_ready(f"files:{root}", body_pid(before)), "Django subscribe")
+    before_pid = body_pid(before)
+    wait_for(lambda: django_watches_ready(before_pid), "Django completes watch updates after the initial HTTP request")
     trace_cursor = len(trace_rows())
     log_offset = len((RESULTS / "django.log").read_text())
-    reloader_count = django_log_count("Watching for file changes with WatchmanReloader")
+    reloader_count = django_reloader_count()
     temporary = root / "views.py.new"
     temporary.write_text(source("after"))
     temporary.replace(view)
     wait_for_django_file_change(view, trace_cursor, log_offset, "Django processes the atomic view change")
-    wait_for_django_restarted_server(reloader_count, "the atomic view change")
+    wait_for(lambda: django_reloader_count() > reloader_count,
+             "Django starts replacement WatchmanReloader after the atomic view change")
     after = wait_for(response, "Django HTTP ready after atomic-save reload")
-    if not after or not after.startswith("after:") or after.split(":")[1] == str(before_pid):
+    if not after or not after.startswith("after:") or body_pid(after) == before_pid:
         raise RuntimeError(f"Django atomic-save did not serve the changed view in a new child: {after}")
     scenario("atomic-save", {"body": "after", "child_restarted": True})
     (RESULTS / "http.json").write_text(json.dumps({"before": before, "after": after}) + "\n")
-    wait_for(lambda: subscription_ready(f"files:{root}", int(after.split(":")[1])),
+    wait_for(lambda: subscription_ready(f"files:{root}", body_pid(after)),
              "Django resubscribe after atomic save")
-    wait_for(lambda: subscription_ready(f"files:{app}", int(after.split(":")[1])),
+    wait_for(lambda: subscription_ready(f"files:{app}", body_pid(after)),
              "Django model subscription before syntax error")
-    wait_for_django_watches(int(after.split(":")[1]),
-                            "Django completes watch updates before the syntax error")
+    wait_for(lambda: django_watches_ready(body_pid(after)),
+             "Django completes watch updates before the syntax error")
     cursor = len(trace_rows())
     log_offset = len((RESULTS / "django.log").read_text())
     # django.setup() records failed model imports before the reloader starts.
@@ -865,31 +861,31 @@ def django(root):
     wait_for(lambda: "SyntaxError" in (RESULTS / "django.log").read_text()[log_offset:],
              "Django reports syntax error")
     scenario("syntax-error", {"reported": "SyntaxError"})
-    # The failed import must also be watched before repairing it.
     wait_for(lambda: "WatchmanReloader" in (RESULTS / "django.log").read_text()[log_offset:]
              and any(r.get("response", {}).get("subscribe") == f"files:{app}"
-                     and r.get("client_pid") != int(after.split(":")[1])
+                     and r.get("client_pid") != body_pid(after)
                      and "models.py" in str(r.get("command"))
                      for r in trace_rows()[cursor:]), "Django watches failed import")
     cursor = len(trace_rows())
     log_offset = len((RESULTS / "django.log").read_text())
-    reloader_count = django_log_count("Watching for file changes with WatchmanReloader")
+    reloader_count = django_reloader_count()
     model.write_text("VALUE = 'repaired'\n")
     wait_for_django_file_change(model, cursor, log_offset, "Django processes the syntax repair")
-    wait_for_django_restarted_server(reloader_count, "the syntax repair")
+    wait_for(lambda: django_reloader_count() > reloader_count,
+             "Django starts replacement WatchmanReloader after the syntax repair")
     repaired = wait_for(response, "Django HTTP ready after syntax repair")
     if not repaired or not repaired.startswith("repaired:"):
         raise RuntimeError(f"Django did not serve the repaired model: {repaired}")
-    if repaired.split(":")[1] == after.split(":")[1]:
+    if body_pid(repaired) == body_pid(after):
         raise RuntimeError("Django syntax repair did not replace the serving child")
     scenario("syntax-repair", {"body": "repaired", "child_restarted": True})
     wait_for(lambda: any(r.get("command", [None])[0] == "subscribe"
                         and str(templates) in str(r["command"])
-                        and r.get("client_pid") == int(repaired.split(":")[1])
+                        and r.get("client_pid") == body_pid(repaired)
                         and r.get("response", {}).get("subscribe") for r in trace_rows()[cursor:]),
              "Django template subscription")
-    wait_for_django_watches(int(repaired.split(":")[1]),
-                            "Django completes subscription updates after the last HTTP request")
+    wait_for(lambda: django_watches_ready(body_pid(repaired)),
+             "Django completes subscription updates after the last HTTP request")
     cursor = len(trace_rows())
     log_offset = len((RESULTS / "django.log").read_text())
     template.write_text("template-changed:{{ pid }}")
@@ -900,7 +896,7 @@ def django(root):
     templated = response()
     if not templated or not templated.startswith("template-changed:"):
         raise RuntimeError(f"Django did not refresh its template cache: {templated}")
-    if templated.split(":")[1] != repaired.split(":")[1]:
+    if body_pid(templated) != body_pid(repaired):
         raise RuntimeError("Django restarted instead of refreshing its template cache")
     evidence([], live=True, since=cursor)
     scenario("template-change", {"body": "template-changed", "child_restarted": False})
@@ -908,31 +904,31 @@ def django(root):
     evidence(["watch-project", "clock", "subscribe"], live=True)
 
 
-def mercurial(root):
-    run(["hg", "init"], root)
+def mercurial(root, control, daemon):
+    run_hg(["hg", "init"], root)
     config = root / ".hg/hgrc"
     config.write_text(f"[ui]\nusername = sandbox\n[extensions]\nfsmonitor =\ntrace = {SUITE / 'trace_clients.py'}\n"
                      f"[fsmonitor]\nwatchman_exe = {WORK / 'bin/watchman'}\nmode = paranoid\n")
     (root / "tracked.txt").write_text("initial\n")
     (root / ".hgignore").write_text("syntax: glob\nignored*\n")
-    run(["hg", "add"], root)
-    run(["hg", "commit", "-m", "initial"], root)
+    run_hg(["hg", "add"], root)
+    run_hg(["hg", "commit", "-m", "initial"], root)
 
     def status(name):
         cursor = len(trace_rows())
-        run(["hg", "--debug", "status", "-0"], root)
+        run_hg(["hg", "--debug", "status", "-0"], root)
         # --debug also writes diagnostics to stdout: compare the plain status run.
-        watched = run(["hg", "status", "-0"], root)
-        scanned = run(["hg", "--config", "extensions.fsmonitor=!", "status", "-0"], root)
+        watched = run_hg(["hg", "status", "-0"], root)
+        scanned = run_hg(["hg", "--config", "extensions.fsmonitor=!", "status", "-0"], root)
         if watched != scanned:
             raise RuntimeError(f"Mercurial fsmonitor status differs from scan: {watched!r} != {scanned!r}")
         evidence(["query"], since=cursor)
         scenario(name, watched.hex())
     (root / "tracked.txt").write_text("second\n")
-    run(["hg", "commit", "-m", "second"], root)
+    run_hg(["hg", "commit", "-m", "second"], root)
     for mode in ("paranoid", "on"):
         config.write_text(config.read_text().replace("mode = paranoid", f"mode = {mode}"))
-        run(["hg", "update", "--clean", "-r", "1"], root)
+        run_hg(["hg", "update", "--clean", "-r", "1"], root)
         for name in ("new file.txt", "renamed file.txt", "ignored.txt", "recovered.txt"):
             (root / name).unlink(missing_ok=True)
         status(f"{mode}-cold")
@@ -947,10 +943,10 @@ def mercurial(root):
         (root / ".hgignore").write_text("syntax: glob\nrenamed*\n")
         status(f"{mode}-ignore-change")
         cursor = len(trace_rows())
-        run(["hg", "update", "--clean", "-r", "0"], root)
+        run_hg(["hg", "update", "--clean", "-r", "0"], root)
         evidence(["state-enter", "state-leave"], since=cursor)
         status(f"{mode}-update")
-        restart_daemon()
+        daemon.restart()
         (root / "recovered.txt").write_text("after restart\n")
         status(f"{mode}-recovery")
     evidence(["query", "clock", "state-enter", "state-leave"], incremental=True)
@@ -1018,8 +1014,7 @@ def unison_watch_ready(roots, since=0):
     for row in rows:
         command = row.get("command")
         response = row.get("response")
-        if (not isinstance(command, list) or not isinstance(response, dict)
-                or response.get("error") or row.get("exit_code", 0) != 0):
+        if not succeeded(row) or not isinstance(command, list) or not isinstance(response, dict):
             continue
         if command[0] == "subscribe" and response.get("subscribe") and len(command) > 1:
             subscriptions.add(command[1])
@@ -1041,10 +1036,8 @@ def unison_live_path(path, since=0):
     return False
 
 
-def unison(root, control):
-    helper = Path(os.environ.get(
-        "UNISON_FSMONITOR_BIN_OVERRIDE", "/opt/rust/bin/unison-fsmonitor"
-    )).resolve()
+def unison(root, control, daemon):
+    helper = RUST_UNISON_FSMONITOR.resolve()
     if not helper.is_file() or not os.access(helper, os.X_OK):
         raise FileNotFoundError(f"Unison fsmonitor helper is not executable: {helper}")
     helper_link = WORK / "bin/unison-fsmonitor"
@@ -1057,7 +1050,7 @@ def unison(root, control):
         "path_entry": "bin/unison-fsmonitor", "resolved_helper": str(helper),
     }, indent=2) + "\n")
 
-    unison_bin = os.environ.get("UNISON_BIN_OVERRIDE") or shutil.which("unison")
+    unison_bin = shutil.which("unison")
     if not unison_bin:
         raise FileNotFoundError("Unison executable is unavailable")
     home = WORK / "home"
@@ -1094,7 +1087,7 @@ def unison(root, control):
     proxy_socket = WORK / "runtime/unison-watchman.sock"
     observer = start([
         sys.executable, SUITE / "trace_socket.py", proxy_socket,
-        os.environ["WATCHMAN_SOCK"], os.environ["WM_TRACE"],
+        os.environ["WATCHMAN_SOCK"], TRACE,
     ], "unison-observer.log")
     wait_for(lambda: proxy_socket.is_socket() or observer.poll() is not None,
              "Unison Watchman observer socket", timeout=5)
@@ -1183,7 +1176,7 @@ def unison(root, control):
 
     recovery_cursor = len(trace_rows())
     recovery_log_offset = len((RESULTS / "unison.log").read_text())
-    restart_daemon()
+    daemon.restart()
     wait_watch_ready("daemon recovery change", recovery_cursor)
 
     def native_recovery_succeeded():
@@ -1209,20 +1202,68 @@ def unison(root, control):
     evidence(["watch-project", "subscribe", "clock"], live=True, since=trace_start)
 
 
-def main():
-    project, lane, control = sys.argv[1:]
-    if project not in SCENARIOS or lane not in {"original", "original_modern", "rust"} or control not in {"positive", "negative"}:
-        raise ValueError("Invalid project, daemon lane, or control")
+def metro(root, control, daemon):
+    # Running the preload itself as main would reuse its cached module and skip
+    # the fixture. It instruments clients directly.
+    os.environ.pop("NODE_OPTIONS")
+    # Metro's bootstrap module must be in a writable watched root so original
+    # Watchman can create synchronization cookies.
+    shutil.copytree(SUITE / "node_modules", WORK / "node_modules")
+    shutil.copy2(SUITE / "node.cjs", WORK / "node.cjs")
+    (WORK / "node_modules/metro-runtime/.watchmanconfig").write_text("{}")
+    process = start(["node", WORK / "node.cjs", root], "metro.log")
+    recovery_started = False
+    restart_cursor = None
+
+    def metro_finished():
+        nonlocal process, recovery_started, restart_cursor
+        if (WORK / "restart.request").exists() and not (WORK / "restart.ready").exists():
+            restart_cursor = len(trace_rows())
+            daemon.restart()
+            (WORK / "restart.ready").touch()
+        code = process.poll()
+        if code is None:
+            return False
+        if code:
+            if control == "negative":
+                reject_unreachable_daemon(trace_rows())
+            if not recovery_started and restart_cursor is not None:
+                errors = metro_restart_outage_errors(
+                    trace_rows()[restart_cursor:], (RESULTS / "metro.log").read_text())
+                if errors:
+                    (RESULTS / "metro-outage.json").write_text(json.dumps({
+                        "exit_code": code, "connection_errors": errors,
+                        "application_restarted": True}, indent=2) + "\n")
+                    recovery_started = True
+                    process = start(["node", WORK / "node.cjs", root, "recover"], "metro-recovered.log")
+                    return False
+            error_file = RESULTS / "metro-error.json"
+            log_name = "metro-recovered.log" if recovery_started else "metro.log"
+            error = json.loads(error_file.read_text())["message"] if error_file.exists() else f"see {log_name}"
+            raise RuntimeError("Metro parity scenario failed: " + error)
+        return True
+
+    wait_for(metro_finished, "Metro parity scenarios", 180)
+    evidence(["watch-project", "clock", "subscribe"], live=True)
+
+
+DRIVERS = {
+    "git": git, "jest": jest, "django": django, "metro": metro, "mercurial": mercurial,
+    "unison": unison, "watchman-make": watchman_make, "buck2": buck2,
+}
+
+
+def prepare_environment(project, lane):
     for name in ("home", "runtime", "bin", "cache", "results", "project"):
         (WORK / name).mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.environ["WM_BIN"] = os.environ.get("WATCHMAN_BIN_OVERRIDE", f"/opt/{lane}/bin/watchman")
+    os.environ["WM_BIN"] = watchman_bin(lane)
     os.environ["WATCHMAN_SOCK"] = str(WORK / "runtime/daemon/w.sock")
     # Rust creates and marks its own socket directory; precreating it would
     # intentionally trip its refusal to adopt an unmanaged directory.
-    if lane.startswith("original"):
+    if lane == lanes_for(project)[0]:
         (WORK / "runtime/daemon").mkdir(mode=0o700)
     os.environ["WATCHMAN_CONFIG_FILE"] = str(WORK / "watchman.json")
-    os.environ["WM_TRACE"] = str(RESULTS / "trace.jsonl")
+    os.environ["WM_TRACE"] = str(TRACE)
     os.environ["PATH"] = str(WORK / "bin") + ":" + os.environ["PATH"]
     os.environ["NODE_OPTIONS"] = "--require=" + str(SUITE / "node.cjs")
     os.environ["NODE_PATH"] = str(SUITE / "node_modules")
@@ -1230,74 +1271,42 @@ def main():
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     (WORK / "watchman.json").write_text("{}")
     (WORK / "project/.watchmanconfig").write_text("{}")
-    Path(os.environ["WM_TRACE"]).touch()
+    TRACE.touch()
     wrapper = WORK / "bin/watchman"
-    wrapper.write_text(f'#!/bin/sh\nexec /opt/venv/bin/python3 {SUITE / "trace_clients.py"} "$@"\n')
+    wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {SUITE / "watchman_shim.py"} "$@"\n')
     wrapper.chmod(0o700)
+
+
+def export_artifacts():
+    # Docker drops tmpfs contents when a container exits. Export evidence
+    # through stdout before exit, including unsuccessful application cases.
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+        for path in sorted(RESULTS.iterdir()):
+            if path.is_file() and not path.is_symlink():
+                output.write(path, path.name)
+    print(ARTIFACT_PREFIX + base64.b64encode(archive.getvalue()).decode(), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project", choices=PROJECTS)
+    parser.add_argument("lane", choices=LANES)
+    parser.add_argument("control", choices=CONTROLS)
+    project, lane, control = vars(parser.parse_args()).values()
+    prepare_environment(project, lane)
     row = {"project": project, "lane": lane, "control": control, "status": "setup failure"}
     started = time.monotonic()
     try:
         if control == "negative" and Path(os.environ["WATCHMAN_SOCK"]).exists():
             raise RuntimeError("Negative control unexpectedly has a daemon socket")
+        daemon = None
         if control == "positive":
-            DAEMON.append(start_daemon())
+            daemon = Daemon()
             preflight()
         row["status"] = "compatibility failure" if lane == "rust" else "baseline failure"
         try:
-            if project == "metro":
-                # Running the preload itself as main would reuse its cached
-                # module and skip the fixture. It instruments clients directly.
-                os.environ.pop("NODE_OPTIONS")
-                # Metro's bootstrap module must be in a writable watched root
-                # so original Watchman can create synchronization cookies.
-                shutil.copytree(SUITE / "node_modules", WORK / "node_modules")
-                shutil.copy2(SUITE / "node.cjs", WORK / "node.cjs")
-                (WORK / "node_modules/metro-runtime/.watchmanconfig").write_text("{}")
-                process = start(["node", WORK / "node.cjs", WORK / "project"], "metro.log")
-                recovery_started = False
-                restart_cursor = None
-                def metro_finished():
-                    nonlocal process, recovery_started, restart_cursor
-                    if (WORK / "restart.request").exists() and not (WORK / "restart.ready").exists():
-                        restart_cursor = len(trace_rows())
-                        restart_daemon()
-                        (WORK / "restart.ready").touch()
-                    code = process.poll()
-                    if code is None:
-                        return False
-                    if code:
-                        if control == "negative":
-                            evidence(["watch-project", "subscribe"])
-                        # Preserve Metro's native socket-outage crash, then verify
-                        # application restart recovery without changing its clients.
-                        if not recovery_started and restart_cursor is not None:
-                            rows = trace_rows()
-                            log = (RESULTS / "metro.log").read_text()
-                            errors = metro_restart_outage_errors(
-                                code, restart_cursor, recovery_started, rows, log)
-                            if errors:
-                                (RESULTS / "metro-outage.json").write_text(json.dumps({
-                                    "exit_code": code, "connection_errors": errors,
-                                    "application_restarted": True}, indent=2) + "\n")
-                                recovery_started = True
-                                process = start(["node", WORK / "node.cjs", WORK / "project", "recover"],
-                                                "metro-recovered.log")
-                                return False
-                        error_file = RESULTS / "metro-error.json"
-                        log_name = "metro-recovered.log" if recovery_started else "metro.log"
-                        error = json.loads(error_file.read_text())["message"] if error_file.exists() else f"see {log_name}"
-                        raise RuntimeError("Metro parity scenario failed: " + error)
-                    return True
-                wait_for(metro_finished, "Metro parity scenarios", 180)
-                evidence(["watch-project", "clock", "subscribe"], live=True)
-            elif project == "buck2":
-                buck2(WORK / "project", control)
-            elif project == "unison":
-                unison(WORK / "project", control)
-            elif project == "watchman-make":
-                watchman_make(WORK / "project", control)
-            else:
-                globals()[project.replace("-", "_")](WORK / "project")
+            DRIVERS[project](WORK / "project", control, daemon)
         except BackendFailure as error:
             if control != "negative":
                 raise
@@ -1305,7 +1314,7 @@ def main():
         else:
             if control == "negative":
                 raise RuntimeError("Negative control accepted a run with no Watchman daemon")
-            values = json.loads((RESULTS / "scenarios.json").read_text())
+            values = json.loads(SCENARIO_FILE.read_text())
             if list(values) != SCENARIOS[project]:
                 raise RuntimeError(f"Incomplete or unordered scenarios: {list(values)}; expected {SCENARIOS[project]}")
             row["scenarios"] = values
@@ -1315,32 +1324,17 @@ def main():
             row["status"] = "setup failure"
         row["error"] = str(error)
         if control == "positive":
-            path = RESULTS / "scenarios.json"
-            row["scenarios"] = json.loads(path.read_text()) if path.exists() else {}
+            row["scenarios"] = json.loads(SCENARIO_FILE.read_text()) if SCENARIO_FILE.exists() else {}
             row["first_failed_scenario"] = next((name for name in SCENARIOS[project]
                                                   if name not in row["scenarios"]), "backend-evidence")
         traceback.print_exc()
     finally:
         for process in reversed(CHILDREN):
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=3)
-            except ProcessLookupError:
-                pass
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            stop(process)
         row["duration_seconds"] = round(time.monotonic() - started, 3)
-        (RESULTS / "result.json").write_text(json.dumps(row, indent=2) + "\n")
+        (RESULTS / RESULT_FILE).write_text(json.dumps(row, indent=2) + "\n")
         print(json.dumps(row), flush=True)
-        # Docker drops tmpfs contents when a container exits. Export evidence
-        # through stdout before exit, including unsuccessful application cases.
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
-            for path in sorted(RESULTS.iterdir()):
-                if path.is_file() and not path.is_symlink():
-                    output.write(path, path.name)
-        print("WM_ARTIFACTS " + base64.b64encode(archive.getvalue()).decode(), flush=True)
+        export_artifacts()
     return int(row["status"] != "pass")
 
 

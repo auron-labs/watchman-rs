@@ -4,7 +4,7 @@
 
 ### Daemon startup arguments
 
-`watchman` parses these command-line arguments in `crates/watchman/src/args.rs`:
+`watchman` parses these command-line arguments in `crates/watchman/src/cli/args.rs`:
 
 ## `unison-fsmonitor`
 
@@ -27,7 +27,8 @@ active backend is never replaced at runtime.
 The helper bounds a protocol line to 64 KiB, an individual decoded argument
 to 16 KiB, its backend event queue to 256 events, and its pending-path set to
 4,096 entries. Exceeding an event or pending-path limit schedules a whole
-replica rescan rather than dropping a change. A lost Watchman connection marks
+replica rescan rather than dropping a change. Every Watchman connection
+attempt, including the first, is bounded to 2 s. A lost Watchman connection marks
 the replica dirty, retries after 100 ms, 500 ms, and 2 s, and exits with a V1
 protocol error only if recovery is exhausted. Recovery retains each validated
 canonical watch target; if a watched directory was deleted during the outage,
@@ -37,7 +38,7 @@ restoration remains subject to the same bounded retries.
 
 | Argument | Required | Purpose |
 | --- | --- | --- |
-| `--foreground` | no | Keep the daemon in the foreground instead of double-forking. |
+| `--foreground` | no | Keep the daemon in the foreground instead of starting a background daemon. |
 | `--unix-listener-path=PATH` | no | Unix socket path the daemon binds to. If omitted, defaults to the per-user runtime socket path (see below). |
 | `--logfile=PATH` | no | Write daemon logs to this file; Unix background mode otherwise derives a default logfile. |
 | `--log-level` | no | Set the log filter: `0` for `off`, `1` for `error`, or `2` for `debug`. |
@@ -47,7 +48,7 @@ restoration remains subject to the same bounded retries.
 | `--pidfile=PATH` | no | Write the daemon PID through a process lock file. |
 | `--named-pipe-path=PATH` | no (no-op on Unix) | Windows named-pipe path. It is accepted on Unix for CLI compatibility and ignored by the Unix-domain transport. |
 
-When `--unix-listener-path` is omitted for daemon startup, `watchman` binds the default per-user runtime socket path constructed by `default_socket_path()` in `crates/watchman/src/args.rs` and `crates/watchman/src/daemon.rs`: `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock` (falling back to `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sock` when `XDG_RUNTIME_DIR` is unset). An explicit `--unix-listener-path` or `--sockname` always wins over the default.
+When `--unix-listener-path` is omitted for daemon startup, `watchman` binds the default per-user runtime socket path constructed by `default_socket_path()` in `crates/watchman/src/daemon/paths.rs`: `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sock` (falling back to `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.sock` when `XDG_RUNTIME_DIR` is unset). An explicit `--unix-listener-path` or `--sockname` always wins over the default.
 
 Unless `--no-save-state` is supplied, Unix daemon startup persists state adjacent
 to its selected listener. The normal default listener
@@ -157,18 +158,20 @@ daemon writes this file when it starts, including when it adopts an inherited
 `--inetd` listener. `--sockname` and `WATCHMAN_SOCK` take precedence over the
 file; an unavailable selected endpoint is where request-mode auto-spawn binds.
 
-### Test-only / support environment variables
+The daemon exports its own socket path as `WATCHMAN_SOCK` to every trigger
+command it runs, so a trigger can call back into the daemon that started it.
+
+### Support environment variables
 
 | Variable | Where used | Effect |
 | --- | --- | --- |
 | `WATCHMAN_TROUBLE_URL` | `crates/watchman/src/poison.rs` | Overrides the help URL in poison-state messages. |
-| `WATCHMAN_RUST_EXIT_AFTER_BIND` | `crates/watchman/src/daemon.rs` | Exits immediately after binding the socket. Used as a test hook. |
 
 ## Global config keys
 
 ### Root admission and filesystem policy
 
-`crates/watchman/src/root.rs` consumes these keys:
+`crates/watchman/src/root/admission.rs` consumes these keys:
 
 | Key | Type | Default / fallback | Used for |
 | --- | --- | --- | --- |
@@ -187,7 +190,9 @@ exposed through these compatibility surfaces.
 
 ### Housekeeping timers
 
-`crates/watchman/src/root.rs` also reads these values, with legacy fallbacks:
+`crates/watchman/src/root/mod.rs` also reads these values, with legacy fallbacks. Each is a
+non-negative integer number of seconds; a negative or non-integer value is
+rejected with `Expected config value <name> to be a non-negative integer`:
 
 | Key | Legacy key | Default |
 | --- | --- | --- |
@@ -200,13 +205,13 @@ exposed through these compatibility surfaces.
 | Key | Type | Default | Scope and timing |
 | --- | --- | --- | --- |
 | `ignore_dirs` | array of strings | `[]` | Root-relative directories ignored when the root is created. |
-| `ignore_vcs` | array of strings | `['.git', '.svn', '.hg', '.jj']` | Root-relative VCS directories ignored when the root is created. |
+| `ignore_vcs` | array of strings | `['.git', '.svn', '.hg', '.jj']` | Root-relative VCS directories ignored when the root is created. The first one that exists also holds the root's sync cookie files. |
 | `settle` | non-negative integer | `20` ms | `.watchmanconfig` only; read when the root is created. |
 | `idle_reap_age_seconds` | non-negative integer | `0` | Global value is read during idle reaping; a root-local value overrides it. |
 
 Changing `.watchmanconfig` does not alter an active root. Use `watch-del` and
 watch again to load its new root-local configuration. `SIGHUP` reloads the
-global file at the daemon's next runtime poll; dynamically read global values,
+global file at the daemon's next runtime poll (the global file is otherwise read once, on first use); dynamically read global values,
 including idle reaping, then affect active roots.
 
 ## Validation and failure modes
@@ -240,7 +245,7 @@ including idle reaping, then affect active roots.
 ## Where settings are consumed
 
 - `crates/watchman/src/config.rs` — load and merge config.
-- `crates/watchman/src/root.rs` — root admission, GC timers, idle reaping.
-- `crates/watchman/src/daemon.rs` — startup arguments and persisted state paths.
+- `crates/watchman/src/root/` — root admission (`admission.rs`), ignore settings (`ignore.rs`), GC timers and idle reaping (`mod.rs`).
+- `crates/watchman/src/daemon/` — startup arguments and persisted state paths (`paths.rs`).
 - `crates/watchman-client/src/client.rs` — platform transport discovery via `WATCHMAN_SOCK` or `watchman` CLI.
-- `crates/watchman/src/audit.rs` — uses `ignore_dirs` while comparing Watchman state with the filesystem.
+- `crates/watchman/src/cli/audit.rs` — uses `ignore_dirs` while comparing Watchman state with the filesystem.

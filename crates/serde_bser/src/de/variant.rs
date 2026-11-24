@@ -32,7 +32,7 @@ macro_rules! impl_enum_access {
 }
 
 /// Deserialize access for unit, struct and tuple variants.
-pub struct VariantAccess<'a, R> {
+pub(crate) struct VariantAccess<'a, R> {
     de: &'a mut Deserializer<R>,
 }
 
@@ -40,7 +40,7 @@ impl<'a, 'de, R> VariantAccess<'a, R>
 where
     R: 'a + DeRead<'de>,
 {
-    pub fn new(de: &'a mut Deserializer<R>) -> Self {
+    pub(crate) fn new(de: &'a mut Deserializer<R>) -> Self {
         VariantAccess { de }
     }
 }
@@ -80,7 +80,7 @@ where
 }
 
 /// Deserialize access for plain unit variants.
-pub struct UnitVariantAccess<'a, R> {
+pub(crate) struct UnitVariantAccess<'a, R> {
     de: &'a mut Deserializer<R>,
 }
 
@@ -88,7 +88,7 @@ impl<'a, 'de, R> UnitVariantAccess<'a, R>
 where
     R: 'a + DeRead<'de>,
 {
-    pub fn new(de: &'a mut Deserializer<R>) -> Self {
+    pub(crate) fn new(de: &'a mut Deserializer<R>) -> Self {
         UnitVariantAccess { de }
     }
 }

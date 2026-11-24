@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/serde_bser", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
-default-members = ["crates/serde_bser", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
+members = ["crates/serde_bser", "crates/test-support", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
+default-members = ["crates/serde_bser", "crates/test-support", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
 
 [workspace.lints.clippy]
 allow_attributes = "deny"

@@ -106,8 +106,7 @@ export WATCHMAN_ORACLE_SOURCE_DIR="$qualification_dir/oracle-source"
 bash scripts/install-pinned-macos-watchman.sh "$qualification_dir/oracle" \
   > "$qualification_dir/oracle-build.log" 2>&1
 export WATCHMAN_CPP_BIN="$qualification_dir/oracle/bin/watchman"
-export WATCHMAN_ORACLE_RECEIPT="$qualification_dir/oracle/watchman-oracle-receipt"
-export WATCHMAN_ORACLE_SOURCE_REVISION="$(git -C "$WATCHMAN_ORACLE_SOURCE_DIR" rev-parse HEAD)"
+export WATCHMAN_ORACLE_RECEIPT="$qualification_dir/oracle/watchman-oracle-receipt.json"
 export WATCHMAN_PARITY_TARGET=legacy
 bash scripts/install-pinned-watchman-consumers.sh
 WATCHMAN_PARITY_LOG="$qualification_dir/parity.log" \

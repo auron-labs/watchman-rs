@@ -16,29 +16,19 @@ use watchman::fields::NameOnly;
 use watchman::pdu::{Clock, ClockSpec, QueryRequestCommon, SyncTimeout};
 use watchman::protocol::ProtocolState;
 use watchman::watcher::WatcherOutcome;
-use watchman::{CanonicalPath, Connector};
 
 mod common;
 
 #[tokio::test]
 async fn resolve_root_reports_project_identity_for_nested_path() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    let nested = common::subdir(&dir, "root/nested");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
 
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
-
-    let client = Connector::new()
-        .unix_domain_socket(&sock)
-        .connect()
-        .await
-        .unwrap();
-    let resolved = client
-        .resolve_root(CanonicalPath::canonicalize(&nested).unwrap())
-        .await
-        .unwrap();
+    let (client, resolved) = common::connect_and_resolve(&sock, &nested).await;
 
     assert_eq!(resolved.project_root(), root.as_path());
     assert_eq!(resolved.path(), nested);
@@ -51,22 +41,13 @@ async fn resolve_root_reports_project_identity_for_nested_path() {
 
 #[tokio::test]
 async fn clock_is_available_and_watch_del_empties_the_watch_list() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
 
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
 
-    let client = Connector::new()
-        .unix_domain_socket(&sock)
-        .connect()
-        .await
-        .unwrap();
-    let resolved = client
-        .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
-        .await
-        .unwrap();
+    let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
 
     match client
         .clock(&resolved, SyncTimeout::DisableCookie)
@@ -92,24 +73,15 @@ async fn clock_is_available_and_watch_del_empties_the_watch_list() {
 
 #[tokio::test]
 async fn recrawl_with_stale_clock_rebuilds_the_query_from_disk() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     fs::write(root.join("before.txt"), b"before").unwrap();
 
     let sock = dir.path().join("sock");
     let state = Arc::new(Mutex::new(ProtocolState::default()));
     let server = common::spawn_shared_state_server(&sock, Arc::clone(&state));
 
-    let client = Connector::new()
-        .unix_domain_socket(&sock)
-        .connect()
-        .await
-        .unwrap();
-    let resolved = client
-        .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
-        .await
-        .unwrap();
+    let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
     // The marker only anchors root discovery; remove it so the recrawl result
     // contains just the tracked text files.
     fs::remove_file(root.join(".watchmanconfig")).unwrap();
@@ -130,7 +102,7 @@ async fn recrawl_with_stale_clock_rebuilds_the_query_from_disk() {
 
     fs::remove_file(root.join("before.txt")).unwrap();
     fs::write(root.join("after.txt"), b"after").unwrap();
-    assert!(state.lock().unwrap().apply_watcher_outcome_for_test(
+    assert!(state.lock().unwrap().apply_watcher_outcome(
         &root,
         WatcherOutcome::DesyncedRecrawl {
             reason: "lost deletion".to_string(),
@@ -159,30 +131,21 @@ async fn recrawl_with_stale_clock_rebuilds_the_query_from_disk() {
 
 #[tokio::test]
 async fn canceled_root_disappears_from_the_watch_list() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
 
     let sock = dir.path().join("sock");
     let state = Arc::new(Mutex::new(ProtocolState::default()));
     let server = common::spawn_shared_state_server(&sock, Arc::clone(&state));
 
-    let client = Connector::new()
-        .unix_domain_socket(&sock)
-        .connect()
-        .await
-        .unwrap();
-    client
-        .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
-        .await
-        .unwrap();
+    let (client, _) = common::connect_and_resolve(&sock, &root).await;
     assert!(client.watch_list().await.unwrap().roots.contains(&root));
 
     assert!(
         state
             .lock()
             .unwrap()
-            .apply_watcher_outcome_for_test(&root, WatcherOutcome::CancelRoot)
+            .apply_watcher_outcome(&root, WatcherOutcome::CancelRoot)
     );
 
     let watch_list = client.watch_list().await.unwrap();

@@ -43,7 +43,6 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     let clock_spec = if opt.unix_timestamp {
-        // it is better to use watchman's clock rather than Unix timestamp.
         ClockSpec::UnixTimestamp(opt.clock.parse()?)
     } else {
         ClockSpec::StringClock(opt.clock)

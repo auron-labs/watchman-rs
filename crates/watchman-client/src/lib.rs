@@ -12,7 +12,6 @@
 //! connects over Unix domain sockets on Unix and named pipes on Windows.
 //!
 //! ```
-//! use serde::Deserialize;
 //! use watchman_client::prelude::*;
 //!
 //! query_result_type! {
@@ -34,22 +33,24 @@
 //! ```
 
 mod client;
+mod connector;
+mod error;
+mod task;
 mod transport;
 
 #[cfg(windows)]
-pub mod named_pipe;
+pub mod named_pipe {
+    pub use crate::transport::EndpointStream as NamedPipe;
+}
 
 pub mod expr;
 pub mod fields;
 pub mod pdu;
 
-#[doc(hidden)]
-pub mod test_support;
-
-pub use client::{
-    CanonicalPath, Client, ConnectionLost, Connector, Endpoint, Error, ResolvedRoot, Subscription,
-    SubscriptionData, Value,
-};
+pub use client::{CanonicalPath, Client, ResolvedRoot, Subscription, SubscriptionData, Value};
+pub use connector::Connector;
+pub use error::{ConnectionLost, Error};
+pub use transport::{Endpoint, EndpointStream, connect_endpoint};
 
 #[cfg(unix)]
 pub use transport::connect_unix_socket;

@@ -130,8 +130,8 @@ impl TryFrom<Expr> for Value {
             Expr::Since(since) => match since {
                 SinceTerm::ObservedClock(c) => term("since", [c.into(), "oclock".into()]),
                 SinceTerm::CreatedClock(c) => term("since", [c.into(), "cclock".into()]),
-                SinceTerm::MTime(t) => term("since", [t.to_string().into(), "mtime".into()]),
-                SinceTerm::CTime(t) => term("since", [t.to_string().into(), "ctime".into()]),
+                SinceTerm::MTime(t) => term("since", [t.into(), "mtime".into()]),
+                SinceTerm::CTime(t) => term("since", [t.into(), "ctime".into()]),
             },
             Expr::Size(op) => op.into_term("size")?,
             Expr::Suffix(paths) => term("suffix", [path_array(paths)?]),
@@ -469,6 +469,15 @@ mod tests {
             val(Expr::Since(SinceTerm::CreatedClock(ClockSpec::null()))),
             array(["since".into(), "c:0:0".into(), "cclock".into()])
         );
+        // The daemon rejects a string value for the mtime/ctime fields.
+        assert_eq!(
+            val(Expr::Since(SinceTerm::MTime(1_700_000_000))),
+            array(["since".into(), 1_700_000_000.into(), "mtime".into()])
+        );
+        assert_eq!(
+            val(Expr::Since(SinceTerm::CTime(1_700_000_000))),
+            array(["since".into(), 1_700_000_000.into(), "ctime".into()])
+        );
     }
 
     #[test]
@@ -492,7 +501,7 @@ mod tests {
     fn size_beyond_i64_fails_to_serialize_instead_of_panicking() {
         let expr = Expr::Size(RelOp::Greater(usize::MAX));
         assert!(Value::try_from(expr.clone()).is_err());
-        assert!(serde_bser::ser::serialize(Vec::new(), &expr).is_err());
+        assert!(serde_bser::serialize(Vec::new(), &expr).is_err());
     }
 
     #[test]
@@ -501,7 +510,7 @@ mod tests {
             Expr::Not(Box::new(Expr::Empty)),
             Expr::Suffix(vec!["rs".into()]),
         ]);
-        let encoded = serde_bser::ser::serialize(Vec::new(), &expr).expect("serialize");
+        let encoded = serde_bser::serialize(Vec::new(), &expr).expect("serialize");
         let decoded: Value = serde_bser::from_slice(&encoded).expect("decode");
         assert_eq!(
             decoded,

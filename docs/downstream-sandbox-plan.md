@@ -237,7 +237,7 @@ real-Unison acceptance beyond the separate tests described in
 Check orchestration without Boat using:
 
 ```sh
-python3 tests/compatibility-consumers/downstream/test_runner.py
+python3 -m unittest discover -s tests/compatibility-consumers/downstream -p 'test_*.py'
 ```
 
 The initial Boat run completed all 20 cases: all 10 negative controls passed,
@@ -313,7 +313,7 @@ not upstream support claims.
 - **Implemented versus qualified:** our
   [compatibility profile](compatibility-profile.json) omits `cmd-subscribe`,
   `cmd-watch`, and state-command capabilities, although
-  [protocol.rs](../crates/watchman/src/protocol.rs) has command handlers for
+  [the protocol module](../crates/watchman/src/protocol/mod.rs) has command handlers for
   these paths. Missing advertisement alone does not mean a direct call fails.
   Record what each consumer actually requests. Do not alter advertisements,
   rewrite responses, or bypass application checks to make the test pass.

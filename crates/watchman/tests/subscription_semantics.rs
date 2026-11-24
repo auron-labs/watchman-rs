@@ -6,38 +6,44 @@
  */
 
 #![cfg(test)]
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use watchman::protocol::ProtocolState;
-use watchman::session::ClientSession;
-use watchman::subscription::SubscriptionEntry;
+use watchman::subscription::SessionHandle;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
 mod common;
 
 #[test]
 fn drop_policy_discards_changes_made_while_the_state_is_asserted() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "root");
     let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
-    send(&mut state, &mut session, &json!(["watch", root]));
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", root]));
     send(
         &mut state,
-        &mut session,
+        &session,
         &json!(["subscribe", root, "sub_drop", {"fields": ["name"], "drop": ["busy"]}]),
+    );
+    // Live delivery would otherwise consume the change before the flush.
+    send(
+        &mut state,
+        &session,
+        &json!(["debug-set-subscriptions-paused", {"sub_drop": true}]),
     );
     send(
         &mut state,
-        &mut session,
+        &session,
         &json!(["state-enter", root, {"name": "busy"}]),
     );
 
     create_file(&mut state, &root, "dropped.txt");
     let flush = json!(["flush-subscriptions", root, {"sync_timeout": 0}]);
-    let while_busy = send(&mut state, &mut session, &flush);
+    let while_busy = send(&mut state, &session, &flush);
     assert_eq!(
         while_busy.len(),
         1,
@@ -47,11 +53,11 @@ fn drop_policy_discards_changes_made_while_the_state_is_asserted() {
 
     send(
         &mut state,
-        &mut session,
+        &session,
         &json!(["state-leave", root, {"name": "busy"}]),
     );
     create_file(&mut state, &root, "kept.txt");
-    let after_leave = send(&mut state, &mut session, &flush);
+    let after_leave = send(&mut state, &session, &flush);
     assert_eq!(after_leave[0]["files"], json!(["kept.txt"]));
     // Dropping fast-forwarded the subscription past the discarded change.
     assert_eq!(after_leave[0]["since"], while_busy[0]["clock"]);
@@ -59,64 +65,34 @@ fn drop_policy_discards_changes_made_while_the_state_is_asserted() {
 
 #[test]
 fn flush_subscriptions_bypasses_defer_and_reports_dropped() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "flush-subscriptions");
     let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(root.clone())],
-        "/tmp/sock",
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", root]));
+    let subscribe = send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "sub_flush", {"fields": ["name"], "defer": ["state"]}]),
     );
-    let subscribe = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root.clone()),
-                json!("sub_flush"),
-                json!({"fields": ["name"], "defer": ["state"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
-    let initial_clock = subscribe[1]["clock"].as_str().unwrap().to_string();
+    let initial_clock = subscribe[1]["clock"].clone();
 
-    let _ = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("state-enter"),
-                json!(root),
-                json!({"name": "state", "metadata": "meta!"}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+    send(
+        &mut state,
+        &session,
+        &json!(["state-enter", root, {"name": "state", "metadata": "meta!"}]),
+    );
+    create_file(&mut state, &root, "changed.txt");
 
-    assert!(state.apply_watcher_outcome_for_test(
-        &root,
-        watchman::watcher::WatcherOutcome::ApplyEvents(vec![watchman::watcher::FileChange {
-            path: root.join("changed.txt"),
-            kind: watchman::watcher::FileChangeKind::Create,
-        }]),
-    ));
-
-    let flushed = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("flush-subscriptions"),
-                json!(root.clone()),
-                json!({"sync_timeout": 0}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let flushed = send(
+        &mut state,
+        &session,
+        &json!(["flush-subscriptions", root, {"sync_timeout": 0}]),
+    );
     assert_eq!(flushed.len(), 2);
     assert_eq!(flushed[0]["subscription"], "sub_flush");
     assert_eq!(flushed[0]["files"], json!(["changed.txt"]));
-    assert_eq!(flushed[0]["since"], json!(initial_clock));
+    assert_eq!(flushed[0]["since"], initial_clock);
     assert_eq!(flushed[1]["synced"], json!(["sub_flush"]));
     assert_eq!(flushed[1]["no_sync_needed"], json!([]));
     assert_eq!(flushed[1]["dropped"], json!([]));
@@ -124,7 +100,7 @@ fn flush_subscriptions_bypasses_defer_and_reports_dropped() {
 
 #[test]
 fn subscription_delivery_uses_query_freshness_for_initial_and_empty_recrawl_batches() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "fresh-recrawl");
     std::fs::write(
         root.join(".watchmanconfig"),
@@ -134,51 +110,32 @@ fn subscription_delivery_uses_query_freshness_for_initial_and_empty_recrawl_batc
     std::fs::write(root.join("tracked.txt"), b"before").unwrap();
 
     let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(root.clone())],
-        "/tmp/sock",
-    );
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", root]));
     std::fs::write(root.join("tracked.txt"), b"after").unwrap();
-    assert!(state.apply_watcher_outcome_for_test(
+    apply(
+        &mut state,
         &root,
-        WatcherOutcome::ApplyEvents(vec![FileChange {
-            path: root.join("tracked.txt"),
-            kind: FileChangeKind::Modify,
-        }]),
-    ));
+        [(root.join("tracked.txt"), FileChangeKind::Modify)],
+    );
 
-    let initial = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root.clone()),
-                json!("fresh_sub"),
-                json!({
-                    "fields": ["name"],
-                    "since": "c:0:0:0:999",
-                    "expression": ["name", "tracked.txt"],
-                }),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let initial = send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "fresh_sub", {
+            "fields": ["name"],
+            "since": "c:0:0:0:999",
+            "expression": ["name", "tracked.txt"],
+        }]),
+    );
     assert_eq!(initial[1]["is_fresh_instance"], json!(true));
     assert_eq!(initial[1]["files"], json!(["tracked.txt"]));
 
-    state.reconcile_daemon_session_subscriptions(1, &mut session);
     std::fs::remove_file(root.join("tracked.txt")).unwrap();
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("debug-recrawl"), json!(root.clone())],
-        "/tmp/sock",
-    );
-    assert!(state.apply_watcher_outcome_for_test(&root, WatcherOutcome::ApplyEvents(Vec::new()),));
-    assert!(!state.drain_daemon_session_unilateral(1, &mut session));
+    send(&mut state, &session, &json!(["debug-recrawl", root]));
+    apply(&mut state, &root, Vec::<(PathBuf, FileChangeKind)>::new());
 
-    let deliveries = session.poll_unilateral();
+    let deliveries = state.take_unilateral(&session).unwrap();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0]["is_fresh_instance"], json!(true));
     assert!(deliveries[0].get("files").is_none());
@@ -187,121 +144,71 @@ fn subscription_delivery_uses_query_freshness_for_initial_and_empty_recrawl_batc
 
 #[test]
 fn state_enter_leave_and_asserted_states_are_exposed() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "asserted-states");
     let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(root.clone())],
-        "/tmp/sock",
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", root]));
+    send(
+        &mut state,
+        &session,
+        &json!(["state-enter", root, {"name": "busy"}]),
     );
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[
-            json!("state-enter"),
-            json!(root.clone()),
-            json!({"name":"busy"}),
-        ],
-        "/tmp/sock",
+    let subscribe = send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "sub_states", {"fields": ["name"]}]),
     );
-    let subscribe = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root.clone()),
-                json!("sub_states"),
-                json!({"fields": ["name"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
-    let asserted = subscribe[0]["asserted-states"].as_array().unwrap();
-    assert_eq!(asserted, &vec![json!("busy")]);
+    assert_eq!(subscribe[0]["asserted-states"], json!(["busy"]));
 
     let other_root = common::subdir(&dir, "asserted-states-other");
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(other_root.clone())],
-        "/tmp/sock",
+    send(&mut state, &session, &json!(["watch", other_root]));
+    let other_subscribe = send(
+        &mut state,
+        &session,
+        &json!(["subscribe", other_root, "sub_states_other", {"fields": ["name"]}]),
     );
-    let other_subscribe = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(other_root.clone()),
-                json!("sub_states_other"),
-                json!({"fields": ["name"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
-    let other_asserted = other_subscribe[0]["asserted-states"].as_array().unwrap();
-    assert_eq!(*other_asserted, Vec::<serde_json::Value>::new());
+    assert_eq!(other_subscribe[0]["asserted-states"], json!([]));
 
-    let asserted_states = state
-        .handle_request_for_session(
-            &mut session,
-            &[json!("debug-get-asserted-states"), json!(root.clone())],
-            "/tmp/sock",
-        )
-        .envelopes();
-    assert_eq!(asserted_states[0]["states"], json!(["busy"]));
+    let asserted_states = send(
+        &mut state,
+        &session,
+        &json!(["debug-get-asserted-states", root]),
+    );
+    assert_eq!(
+        asserted_states[0]["states"],
+        json!([{"name": "busy", "state": "Asserted"}])
+    );
 
     let defer_root = common::subdir(&dir, "asserted-states-defer");
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(defer_root.clone())],
-        "/tmp/sock",
+    send(&mut state, &session, &json!(["watch", defer_root]));
+    send(
+        &mut state,
+        &session,
+        &json!(["subscribe", defer_root, "sub_defer", {"fields": ["name"], "defer": ["busy"]}]),
     );
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[
-            json!("subscribe"),
-            json!(defer_root.clone()),
-            json!("sub_defer"),
-            json!({"fields": ["name"], "defer": ["busy"]}),
-        ],
-        "/tmp/sock",
+    let entered = send(
+        &mut state,
+        &session,
+        &json!(["state-enter", defer_root, {"name": "busy", "metadata": "enter-meta"}]),
     );
-    let entered = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("state-enter"),
-                json!(defer_root.clone()),
-                json!({"name":"busy","metadata":"enter-meta"}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
     assert_eq!(entered[0]["state-enter"], json!("busy"));
     assert_eq!(entered[1]["subscription"], json!("sub_defer"));
     assert_eq!(entered[1]["state-enter"], json!("busy"));
     assert_eq!(entered[1]["metadata"], json!("enter-meta"));
 
-    let left = state
-        .handle_request_for_session(
-            &mut session,
-            &[json!("state-leave"), json!(root), json!({"name":"busy"})],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let left = send(
+        &mut state,
+        &session,
+        &json!(["state-leave", root, {"name": "busy"}]),
+    );
     assert_eq!(left[0]["state-leave"], json!("busy"));
 
-    let defer_left = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("state-leave"),
-                json!(defer_root),
-                json!({"name":"busy","metadata":"leave-meta"}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let defer_left = send(
+        &mut state,
+        &session,
+        &json!(["state-leave", defer_root, {"name": "busy", "metadata": "leave-meta"}]),
+    );
     assert_eq!(defer_left[0]["state-leave"], json!("busy"));
     assert_eq!(defer_left[1]["subscription"], json!("sub_defer"));
     assert_eq!(defer_left[1]["state-leave"], json!("busy"));
@@ -309,95 +216,32 @@ fn state_enter_leave_and_asserted_states_are_exposed() {
 }
 
 #[test]
-fn state_enter_leave_accept_bare_string_and_drive_subscription_pdus() {
-    let dir = common::temp_dir();
+fn state_enter_leave_accept_a_bare_string_name() {
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "asserted-states-string");
     let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(root.clone())],
-        "/tmp/sock",
-    );
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[
-            json!("subscribe"),
-            json!(root.clone()),
-            json!("sub_defer_string"),
-            json!({"fields": ["name"], "defer": ["busy"]}),
-        ],
-        "/tmp/sock",
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", root]));
+    send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "sub_defer_string", {"fields": ["name"], "defer": ["busy"]}]),
     );
 
-    let entered = state
-        .handle_request_for_session(
-            &mut session,
-            &[json!("state-enter"), json!(root.clone()), json!("busy")],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let entered = send(&mut state, &session, &json!(["state-enter", root, "busy"]));
     assert_eq!(entered[0]["state-enter"], json!("busy"));
     assert_eq!(entered[1]["subscription"], json!("sub_defer_string"));
     assert_eq!(entered[1]["state-enter"], json!("busy"));
 
-    let asserted_states = state
-        .handle_request_for_session(
-            &mut session,
-            &[json!("debug-get-asserted-states"), json!(root.clone())],
-            "/tmp/sock",
-        )
-        .envelopes();
-    assert_eq!(asserted_states[0]["states"], json!(["busy"]));
-
-    let left = state
-        .handle_request_for_session(
-            &mut session,
-            &[json!("state-leave"), json!(root), json!("busy")],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let left = send(&mut state, &session, &json!(["state-leave", root, "busy"]));
     assert_eq!(left[0]["state-leave"], json!("busy"));
     assert_eq!(left[1]["subscription"], json!("sub_defer_string"));
     assert_eq!(left[1]["state-leave"], json!("busy"));
 }
 
 #[test]
-fn duplicate_subscription_names_must_be_unique_and_unsubscribe_cleanup_do_not_leave_zombies() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "dup");
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let _ = state.handle_request(
-        &[
-            json!("subscribe"),
-            json!(root.clone()),
-            json!("sub_dup"),
-            json!({"fields": ["name"]}),
-        ],
-        "/tmp/sock",
-    );
-    let dup = state.handle_request(
-        &[
-            json!("subscribe"),
-            json!(root.clone()),
-            json!("sub_dup"),
-            json!({"fields": ["name"]}),
-        ],
-        "/tmp/sock",
-    );
-    assert!(dup[0]["warning"].as_str().unwrap().contains("not unique"));
-
-    let _ = state.handle_request(
-        &[json!("unsubscribe"), json!(root), json!("sub_dup")],
-        "/tmp/sock",
-    );
-    assert_eq!(state.subscription_since_for_test("sub_dup"), None);
-}
-
-#[test]
 fn duplicate_subscribe_warns_and_replaces_the_query_with_initial_results() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = configured_temp_root(
         &dir,
         "duplicate-warning-default",
@@ -405,33 +249,17 @@ fn duplicate_subscribe_warns_and_replaces_the_query_with_initial_results() {
 "#,
     );
     let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
+    let session = SessionHandle::new();
     std::fs::write(root.join("lemon"), b"original").unwrap();
     std::fs::write(root.join("banana"), b"replacement").unwrap();
 
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch-project"), json!(root.clone())],
-        "/tmp/sock",
-    );
-    let _ = subscribe_with_query(
+    send(&mut state, &session, &json!(["watch-project", root]));
+    subscribe_named_sub(&mut state, &session, &root, "lemon");
+    let duplicate = send(
         &mut state,
-        &mut session,
-        &root,
-        json!({"fields": ["name"], "expression": ["name", "lemon"]}),
+        &session,
+        &json!(["subscribe", root, "sub", {"fields": ["name"], "expression": ["name", "banana"]}]),
     );
-    let duplicate = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root.clone()),
-                json!("sub"),
-                json!({"fields": ["name"], "expression": ["name", "banana"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
 
     assert_eq!(duplicate.len(), 2);
     assert_eq!(duplicate[0]["version"], json!(watchman::PROTOCOL_VERSION));
@@ -444,110 +272,82 @@ fn duplicate_subscribe_warns_and_replaces_the_query_with_initial_results() {
     );
     assert!(duplicate[0].get("error").is_none());
     assert!(duplicate[0].get("unilateral").is_none());
-
     assert_eq!(duplicate[1]["subscription"], "sub");
     assert_eq!(duplicate[1]["files"], json!(["banana"]));
-    assert_eq!(session.subscriptions().subscriptions.len(), 1);
+
+    // Only the replacement query is live.
     assert_eq!(
-        session.subscriptions().subscriptions["sub"].query["expression"],
-        json!(["name", "banana"]),
+        delivered_after_changing(&mut state, &session, &root, &["lemon", "banana"]),
+        ["banana"]
+    );
+
+    let unsubscribe = |state: &mut ProtocolState| {
+        send(state, &session, &json!(["unsubscribe", root, "sub"]))[0]["deleted"].clone()
+    };
+    assert_eq!(unsubscribe(&mut state), json!(true));
+    assert_eq!(
+        unsubscribe(&mut state),
+        json!(false),
+        "replacing a subscription by name must leave nothing behind"
     );
 }
 
 #[test]
 fn invalid_subscribe_is_rejected_before_registration_and_same_name_can_retry() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "invalid-retry");
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(root.clone())],
-        "/tmp/sock",
-    );
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", root]));
+    let is_subscribed = |state: &mut ProtocolState, name: &str| {
+        send(state, &session, &json!(["unsubscribe", root, name]))[0]["deleted"] == json!(true)
+    };
 
-    let invalid = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root.clone()),
-                json!("retry"),
-                json!({"fields": ["name"], "expression": ["unknown"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let invalid = send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "retry", {"fields": ["name"], "expression": ["unknown"]}]),
+    );
     assert_eq!(invalid.len(), 1);
     assert!(
         invalid[0]["error"]
             .as_str()
-            .is_some_and(|error| error.starts_with("watchman::QueryParseError:"))
+            .is_some_and(|error| error.starts_with("failed to parse query:"))
     );
     assert!(invalid[0].get("subscribe").is_none());
     assert!(invalid[0].get("unilateral").is_none());
-    assert!(!session.has_seen_subscription("retry"));
-    assert!(session.subscriptions().subscriptions.is_empty());
-    assert_eq!(session.poll_unilateral(), [] as [serde_json::Value; 0]);
+    assert!(!is_subscribed(&mut state, "retry"));
+    assert_eq!(state.take_unilateral(&session).unwrap(), [] as [Value; 0]);
 
-    let valid = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root.clone()),
-                json!("retry"),
-                json!({"fields": ["name"], "expression": ["name", "tracked.txt"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let valid = send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "retry", {"fields": ["name"], "expression": ["name", "tracked.txt"]}]),
+    );
     assert_eq!(valid.len(), 2);
     assert_eq!(valid[0]["subscribe"], json!("retry"));
     assert_eq!(valid[1]["subscription"], json!("retry"));
     assert_eq!(valid[1]["is_fresh_instance"], json!(true));
-    assert!(session.subscriptions().subscriptions.contains_key("retry"));
+    assert!(is_subscribed(&mut state, "retry"));
 
-    let invalid_option = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root),
-                json!("invalid-option"),
-                json!({"fields": ["name"], "defer": "not-an-array"}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let invalid_option = send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "invalid-option", {"fields": ["name"], "defer": "not-an-array"}]),
+    );
     assert_eq!(invalid_option.len(), 1);
     assert_eq!(
         invalid_option[0]["error"],
-        json!(
-            "watchman::QueryParseError: failed to parse query: defer field must be an array of strings"
-        )
+        json!("failed to parse query: defer field must be an array of strings")
     );
-    assert!(
-        !session
-            .subscriptions()
-            .subscriptions
-            .contains_key("invalid-option")
-    );
-    assert!(!session.has_seen_subscription("invalid-option"));
+    assert!(!is_subscribed(&mut state, "invalid-option"));
 
-    let invalid_name = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root),
-                json!(42),
-                json!({"fields": ["name"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+    let invalid_name = send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, 42, {"fields": ["name"]}]),
+    );
     assert_eq!(invalid_name.len(), 1);
     assert_eq!(
         invalid_name[0]["error"],
@@ -555,243 +355,116 @@ fn invalid_subscribe_is_rejected_before_registration_and_same_name_can_retry() {
     );
 }
 
+/// Wire texts: the first two are upstream Watchman's wording, the last is the
+/// config loader's diagnostic for a mistyped value.
 #[test]
-fn duplicate_subscribe_with_enforcement_returns_error_and_preserves_original_subscription() {
-    let dir = common::temp_dir();
-    let root = configured_temp_root(
-        &dir,
-        "duplicate-warning-enforced",
-        br#"{"enforce_unique_subscription_names":true}
-"#,
-    );
-    let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
+fn duplicate_subscribe_that_cannot_replace_returns_an_error_and_keeps_the_original() {
+    let cases = [
+        (
+            "enforced",
+            br#"{"enforce_unique_subscription_names":true}"#.as_slice(),
+            "subscription name 'sub' is not unique",
+        ),
+        (
+            "wrong-type",
+            br#"{"enforce_unique_subscription_names":"yes"}"#.as_slice(),
+            "failed to load config: Expected config value enforce_unique_subscription_names to be a boolean",
+        ),
+    ];
+    for (name, config, expected_error) in cases {
+        let dir = common::tempdir();
+        let root = configured_temp_root(&dir, name, config);
+        let mut state = ProtocolState::default();
+        let session = SessionHandle::new();
+        send(&mut state, &session, &json!(["watch-project", root]));
+        subscribe_named_sub(&mut state, &session, &root, "lemon");
 
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch-project"), json!(root.clone())],
-        "/tmp/sock",
-    );
-    let original = subscribe_with_query(
-        &mut state,
-        &mut session,
-        &root,
-        json!({"fields": ["name"], "expression": ["name", "lemon"]}),
-    );
-    let duplicate = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root.clone()),
-                json!("sub"),
-                json!({"fields": ["name"], "expression": ["name", "banana"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
+        let duplicate = send(
+            &mut state,
+            &session,
+            &json!(["subscribe", root, "sub", {"fields": ["name"], "expression": ["name", "banana"]}]),
+        );
 
-    assert_eq!(duplicate.len(), 1);
-    assert_eq!(duplicate[0]["version"], json!(watchman::PROTOCOL_VERSION));
-    assert_eq!(
-        duplicate[0]["error"],
-        json!("subscription name 'sub' is not unique")
-    );
-    assert!(duplicate[0].get("subscribe").is_none());
-    assert!(duplicate[0].get("warning").is_none());
-    assert!(duplicate[0].get("unilateral").is_none());
+        assert_eq!(duplicate.len(), 1, "{name}");
+        assert_eq!(duplicate[0]["version"], json!(watchman::PROTOCOL_VERSION));
+        assert_eq!(duplicate[0]["error"], json!(expected_error), "{name}");
+        assert!(duplicate[0].get("subscribe").is_none(), "{name}");
+        assert!(duplicate[0].get("warning").is_none(), "{name}");
+        assert!(duplicate[0].get("unilateral").is_none(), "{name}");
 
-    assert_subscription_preserved(&session, &original);
-}
-
-#[test]
-fn duplicate_subscribe_with_wrong_type_config_returns_error_and_preserves_original_subscription() {
-    let dir = common::temp_dir();
-    let root = configured_temp_root(
-        &dir,
-        "duplicate-warning-wrong-type",
-        br#"{"enforce_unique_subscription_names":"yes"}
-"#,
-    );
-    let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
-
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch-project"), json!(root.clone())],
-        "/tmp/sock",
-    );
-    let original = subscribe_with_query(
-        &mut state,
-        &mut session,
-        &root,
-        json!({"fields": ["name"], "expression": ["name", "lemon"]}),
-    );
-    let duplicate = state
-        .handle_request_for_session(
-            &mut session,
-            &[
-                json!("subscribe"),
-                json!(root.clone()),
-                json!("sub"),
-                json!({"fields": ["name"], "expression": ["name", "banana"]}),
-            ],
-            "/tmp/sock",
-        )
-        .envelopes();
-
-    assert_eq!(duplicate.len(), 1);
-    assert_eq!(duplicate[0]["version"], json!(watchman::PROTOCOL_VERSION));
-    assert_eq!(
-        duplicate[0]["error"],
-        json!(
-            "failed to load config: Expected config value enforce_unique_subscription_names to be a boolean"
-        )
-    );
-    assert!(duplicate[0].get("subscribe").is_none());
-    assert!(duplicate[0].get("warning").is_none());
-    assert!(duplicate[0].get("unilateral").is_none());
-
-    assert_subscription_preserved(&session, &original);
+        // The original query is still the live one.
+        assert_eq!(
+            delivered_after_changing(&mut state, &session, &root, &["lemon", "banana"]),
+            ["lemon"],
+            "{name}"
+        );
+    }
 }
 
 #[test]
 fn flush_validates_sync_timeout_and_subscription_selection() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "flush-validate");
     let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let _ = state.handle_request(
-        &[
-            json!("subscribe"),
-            json!(root.clone()),
-            json!("sub_validate"),
-            json!({"fields": ["name"]}),
-        ],
-        "/tmp/sock",
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", root]));
+    send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "sub_validate", {"fields": ["name"]}]),
     );
 
-    let invalid_sync_timeout = state.handle_request(
-        &[
-            json!("flush-subscriptions"),
-            json!(root.clone()),
-            json!({"sync_timeout": "bad"}),
-        ],
-        "/tmp/sock",
-    );
-    assert!(
-        invalid_sync_timeout[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("must be an integer")
-    );
-
-    let negative_sync_timeout = state.handle_request(
-        &[
-            json!("flush-subscriptions"),
-            json!(root.clone()),
+    let cases = [
+        (json!({"sync_timeout": "bad"}), "must be an integer"),
+        (
             json!({"sync_timeout": -1}),
-        ],
-        "/tmp/sock",
-    );
-    assert!(
-        negative_sync_timeout[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("must be a non-negative integer")
-    );
-
-    let large_u64_sync_timeout = state.handle_request(
-        &[
-            json!("flush-subscriptions"),
-            json!(root.clone()),
-            json!({"sync_timeout": u64::MAX}),
-        ],
-        "/tmp/sock",
-    );
-    assert!(
-        large_u64_sync_timeout[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("must be <=")
-    );
-
-    let unknown_subscription = state.handle_request(
-        &[
-            json!("flush-subscriptions"),
-            json!(root),
+            "must be a non-negative integer",
+        ),
+        (json!({"sync_timeout": u64::MAX}), "must be <="),
+        (
             json!({"subscriptions": ["missing"], "sync_timeout": 0}),
-        ],
-        "/tmp/sock",
-    );
-    assert!(
-        unknown_subscription[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("this client does not have a subscription named")
-    );
-}
-
-#[test]
-fn flush_subscriptions_rejects_non_object_third_arg_with_upstream_message() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "flush-third-arg-shape");
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    let response = state.handle_request(
-        &[
-            json!("flush-subscriptions"),
-            json!(root),
-            json!("bad-third-arg"),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(
-        response[0]["error"],
-        json!("'sync_timeout' must be an integer")
-    );
+            "this client does not have a subscription named",
+        ),
+        // The options argument must itself be an object.
+        (json!("bad-third-arg"), "'sync_timeout' must be an integer"),
+    ];
+    for (options, expected) in cases {
+        let response = send(
+            &mut state,
+            &session,
+            &json!(["flush-subscriptions", root, options]),
+        );
+        assert!(
+            response[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(expected)),
+            "{options}: expected an error containing {expected:?}, got {response:?}"
+        );
+    }
 }
 
 #[test]
 fn flush_subscriptions_cross_root_error_matches_upstream() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let first_root = common::subdir(&dir, "first-root");
     let second_root = common::subdir(&dir, "second-root");
     let mut state = ProtocolState::default();
-    let mut session = ClientSession::default();
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(first_root.clone())],
-        "/tmp/sock",
-    );
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[json!("watch"), json!(second_root.clone())],
-        "/tmp/sock",
-    );
-    let _ = state.handle_request_for_session(
-        &mut session,
-        &[
-            json!("subscribe"),
-            json!(second_root.clone()),
-            json!("sub_other_root"),
-            json!({"fields": ["name"]}),
-        ],
-        "/tmp/sock",
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", first_root]));
+    send(&mut state, &session, &json!(["watch", second_root]));
+    send(
+        &mut state,
+        &session,
+        &json!(["subscribe", second_root, "sub_other_root", {"fields": ["name"]}]),
     );
 
-    let response = state.handle_request_for_session(
-        &mut session,
-        &[
-            json!("flush-subscriptions"),
-            json!(first_root.clone()),
-            json!({"subscriptions": ["sub_other_root"], "sync_timeout": 0}),
-        ],
-        "/tmp/sock",
+    let response = send(
+        &mut state,
+        &session,
+        &json!(["flush-subscriptions", first_root, {"subscriptions": ["sub_other_root"], "sync_timeout": 0}]),
     );
-    let envelopes = response.envelopes();
     assert_eq!(
-        envelopes[0]["error"],
+        response[0]["error"],
         json!(format!(
             "subscription 'sub_other_root' is on root '{}' different from command root '{}'",
             second_root.display(),
@@ -800,62 +473,222 @@ fn flush_subscriptions_cross_root_error_matches_upstream() {
     );
 }
 
+#[test]
+fn flush_delivers_the_other_subscriptions_when_one_cannot_be_evaluated() {
+    let dir = common::tempdir();
+    let root = common::subdir(&dir, "flush-one-fails");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let mut state = ProtocolState::default();
+    let session = SessionHandle::new();
+    send(&mut state, &session, &json!(["watch", root]));
+    send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "a_ok", {"fields": ["name"]}]),
+    );
+    send(
+        &mut state,
+        &session,
+        &json!(["subscribe", root, "z_broken", {
+            "fields": ["name"], "glob": ["*"], "relative_root": "sub",
+        }]),
+    );
+    send(
+        &mut state,
+        &session,
+        &json!(["debug-set-subscriptions-paused", {"a_ok": true, "z_broken": true}]),
+    );
+    std::fs::remove_dir(root.join("sub")).unwrap();
+    create_file(&mut state, &root, "changed.txt");
+
+    let flushed = send(
+        &mut state,
+        &session,
+        &json!(["flush-subscriptions", root, {"sync_timeout": 0}]),
+    );
+    assert_eq!(flushed.len(), 2, "{flushed:?}");
+    assert_eq!(flushed[0]["subscription"], "a_ok");
+    assert_eq!(flushed[0]["files"], json!(["changed.txt"]));
+    assert_eq!(flushed[1]["synced"], json!(["a_ok"]));
+    assert_eq!(flushed[1]["no_sync_needed"], json!(["z_broken"]));
+}
+
+#[test]
+fn state_leave_drops_what_its_own_sync_observed_for_other_sessions() {
+    let dir = common::tempdir();
+    let root = common::subdir(&dir, "leave-sync-order");
+    let mut state = ProtocolState::default();
+    let writer = SessionHandle::new();
+    let listener = SessionHandle::new();
+    send(&mut state, &writer, &json!(["watch", root]));
+    send(
+        &mut state,
+        &listener,
+        &json!(["subscribe", root, "sub_drop", {"fields": ["name"], "drop": ["busy"]}]),
+    );
+    send(
+        &mut state,
+        &listener,
+        &json!(["debug-set-subscriptions-paused", {"sub_drop": true}]),
+    );
+    send(
+        &mut state,
+        &writer,
+        &json!(["state-enter", root, {"name": "busy"}]),
+    );
+
+    std::fs::write(root.join("written.txt"), b"x").unwrap();
+    send(
+        &mut state,
+        &writer,
+        &json!(["state-leave", root, {"name": "busy", "sync_timeout": 5000}]),
+    );
+
+    let flushed = send(
+        &mut state,
+        &listener,
+        &json!(["flush-subscriptions", root, {"sync_timeout": 0}]),
+    );
+    assert_eq!(
+        flushed.len(),
+        1,
+        "the change was made while busy: {flushed:?}"
+    );
+}
+
+#[test]
+fn an_unannounced_state_enter_leaves_other_sessions_subscriptions_alone() {
+    let dir = common::tempdir();
+    let root = common::subdir(&dir, "unannounced-enter");
+    let mut state = ProtocolState::default();
+    let writer = SessionHandle::new();
+    let listener = SessionHandle::new();
+    send(&mut state, &writer, &json!(["watch", root]));
+    send(
+        &mut state,
+        &listener,
+        &json!(["subscribe", root, "sub_defer", {"fields": ["name"], "defer": ["busy"]}]),
+    );
+    let entered = send(
+        &mut state,
+        &writer,
+        &json!(["state-enter", root, {"name": "busy", "sync_timeout": "soon"}]),
+    );
+    assert_eq!(entered[0]["state-leave"], "busy");
+
+    create_file(&mut state, &root, "changed.txt");
+    state.poll_runtime_activity();
+    let delivered = state.take_unilateral(&listener).unwrap();
+    assert!(
+        delivered
+            .iter()
+            .any(|pdu| pdu["files"] == json!(["changed.txt"])),
+        "{delivered:?}"
+    );
+    assert!(delivered.iter().all(|pdu| pdu.get("state-enter").is_none()));
+}
+
+/// A cookie synchronization that a client's request waits on drains the
+/// watcher; other sessions' subscriptions must still hear what it observed.
+#[test]
+fn a_change_first_observed_by_a_client_sync_wakes_other_sessions_subscriptions() {
+    let dir = common::tempdir();
+    let root = common::subdir(&dir, "sync-wakes-subscribers");
+    let mut state = ProtocolState::default();
+    let listener = SessionHandle::new();
+    let writer = SessionHandle::new();
+    send(&mut state, &listener, &json!(["watch", root]));
+    send(
+        &mut state,
+        &listener,
+        &json!(["subscribe", root, "sub", {"fields": ["name"]}]),
+    );
+    let _ = state.take_unilateral(&listener).unwrap();
+
+    std::fs::write(root.join("synced.txt"), b"x").unwrap();
+    let clock = send(
+        &mut state,
+        &writer,
+        &json!(["clock", root, {"sync_timeout": 5000}]),
+    );
+    assert!(clock[0].get("error").is_none(), "{clock:?}");
+
+    common::wait_until("the subscription to deliver the synced change", || {
+        state.poll_runtime_activity();
+        state
+            .take_unilateral(&listener)
+            .unwrap()
+            .iter()
+            .any(|pdu| pdu["files"] == json!(["synced.txt"]))
+    });
+}
+
 fn configured_temp_root(dir: &TempDir, name: &str, config: &[u8]) -> PathBuf {
     let root = common::subdir(dir, name);
     std::fs::write(root.join(".watchmanconfig"), config).unwrap();
     root
 }
 
-fn send(
+fn send(state: &mut ProtocolState, session: &SessionHandle, request: &Value) -> Vec<Value> {
+    state.handle_request_for_session(session, request.as_array().unwrap())
+}
+
+fn apply<P: AsRef<Path>>(
     state: &mut ProtocolState,
-    session: &mut ClientSession,
-    request: &serde_json::Value,
-) -> Vec<serde_json::Value> {
-    state
-        .handle_request_for_session(session, request.as_array().unwrap(), "/tmp/sock")
-        .envelopes()
+    root: &Path,
+    changes: impl IntoIterator<Item = (P, FileChangeKind)>,
+) {
+    let changes = changes
+        .into_iter()
+        .map(|(path, kind)| FileChange {
+            path: path.as_ref().to_path_buf(),
+            kind,
+        })
+        .collect();
+    assert!(state.apply_watcher_outcome(root, WatcherOutcome::ApplyEvents(changes)));
 }
 
 fn create_file(state: &mut ProtocolState, root: &Path, name: &str) {
     std::fs::write(root.join(name), b"x").unwrap();
-    assert!(state.apply_watcher_outcome_for_test(
-        root,
-        WatcherOutcome::ApplyEvents(vec![FileChange {
-            path: root.join(name),
-            kind: FileChangeKind::Create,
-        }]),
-    ));
+    apply(state, root, [(root.join(name), FileChangeKind::Create)]);
 }
 
-fn subscribe_with_query(
+/// Subscribes `sub` to the file named `file`.
+fn subscribe_named_sub(
     state: &mut ProtocolState,
-    session: &mut ClientSession,
-    root: &std::path::Path,
-    query: serde_json::Value,
-) -> SubscriptionEntry {
-    let response = state
-        .handle_request_for_session(
-            session,
-            &[json!("subscribe"), json!(root), json!("sub"), query],
-            "/tmp/sock",
-        )
-        .envelopes();
-    assert_eq!(response.len(), 2);
-
-    session
-        .subscriptions()
-        .subscriptions
-        .get("sub")
-        .expect("original subscription should exist")
-        .clone()
+    session: &SessionHandle,
+    root: &Path,
+    file: &str,
+) {
+    let response = send(
+        state,
+        session,
+        &json!(["subscribe", root, "sub", {"fields": ["name"], "expression": ["name", file]}]),
+    );
+    assert_eq!(response.len(), 2, "{response:?}");
 }
 
-fn assert_subscription_preserved(session: &ClientSession, original: &SubscriptionEntry) {
-    let current = session
-        .subscriptions()
-        .subscriptions
-        .get("sub")
-        .expect("duplicate subscribe must preserve original subscription");
-    assert_eq!(session.subscriptions().subscriptions.len(), 1);
-    assert_eq!(current, original);
+/// Modifies each named file in turn and returns the distinct file names the
+/// session's subscriptions then deliver.
+fn delivered_after_changing(
+    state: &mut ProtocolState,
+    session: &SessionHandle,
+    root: &Path,
+    names: &[&str],
+) -> Vec<String> {
+    state.take_unilateral(session).unwrap();
+    for name in names {
+        std::fs::write(root.join(name), b"changed").unwrap();
+        apply(state, root, [(root.join(name), FileChangeKind::Modify)]);
+    }
+    state.poll_runtime_activity();
+    state
+        .take_unilateral(session)
+        .unwrap()
+        .iter()
+        .flat_map(|delivery| delivery["files"].as_array().cloned().unwrap_or_default())
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }

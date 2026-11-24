@@ -8,15 +8,7 @@
 #![cfg(test)]
 use serde_json::Value;
 use serde_json::json;
-#[cfg(unix)]
-use std::io::{Read, Write};
-#[cfg(unix)]
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::thread;
-#[cfg(unix)]
-use watchman::delegate::CppDelegate;
 use watchman::protocol::ProtocolState;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
 
@@ -24,23 +16,24 @@ mod common;
 
 #[cfg(unix)]
 use common::rendered_path;
-use common::{EnvVarGuard, init_git_repo, process_state, temp_root, wait_until};
+use common::{EnvVarGuard, env_lock, temp_root, wait_until};
 #[cfg(unix)]
 use common::{write_executable, write_trigger_script};
 
-/// A state that watches `root`.
-fn watching(root: &Path) -> ProtocolState {
-    let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+fn watching_at(root: &Path, sockname: &str) -> ProtocolState {
+    let (mut state, _) = ProtocolState::restore_from_statefile(None, sockname).unwrap();
+    state.handle_request(&[json!("watch"), json!(root)]);
     state
 }
 
-fn register_trigger(state: &mut ProtocolState, root: &Path, definition: Value) -> Value {
-    state.handle_request(&[json!("trigger"), json!(root), definition], "/tmp/sock")[0].clone()
+fn watching(root: &Path) -> ProtocolState {
+    watching_at(root, "/unused/watchman.sock")
 }
 
-/// Definition of a trigger that runs `command` with every changed file
-/// appended as an argument and listed on stdin.
+fn register_trigger(state: &mut ProtocolState, root: &Path, definition: Value) -> Value {
+    state.handle_request(&[json!("trigger"), json!(root), definition])[0].clone()
+}
+
 fn recording_trigger(name: &str, command: &[String]) -> Value {
     json!({
         "name": name,
@@ -50,7 +43,6 @@ fn recording_trigger(name: &str, command: &[String]) -> Value {
     })
 }
 
-/// Like [`recording_trigger`], restricted to files matching `expression`.
 fn recording_trigger_matching(name: &str, command: &[String], expression: Value) -> Value {
     let mut definition = recording_trigger(name, command);
     definition["expression"] = expression;
@@ -70,11 +62,9 @@ fn apply<P: AsRef<Path>>(
             kind,
         })
         .collect();
-    assert!(state.apply_watcher_outcome_for_test(root, WatcherOutcome::ApplyEvents(changes)));
+    assert!(state.apply_watcher_outcome(root, WatcherOutcome::ApplyEvents(changes)));
 }
 
-/// Polls trigger work, failing on poll errors, until the file at `path`
-/// satisfies `ready`; returns its contents.
 fn wait_for_contents(
     state: &mut ProtocolState,
     path: &Path,
@@ -91,7 +81,6 @@ fn wait_for_contents(
     contents
 }
 
-/// Polls trigger work until the recorded output contains `needle`.
 fn wait_for_output(state: &mut ProtocolState, path: &Path, needle: &str) -> String {
     let contents = wait_for_contents(state, path, &format!("{needle:?}"), |bytes| {
         String::from_utf8_lossy(bytes).contains(needle)
@@ -105,49 +94,23 @@ fn run_count(output: &str) -> usize {
 }
 
 #[test]
-fn trigger_registration_listing_and_deletion_follow_existing_command_names() {
-    let (_dir, root) = temp_root();
-    let mut state = watching(&root);
-
-    let registered = register_trigger(
-        &mut state,
-        &root,
-        json!({"name":"build","command":["echo","ok"]}),
-    );
-    assert_eq!(registered["triggerid"], "build");
-    assert_eq!(registered["disposition"], "created");
-
-    let listed = state.handle_request(&[json!("trigger-list"), json!(root)], "/tmp/sock");
-    assert_eq!(listed[0]["triggers"][0]["name"], "build");
-
-    let deleted = state.handle_request(
-        &[json!("trigger-del"), json!(root), json!("build")],
-        "/tmp/sock",
-    );
-    assert_eq!(deleted[0]["deleted"], true);
-}
-
-#[test]
 fn legacy_trigger_syntax_is_normalized_to_the_expected_definition_shape() {
     let (_dir, root) = temp_root();
     let mut state = watching(&root);
 
-    let registered = state.handle_request(
-        &[
-            json!("trigger"),
-            json!(root),
-            json!("build"),
-            json!("*.rs"),
-            json!("--"),
-            json!("echo"),
-            json!("ok"),
-        ],
-        "/tmp/sock",
-    );
+    let registered = state.handle_request(&[
+        json!("trigger"),
+        json!(root),
+        json!("build"),
+        json!("*.rs"),
+        json!("--"),
+        json!("echo"),
+        json!("ok"),
+    ]);
     assert_eq!(registered[0]["triggerid"], "build");
     assert_eq!(registered[0]["disposition"], "created");
 
-    let listed = state.handle_request(&[json!("trigger-list"), json!(root)], "/tmp/sock");
+    let listed = state.handle_request(&[json!("trigger-list"), json!(root)]);
     let trigger = &listed[0]["triggers"][0];
     assert_eq!(trigger["name"], "build");
     assert_eq!(trigger["append_files"], true);
@@ -163,35 +126,6 @@ fn legacy_trigger_syntax_is_normalized_to_the_expected_definition_shape() {
 }
 
 #[test]
-fn restored_trigger_executes_for_new_changes_after_restart() {
-    let (_dir, root) = temp_root();
-    let (_state_dir, state_dir) = temp_root();
-    let output = root.join("trigger-output.txt");
-    let statefile = state_dir.join("state.json");
-
-    let mut initial = ProtocolState::with_statefile(Some(statefile.clone()));
-    let _ = initial.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
-    register_trigger(
-        &mut initial,
-        &root,
-        recording_trigger_matching(
-            "record-restored",
-            &record_command(&root, &output),
-            json!(["suffix", "txt"]),
-        ),
-    );
-
-    let (mut restored, warnings) = ProtocolState::restore_from_statefile(Some(statefile)).unwrap();
-    assert_eq!(warnings, [] as [std::string::String; 0]);
-
-    let changed = root.join("after-restart.txt");
-    std::fs::write(&changed, b"hello\n").unwrap();
-    apply(&mut restored, &root, [(&changed, FileChangeKind::Create)]);
-
-    wait_for_output(&mut restored, &output, "after-restart.txt");
-}
-
-#[test]
 fn watch_deletion_clears_triggers_for_rewatched_roots() {
     let (_dir, root) = temp_root();
     let mut state = watching(&root);
@@ -201,10 +135,10 @@ fn watch_deletion_clears_triggers_for_rewatched_roots() {
         json!({"name":"build","command":["echo","ok"]}),
     );
 
-    let _ = state.handle_request(&[json!("watch-del"), json!(root)], "/tmp/sock");
-    let _ = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+    let _ = state.handle_request(&[json!("watch-del"), json!(root)]);
+    let _ = state.handle_request(&[json!("watch"), json!(root)]);
 
-    let listed = state.handle_request(&[json!("trigger-list"), json!(root)], "/tmp/sock");
+    let listed = state.handle_request(&[json!("trigger-list"), json!(root)]);
     assert_eq!(listed[0]["triggers"], json!([]));
 }
 
@@ -263,43 +197,17 @@ fn replacing_trigger_re_evaluates_the_whole_tree() {
 }
 
 #[test]
-fn trigger_executes_for_matching_changes_without_cpp_delegate() {
-    let (_dir, root) = temp_root();
-    let output = root.join("trigger-output.txt");
-    let mut state = watching(&root);
-
-    let registered = register_trigger(
-        &mut state,
-        &root,
-        recording_trigger_matching(
-            "record-live",
-            &record_command(&root, &output),
-            json!(["suffix", "rs"]),
-        ),
-    );
-    assert_eq!(registered["disposition"], "created");
-
-    let changed = root.join("src/lib.rs");
-    std::fs::create_dir_all(changed.parent().unwrap()).unwrap();
-    std::fs::write(&changed, b"fn main() {}\n").unwrap();
-    apply(&mut state, &root, [(&changed, FileChangeKind::Create)]);
-
-    let contents = wait_for_output(&mut state, &output, "src/lib.rs");
-    assert!(
-        contents.contains("WATCHMAN_FILES_OVERFLOW=\n"),
-        "{contents}"
-    );
-}
-
-#[test]
 fn trigger_sets_contract_env_and_relative_root_chdir() {
-    let _state = process_state();
-    let _sock = EnvVarGuard::set("WATCHMAN_SOCK", "/tmp/sock");
+    let _state = env_lock();
+    // The child must get the daemon's own socket name, not whatever the
+    // daemon's environment already held.
+    let _inherited = EnvVarGuard::set("WATCHMAN_SOCK", "/inherited/watchman.sock");
 
     let (_dir, root) = temp_root();
     std::fs::create_dir_all(root.join("sub1/sub2")).unwrap();
     let output = root.join("trigger-output.txt");
-    let mut state = watching(&root);
+    let sockname = root.join("daemon.sock");
+    let mut state = watching_at(&root, sockname.to_str().unwrap());
     register_trigger(
         &mut state,
         &root,
@@ -331,7 +239,7 @@ fn trigger_sets_contract_env_and_relative_root_chdir() {
     for expected in [
         format!("cwd={expected_cwd}"),
         format!("WATCHMAN_ROOT={}", root.display()),
-        "WATCHMAN_SOCK=/tmp/sock".to_string(),
+        format!("WATCHMAN_SOCK={}", sockname.display()),
         "WATCHMAN_TRIGGER=contract-env".to_string(),
         format!("WATCHMAN_RELATIVE_ROOT={}", root.join("sub1").display()),
     ] {
@@ -340,6 +248,95 @@ fn trigger_sets_contract_env_and_relative_root_chdir() {
             "missing {expected}: {contents}"
         );
     }
+}
+
+#[test]
+fn trigger_registration_rejects_a_relative_root_above_the_root() {
+    let (_dir, root) = temp_root();
+    let mut state = watching(&root);
+    let response = register_trigger(
+        &mut state,
+        &root,
+        json!({"name": "escaping", "command": ["cat"], "relative_root": "a/../.."}),
+    );
+    let error = response["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("'relative_root' must not climb above the root"),
+        "{response}"
+    );
+    let listed = state.handle_request(&[json!("trigger-list"), json!(root)]);
+    assert_eq!(listed[0]["triggers"], json!([]));
+}
+
+/// A cookie synchronization that a client's request waits on drains the
+/// watcher; the change it observed must still reach the trigger.
+#[test]
+fn a_change_first_observed_by_a_client_sync_still_runs_the_trigger() {
+    let (_dir, root) = temp_root();
+    let output = root.join("trigger-output.txt");
+    let mut state = watching(&root);
+    register_trigger(
+        &mut state,
+        &root,
+        recording_trigger("sync-first", &record_command(&root, &output)),
+    );
+
+    std::fs::write(root.join("synced.txt"), b"x\n").unwrap();
+    let clock = state.handle_request(&[json!("clock"), json!(root), json!({"sync_timeout": 5000})]);
+    assert!(clock[0].get("error").is_none(), "{clock:?}");
+
+    wait_for_output(&mut state, &output, "synced.txt");
+}
+
+#[test]
+fn a_trigger_that_fails_does_not_stop_the_triggers_after_it() {
+    let (_dir, root) = temp_root();
+    let output = root.join("trigger-output.txt");
+    let mut state = watching(&root);
+    // Triggers run in name order; the first one's query is invalid.
+    register_trigger(
+        &mut state,
+        &root,
+        json!({"name": "a-broken", "command": ["cat"], "expression": ["no-such-term"]}),
+    );
+    register_trigger(
+        &mut state,
+        &root,
+        recording_trigger("z-working", &record_command(&root, &output)),
+    );
+
+    let changed = root.join("new.txt");
+    std::fs::write(&changed, b"x\n").unwrap();
+    apply(&mut state, &root, [(&changed, FileChangeKind::Create)]);
+
+    let mut reported = Vec::new();
+    wait_until("the working trigger's output", || {
+        reported.extend(state.poll_runtime_activity());
+        std::fs::read_to_string(&output).is_ok_and(|contents| contents.contains("new.txt"))
+    });
+    assert!(
+        reported.iter().any(|error| error.contains("a-broken")),
+        "{reported:?}"
+    );
+}
+
+#[test]
+fn trigger_registration_reports_max_files_stdin_before_redirect_errors() {
+    let (_dir, root) = temp_root();
+    let mut state = watching(&root);
+    let response = register_trigger(
+        &mut state,
+        &root,
+        json!({
+            "name": "both-invalid",
+            "command": ["cat"],
+            "max_files_stdin": -1,
+            "stdout": "out",
+            "stderr": "err",
+        }),
+    );
+    let error = response["error"].as_str().unwrap_or_default();
+    assert!(error.contains("max_files_stdin must be >= 0"), "{response}");
 }
 
 #[test]
@@ -386,11 +383,7 @@ fn trigger_max_files_stdin_applies_to_structured_payload_and_sets_overflow() {
         contents.contains("WATCHMAN_FILES_OVERFLOW=true"),
         "{contents}"
     );
-    let len = payload.unwrap().as_array().unwrap().len();
-    assert!(
-        len > 0 && len <= 2,
-        "stdin payload length out of range: {len}"
-    );
+    assert_eq!(payload.unwrap().as_array().unwrap().len(), 2);
 }
 
 // Trigger input is delivered to the child process as raw bytes: `NAME_PER_LINE`
@@ -518,10 +511,7 @@ fn trigger_command_failure_is_non_fatal_for_watched_root() {
     apply(&mut state, &root, [(&changed, FileChangeKind::Create)]);
     wait_for_output(&mut state, &ran, "ran");
 
-    let queried = state.handle_request(
-        &[json!("query"), json!(root), json!({"fields": ["name"]})],
-        "/tmp/sock",
-    );
+    let queried = state.handle_request(&[json!("query"), json!(root), json!({"fields": ["name"]})]);
     assert!(
         queried[0]["files"]
             .as_array()
@@ -623,21 +613,20 @@ fn trigger_argument_overflow_keeps_work_for_a_smaller_retry() {
     );
 
     apply(&mut state, &root, [(&batch, FileChangeKind::Modify)]);
-    for _ in 0..3 {
-        let _ = state.poll_runtime_activity();
-    }
-    assert!(
-        !output.exists(),
-        "the oversized argument vector must not run"
-    );
-
     // The batch leaves the watched tree via a single rename to a sibling that
     // is outside the watch root. Deleting thousands of files in place would
     // emit a per-file FSEvents storm, which is irrelevant to this retry
     // contract and dominates the test runtime.
     std::fs::rename(&batch, gone.join("batch")).unwrap();
     apply(&mut state, &root, [(&batch, FileChangeKind::Delete)]);
-    wait_for_output(&mut state, &output, "keep-0.txt");
+    let contents = wait_for_output(&mut state, &output, "keep-0.txt");
+    assert_eq!(
+        contents.lines().count(),
+        1,
+        "only the retry may have run, never the oversized batch: {} bytes",
+        contents.len()
+    );
+    assert!(!contents.contains("batch"), "{} bytes", contents.len());
 }
 
 #[cfg(unix)]
@@ -678,15 +667,13 @@ fn trigger_stdin_backpressure_does_not_block_other_requests() {
     // The marker is the readiness signal that the child is running and has
     // stopped reading stdin (it sleeps without draining the pipe).
     wait_for_output(&mut state, &runs, "fail\n");
-    let response = state.handle_request(&[json!("get-pid")], "/tmp/sock");
+    let response = state.handle_request(&[json!("get-pid")]);
     assert!(response[0]["pid"].is_number());
     assert!(
         !std::fs::read_to_string(&runs).unwrap().contains("exited"),
         "a child that stops reading stdin must not block another request"
     );
 
-    // Once the failed child has exited, the retained work must not respawn on
-    // its own.
     wait_for_output(&mut state, &runs, "fail exited\n");
     for _ in 0..5 {
         assert_eq!(
@@ -749,6 +736,10 @@ fn non_matching_changes_advance_since_without_spawning_command() {
         "the non-matching change must not have run the command: {contents}"
     );
     assert!(!contents.contains("not-rust.txt"), "{contents}");
+    assert!(
+        contents.contains("WATCHMAN_FILES_OVERFLOW=\n"),
+        "{contents}"
+    );
 }
 
 #[test]
@@ -841,138 +832,6 @@ fn running_trigger_completes_before_accumulated_matching_work_runs() {
     );
 }
 
-/// Local saved-state storage for requests that must miss.
-fn saved_state_query(cache_dir: &Path, storage: &str, project: &str) -> Value {
-    json!({
-        "fields": ["name"],
-        "since": {
-            "scm": {
-                "mergebase-with": "main",
-                "saved-state": {
-                    "storage": storage,
-                    "config": {"project": project, "local-storage-path": cache_dir}
-                }
-            }
-        }
-    })
-}
-
-#[test]
-fn subscription_reports_saved_state_miss_in_ack_and_initial_result() {
-    let (_dir, root) = temp_root();
-    let (_cache_dir, cache_dir) = temp_root();
-    init_git_repo(&root);
-    let mut state = watching(&root);
-
-    let subscribed = state.handle_request(
-        &[
-            json!("subscribe"),
-            json!(root),
-            json!("saved_state_sub"),
-            saved_state_query(&cache_dir, "local", "demo"),
-        ],
-        "/tmp/sock",
-    );
-    assert_eq!(subscribed.len(), 2);
-    for envelope in &subscribed {
-        assert_eq!(
-            envelope["saved-state-info"]["error"],
-            "No suitable saved state found"
-        );
-    }
-}
-
-#[test]
-fn saved_state_requests_preserve_existing_validation_errors() {
-    let (_dir, root) = temp_root();
-    let (_cache_dir, cache_dir) = temp_root();
-    init_git_repo(&root);
-    let mut state = watching(&root);
-    let error = |state: &mut ProtocolState, query: Value| {
-        state.handle_request(&[json!("query"), json!(root), query], "/tmp/sock")[0]["error"].clone()
-    };
-
-    assert_eq!(
-        error(&mut state, saved_state_query(&cache_dir, "foo", "demo")),
-        "invalid storage type 'foo'"
-    );
-
-    let mut missing_path = saved_state_query(&cache_dir, "local", "demo");
-    missing_path["since"]["scm"]["saved-state"]["config"]
-        .as_object_mut()
-        .unwrap()
-        .remove("local-storage-path");
-    assert_eq!(
-        error(&mut state, missing_path),
-        "'local-storage-path' must be present in saved state config"
-    );
-
-    let mut fail_if_missing = saved_state_query(&cache_dir, "local", "demo");
-    fail_if_missing["fail_if_no_saved_state"] = json!(true);
-    assert_eq!(
-        error(&mut state, fail_if_missing),
-        "watchman::QueryExecError: query failed: The merge base changed but no corresponding saved state was found for the new merge base. fail_if_no_saved_state was set in the query so treating this as an error"
-    );
-
-    assert_eq!(
-        error(
-            &mut state,
-            saved_state_query(&cache_dir, "local", "../outside")
-        ),
-        "'project' must be a relative path"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn configured_delegate_replays_restored_watches_and_triggers() {
-    let (_dir, root) = temp_root();
-    let (_state_dir, state_dir) = temp_root();
-    let statefile = state_dir.join("state.json");
-    let socket_path = state_dir.join("sock");
-
-    let mut initial = ProtocolState::with_statefile(Some(statefile.clone()));
-    let _ = initial.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
-    let trigger = json!({"name":"persisted","command":["echo","ok"]});
-    register_trigger(&mut initial, &root, trigger.clone());
-
-    let (mut restored, warnings) = ProtocolState::restore_from_statefile(Some(statefile)).unwrap();
-    assert_eq!(warnings, [] as [std::string::String; 0]);
-
-    let delegate = CppDelegate::for_rust_daemon(&socket_path, None, None, None);
-    let requests = capture_delegate_requests(&socket_path.with_file_name("sock.cpp"), 3);
-    restored.configure_cpp_delegate(delegate).unwrap();
-    let requests = requests.join().unwrap();
-
-    assert_eq!(requests[0], vec![json!("watch-del-all")]);
-    assert_eq!(requests[1], vec![json!("watch-project"), json!(root)]);
-    assert_eq!(requests[2], vec![json!("trigger"), json!(root), trigger]);
-}
-
-#[cfg(unix)]
-#[test]
-fn trigger_registration_resyncs_cpp_delegate_with_current_definitions() {
-    let (_dir, root) = temp_root();
-    let (_socket_dir, socket_dir) = temp_root();
-    let socket_path = socket_dir.join("sock");
-    let mut state = watching(&root);
-
-    let delegate = CppDelegate::for_rust_daemon(&socket_path, None, None, None);
-    let requests = capture_delegate_requests(&socket_path.with_file_name("sock.cpp"), 5);
-    state.configure_cpp_delegate(delegate).unwrap();
-
-    let trigger = json!({"name":"live","command":["echo","ok"]});
-    let registered = register_trigger(&mut state, &root, trigger.clone());
-    assert_eq!(registered["disposition"], "created");
-
-    let requests = requests.join().unwrap();
-    assert_eq!(requests[0], vec![json!("watch-del-all")]);
-    assert_eq!(requests[1], vec![json!("watch-project"), json!(root)]);
-    assert_eq!(requests[2], vec![json!("watch-del-all")]);
-    assert_eq!(requests[3], vec![json!("watch-project"), json!(root)]);
-    assert_eq!(requests[4], vec![json!("trigger"), json!(root), trigger]);
-}
-
 /// A spawnable trigger `command` array recording like `record-trigger.sh`.
 /// On Unix the generated script runs directly; hosts without a POSIX shell
 /// register the `wtrig-helper` binary, which replays the same contract.
@@ -1014,7 +873,6 @@ fn stdin_mode_command(root: &Path, mode: &Path, runs: &Path, output: &Path) -> V
     vec![script.to_string_lossy().into_owned()]
 }
 
-/// `sleepy-trigger.sh` equivalent for the overlap-replace test.
 fn sleepy_command(root: &Path, output: &Path) -> Vec<String> {
     #[cfg(unix)]
     {
@@ -1056,33 +914,4 @@ fn write_capture_script(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         ),
     );
     (script, stdin_out, args_out)
-}
-
-#[cfg(unix)]
-fn capture_delegate_requests(
-    socket_path: &Path,
-    expected_connections: usize,
-) -> thread::JoinHandle<Vec<Vec<Value>>> {
-    let listener = UnixListener::bind(socket_path).unwrap();
-    thread::spawn(move || {
-        let mut requests = Vec::new();
-        while requests.len() < expected_connections {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            loop {
-                let mut byte = [0; 1];
-                let read = stream.read(&mut byte).unwrap();
-                if read == 0 || byte[0] == b'\n' {
-                    break;
-                }
-                request.push(byte[0]);
-            }
-            if request.is_empty() {
-                continue;
-            }
-            requests.push(serde_json::from_slice(&request).unwrap());
-            stream.write_all(b"{\"version\":\"<version>\"}\n").unwrap();
-        }
-        requests
-    })
 }

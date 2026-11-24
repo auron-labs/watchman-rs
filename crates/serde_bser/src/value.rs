@@ -89,7 +89,6 @@ impl TryFrom<usize> for Value {
 }
 
 impl<'de> Deserialize<'de> for Value {
-    #[inline]
     fn deserialize<D>(deserializer: D) -> Result<Value, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -103,32 +102,26 @@ impl<'de> Deserialize<'de> for Value {
                 formatter.write_str("any valid BSER value")
             }
 
-            #[inline]
             fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
                 Ok(Value::Bool(value))
             }
 
-            #[inline]
             fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
                 Ok(Value::Integer(value))
             }
 
-            #[inline]
             fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
                 Ok(Value::Real(value))
             }
 
-            #[inline]
             fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E> {
                 Ok(Value::ByteString(value.to_vec().into()))
             }
 
-            #[inline]
             fn visit_byte_buf<E>(self, value: Vec<u8>) -> Result<Self::Value, E> {
                 Ok(Value::ByteString(value.into()))
             }
 
-            #[inline]
             fn visit_str<E>(self, value: &str) -> Result<Value, E>
             where
                 E: serde::de::Error,
@@ -136,12 +129,10 @@ impl<'de> Deserialize<'de> for Value {
                 self.visit_string(String::from(value))
             }
 
-            #[inline]
             fn visit_string<E>(self, value: String) -> Result<Value, E> {
                 Ok(Value::Utf8String(value))
             }
 
-            #[inline]
             fn visit_some<D>(self, deserializer: D) -> Result<Value, D::Error>
             where
                 D: serde::Deserializer<'de>,
@@ -149,17 +140,14 @@ impl<'de> Deserialize<'de> for Value {
                 Deserialize::deserialize(deserializer)
             }
 
-            #[inline]
             fn visit_none<E>(self) -> Result<Value, E> {
                 Ok(Value::Null)
             }
 
-            #[inline]
             fn visit_unit<E>(self) -> Result<Value, E> {
                 Ok(Value::Null)
             }
 
-            #[inline]
             fn visit_seq<V>(self, mut visitor: V) -> Result<Value, V::Error>
             where
                 V: SeqAccess<'de>,
@@ -190,7 +178,6 @@ impl<'de> Deserialize<'de> for Value {
 }
 
 impl Serialize for Value {
-    #[inline]
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: ::serde::Serializer,
@@ -201,17 +188,9 @@ impl Serialize for Value {
             Value::Integer(n) => serializer.serialize_i64(n),
             Value::Real(n) => serializer.serialize_f64(n),
             Value::Utf8String(ref s) => serializer.serialize_str(s),
-            Value::ByteString(ref b) => serializer.serialize_bytes(b.as_bytes()),
+            Value::ByteString(ref b) => b.serialize(serializer),
             Value::Array(ref v) => v.serialize(serializer),
-            Value::Object(ref m) => {
-                use serde::ser::SerializeMap;
-                let mut map = serializer.serialize_map(Some(m.len()))?;
-                for (k, v) in m {
-                    map.serialize_key(k)?;
-                    map.serialize_value(v)?;
-                }
-                map.end()
-            }
+            Value::Object(ref m) => serializer.collect_map(m),
         }
     }
 }

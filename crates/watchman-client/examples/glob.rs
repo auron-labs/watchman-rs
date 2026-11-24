@@ -9,7 +9,6 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use serde::Deserialize;
 use watchman_client::prelude::*;
 
 /// Perform a glob query for a path, using watchman

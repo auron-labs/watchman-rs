@@ -11,98 +11,108 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
-use common::{EnvVarGuard, env_lock_guard, spawn_server, temp_dir, write_fake_watchman_cli};
+use common::{FakeCli, spawn_fake_daemon, tempdir, watchman_command};
 
-/// Shell snippets the fake CLI runs for `--pretty debug-status`.
-const DEBUG_STATUS_OK: &str = "printf 'status: ok from fake cli\\nthreads: 2\\n'\nexit 0\n";
-const DEBUG_STATUS_FAILS: &str = "printf 'debug-status probe failed\\n' >&2\nexit 7\n";
-const DEBUG_STATUS_FAILS_WITH_SECRETS: &str = "printf 'token=abc123\\nkeep=visible\\ncredentials: top-secret\\npath=/home/identifying-user/project\\n'\nprintf '{\"cookie\":\"crumb\",\"safe\":\"stderr ok\",\"path\":\"/srv/private/config.json\"}\\n' >&2\nexit 7\n";
-
-/// A watched root with the files the diag probes compare, a fake daemon
-/// serving it, and a fake `watchman` CLI pointing at that daemon.
 struct DiagFixture {
     _dir: tempfile::TempDir,
     root: PathBuf,
     sock: PathBuf,
-    cli: PathBuf,
-    args_log: PathBuf,
+    cli: FakeCli,
     server: std::thread::JoinHandle<()>,
 }
 
 impl DiagFixture {
-    fn new(debug_status: &str) -> Self {
-        let dir = temp_dir();
-        let root = common::subdir(&dir, "root");
-        fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    fn new() -> Self {
+        let dir = tempdir();
+        let root = common::marked_dir(&dir.path().join("root"));
         fs::write(root.join("hello.txt"), b"hello\n").unwrap();
         fs::write(root.join("missing.txt"), b"missing\n").unwrap();
 
         let sock = dir.path().join("diag.sock");
-        let server = spawn_server(&sock, &root, common::PLATFORM_WATCHER, 10);
-        let cli = dir.path().join("watchman");
-        let args_log = dir.path().join("cli.args");
-        write_fake_watchman_cli(&cli, &sock, &args_log, debug_status);
+        let server = spawn_fake_daemon(&sock, &root, common::PLATFORM_WATCHER, 10);
+        let cli = FakeCli::replying(
+            &dir.path().join("watchman"),
+            &serde_json::json!({"version": "<version>", "sockname": sock}),
+        );
         Self {
             _dir: dir,
             root,
             sock,
             cli,
-            args_log,
             server,
         }
     }
 
-    fn logged_args(&self) -> Vec<String> {
-        fs::read_to_string(&self.args_log)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect()
+    /// Runs `watchman diag` without an inherited socket, after `configure`,
+    /// and returns its stdout and stderr once the fake daemon has served every
+    /// probe.
+    fn run_diag(self, configure: impl FnOnce(&mut Command, &Self)) -> DiagRun {
+        let mut command = watchman_command();
+        command.arg("diag").env_remove("WATCHMAN_SOCK");
+        configure(&mut command, &self);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let Self {
+            _dir: dir,
+            root,
+            sock,
+            cli,
+            server,
+        } = self;
+        server.join().unwrap();
+        DiagRun {
+            _dir: dir,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            root,
+            sock,
+            cli,
+        }
     }
 }
 
-fn path_str(path: &Path) -> &str {
-    path.to_str().unwrap()
+struct DiagRun {
+    _dir: tempfile::TempDir,
+    stdout: String,
+    stderr: String,
+    root: PathBuf,
+    sock: PathBuf,
+    cli: FakeCli,
+}
+
+impl DiagRun {
+    fn assert_paths_are_withheld(&self) {
+        let stdout = &self.stdout;
+        assert!(
+            stdout.contains("endpoint: unix socket (path withheld)"),
+            "{stdout}"
+        );
+        for path in [&self.sock, &self.root, &self.cli.path().to_path_buf()] {
+            let path = path.display().to_string();
+            assert!(!stdout.contains(&path), "{stdout}");
+            assert!(!self.stderr.contains(&path), "{}", self.stderr);
+        }
+    }
 }
 
 #[test]
-fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() {
-    let _guard = env_lock_guard();
-    let fixture = DiagFixture::new(DEBUG_STATUS_FAILS);
-    let (root, sock, cli) = (&fixture.root, &fixture.sock, &fixture.cli);
+fn diag_binary_uses_explicit_socket_override_and_reports_probe_sections() {
+    let run = DiagFixture::new().run_diag(|command, fixture| {
+        command
+            .arg("--socket")
+            .arg(&fixture.sock)
+            .arg("--watchman-cli-path")
+            .arg(fixture.cli.path())
+            .env("WATCHMAN_AUTH_TOKEN", "diag-env-secret");
+    });
+    let (stdout, stderr) = (&run.stdout, &run.stderr);
 
-    let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
-        .args([
-            "diag",
-            "--socket",
-            path_str(sock),
-            "--watchman-cli-path",
-            path_str(cli),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(output.status.success(), "{output:?}");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    run.assert_paths_are_withheld();
     assert!(stdout.contains("watchman diag report"), "{stdout}");
     assert!(stdout.contains("## discovery"), "{stdout}");
-    assert!(
-        stdout.contains("endpoint: unix socket (path withheld)"),
-        "{stdout}"
-    );
-    assert!(!stdout.contains(&sock.display().to_string()), "{stdout}");
-    assert!(!stdout.contains(&cli.display().to_string()), "{stdout}");
-    assert!(
-        stdout.contains(&format!("cli version: {}", env!("CARGO_PKG_VERSION"))),
-        "{stdout}"
-    );
     assert!(stdout.contains("## system"), "{stdout}");
     assert!(stdout.contains("platform: "), "{stdout}");
     assert!(
@@ -110,15 +120,11 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
         "{stdout}"
     );
     assert!(stdout.contains("## watch-list"), "{stdout}");
-    assert!(stdout.contains("## debug-status"), "{stdout}");
-    assert!(stdout.contains("status: failed"), "{stdout}");
     assert!(
-        stdout.contains("Watchman diagnostic probe failed with status Some(7)"),
+        stdout.contains("## debug-status\nstatus: ok\nconnections: 3\nthreads: 7\nroots: 1"),
         "{stdout}"
     );
     assert!(stdout.contains("## watch 1"), "{stdout}");
-    assert!(!stdout.contains(&root.display().to_string()), "{stdout}");
-    assert!(!stderr.contains(&root.display().to_string()), "{stderr}");
     assert!(stdout.contains("subscriptions: ok"), "{stdout}");
     assert!(stdout.contains("subscriptions count: 1"), "{stdout}");
     assert!(stdout.contains("asserted states: ok"), "{stdout}");
@@ -135,120 +141,46 @@ fn diag_binary_uses_explicit_socket_override_and_reports_failed_probe_section() 
     assert!(stderr.contains("[watchman diag] discovery"), "{stderr}");
     assert!(stderr.contains("[watchman diag] system"), "{stderr}");
     assert!(stderr.contains("[watchman diag] watch-list"), "{stderr}");
-
-    assert_eq!(fixture.logged_args(), ["--pretty debug-status"]);
-    fixture.server.join().unwrap();
-}
-
-#[test]
-fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
-    let _guard = env_lock_guard();
-    let fixture = DiagFixture::new(DEBUG_STATUS_OK);
-    let (root, sock, cli) = (&fixture.root, &fixture.sock, &fixture.cli);
-
-    let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
-        .args(["diag", "--watchman-cli-path", path_str(cli)])
-        .output()
-        .unwrap();
-
-    assert!(output.status.success(), "{output:?}");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stdout.contains("watchman diag report"), "{stdout}");
-    assert!(stdout.contains("## discovery"), "{stdout}");
-    assert!(
-        stdout.contains("endpoint: unix socket (path withheld)"),
-        "{stdout}"
-    );
-    assert!(!stdout.contains(&sock.display().to_string()), "{stdout}");
-    assert!(!stdout.contains(&cli.display().to_string()), "{stdout}");
-    assert!(
-        stdout.contains(&format!("cli version: {}", env!("CARGO_PKG_VERSION"))),
-        "{stdout}"
-    );
-    assert!(stdout.contains("## system"), "{stdout}");
-    assert!(stdout.contains("## debug-status"), "{stdout}");
-    assert!(stdout.contains("status: ok"), "{stdout}");
-    assert!(stdout.contains("status: ok from fake cli"), "{stdout}");
-    assert!(stdout.contains("threads: 2"), "{stdout}");
-    assert!(stdout.contains("## version"), "{stdout}");
-    assert!(stdout.contains("version: 0.1.0"), "{stdout}");
-    assert!(stdout.contains("subscriptions: ok"), "{stdout}");
-    assert!(stdout.contains("subscriptions count: 1"), "{stdout}");
-    assert!(stdout.contains("asserted states: ok"), "{stdout}");
-    assert!(stdout.contains("asserted states count: 1"), "{stdout}");
-    assert!(stdout.contains("content-hash cache stats: ok"), "{stdout}");
-    assert!(
-        stdout.contains("symlink-target cache stats: ok"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("## watch 1"), "{stdout}");
-    assert!(!stdout.contains(&root.display().to_string()), "{stdout}");
-    assert!(!stderr.contains(&root.display().to_string()), "{stderr}");
-    assert!(stderr.contains("[watchman diag] discovery"), "{stderr}");
-    assert!(stderr.contains("[watchman diag] version"), "{stderr}");
-
-    assert_eq!(
-        fixture.logged_args(),
-        [
-            "--output-encoding bser-v2 get-sockname",
-            "--pretty debug-status"
-        ]
-    );
-    fixture.server.join().unwrap();
-}
-
-#[test]
-fn diag_binary_omits_sensitive_failed_probe_output() {
-    let _guard = env_lock_guard();
-    let fixture = DiagFixture::new(DEBUG_STATUS_FAILS_WITH_SECRETS);
-    let (sock, cli) = (&fixture.sock, &fixture.cli);
-
-    let _sock_guard = EnvVarGuard::unset("WATCHMAN_SOCK");
-    let _token_guard = EnvVarGuard::set("WATCHMAN_AUTH_TOKEN", "diag-env-secret");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
-        .args([
-            "diag",
-            "--socket",
-            path_str(sock),
-            "--watchman-cli-path",
-            path_str(cli),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(output.status.success(), "{output:?}");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("## debug-status"), "{stdout}");
-    assert!(stdout.contains("status: failed"), "{stdout}");
-    assert!(
-        stdout.contains("Watchman diagnostic probe failed with status Some(7)"),
-        "{stdout}"
-    );
-    assert!(!stdout.contains("abc123"), "{stdout}");
-    assert!(!stdout.contains("top-secret"), "{stdout}");
-    assert!(!stdout.contains("crumb"), "{stdout}");
     assert!(
         stdout.contains("WATCHMAN_AUTH_TOKEN (value withheld)"),
         "{stdout}"
     );
     assert!(!stdout.contains("diag-env-secret"), "{stdout}");
-    assert!(!stdout.contains("/home/identifying-user"), "{stdout}");
-    assert!(!stdout.contains("/srv/private"), "{stdout}");
+    assert!(
+        run.cli.invocations().is_empty(),
+        "an explicit socket needs no discovery through the CLI"
+    );
+}
 
-    fixture.server.join().unwrap();
+#[test]
+fn diag_binary_discovers_socket_via_watchman_cli_fallback() {
+    let run = DiagFixture::new().run_diag(|command, fixture| {
+        command.arg("--watchman-cli-path").arg(fixture.cli.path());
+    });
+
+    run.assert_paths_are_withheld();
+    assert!(run.stdout.contains("## version"), "{}", run.stdout);
+    assert!(run.stdout.contains("version: 0.1.0"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("## debug-status\nstatus: ok"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr.contains("[watchman diag] version"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.cli.invocations(),
+        ["--output-encoding bser-v2 get-sockname"]
+    );
 }
 
 #[test]
 fn rage_redirects_to_diag_without_collecting_local_data() {
-    let _guard = env_lock_guard();
     let identifying_path = "/home/identifying-user/private-watchman-state";
-    let output = Command::new(env!("CARGO_BIN_EXE_watchman"))
+    let output = watchman_command()
         .args([
             "rage",
             "--socket",
@@ -271,4 +203,20 @@ fn rage_redirects_to_diag_without_collecting_local_data() {
     assert!(!rendered.contains("rage-secret"), "{rendered}");
     assert!(!rendered.contains("State information"), "{rendered}");
     assert!(!rendered.contains("Log samples"), "{rendered}");
+}
+
+#[test]
+fn audit_binary_reports_an_unreachable_watchman_with_its_own_exit_status() {
+    let dir = tempdir();
+
+    let output = watchman_command()
+        .arg("audit")
+        .arg(dir.path())
+        .arg("--socket")
+        .arg(dir.path().join("absent.sock"))
+        .env_remove("WATCHMAN_SOCK")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
 }

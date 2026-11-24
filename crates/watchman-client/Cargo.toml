@@ -11,28 +11,31 @@ keywords = ["api-bindings", "bser", "filesystem", "watchman"]
 categories = ["api-bindings", "filesystem"]
 
 [dependencies]
-anyhow = "1.0"
 bytes = "1.9"
-futures = { version = "0.3.13", features = ["async-await"] }
+dunce = "1.0"
+futures-util = { version = "0.3", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_bser = { path = "../serde_bser", version = "0.5.0" }
 thiserror = "2.0"
-tokio = { version = "1.45", features = ["io-util", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1.45", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 
 [dev-dependencies]
+anyhow = "1.0"
 clap = { version = "4.5.7", features = ["derive"] }
+hex = "0.4"
+proptest = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1.0"
 temp-env = { version = "0.3", features = ["async_closure"] }
 tempfile = "3"
+test-support = { path = "../test-support", version = "0.0.0" }
 tokio = { version = "1.45", features = ["macros", "rt-multi-thread", "time"] }
-tokio-util = { version = "0.7", features = ["io"] }
 
 [target."cfg(unix)".dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 
 [target."cfg(windows)".dependencies]
-winapi = { version = "0.3", features = ["winerror"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

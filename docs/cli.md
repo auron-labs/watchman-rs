@@ -6,13 +6,6 @@ The `watchman` binary carries the daemon entrypoint, diagnostic subcommands, and
 
 The binary in `crates/watchman/src/main.rs` exposes diagnostic subcommands in addition to daemon startup flags:
 
-## `unison-fsmonitor`
-
-The `unison-fsmonitor` binary takes no normal command-line arguments. Unison
-finds it by executable name and sends V1 commands on stdin. Do not invoke it
-through a shell wrapper that writes stdout: its stdout is reserved for
-protocol replies, while all diagnostics use stderr.
-
 - `diag`
 - `audit`
 - `rage`
@@ -43,7 +36,7 @@ watchman -f -u /tmp/watchman.sock -o /tmp/watchman.log --log-level=0
 
 ## `watchman audit`
 
-Defined in `crates/watchman/src/audit.rs`.
+Defined in `crates/watchman/src/cli/audit.rs`.
 
 ```sh
 watchman audit /path/to/repo
@@ -64,13 +57,14 @@ watchman audit /path/to/repo
 - Resolves the target root through `watchman_client::Connector` (re-exported by the daemon crate for compatibility).
 - Connection precedence is `--socket`, then `WATCHMAN_SOCK`, then `watchman --output-encoding bser-v2 get-sockname`.
 - Skips `.watchman-cookie-*` entries when comparing filesystem state.
+- Crawls the filesystem with the daemon's own ignore rules, so `ignore_dirs` entries at any depth are left out, as are the version control directories.
 - Prints a diff between Watchman results and the filesystem.
 
 ### Exit codes
 
 - `0` — no differences were found.
 - `1` — filesystem differences were found.
-- `2` — the Watchman query failed, including timeout-style failures.
+- `2` — Watchman could not be audited: it was unreachable, the root could not be resolved, or the query failed, including timeout-style failures.
 
 ## Background logging and `debug-status`
 
@@ -97,7 +91,7 @@ example, a statefile named `watchman.log` uses `watchman.log.log`.
 | `thread_count_source` | `procfs` when the count was read, otherwise `unavailable`. No estimated fallback is used. |
 | `current_global_lock_hold_ms` | Age in milliseconds of the currently held global protocol-state lock, as a floating-point number; `0.0` when it is not held. This is not a historical maximum. |
 | `roots` | Array of active root records, described below. |
-| `clients` | The requesting session only, with `state`, `owner`, and `subscriptions`; this is not a list of all daemon connections. |
+| `clients` | The requesting session only, with `state` (always `idle`), `owner` and `subscriptions`; this is not a list of all daemon connections. |
 
 Each root record includes `path`, `cancelled` and its compatibility alias
 `canceled`, `fstype`, `watcher`, `uptime` (seconds), `crawl_status`,
@@ -123,7 +117,7 @@ snapshot and may change between requests; it is not an alpha-readiness claim.
 
 ## `watchman diag`
 
-Defined in `crates/watchman/src/diag.rs`.
+Defined in `crates/watchman/src/cli/diag.rs`.
 
 ```sh
 watchman diag
@@ -135,6 +129,12 @@ query, and failure summaries while withholding endpoint and repository paths,
 configuration and environment values, command output, and state or log file
 contents.
 
+The `debug-status` section summarizes the daemon's connection, thread and root
+counts from a `debug-status` request. The `state-log` section reports whether
+the state and log files the daemon writes beside its socket (see
+[Background logging](#background-logging-and-debug-status)) exist; it never
+reads them.
+
 ### Flags
 
 | Flag | Default | Meaning |
@@ -144,7 +144,7 @@ contents.
 
 ## `watchman rage`
 
-Defined in `crates/watchman/src/rage/mod.rs`.
+Defined in `crates/watchman/src/cli/diag.rs`.
 
 ```sh
 watchman rage
@@ -169,7 +169,7 @@ report.
   background daemon. Stop a running daemon without spawning one with
   `watchman --no-spawn shutdown-server`; set `WATCHMAN_SOCK` first for a custom
   listener.
-- If the first argument is not `audit`, `diag`, or `rage`, `watchman` falls back to the daemon startup parser in `crates/watchman/src/args.rs`.
+- A first argument of `audit`, `diag`, or `rage` runs that subcommand and takes only its own flags. Anything else is a daemon startup or a request, parsed by the one grammar in `crates/watchman/src/cli/args.rs`; `--` ends option parsing, so `watchman trigger /r name -- echo -v` registers the trigger instead of printing the version. Errors in the value of a request or daemon flag, and invalid combinations of request and daemon flags (such as `-j` with words, `--foreground` with words or client options, `--pretty` with BSER output, or conflicting listener aliases), exit with status 64 (`EX_USAGE`); other usage errors use clap's status 2, including `audit` or `rage` placed after an option. `watchman help` is sent to the daemon as a request; `--help` and `-h` print usage. `-v` and `--version` print the version.
 - In Unix compatibility request mode, socket resolution is `--sockname`, then
   `WATCHMAN_SOCK`, then the published discovery file
   `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.sockname` (or
@@ -197,3 +197,10 @@ report.
 - Stdin request mode sends the request as soon as one complete JSON array or BSER frame arrives; callers can keep stdin open while reading responses, including with `--persistent`.
 - BSER `-j` input preserves the incoming BSER framing version on stdout unless `--output-encoding` explicitly selects something else.
 - `--no-pretty` is accepted and overrides `--pretty`, forcing compact JSON output.
+
+## `unison-fsmonitor`
+
+The `unison-fsmonitor` binary takes no normal command-line arguments. Unison
+finds it by executable name and sends V1 commands on stdin. Do not invoke it
+through a shell wrapper that writes stdout: its stdout is reserved for
+protocol replies, while all diagnostics use stderr.

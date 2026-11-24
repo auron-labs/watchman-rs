@@ -12,7 +12,7 @@ async fn connector_opens_an_explicit_unix_socket() {
     let socket = dir.path().join("watchman.sock");
     let listener = tokio::net::UnixListener::bind(&socket).expect("bind test Unix socket");
 
-    let client = Connector::default()
+    let client = Connector::new()
         .endpoint(Endpoint::UnixSocket(socket))
         .connect()
         .await

@@ -8,10 +8,8 @@
 //! Platform-portable accessors for `std::fs::Metadata`/`std::fs::FileType`
 //! fields that only exist behind `std::os::unix::fs` extension traits.
 //!
-//! Method names match `std::os::unix::fs::MetadataExt` so query, view, and
-//! root code paths stay identical across platforms. On Unix every method
-//! forwards to `MetadataExt`/`FileTypeExt`. On Windows the values come from
-//! `std::os::windows::fs::MetadataExt` where an equivalent exists:
+//! On Windows the values come from `std::os::windows::fs::MetadataExt` where
+//! an equivalent exists:
 //!
 //! - `dev`/`ino` report `0` and `nlink` reports `1`: the volume serial
 //!   number, file index, and link count are only available from an open
@@ -107,15 +105,12 @@ mod imp {
             0
         }
         fn ino(&self) -> u64 {
-            // The NTFS file index needs `GetFileInformationByHandle` on an open
-            // handle; `Metadata` does not expose one on stable Rust. Report 0.
             0
         }
         fn dev(&self) -> u64 {
             0
         }
         fn nlink(&self) -> u64 {
-            // The NTFS link count is handle-derived like the file index; report 1.
             1
         }
         fn atime(&self) -> i64 {
@@ -135,73 +130,6 @@ mod imp {
         }
         fn ctime_nsec(&self) -> i64 {
             ticks_to_unix_nanos(self.creation_time())
-        }
-    }
-
-    impl PlatformFileTypeExt for FileType {
-        fn is_block_device(&self) -> bool {
-            false
-        }
-        fn is_char_device(&self) -> bool {
-            false
-        }
-        fn is_fifo(&self) -> bool {
-            false
-        }
-        fn is_socket(&self) -> bool {
-            false
-        }
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-mod imp {
-    use super::{PlatformFileTypeExt, PlatformMetadataExt};
-    use std::fs::{FileType, Metadata};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    fn since_epoch(time: std::io::Result<SystemTime>) -> Duration {
-        time.ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .unwrap_or_default()
-    }
-
-    impl PlatformMetadataExt for Metadata {
-        fn mode(&self) -> u32 {
-            0o100644
-        }
-        fn uid(&self) -> u32 {
-            0
-        }
-        fn gid(&self) -> u32 {
-            0
-        }
-        fn ino(&self) -> u64 {
-            0
-        }
-        fn dev(&self) -> u64 {
-            0
-        }
-        fn nlink(&self) -> u64 {
-            1
-        }
-        fn atime(&self) -> i64 {
-            since_epoch(self.accessed()).as_secs() as i64
-        }
-        fn atime_nsec(&self) -> i64 {
-            i64::from(since_epoch(self.accessed()).subsec_nanos())
-        }
-        fn mtime(&self) -> i64 {
-            since_epoch(self.modified()).as_secs() as i64
-        }
-        fn mtime_nsec(&self) -> i64 {
-            i64::from(since_epoch(self.modified()).subsec_nanos())
-        }
-        fn ctime(&self) -> i64 {
-            self.mtime()
-        }
-        fn ctime_nsec(&self) -> i64 {
-            self.mtime_nsec()
         }
     }
 

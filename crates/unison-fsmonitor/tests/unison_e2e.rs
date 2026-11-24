@@ -60,25 +60,22 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
     let mut child = command.spawn().expect("start Unison repeat watch");
 
     // Allow Unison to establish its initial archive before submitting the
-    // event that proves helper-driven watch mode. The bounded polling below
-    // is also the test timeout and kills the child on every exit path.
+    // event that proves helper-driven watch mode. The bounded poll below is
+    // also the test timeout and the child is stopped on every exit path.
     tokio::time::sleep(Duration::from_secs(2)).await;
     if backend == "watchman" {
         assert_watchman_backend_selected(&fixture).await;
     }
     std::fs::write(fixture.left.join("changed.txt"), b"changed").expect("write source change");
     let target = fixture.right.join("changed.txt");
-    let mut synchronized = false;
-    for _ in 0..100 {
-        if target.exists() {
-            synchronized = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let synchronized = tokio::task::spawn_blocking(move || {
+        test_support::poll_until(Duration::from_secs(10), || target.exists())
+    })
+    .await
+    .expect("synchronization poll should not panic");
     stop(&mut child).await;
     if let Some(daemon) = daemon.as_mut() {
-        stop(daemon).await;
+        fixture.daemon.stop_daemon(daemon).await;
     }
     assert!(
         synchronized,
@@ -91,12 +88,17 @@ async fn assert_watchman_backend_selected(fixture: &Fixture) {
         .left
         .canonicalize()
         .expect("canonicalize Watchman fixture root");
-    let output = Command::new(watchman_binary())
-        .args(["--no-spawn", "--output-encoding=json", "watch-list"])
-        .env("WATCHMAN_SOCK", &fixture.daemon.socket)
-        .output()
-        .await
-        .expect("query isolated Watchman daemon");
+    let output = tokio::time::timeout(
+        common::RESPONSE_TIMEOUT,
+        Command::new(watchman_binary())
+            .args(["--no-spawn", "--output-encoding=json", "watch-list"])
+            .env("WATCHMAN_SOCK", &fixture.daemon.socket)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("Watchman watch-list timed out")
+    .expect("query isolated Watchman daemon");
     assert!(
         output.status.success(),
         "Watchman backend query failed: {}",

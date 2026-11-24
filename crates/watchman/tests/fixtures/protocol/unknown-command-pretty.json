@@ -1,6 +1,6 @@
 {
   "normalized_response": {
-    "error": "watchman::CommandValidationError: failed to validate command: unknown command unknown-command",
+    "error": "unknown command unknown-command",
     "version": "<version>"
   },
   "scenario": "unknown-command-pretty"

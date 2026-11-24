@@ -130,7 +130,7 @@ pub fn decode_v2_frame(frame: &[u8]) -> IndependentBserFrame {
 }
 
 pub fn expected_normal_string_kind(capabilities: u32) -> IndependentBserStringKind {
-    if capabilities & 1 != 0 {
+    if capabilities & serde_bser::BSER_CAP_DISABLE_UNICODE != 0 {
         IndependentBserStringKind::Byte
     } else {
         IndependentBserStringKind::Utf8
@@ -138,7 +138,10 @@ pub fn expected_normal_string_kind(capabilities: u32) -> IndependentBserStringKi
 }
 
 pub fn expected_error_string_kind(capabilities: u32) -> IndependentBserStringKind {
-    if capabilities & 3 != 0 {
+    if capabilities
+        & (serde_bser::BSER_CAP_DISABLE_UNICODE | serde_bser::BSER_CAP_DISABLE_UNICODE_FOR_ERRORS)
+        != 0
+    {
         IndependentBserStringKind::Byte
     } else {
         IndependentBserStringKind::Utf8

@@ -43,6 +43,20 @@ application scenario instead forces the Rust helper's Watchman backend in both
 daemon lanes; it does not compare the native-notify backend or an upstream
 helper.
 
+The trigger tests run `wtrig_helper` (`crates/watchman/src/bin/wtrig_helper.rs`)
+as the trigger program on hosts without a POSIX shell. The package enables the
+`test-trigger-helper` feature for its own tests through a self dev-dependency,
+so the helper is built for `cargo test` and `cargo clippy --all-targets` but
+not by `cargo build`, `cargo install`, or release builds. The same dev-dependency
+enables `test-hooks`, which exposes `ProtocolState::apply_watcher_outcome` so
+integration tests can feed exact change sets into a state without a native
+watcher.
+
+Fixtures shared by several crates (temp dirs, condition waits, the environment
+lock, the scripted `watchman` CLI and the fake BSER daemon) live in the
+`crates/test-support` crate (`publish = false`, a dev-dependency only).
+Daemon-specific fixtures stay in `crates/watchman/tests/common`.
+
 The workflow also configures a Windows locked build-and-test job. Process
 suites run serially on every OS. Protocol-corpus and framing regressions run
 as part of the workspace tests, not in a duplicate job. Formatting and Clippy
@@ -80,6 +94,12 @@ The primary modern source target and explicit legacy 4.9 lane are described in
 `modern` and requires its source/build receipt; select
 `WATCHMAN_PARITY_TARGET=legacy` for the original OS-guide oracle procedures.
 
+The Python tooling under `scripts/` and `tests/compatibility-consumers/` targets
+Python 3.10, the CI lint runner's version, so it avoids `hashlib.file_digest`
+and `asyncio.timeout`. `scripts/check-release-publication-order.sh` reads the
+release workflow and GoReleaser configuration with `yq` (pinned in `mise.toml`;
+preinstalled on GitHub's Ubuntu runners).
+
 The parity harness includes a matrix for every expression and result-field name
 in the pinned [query inventory](upstream-contract/queries.inventory.json): 19
 expression result sets, all 30 fields in object and singleton rows, timestamp
@@ -91,20 +111,21 @@ query option, command, configuration key, or SDK API in the full upstream invent
 The live CLI scenario keeps stdin open for JSON and BSER v1/v2 requests. It
 requires a one-shot reply, then a persistent subscription acknowledgement,
 initial snapshot, and post-edit event before closing input. Query comparisons
-retain response errors, warnings, missing/null fields, and unexpected members;
-only file-list ordering is sorted. Required permission tests fail under root,
+sort file lists and otherwise compare the whole response, including errors,
+warnings, and missing or null fields; a scenario that needs a narrower view uses
+a named projection in `comparison_support.rs`. Required permission tests fail under root,
 and a process that exceeds the shutdown deadline fails instead of counting a
 forced kill as successful exit.
 
 To test the harness without an oracle:
 
 ```sh
-python3 tests/compatibility-consumers/test_parity_results.py
+python3 -m unittest discover -s tests/compatibility-consumers -p 'test_*.py'
 mise exec -- cargo test --locked -p watchman --test cpp_smoketest -- --test-threads=1
 ```
 
-The second command runs the Rust side of both new scenarios and comparator
-controls; ignored differential cases remain unverified. The full parity command
+The second command runs the Rust side of the query-inventory scenario and the
+comparator controls; ignored differential cases remain unverified. The full parity command
 below always executes the selected oracle and writes per-scenario results and
 input identities next to the raw log; see [the evidence gate](compatibility.md#evidence-gate).
 
@@ -115,7 +136,7 @@ See the [downstream sandbox guide](downstream-sandbox-plan.md) for Boat setup,
 project-specific integration scope, recorded results, and the separate
 qualification work still outstanding.
 
-- Many tests mutate environment variables such as `WATCHMAN_SOCK` and `WATCHMAN_RUST_EXIT_AFTER_BIND`, so follow the existing locking patterns in test helpers when adding new env-sensitive tests.
+- Many tests mutate environment variables such as `WATCHMAN_SOCK`; hold `test_support::env_lock()` and use `test_support::EnvVarGuard` when adding new env-sensitive tests.
 - If a test depends on root discovery, create a `.watchmanconfig` file in the temp root.
 - Helper protocol and native-notification coverage lives in
   `crates/unison-fsmonitor/tests`; its Watchman test creates an isolated daemon

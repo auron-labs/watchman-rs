@@ -1,10 +1,57 @@
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
-use crate::path_codec::{decode, encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode, percent_encode};
 
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
-pub const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
+const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
+
+/// Everything except alphanumerics, `-_.~` and the URI reserved characters
+/// `!*'();:@&=+$,/?#[]`, which the helper has always sent literally. The set
+/// is part of the wire format: escaping more would change every path sent.
+const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b'!')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b';')
+    .remove(b':')
+    .remove(b'@')
+    .remove(b'&')
+    .remove(b'=')
+    .remove(b'+')
+    .remove(b'$')
+    .remove(b',')
+    .remove(b'/')
+    .remove(b'?')
+    .remove(b'#')
+    .remove(b'[')
+    .remove(b']');
+
+/// Percent-encode a V1 protocol argument without assuming UTF-8.
+fn encode(bytes: &[u8]) -> String {
+    percent_encode(bytes, ESCAPED).to_string()
+}
+
+/// Decode one V1 protocol argument. Unlike `percent_decode`, a `%` that is
+/// not followed by two hex digits is an error rather than a literal.
+fn decode(value: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    let mut rest = value;
+    while let Some(percent) = rest.iter().position(|&byte| byte == b'%') {
+        match rest.get(percent + 1..percent + 3) {
+            Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                rest = &rest[percent + 3..];
+            }
+            _ => return Err(ProtocolError::InvalidEncoding),
+        }
+    }
+    Ok(percent_decode(value).collect())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -34,14 +81,15 @@ pub enum Response {
 }
 
 impl Response {
+    /// The newline-terminated protocol line for this response.
     pub fn encode(&self) -> String {
         match self {
-            Self::Version(version) => format!("VERSION {version}"),
-            Self::Ok => "OK".to_owned(),
-            Self::Changes(replica) => format!("CHANGES {}", encode(replica)),
-            Self::Recursive(path) => format!("RECURSIVE {}", encode(path)),
-            Self::Done => "DONE".to_owned(),
-            Self::Error(message) => format!("ERROR {}", encode(message.as_bytes())),
+            Self::Version(version) => format!("VERSION {version}\n"),
+            Self::Ok => "OK\n".to_owned(),
+            Self::Changes(replica) => format!("CHANGES {}\n", encode(replica)),
+            Self::Recursive(path) => format!("RECURSIVE {}\n", encode(path)),
+            Self::Done => "DONE\n".to_owned(),
+            Self::Error(message) => format!("ERROR {}\n", encode(message.as_bytes())),
         }
     }
 }
@@ -87,7 +135,6 @@ pub async fn read_line<R: AsyncBufRead + Unpin>(
     line: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>, ReadLineError> {
     loop {
-        // Room for the remaining line bytes plus the delimiter.
         let budget = (MAX_LINE_BYTES + 1 - line.len()) as u64;
         let read = (&mut *reader).take(budget).read_until(b'\n', line).await?;
         if line.last() == Some(&b'\n') {
@@ -166,7 +213,7 @@ mod tests {
         );
         assert_eq!(
             Response::Changes(b"r one".to_vec()).encode(),
-            "CHANGES r%20one"
+            "CHANGES r%20one\n"
         );
     }
 
@@ -246,7 +293,6 @@ mod tests {
             read_all(&input).await.unwrap(),
             std::slice::from_ref(&longest)
         );
-        // An unterminated final line at the limit is still a line.
         assert_eq!(read_all(&longest).await.unwrap(), [longest]);
 
         let too_long = vec![b'x'; MAX_LINE_BYTES + 1];
@@ -260,5 +306,37 @@ mod tests {
             read_all(&terminated).await,
             Err(ReadLineError::Protocol(ProtocolError::LineTooLong))
         ));
+    }
+
+    /// Bytes Unison leaves literal, listed independently of `ESCAPED`.
+    const LITERAL: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~!*'();:@&=+$,/?#[]";
+
+    #[test]
+    fn every_byte_is_literal_or_uppercase_hex_escaped() {
+        for byte in 0..=u8::MAX {
+            let expected = if LITERAL.contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            };
+            assert_eq!(encode(&[byte]), expected, "byte {byte:#04x}");
+            assert_eq!(decode(expected.as_bytes()).unwrap(), [byte]);
+        }
+    }
+
+    #[test]
+    fn decoding_accepts_lowercase_hex() {
+        assert_eq!(decode(b"a%20%25%00%ff/").unwrap(), b"a %\0\xff/");
+    }
+
+    #[test]
+    fn decoding_rejects_incomplete_and_bad_escapes() {
+        for value in [b"%".as_slice(), b"%1", b"%GG", b"ok%2", b"%41%"] {
+            assert!(
+                matches!(decode(value), Err(ProtocolError::InvalidEncoding)),
+                "{value:?}"
+            );
+        }
     }
 }

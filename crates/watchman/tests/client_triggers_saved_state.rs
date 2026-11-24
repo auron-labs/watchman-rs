@@ -22,15 +22,13 @@ use watchman::pdu::{
 };
 use watchman::protocol::ProtocolState;
 use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
-use watchman::{CanonicalPath, Connector};
 
 mod common;
 
 #[tokio::test]
 async fn trigger_register_list_and_remove() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
     let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
@@ -60,9 +58,8 @@ async fn trigger_register_list_and_remove() {
 
 #[tokio::test]
 async fn restart_preserves_trigger_registration_and_execution() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     let output = root.join("trigger-restart-output.txt");
     let script = common::write_trigger_script(&root, &output);
     let statefile = dir.path().join("state").join("state.json");
@@ -89,7 +86,8 @@ async fn restart_preserves_trigger_registration_and_execution() {
     drop(client);
     server.finished().await;
 
-    let (restored, warnings) = ProtocolState::restore_from_statefile(Some(statefile)).unwrap();
+    let (restored, warnings) =
+        ProtocolState::restore_from_statefile(Some(statefile), "/tmp/sock").unwrap();
     assert!(
         warnings.is_empty(),
         "unexpected restore warnings: {warnings:?}"
@@ -98,25 +96,16 @@ async fn restart_preserves_trigger_registration_and_execution() {
     let restored = Arc::new(Mutex::new(restored));
     let sock = dir.path().join("sock-restored");
     let server = common::spawn_shared_state_server(&sock, Arc::clone(&restored));
-    let client = Connector::new()
-        .unix_domain_socket(&sock)
-        .connect()
-        .await
-        .unwrap();
+    let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
     let watch_list = client.watch_list().await.unwrap();
     assert_eq!(watch_list.roots, vec![root.clone()]);
-
-    let resolved = client
-        .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
-        .await
-        .unwrap();
     let listed = client.list_triggers(&resolved).await.unwrap();
     assert_eq!(listed.triggers[0].name, "record-restarted");
 
     let changed = root.join("src/restarted.rs");
     fs::create_dir_all(changed.parent().unwrap()).unwrap();
     fs::write(&changed, b"pub fn restarted() {}\n").unwrap();
-    assert!(restored.lock().unwrap().apply_watcher_outcome_for_test(
+    assert!(restored.lock().unwrap().apply_watcher_outcome(
         &root,
         WatcherOutcome::ApplyEvents(vec![FileChange {
             path: changed,
@@ -131,9 +120,8 @@ async fn restart_preserves_trigger_registration_and_execution() {
 
 #[tokio::test]
 async fn saved_state_query_and_subscribe_survive_restart() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     common::init_git_repo(&root);
     let statefile = dir.path().join("state").join("state.json");
     let local_storage = common::subdir(&dir, "cache");
@@ -148,7 +136,8 @@ async fn saved_state_query_and_subscribe_survive_restart() {
     drop(client);
     server.finished().await;
 
-    let (restored, warnings) = ProtocolState::restore_from_statefile(Some(statefile)).unwrap();
+    let (restored, warnings) =
+        ProtocolState::restore_from_statefile(Some(statefile), "/tmp/sock").unwrap();
     assert!(
         warnings.is_empty(),
         "unexpected restore warnings: {warnings:?}"

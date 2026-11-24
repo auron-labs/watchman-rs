@@ -14,6 +14,10 @@ cleanup_test() {
 }
 trap cleanup_test EXIT
 export VERIFY_TEST_LOG="$temporary_dir/packaged-commands.log"
+# Variables the verifier must clear before running a packaged binary.
+export VERIFY_TEST_SCRUBBED="WATCHMAN_SOCK WATCHMAN_CPP_BINARY WATCHMAN_BINARY WATCHMAN_USE_RUST WATCHMAN_RUST_BINARY WATCHMAN_CONFIG_FILE"
+# Set them so a verifier that stops clearing one is caught by the fake binaries.
+for name in $VERIFY_TEST_SCRUBBED; do export "$name=/nonexistent"; done
 : >"$VERIFY_TEST_LOG"
 
 case "$(uname -s)" in
@@ -41,8 +45,7 @@ create_archive() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-[[ -z ${WATCHMAN_SOCK+x} && -z ${WATCHMAN_CPP_BINARY+x} && -z ${WATCHMAN_BINARY+x} ]]
-[[ -z ${WATCHMAN_USE_RUST+x} && -z ${WATCHMAN_RUST_BINARY+x} && -z ${WATCHMAN_CONFIG_FILE+x} ]]
+for name in $VERIFY_TEST_SCRUBBED; do [[ -z ${!name+x} ]]; done
 runtime_dir="$XDG_RUNTIME_DIR/watchman"
 socket="$runtime_dir/watchman-$(id -u).sock"
 statefile="${socket%.sock}.state"
@@ -103,9 +106,8 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 [[ ${UNISON_FSMONITOR_BACKEND:-} == watchman ]]
-[[ -n ${UNISON_FSMONITOR_WATCHMAN:-} && -z ${WATCHMAN_SOCK+x} ]]
-[[ -z ${WATCHMAN_CPP_BINARY+x} && -z ${WATCHMAN_BINARY+x} && -z ${WATCHMAN_USE_RUST+x} ]]
-[[ -z ${WATCHMAN_RUST_BINARY+x} && -z ${WATCHMAN_CONFIG_FILE+x} ]]
+[[ -n ${UNISON_FSMONITOR_WATCHMAN:-} ]]
+for name in $VERIFY_TEST_SCRUBBED; do [[ -z ${!name+x} ]]; done
 "$UNISON_FSMONITOR_WATCHMAN" --no-spawn get-sockname >/dev/null
 [[ ${VERIFY_TEST_HELPER_FAIL:-} != 1 ]]
 while IFS= read -r request; do
@@ -210,8 +212,6 @@ write_checksums
 printf '%064d  %s\n' 0 "$(basename "$archive")" >"$dist/checksums.txt"
 expect_failure
 
-# The validator must reject hashes that are not exactly 64 hexadecimal
-# characters and archive names that escape the release set on BSD awk too.
 archive_name=$(basename "$archive")
 archive_stem=${archive_name%.tar.gz}
 expect_rejected_checksum "a short checksum" \

@@ -6,27 +6,15 @@
  */
 
 //! Unison's version 1 filesystem-monitor protocol.
-//!
-//! The binary owns stdin/stdout; this library keeps parsing, path handling,
-//! registry ownership, and monitor state independently testable.
 
 pub mod backend;
-pub mod config;
 mod event_queue;
 #[cfg(test)]
 mod fake_backend;
 pub mod logging;
 pub mod monitor;
-pub mod notify_backend;
-pub mod path_codec;
+mod notify_backend;
 pub mod protocol;
-pub mod registry;
+mod registry;
 pub mod runtime_backend;
 pub mod watchman_backend;
-
-pub use backend::{
-    Backend, BackendEvent, BackendLimits, BackendWatch, TaggedBackendEvent, WatchRequest,
-};
-pub use config::{BackendMode, Config};
-pub use monitor::Monitor;
-pub use protocol::{Command, ProtocolError, Response};

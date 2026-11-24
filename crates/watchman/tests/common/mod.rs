@@ -9,31 +9,88 @@
 //! separately and uses a subset.
 #![allow(dead_code, unused_imports)]
 
-use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use tempfile::TempDir;
 use watchman::config::reload_global_config;
-use watchman::signals;
+
+pub use test_support::{
+    EnvVarGuard, env_lock, marked_dir, poll_until, subdir, temp_root, tempdir, wait_for_absence,
+    wait_for_path, wait_until, wait_until_for,
+};
+#[cfg(unix)]
+pub use test_support::{
+    FakeCli, connect_unix_stream, spawn_fake_daemon, wait_for_socket, write_envelope,
+    write_executable,
+};
 
 #[cfg(unix)]
 mod daemon;
-#[cfg(unix)]
-mod fake_watchman;
 #[cfg(unix)]
 mod state_server;
 
 #[cfg(unix)]
 pub use daemon::*;
 #[cfg(unix)]
-pub use fake_watchman::*;
-#[cfg(unix)]
 pub use state_server::*;
+
+/// Reads into `buf` until data arrives, retrying read timeouts until `deadline`.
+#[cfg(unix)]
+pub fn read_until_deadline(
+    stream: &mut impl std::io::Read,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<usize> {
+    loop {
+        match stream.read(buf) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && Instant::now() < deadline => {}
+            result => return result,
+        }
+    }
+}
+
+/// Reads one complete BSER frame, or `None` if the peer closed the connection
+/// before sending any byte of it. Panics on a malformed or truncated frame, or
+/// when `timeout` passes first.
+#[cfg(unix)]
+pub fn read_bser_frame(stream: &mut impl std::io::Read, timeout: Duration) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut frame = Vec::new();
+    let total_len = loop {
+        let mut byte = [0];
+        let read = read_until_deadline(stream, &mut byte, deadline)
+            .unwrap_or_else(|error| panic!("frame read should succeed: {error}"));
+        if read == 0 {
+            assert!(frame.is_empty(), "daemon closed connection mid-frame");
+            return None;
+        }
+        frame.push(byte[0]);
+        let header =
+            serde_bser::frame::FrameHeader::parse(&frame, serde_bser::frame::Limits::RESPONSE)
+                .unwrap_or_else(|error| panic!("unexpected BSER frame: {error}"));
+        if let Some(header) = header {
+            break header.total_len;
+        }
+    };
+    while frame.len() < total_len {
+        let mut chunk = vec![0; total_len - frame.len()];
+        let read = read_until_deadline(stream, &mut chunk, deadline)
+            .unwrap_or_else(|error| panic!("frame read should succeed: {error}"));
+        assert!(
+            read > 0,
+            "daemon closed connection before full frame arrived"
+        );
+        frame.extend_from_slice(&chunk[..read]);
+    }
+    Some(frame)
+}
 
 /// Watcher backend the daemon selects by default on this platform. Spelled out
 /// rather than read from `watcher::default_watcher` so a wrong default fails.
@@ -59,70 +116,18 @@ pub const CLOCK_SYNC_TIMEOUT_MS: u64 = 2_000;
 /// APFS rejects them with `EILSEQ` before any product code runs.
 pub const NON_UTF8_NAMES: bool = cfg!(not(target_os = "macos"));
 
-pub fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-pub fn env_lock_guard() -> MutexGuard<'static, ()> {
-    env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub struct EnvVarGuard {
-    key: &'static str,
-    old: Option<OsString>,
-}
-
-impl EnvVarGuard {
-    pub fn set<V: AsRef<OsStr>>(key: &'static str, value: V) -> Self {
-        let old = std::env::var_os(key);
-        unsafe { std::env::set_var(key, value) };
-        Self { key, old }
-    }
-
-    pub fn unset(key: &'static str) -> Self {
-        let old = std::env::var_os(key);
-        unsafe { std::env::remove_var(key) };
-        Self { key, old }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.old.as_ref() {
-            Some(value) => unsafe { std::env::set_var(self.key, value) },
-            None => unsafe { std::env::remove_var(self.key) },
-        }
-    }
-}
-
-/// Serializes tests that touch process-global state (environment, signals,
-/// global config, logging) and resets the signal stop/reload flags around the
-/// test. Declare it first so it is dropped last.
-pub struct ProcessState {
-    _lock: MutexGuard<'static, ()>,
-}
-
-pub fn process_state() -> ProcessState {
-    let lock = env_lock_guard();
-    signals::reset_stop_state_for_test();
-    signals::reset_reload_state_for_test();
-    ProcessState { _lock: lock }
-}
-
-impl Drop for ProcessState {
-    fn drop(&mut self) {
-        signals::reset_stop_state_for_test();
-        signals::reset_reload_state_for_test();
-    }
+/// [`temp_root`] whose root carries a `.watchmanconfig`, so it is a watchable
+/// project root.
+pub fn marked_root() -> (tempfile::TempDir, PathBuf) {
+    let (dir, root) = temp_root();
+    marked_dir(&root);
+    (dir, root)
 }
 
 /// Points the global configuration at a file (and `HOME` at a directory, or
 /// unsets it) so no user configuration is layered in. Dropping restores the
-/// environment and reloads the configuration from it. Hold a
-/// [`ProcessState`] for the guard's lifetime.
+/// environment and reloads the configuration from it. Hold [`env_lock`] for
+/// the guard's lifetime.
 pub struct GlobalConfig {
     // Field order is drop order: restore the variables before the reload.
     _config: EnvVarGuard,
@@ -165,26 +170,17 @@ impl GlobalConfig {
     }
 }
 
-/// A fresh scratch directory removed on drop. The short prefix keeps socket
-/// paths under the Unix `SUN_LEN` limit even when `TMPDIR` is long.
-pub fn temp_dir() -> TempDir {
-    TempDir::with_prefix("wm-").expect("create test directory")
-}
-
-/// A fresh scratch directory together with its canonical path. The daemon
-/// registers roots by canonical path, so fixtures must compare against it on
-/// platforms where the temp dir is reached through a symlink.
-pub fn temp_root() -> (TempDir, PathBuf) {
-    let dir = temp_dir();
-    let path = std::fs::canonicalize(dir.path()).expect("temp dir should canonicalize");
-    (dir, path)
-}
-
-/// Creates and returns the canonical path of `name` inside `dir`.
-pub fn subdir(dir: &TempDir, name: &str) -> PathBuf {
-    let path = dir.path().join(name);
-    std::fs::create_dir_all(&path).expect("create test subdirectory");
-    std::fs::canonicalize(&path).expect("canonicalize test subdirectory")
+/// Runs `f` with the global configuration loaded from `config` (and `HOME`
+/// set to `home`, or unset), then restores the environment and configuration.
+pub fn with_global_config<T>(
+    config: Option<&Path>,
+    home: Option<&Path>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let _state = env_lock();
+    let _env = GlobalConfig::select(config, home);
+    reload_global_config().expect("global config should load");
+    f()
 }
 
 #[cfg(windows)]
@@ -199,26 +195,6 @@ pub fn named_pipe_path(name: &str) -> PathBuf {
     ))
 }
 
-/// Polls `condition` every 10ms until it holds, panicking after `timeout`.
-pub fn wait_until_for(what: &str, timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if condition() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out after {timeout:?} waiting for {what}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-pub fn wait_until(what: &str, condition: impl FnMut() -> bool) {
-    wait_until_for(what, Duration::from_secs(10), condition);
-}
-
-/// [`wait_until`] for conditions that need to await (client round trips).
 pub async fn wait_until_async<Fut: Future<Output = bool>>(
     what: &str,
     mut condition: impl FnMut() -> Fut,
@@ -230,23 +206,32 @@ pub async fn wait_until_async<Fut: Future<Output = bool>>(
     }
 }
 
-pub fn wait_for_path(path: &Path) {
-    wait_until(&format!("{} to exist", path.display()), || path.exists());
-}
-
-pub fn wait_for_absence(path: &Path) {
-    wait_until(&format!("{} to be removed", path.display()), || {
-        !path.exists()
-    });
-}
-
 /// Recovers the path bytes a query rendered: valid UTF-8 is an ordinary
 /// string, anything else is the protocol's explicit byte-string value.
 pub fn rendered_path(value: &serde_json::Value) -> Option<Vec<u8>> {
     value
         .as_str()
         .map(|text| text.as_bytes().to_vec())
-        .or_else(|| watchman::protocol_value::as_byte_string(value))
+        .or_else(|| watchman::wire_value::as_byte_string(value))
+}
+
+/// Runs `command` to completion and returns its output, killing it and
+/// failing the test if it outlives `timeout`.
+pub fn output_within(command: &mut Command, timeout: Duration) -> std::process::Output {
+    use process_control::{ChildExt, Control};
+
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("command should launch")
+        .controlled_with_output()
+        .time_limit(timeout)
+        .terminate_for_timeout()
+        .wait()
+        .expect("command should be waitable")
+        .unwrap_or_else(|| panic!("{command:?} still running after {timeout:?}"))
+        .into_std_lossy()
 }
 
 pub fn watchman_command() -> Command {
@@ -260,14 +245,6 @@ pub fn isolated_runtime_env(dir: &Path) -> [EnvVarGuard; 2] {
         EnvVarGuard::set("XDG_RUNTIME_DIR", dir),
         EnvVarGuard::unset("WATCHMAN_SOCK"),
     ]
-}
-
-#[cfg(unix)]
-pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(path, contents).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Writes a trigger command into `root` that records its cwd, `WATCHMAN_*`

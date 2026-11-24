@@ -6,18 +6,18 @@
  */
 
 use crate::sync;
+use crate::view::now_unix_seconds;
 use std::io;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static POISONED_REASON: Mutex<Option<String>> = Mutex::new(None);
 
-pub fn set_poison_state(dir: &str, now: SystemTime, syscall: &str, err: &io::Error) {
+pub fn set_poison_state(dir: &str, syscall: &str, err: &io::Error) {
     let mut slot = sync::lock(&POISONED_REASON);
     if slot.is_some() {
         return;
     }
-    let timestamp = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let timestamp = now_unix_seconds();
     let message = format!(
         "A non-recoverable condition has triggered.  Watchman needs your help!\n\
 The triggering condition was at timestamp={}: {}({}) -> {}\n\
@@ -31,7 +31,7 @@ the underlying problem.  You will find more information on fixing this at\n\
         trouble_url(),
         syscall
     );
-    let _ = crate::logging::write_log(crate::logging::LogLevel::Err, &message);
+    crate::logging::write_log(crate::logging::LogLevel::Err, &message);
     *slot = Some(message);
 }
 
@@ -39,7 +39,8 @@ pub fn poisoned_reason() -> Option<String> {
     sync::lock(&POISONED_REASON).clone()
 }
 
-pub fn clear_poison_state_for_test() {
+#[cfg(test)]
+pub(crate) fn clear_poison_state_for_test() {
     *sync::lock(&POISONED_REASON) = None;
 }
 

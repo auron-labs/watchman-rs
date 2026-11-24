@@ -38,7 +38,7 @@
     "version": "4.9.0",
     "installer": "scripts/install-pinned-macos-watchman.sh",
     "build_command": "./autogen.sh && ./configure --prefix=PREFIX --enable-lenient --without-python --disable-cppclient --disable-statedir && make -j2 && make install",
-    "receipt": "repository, clean checkout revision, source directory, executable path, version, and executable SHA-256; the gate recomputes every live provenance field and digest"
+    "receipt": "repository, clean checkout revision, source directory, executable path, version, and executable SHA-256; the parity gate recomputes every live provenance field and digest with `scripts/modern-watchman-oracle.py check --target legacy`"
   },
   "supported_hosts": [
     {"os": "linux", "architecture": "x86_64", "watcher": "inotify"},
@@ -271,7 +271,8 @@
     ]
   },
   "test_configuration": {
-    "harness": "crates/watchman/tests/cpp_smoketest.rs",
+    "harness": "crates/watchman/tests/cpp_smoketest/main.rs",
+    "gate_test": "compatibility_profile_gate",
     "oracle_environment": "WATCHMAN_CPP_BIN (absolute path, required)",
     "command": "bash scripts/run-compatibility-parity.sh",
     "cargo_command": "mise exec -- cargo test --locked -p watchman --test cpp_smoketest -- --ignored --test-threads=1 --nocapture",

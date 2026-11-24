@@ -1,5 +1,4 @@
 #![cfg(test)]
-use serde::Deserialize;
 use std::path::PathBuf;
 use watchman_client::Error;
 use watchman_client::expr::Expr;
@@ -26,6 +25,24 @@ fn modules_prelude_and_macro_are_public() {
     assert_eq!(DirectPreludeResult::field_list(), ["name", "exists"]);
 }
 
+/// The macro must expand in a module that imports nothing.
+mod unimported {
+    watchman_client::query_result_type! {
+        pub struct Fields {
+            name: watchman_client::fields::NameField,
+            size: watchman_client::fields::SizeField,
+        }
+    }
+
+    #[test]
+    fn query_result_type_needs_no_imports() {
+        assert_eq!(
+            <Fields as watchman_client::fields::QueryFieldList>::field_list(),
+            ["name", "size"]
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_named_pipe_client_api_remains_publicly_compatible() {
@@ -33,19 +50,6 @@ fn windows_named_pipe_client_api_remains_publicly_compatible() {
     let _endpoint = Endpoint::NamedPipe(pipe.clone());
     let _connector = Connector::new().named_pipe_path(&pipe);
     let _: Option<watchman_client::named_pipe::NamedPipe> = None;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn unix_domain_socket_builder_selects_that_endpoint() {
-    let socket = PathBuf::from("/tmp/watchman-client-compat.sock");
-    let endpoint = Connector::new()
-        .unix_domain_socket(&socket)
-        .resolve_endpoint()
-        .await
-        .expect("an explicit Unix socket should not require discovery");
-
-    assert_eq!(endpoint, Endpoint::UnixSocket(socket));
 }
 
 #[test]

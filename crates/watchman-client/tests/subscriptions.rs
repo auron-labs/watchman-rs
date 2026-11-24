@@ -17,7 +17,7 @@ fn subscription_command_and_unilateral_response_use_public_types() {
         },
     );
     let mut encoded = Vec::new();
-    serde_bser::ser::serialize(&mut encoded, &command).expect("serialize subscribe command");
+    serde_bser::serialize(&mut encoded, &command).expect("serialize subscribe command");
     let value: serde_json::Value = serde_bser::from_slice(&encoded).expect("decode command");
 
     assert_eq!(value[0], json!("subscribe"));
@@ -26,7 +26,7 @@ fn subscription_command_and_unilateral_response_use_public_types() {
     assert_eq!(value[3]["fields"], json!(["name"]));
 
     let mut encoded_response = Vec::new();
-    serde_bser::ser::serialize(
+    serde_bser::serialize(
         &mut encoded_response,
         json!({
             "version": "1.0",
@@ -48,7 +48,7 @@ fn subscription_command_and_unilateral_response_use_public_types() {
 #[test]
 fn empty_unilateral_response_without_files_is_valid() {
     let mut encoded = Vec::new();
-    serde_bser::ser::serialize(
+    serde_bser::serialize(
         &mut encoded,
         json!({
             "version": "1.0",

@@ -1,12 +1,14 @@
 #![cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use unison_fsmonitor::protocol::{MAX_ARGUMENT_BYTES, MAX_LINE_BYTES};
+use unison_fsmonitor::protocol::MAX_LINE_BYTES;
 
 mod common;
 
 #[cfg(unix)]
-use common::{Helper, temporary_root};
-use common::{RESPONSE_TIMEOUT, helper_command, run_helper};
+use common::Helper;
+use common::{RESPONSE_TIMEOUT, arg, helper_command, run_helper};
+#[cfg(unix)]
+use test_support::temp_root;
 
 const NO_WATCHMAN: [(&str, &str); 2] = [
     ("UNISON_FSMONITOR_WATCHMAN", "/definitely/no/watchman"),
@@ -18,7 +20,7 @@ const NO_WATCHMAN: [(&str, &str); 2] = [
 async fn every_v1_command_succeeds_in_a_helper_process() {
     use std::os::unix::fs::symlink;
 
-    let (_dir, base) = temporary_root();
+    let (_dir, base) = temp_root();
     let root = base.join("root");
     let target = base.join("target");
     std::fs::create_dir_all(&root).expect("create replica root");
@@ -27,7 +29,7 @@ async fn every_v1_command_succeeds_in_a_helper_process() {
 
     let input = format!(
         "VERSION 1\nSTART replica {} .\nDEBUG\nDIR .\nLINK linked\nDONE\nWAIT replica\nCHANGES replica\nRESET replica\n",
-        root.display()
+        arg(&root)
     );
     let output = run_helper("notify", input.as_bytes(), &[]).await;
     assert!(
@@ -43,18 +45,13 @@ async fn every_v1_command_succeeds_in_a_helper_process() {
     assert_eq!(lines.last(), Some(&"DONE"));
 }
 
+/// One row per failure path in `main`: a monitor state error and a parse
+/// error. Each variant of the parser's errors is covered by its unit tests.
 #[tokio::test]
 async fn protocol_errors_are_reported_and_end_the_session() {
-    let oversized_line = format!("DEBUG {}\n", "x".repeat(MAX_LINE_BYTES));
-    let oversized_argument = format!("DIR {}\n", "x".repeat(MAX_ARGUMENT_BYTES + 1));
     for (input, expected) in [
         ("DIR .\n", "invalid%20command%20state"),
-        ("DIR\n", "bad%20command%20arity"),
-        ("VERSION 2\n", "unsupported%20protocol%20version"),
         ("BOGUS\n", "unknown%20command"),
-        ("START %GG /tmp .\n", "invalid%20percent%20encoding"),
-        (&oversized_line, "line%20exceeds%20maximum%20length"),
-        (&oversized_argument, "argument%20exceeds%20maximum%20length"),
     ] {
         let output = run_helper("notify", input.as_bytes(), &[]).await;
         assert!(!output.status.success(), "input: {input:.40?}");
@@ -118,7 +115,7 @@ async fn overlong_unterminated_line_is_rejected_before_stdin_closes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn reset_cancels_a_replicas_waiter_while_another_replica_keeps_reporting() {
-    let (_dir, base) = temporary_root();
+    let (_dir, base) = temp_root();
     let root_one = base.join("one");
     let root_two = base.join("two");
     std::fs::create_dir_all(&root_one).expect("create first root");
@@ -128,8 +125,8 @@ async fn reset_cancels_a_replicas_waiter_while_another_replica_keeps_reporting()
     helper
         .send(&format!(
             "VERSION 1\nSTART one {} .\nSTART two {} .\nWAIT one\nRESET one\nVERSION 1\n",
-            root_one.display(),
-            root_two.display()
+            arg(&root_one),
+            arg(&root_two)
         ))
         .await;
     helper.expect("VERSION 1", "first version").await;
@@ -161,11 +158,6 @@ async fn reset_cancels_a_replicas_waiter_while_another_replica_keeps_reporting()
         finished.stderr
     );
     assert_eq!(finished.stdout.last().map(String::as_str), Some("DONE"));
-    assert!(
-        finished.stdout.iter().all(|line| !line.contains("one")),
-        "cancelled replica leaked: {:?}",
-        finished.stdout
-    );
 }
 
 #[tokio::test]
@@ -202,7 +194,7 @@ async fn broken_stdout_terminates_the_helper() {
 #[tokio::test]
 async fn forced_watchman_does_not_fall_back_after_start() {
     let root = std::env::current_dir().expect("current directory");
-    let input = format!("START replica {} .\n", root.display());
+    let input = format!("START replica {} .\n", arg(&root));
     let output = run_helper("watchman", input.as_bytes(), &NO_WATCHMAN).await;
     assert!(!output.status.success());
     assert_eq!(

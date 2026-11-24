@@ -8,7 +8,6 @@
 //! This module defines the request and response PDU types used by the
 //! watchman protocol.
 
-use std::fmt;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -58,9 +57,7 @@ pub struct ClockRequestParams {
 pub struct GetConfigRequest(pub &'static str, pub PathBuf);
 
 /// An incomplete, but typed, representation of the Watchman config file,
-/// which usually lives in /etc/watchman.json. Add new fields as they're
-/// needed, and it might be worth someday exposing the serde_bser::Value
-/// directly so callers can parse it however they want.
+/// which usually lives in /etc/watchman.json.
 #[derive(Deserialize, Debug)]
 pub struct WatchmanConfig {
     pub ignore_dirs: Option<Vec<PathBuf>>,
@@ -125,15 +122,10 @@ pub enum PathGeneratorElement {
 #[derive(Serialize, Clone, Debug)]
 pub struct QueryRequest(pub &'static str, pub PathBuf, pub QueryRequestCommon);
 
-#[expect(clippy::trivially_copy_pass_by_ref)]
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-/// The server default for the cookie synchronization timeout. A request omits
-/// `sync_timeout` when it is `SyncTimeout::Default`, so this must equal the
-/// value the server assumes in that case.
-const DEFAULT_SYNC_TIMEOUT_MS: i64 = 60_000;
+/// The server default for the cookie synchronization timeout, in milliseconds.
+/// A request omits `sync_timeout` when it is `SyncTimeout::Default`, so this
+/// must equal the value the server assumes in that case.
+pub const DEFAULT_SYNC_TIMEOUT_MS: u64 = 60_000;
 
 fn duration_to_millis(duration: std::time::Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
@@ -194,7 +186,9 @@ impl From<std::time::Duration> for SyncTimeout {
 impl From<SyncTimeout> for i64 {
     fn from(val: SyncTimeout) -> Self {
         match val {
-            SyncTimeout::Default => DEFAULT_SYNC_TIMEOUT_MS,
+            SyncTimeout::Default => {
+                duration_to_millis(std::time::Duration::from_millis(DEFAULT_SYNC_TIMEOUT_MS))
+            }
             SyncTimeout::DisableCookie => 0,
             SyncTimeout::Duration(d) => duration_to_millis(d),
         }
@@ -209,9 +203,9 @@ impl From<SyncTimeout> for i64 {
 pub struct QueryRequestCommon {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glob: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub glob_noescape: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub glob_includedotfiles: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<Vec<PathGeneratorElement>>,
@@ -219,18 +213,24 @@ pub struct QueryRequestCommon {
     pub suffix: Option<Vec<PathBuf>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<Clock>,
+    /// Replaced by [`Client::query`](crate::Client::query) or
+    /// [`Client::subscribe`](crate::Client::subscribe) with the resolved
+    /// root's relative path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relative_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expression: Option<Expr>,
+    /// Replaced by [`Client::query`](crate::Client::query) or
+    /// [`Client::subscribe`](crate::Client::subscribe) with the field list of
+    /// the requested result type.
     pub fields: Vec<&'static str>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub empty_on_fresh_instance: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub omit_changed_files: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fail_if_no_saved_state: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub case_sensitive: bool,
     #[serde(skip_serializing_if = "SyncTimeout::is_default", default)]
     pub sync_timeout: SyncTimeout,
@@ -238,13 +238,13 @@ pub struct QueryRequestCommon {
     pub settle_period: Option<SettleDurationMs>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub settle_timeout: Option<SettleDurationMs>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dedup_results: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_timeout: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_include_directories: bool,
 }
 
@@ -282,16 +282,22 @@ where
 pub struct SubscribeRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<Clock>,
+    /// Replaced by [`Client::query`](crate::Client::query) or
+    /// [`Client::subscribe`](crate::Client::subscribe) with the resolved
+    /// root's relative path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relative_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expression: Option<Expr>,
+    /// Replaced by [`Client::query`](crate::Client::query) or
+    /// [`Client::subscribe`](crate::Client::subscribe) with the field list of
+    /// the requested result type.
     pub fields: Vec<&'static str>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub empty_on_fresh_instance: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub case_sensitive: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub defer_vcs: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defer: Vec<&'static str>,
@@ -323,7 +329,7 @@ pub struct SubscribeResponse {
 pub struct TriggerRequest {
     pub name: String,
     pub command: Vec<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub append_files: bool,
     #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub expression: Option<Expr>,
@@ -346,6 +352,11 @@ pub struct TriggerRequest {
     pub relative_root: Option<PathBuf>,
 }
 
+/// Wire value of a trigger's `stdin` that connects it to `/dev/null`.
+pub const TRIGGER_STDIN_DEV_NULL: &str = "/dev/null";
+/// Wire value of a trigger's `stdin` that feeds it one file name per line.
+pub const TRIGGER_STDIN_NAME_PER_LINE: &str = "NAME_PER_LINE";
+
 #[derive(Clone, Debug, Default)]
 pub enum TriggerStdinConfig {
     #[default]
@@ -361,9 +372,9 @@ impl TriggerStdinConfig {
         S: Serializer,
     {
         match this {
-            Some(Self::DevNull) => serializer.serialize_str("/dev/null"),
+            Some(Self::DevNull) => serializer.serialize_str(TRIGGER_STDIN_DEV_NULL),
             Some(Self::FieldNames(names)) => serializer.collect_seq(names.iter()),
-            Some(Self::NamePerLine) => serializer.serialize_str("NAME_PER_LINE"),
+            Some(Self::NamePerLine) => serializer.serialize_str(TRIGGER_STDIN_NAME_PER_LINE),
             None => serializer.serialize_none(),
         }
     }
@@ -488,85 +499,7 @@ pub struct SavedStateClockData {
     pub config: Option<Value>,
 }
 
-#[derive(Deserialize, Debug, Clone, PartialEq)]
-#[serde(untagged)]
-pub enum ContentSha1Hex {
-    Hash(String),
-    Error { error: String },
-    None,
-}
-
-/// Encodes the file type field returned in query results and
-/// specified in expression terms.
-///
-/// <https://facebook.github.io/watchman/docs/expr/type.html>
-///
-/// Use this in your query file struct like this:
-///
-/// ```
-/// use serde::Deserialize;
-/// use watchman_client::prelude::*;
-/// #[derive(Deserialize, Debug, Clone)]
-/// struct NameAndType {
-///     name: std::path::PathBuf,
-///     #[serde(rename = "type")]
-///     file_type: FileType,
-/// }
-/// ```
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
-#[serde(try_from = "String", into = "String")]
-pub enum FileType {
-    BlockSpecial,
-    CharSpecial,
-    Directory,
-    Regular,
-    Fifo,
-    Symlink,
-    Socket,
-    SolarisDoor,
-    Unknown,
-}
-
-impl fmt::Display for FileType {
-    fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-        f.write_str(match self {
-            Self::BlockSpecial => "b",
-            Self::CharSpecial => "c",
-            Self::Directory => "d",
-            Self::Regular => "f",
-            Self::Fifo => "p",
-            Self::Symlink => "l",
-            Self::Socket => "s",
-            Self::SolarisDoor => "D",
-            Self::Unknown => "?",
-        })
-    }
-}
-
-impl TryFrom<String> for FileType {
-    type Error = String;
-
-    fn try_from(code: String) -> Result<Self, String> {
-        Ok(match code.as_str() {
-            "b" => Self::BlockSpecial,
-            "c" => Self::CharSpecial,
-            "d" => Self::Directory,
-            "f" => Self::Regular,
-            "p" => Self::Fifo,
-            "l" => Self::Symlink,
-            "s" => Self::Socket,
-            "D" => Self::SolarisDoor,
-            "?" => Self::Unknown,
-            _ => return Err(format!("unknown Watchman file type {code:?}")),
-        })
-    }
-}
-
-impl From<FileType> for String {
-    fn from(file_type: FileType) -> Self {
-        file_type.to_string()
-    }
-}
+pub use crate::fields::{ContentSha1Hex, FileType};
 
 #[cfg(test)]
 mod tests {
@@ -575,12 +508,12 @@ mod tests {
     use serde_bser::value::Value;
 
     use super::*;
-    use crate::fields::{FileTypeField, NameField, QueryFieldList, QueryFieldName};
+    use crate::fields::{FileTypeField, NameField};
     fn convert_bser_value<T>(input: Value) -> T
     where
         T: serde::de::DeserializeOwned,
     {
-        let binary = serde_bser::ser::serialize(Vec::new(), input).unwrap();
+        let binary = serde_bser::serialize(Vec::new(), input).unwrap();
         serde_bser::from_slice(&binary).unwrap()
     }
 
@@ -617,20 +550,20 @@ mod tests {
     #[test]
     fn file_type_codes_round_trip_and_display() {
         for (code, expected) in [
-            ("b", "BlockSpecial"),
-            ("c", "CharSpecial"),
-            ("d", "Directory"),
-            ("f", "Regular"),
-            ("p", "Fifo"),
-            ("l", "Symlink"),
-            ("s", "Socket"),
-            ("D", "SolarisDoor"),
-            ("?", "Unknown"),
+            ("b", FileType::BlockSpecial),
+            ("c", FileType::CharSpecial),
+            ("d", FileType::Directory),
+            ("f", FileType::Regular),
+            ("p", FileType::Fifo),
+            ("l", FileType::Symlink),
+            ("s", FileType::Socket),
+            ("D", FileType::SolarisDoor),
+            ("?", FileType::Unknown),
         ] {
             let file_type: FileType = convert_bser_value(code.into());
-            assert_eq!(format!("{file_type:?}"), expected);
+            assert_eq!(file_type, expected);
             assert_eq!(file_type.to_string(), code);
-            let encoded = serde_bser::ser::serialize(Vec::new(), file_type).unwrap();
+            let encoded = serde_bser::serialize(Vec::new(), file_type).unwrap();
             let round_trip: String = serde_bser::from_slice(&encoded).unwrap();
             assert_eq!(round_trip, code);
         }
@@ -658,7 +591,7 @@ mod tests {
             ("name", Value::ByteString("a".into())),
             ("type", Value::ByteString("f".into())),
         ]);
-        let frame = serde_bser::ser::serialize_v1(Vec::new(), vec![row]).unwrap();
+        let frame = serde_bser::serialize_v1(Vec::new(), vec![row]).unwrap();
         let rows: Vec<NameAndType> = serde_bser::from_slice(&frame).unwrap();
         assert_eq!(file_codes(rows), [("a".to_string(), "f".to_string())]);
     }
@@ -684,7 +617,7 @@ mod tests {
 
     #[test]
     fn unknown_file_type_is_a_deserialize_error() {
-        let encoded = serde_bser::ser::serialize(Vec::new(), "x").unwrap();
+        let encoded = serde_bser::serialize(Vec::new(), "x").unwrap();
         assert!(serde_bser::from_slice::<FileType>(&encoded).is_err());
     }
 

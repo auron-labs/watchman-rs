@@ -21,7 +21,6 @@ impl DaemonDiagnostics {
         ConnectionGuard { diagnostics: self }
     }
 
-    /// Number of client handlers currently serving accepted connections.
     pub(crate) fn connections(&self) -> usize {
         self.connections.load(Ordering::Relaxed)
     }
@@ -36,7 +35,6 @@ impl DaemonDiagnostics {
             .store(0, Ordering::Release);
     }
 
-    /// Age of the currently held global protocol lock, or zero when idle.
     pub(crate) fn current_global_lock_hold_ms(&self) -> f64 {
         let started = self.current_global_lock_started_ns.load(Ordering::Acquire);
         if started == 0 {
@@ -56,7 +54,6 @@ impl Drop for ConnectionGuard<'_> {
     }
 }
 
-/// Number of threads in this process, where the OS exposes it (procfs on Linux).
 pub(crate) fn process_thread_count() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {

@@ -1,68 +1,53 @@
 #![cfg(test)]
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tempfile::TempDir;
 use tokio::sync::{Mutex, MutexGuard};
 use watchman_client::{Connector, Endpoint, Error};
 
-/// Held by each [`FakeCli`] from before its script is written until the test
-/// ends. Exec fails with ETXTBSY while any forked child still holds the
+/// Held by each [`ScriptedCli`] from before its script is written until the
+/// test ends. Exec fails with ETXTBSY while any forked child still holds the
 /// script's write descriptor, so no test may fork while another writes.
 static EXEC_SERIAL: Mutex<()> = Mutex::const_new(());
 
-/// Writes an executable that records its arguments, replays `stdout` and
-/// `stderr` byte for byte, and exits with `exit_status`. The payloads sit in
-/// sibling files so binary BSER needs no shell quoting.
-struct FakeCli {
+/// A scripted `watchman` executable (see [`test_support::FakeCli`]) in a
+/// directory of its own.
+struct ScriptedCli {
     _dir: TempDir,
     path: PathBuf,
+    script: test_support::FakeCli,
     _serial: MutexGuard<'static, ()>,
 }
 
-impl FakeCli {
+impl ScriptedCli {
     async fn new(name: &str, stdout: &[u8], stderr: &[u8], exit_status: i32) -> Self {
         let serial = EXEC_SERIAL.lock().await;
-        let dir = TempDir::with_prefix("wc-").expect("create test directory");
+        let dir = test_support::tempdir();
         let path = dir.path().join(name);
-        std::fs::write(sibling(&path, "stdout"), stdout).expect("write stdout payload");
-        std::fs::write(sibling(&path, "stderr"), stderr).expect("write stderr payload");
-        std::fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$0.args\"\ncat \"$0.stdout\"\ncat \"$0.stderr\" >&2\nexit {exit_status}\n"
-            ),
-        )
-        .expect("write discovery executable");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make discovery executable executable");
+        let script = test_support::FakeCli::write(&path, stdout, stderr, exit_status);
         Self {
             _dir: dir,
             path,
+            script,
             _serial: serial,
         }
     }
 
     async fn replying(name: &str, response: serde_json::Value) -> Self {
-        let payload = serde_bser::ser::serialize(Vec::new(), response).expect("serialize response");
+        let payload = serde_bser::serialize(Vec::new(), response).expect("serialize response");
         Self::new(name, &payload, &[], 0).await
     }
 
     fn recorded_args(&self) -> String {
-        std::fs::read_to_string(sibling(&self.path, "args"))
-            .expect("read recorded arguments")
-            .trim_end()
-            .to_owned()
+        self.script.invocations().join("\n")
     }
 }
 
-fn sibling(path: &Path, extension: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".");
-    name.push(extension);
-    PathBuf::from(name)
+/// A connector that ignores any `WATCHMAN_SOCK` in the test environment.
+fn connector_without_env_endpoint() -> Connector {
+    temp_env::with_var_unset("WATCHMAN_SOCK", Connector::new)
 }
 
 #[tokio::test]
@@ -103,7 +88,7 @@ async fn captured_watchman_sock_overrides_explicit_discovery_cli() {
 
 #[tokio::test]
 async fn explicit_cli_prefers_unix_domain_over_sockname() {
-    let cli = FakeCli::replying(
+    let cli = ScriptedCli::replying(
         "explicit-watchman",
         serde_json::json!({
             "version": "test",
@@ -113,7 +98,7 @@ async fn explicit_cli_prefers_unix_domain_over_sockname() {
     )
     .await;
 
-    let endpoint = Connector::default()
+    let endpoint = connector_without_env_endpoint()
         .watchman_cli_path(&cli.path)
         .resolve_endpoint()
         .await
@@ -131,7 +116,7 @@ async fn explicit_cli_prefers_unix_domain_over_sockname() {
 
 #[tokio::test]
 async fn path_discovery_uses_the_sockname_response_field() {
-    let cli = FakeCli::replying(
+    let cli = ScriptedCli::replying(
         "watchman",
         serde_json::json!({
             "version": "test",
@@ -146,8 +131,9 @@ async fn path_discovery_uses_the_sockname_response_field() {
     )
     .expect("test PATH should be valid");
 
+    let connector = connector_without_env_endpoint();
     let endpoint = temp_env::async_with_vars([("PATH", Some(path))], async {
-        Connector::default().resolve_endpoint().await
+        connector.resolve_endpoint().await
     })
     .await
     .expect("PATH watchman should discover its socket");
@@ -160,9 +146,9 @@ async fn path_discovery_uses_the_sockname_response_field() {
 
 #[tokio::test]
 async fn discovery_error_retains_exit_status_and_stderr() {
-    let cli = FakeCli::new("failing-watchman", &[], b"discovery stderr secret\n", 23).await;
+    let cli = ScriptedCli::new("failing-watchman", &[], b"discovery stderr secret\n", 23).await;
 
-    let error = Connector::default()
+    let error = connector_without_env_endpoint()
         .watchman_cli_path(&cli.path)
         .resolve_endpoint()
         .await
@@ -196,9 +182,9 @@ async fn discovery_error_retains_exit_status_and_stderr() {
 /// Discovery succeeds only when stdout is exactly one BSER frame; the error
 /// must not echo the stray bytes or any socket path they carry.
 async fn assert_stdout_rejected(stdout: &[u8], must_not_leak: &[&str]) {
-    let cli = FakeCli::new("watchman", stdout, &[], 0).await;
+    let cli = ScriptedCli::new("watchman", stdout, &[], 0).await;
 
-    let error = Connector::default()
+    let error = connector_without_env_endpoint()
         .watchman_cli_path(&cli.path)
         .resolve_endpoint()
         .await
@@ -229,7 +215,7 @@ async fn assert_stdout_rejected(stdout: &[u8], must_not_leak: &[&str]) {
 }
 
 fn sockname_frame() -> Vec<u8> {
-    serde_bser::ser::serialize(
+    serde_bser::serialize(
         Vec::new(),
         serde_json::json!({"sockname": "/tmp/discovery-secret.sock"}),
     )
@@ -273,7 +259,7 @@ async fn discovery_rejects_malformed_stdout() {
 
 #[tokio::test]
 async fn discovery_errors_when_the_response_has_no_sockname() {
-    let cli = FakeCli::replying("watchman", serde_json::json!({"version": "test"})).await;
+    let cli = ScriptedCli::replying("watchman", serde_json::json!({"version": "test"})).await;
 
     let error = temp_env::async_with_vars([("WATCHMAN_SOCK", None::<&str>)], async {
         Connector::new()

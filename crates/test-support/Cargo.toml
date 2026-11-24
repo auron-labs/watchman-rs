@@ -1,0 +1,18 @@
+[package]
+name = "test-support"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Fixtures shared by the workspace's unit and integration tests"
+license = "MIT"
+publish = false
+
+[dependencies]
+tempfile = "3"
+
+[target."cfg(unix)".dependencies]
+serde_bser = { path = "../serde_bser", version = "0.5.0" }
+serde_json = "1.0"
+
+[lints]
+workspace = true

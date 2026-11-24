@@ -11,9 +11,9 @@ use serde::forward_to_deserialize_any;
 use super::Deserializer;
 use super::read::DeRead;
 use crate::errors::{Error, Result};
-use crate::header::{BSER_BYTESTRING, BSER_UTF8STRING};
+use crate::opcode::{BSER_BYTESTRING, BSER_UTF8STRING};
 
-pub struct MapAccess<'a, R> {
+pub(crate) struct MapAccess<'a, R> {
     de: &'a mut Deserializer<R>,
     remaining: usize,
 }
@@ -22,7 +22,7 @@ impl<'a, 'de, R> MapAccess<'a, R>
 where
     R: 'a + DeRead<'de>,
 {
-    pub fn new(de: &'a mut Deserializer<R>, nitems: usize) -> Self {
+    pub(crate) fn new(de: &'a mut Deserializer<R>, nitems: usize) -> Self {
         MapAccess {
             de,
             remaining: nitems,
@@ -57,8 +57,6 @@ where
     }
 }
 
-/// A deserializer that is specialized to deal with map keys. Specifically, map keys are always
-/// strings.
 struct MapKey<'a, R> {
     de: &'a mut Deserializer<R>,
 }
@@ -69,12 +67,11 @@ where
 {
     type Error = Error;
 
-    #[inline]
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
     {
-        match self.de.bunser.peek()? {
+        match self.de.peek()? {
             // Both bytestrings and UTF-8 strings are treated as Unicode strings, since field
             // identifiers must be Unicode strings.
             BSER_BYTESTRING | BSER_UTF8STRING => self.de.visit_utf8string(visitor),
@@ -85,7 +82,6 @@ where
         }
     }
 
-    #[inline]
     fn deserialize_option<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
@@ -94,7 +90,6 @@ where
         visitor.visit_some(self)
     }
 
-    #[inline]
     fn deserialize_newtype_struct<V>(self, _name: &'static str, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
@@ -102,7 +97,6 @@ where
         visitor.visit_newtype_struct(self)
     }
 
-    #[inline]
     fn deserialize_enum<V>(
         self,
         name: &'static str,
@@ -115,7 +109,6 @@ where
         self.de.deserialize_enum(name, variants, visitor)
     }
 
-    #[inline]
     fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
@@ -123,7 +116,6 @@ where
         self.de.deserialize_bytes(visitor)
     }
 
-    #[inline]
     fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,

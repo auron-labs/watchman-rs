@@ -2,27 +2,26 @@
 
 ## Workspace layout
 
-The workspace in `Cargo.toml` contains four members:
+The workspace in `Cargo.toml` contains five members:
 
 - `crates/watchman` → `watchman`
 - `crates/watchman-client` → `watchman_client`
 - `crates/unison-fsmonitor` → `unison-fsmonitor`
 - `crates/serde_bser` → `serde_bser`
+- `crates/test-support` → `test-support` (unpublished test fixtures, dev-dependency only)
 
 ## Runtime flow
 
 ### Daemon
 
-`crates/watchman/src/main.rs` parses the command line with the clap `Cli` in
-`crates/watchman/src/args.rs` (daemon flags and the `audit`, `diag`, and `rage`
-subcommands). When that grammar rejects the arguments, it falls back to
-`parse_compat_invocation(...)` for client requests
-(`watchman [OPTIONS] COMMAND [ARGS...]`). For daemon startup, it then either:
-
-- runs in the foreground with `run_foreground(...)` (`--foreground` or
-  `--inetd`), or
-- double-forks with `spawn_background(...)`, which request-mode auto-spawn
-  also uses when no daemon is reachable.
+`crates/watchman/src/main.rs` parses the command line with the one clap `Cli`
+in `crates/watchman/src/cli/args.rs` (daemon flags, client request flags, and
+the `audit`, `diag`, and `rage` subcommands) and dispatches. A request
+(`watchman [OPTIONS] COMMAND [ARGS...]`) runs in `cli/request.rs`; `--foreground`
+or `--inetd` runs the daemon with `run_foreground(...)`. A request that finds no
+daemon starts one with `spawn_background(...)`, which re-executes this binary
+with `--foreground` instead of forking; the launcher waits for the daemon to
+report that it is serving.
 
 The daemon:
 
@@ -33,6 +32,40 @@ The daemon:
 - restores watched roots and trigger registrations from the selected statefile,
   unless `--no-save-state` is used;
 - serves client requests over the socket.
+
+The `crates/watchman/src/daemon/` module owns the process lifecycle and
+transport: `options.rs` (`DaemonOptions`, what a daemon is started with, and the
+`--foreground` command line that re-executes it; the CLI grammar converts into
+it), `launch.rs` (foreground entry, background re-exec, pidfile lock),
+`paths.rs` (runtime directory, socket, discovery file, state and log defaults),
+`listener.rs` (Unix socket binding and ownership checks), `named_pipe.rs`
+(Windows, on tokio named pipes), and `connection.rs` (one client connection).
+Unix and Windows share one serve loop; a transport only supplies an accept source and a stream
+whose reads time out so the connection can flush subscription output.
+
+The `crates/watchman/src/protocol/` module owns command handling. `mod.rs`
+holds `ProtocolState` and the one command table that drives dispatch, the
+poisoned-daemon allowlist, daemonless (client-mode) support, the cookie
+pre-synchronization plan and the advertised `cmd-*` capabilities; the handlers
+sit beside it by family (`watch.rs`, `query.rs`, `subscriptions.rs`,
+`state.rs`, `triggers.rs`, `debug.rs`, `log.rs`, `capabilities.rs`), with
+`errors.rs` mapping each failure class to its wire wording once, `runtime.rs`
+for polling and persistence. `crates/watchman/src/wire_value.rs` is a leaf
+module under the whole crate: the byte-string carriage of JSON-shaped protocol
+values and the conversion of paths to and from wire bytes. `crates/watchman/src/subscription/` owns each session's subscriptions,
+asserted states and pending unilateral output; the daemon connection opens a
+session by its handle and calls `ProtocolState::handle` for every request.
+
+### Request mode
+
+`cli/request.rs` is the one request client for Unix sockets and Windows named
+pipes. It reads the request (argv, or stdin for `-j`), checks the commands that
+name a root, resolves the endpoint (`--sockname` or `--named-pipe-path`, then
+`WATCHMAN_SOCK`, then on Unix the discovery file and default socket, on Windows
+the default pipe), spawns a daemon when nobody answers, and answers locally
+when `--no-spawn` is set and the command supports it. Framing, request decoding
+and envelope encoding come from `wire_codec`, the same code the daemon
+serves with.
 
 ### Client
 

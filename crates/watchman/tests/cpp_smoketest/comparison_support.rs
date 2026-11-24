@@ -1,4 +1,6 @@
-async fn request_json(
+use super::*;
+
+pub(crate) async fn request_json(
     client: &watchman::Client,
     request: Vec<serde_json::Value>,
 ) -> serde_json::Value {
@@ -16,8 +18,6 @@ async fn request_json(
     response
 }
 
-/// Decodes a socket response for the comparator.
-///
 /// The pinned upstream oracle carries ordinary text (paths, watcher names,
 /// query field names, versions, and errors) as BSER byte strings, while this
 /// implementation writes the same values as BSER UTF-8 strings. A byte string
@@ -25,20 +25,15 @@ async fn request_json(
 /// not a meaningful byte-string value, so project it to text exactly like the
 /// JSON and CLI surfaces do. Bytes that are not valid UTF-8 remain tagged, so
 /// the comparator still separates real byte strings from text.
-fn decode_parity_response(value: BserValue) -> serde_json::Value {
-    watchman::protocol_value::from_bser_response(value, true)
+pub(crate) fn decode_parity_response(value: BserValue) -> serde_json::Value {
+    watchman::wire_value::from_bser_response(value, true)
 }
 
-fn bser_value_to_json(value: BserValue) -> serde_json::Value {
-    // Reuse the daemon's conversion so the comparator sees the same distinct
-    // representations: a BSER byte string becomes the `$bytes` tag while an
-    // ordinary object whose key resembles that tag stays an object. This is
-    // deliberately stricter than `decode_parity_response`; the comparator's
-    // value-distinction regressions use it directly.
-    watchman::protocol_value::from_bser_value(value)
+pub(crate) fn bser_value_to_json(value: BserValue) -> serde_json::Value {
+    watchman::wire_value::from_bser_response(value, false)
 }
 
-async fn wait_for_name_in_query(client: &watchman::Client, root: &Path, wanted: &str) {
+pub(crate) async fn wait_for_name_in_query(client: &watchman::Client, root: &Path, wanted: &str) {
     let response = poll_query(
         client,
         root,
@@ -59,7 +54,7 @@ async fn wait_for_name_in_query(client: &watchman::Client, root: &Path, wanted: 
     });
 }
 
-async fn wait_for_query_shape(
+pub(crate) async fn wait_for_query_shape(
     client: &watchman::Client,
     root: &Path,
     spec: serde_json::Value,
@@ -76,7 +71,7 @@ async fn wait_for_query_shape(
 
 /// Repeats `spec` until `predicate` accepts a response, optionally issuing a
 /// `clock` request before each attempt. Returns the last response on timeout.
-async fn poll_query(
+pub(crate) async fn poll_query(
     client: &watchman::Client,
     root: &Path,
     spec: serde_json::Value,
@@ -98,8 +93,12 @@ async fn poll_query(
     Err(last_response)
 }
 
-/// Waits until a name listing contains every `present` name and none of the `absent` ones.
-async fn wait_for_names(client: &watchman::Client, root: &Path, present: &[&str], absent: &[&str]) {
+pub(crate) async fn wait_for_names(
+    client: &watchman::Client,
+    root: &Path,
+    present: &[&str],
+    absent: &[&str],
+) {
     let matched = poll_query(
         client,
         root,
@@ -122,7 +121,7 @@ async fn wait_for_names(client: &watchman::Client, root: &Path, present: &[&str]
     });
 }
 
-async fn wait_for_subscription_event(
+pub(crate) async fn wait_for_subscription_event(
     sub: &mut watchman::Subscription<NameOnly>,
 ) -> SubscriptionData<NameOnly> {
     tokio::time::timeout(parity_wait_timeout(), sub.next())
@@ -131,7 +130,7 @@ async fn wait_for_subscription_event(
         .expect("subscription event should decode")
 }
 
-async fn try_wait_for_subscription_event(
+pub(crate) async fn try_wait_for_subscription_event(
     sub: &mut watchman::Subscription<NameOnly>,
     timeout: Duration,
 ) -> Option<SubscriptionData<NameOnly>> {
@@ -142,7 +141,7 @@ async fn try_wait_for_subscription_event(
     }
 }
 
-async fn wait_for_subscription_file(
+pub(crate) async fn wait_for_subscription_file(
     sub: &mut watchman::Subscription<NameOnly>,
     wanted: &str,
 ) -> serde_json::Value {
@@ -168,7 +167,7 @@ async fn wait_for_subscription_file(
     );
 }
 
-fn render_subscription_event(event: SubscriptionData<NameOnly>) -> serde_json::Value {
+pub(crate) fn render_subscription_event(event: SubscriptionData<NameOnly>) -> serde_json::Value {
     match event {
         SubscriptionData::Canceled => json!({"kind": "canceled"}),
         SubscriptionData::FilesChanged(result) => render_subscription_result(result),
@@ -191,7 +190,7 @@ fn render_subscription_event(event: SubscriptionData<NameOnly>) -> serde_json::V
     }
 }
 
-fn normalize_subscription_warning_event(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_subscription_warning_event(value: serde_json::Value) -> serde_json::Value {
     let mut files = value
         .get("files")
         .and_then(serde_json::Value::as_array)
@@ -212,7 +211,7 @@ fn normalize_subscription_warning_event(value: serde_json::Value) -> serde_json:
     })
 }
 
-fn normalize_subscription_name(
+pub(crate) fn normalize_subscription_name(
     value: serde_json::Value,
     subscription_name: &str,
 ) -> serde_json::Value {
@@ -234,7 +233,9 @@ fn normalize_subscription_name(
     }
 }
 
-fn normalize_flush_subscriptions_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_flush_subscriptions_response(
+    value: serde_json::Value,
+) -> serde_json::Value {
     let mut value = value;
     if let Some(object) = value.as_object_mut() {
         object.remove("clock");
@@ -242,14 +243,17 @@ fn normalize_flush_subscriptions_response(value: serde_json::Value) -> serde_jso
     value
 }
 
-fn normalize_state_transition_response(value: serde_json::Value, field: &str) -> serde_json::Value {
+pub(crate) fn normalize_state_transition_response(
+    value: serde_json::Value,
+    field: &str,
+) -> serde_json::Value {
     json!({
         field: value.get(field).cloned().unwrap_or(serde_json::Value::Null),
         "version": get_or_null(&value, "version"),
     })
 }
 
-fn normalize_asserted_states_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_asserted_states_response(value: serde_json::Value) -> serde_json::Value {
     let states = value
         .get("states")
         .and_then(serde_json::Value::as_array)
@@ -270,14 +274,14 @@ fn normalize_asserted_states_response(value: serde_json::Value) -> serde_json::V
     })
 }
 
-fn normalize_unsubscribe_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_unsubscribe_response(value: serde_json::Value) -> serde_json::Value {
     json!({
         "unsubscribe": get_or_null(&value, "unsubscribe"),
         "version": get_or_null(&value, "version"),
     })
 }
 
-fn normalize_watch_list_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_watch_list_response(value: serde_json::Value) -> serde_json::Value {
     let mut roots = value
         .get("roots")
         .and_then(serde_json::Value::as_array)
@@ -290,7 +294,7 @@ fn normalize_watch_list_response(value: serde_json::Value) -> serde_json::Value 
     })
 }
 
-fn summarize_watch_list_membership(
+pub(crate) fn summarize_watch_list_membership(
     value: serde_json::Value,
     expected_roots: &[&Path],
 ) -> serde_json::Value {
@@ -309,7 +313,7 @@ fn summarize_watch_list_membership(
     })
 }
 
-fn normalize_debug_status_counts(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_debug_status_counts(value: serde_json::Value) -> serde_json::Value {
     json!({
         "version": get_or_null(&value, "version"),
         "roots": value
@@ -323,7 +327,7 @@ fn normalize_debug_status_counts(value: serde_json::Value) -> serde_json::Value 
     })
 }
 
-fn normalize_debug_show_cursors(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_debug_show_cursors(value: serde_json::Value) -> serde_json::Value {
     let mut cursor_names = value
         .get("cursors")
         .and_then(serde_json::Value::as_object)
@@ -335,7 +339,9 @@ fn normalize_debug_show_cursors(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn normalize_debug_get_subscriptions_subset(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_debug_get_subscriptions_subset(
+    value: serde_json::Value,
+) -> serde_json::Value {
     let mut subscription_names = value
         .get("subscriptions")
         .and_then(serde_json::Value::as_array)
@@ -355,7 +361,7 @@ fn normalize_debug_get_subscriptions_subset(value: serde_json::Value) -> serde_j
     })
 }
 
-fn normalize_trigger_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_trigger_response(value: serde_json::Value) -> serde_json::Value {
     json!({
         "triggerid": get_or_null(&value, "triggerid"),
         "disposition": get_or_null(&value, "disposition"),
@@ -363,7 +369,7 @@ fn normalize_trigger_response(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn normalize_trigger_delete_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_trigger_delete_response(value: serde_json::Value) -> serde_json::Value {
     json!({
         "deleted": get_or_null(&value, "deleted"),
         "version": get_or_null(&value, "version"),
@@ -371,7 +377,7 @@ fn normalize_trigger_delete_response(value: serde_json::Value) -> serde_json::Va
     })
 }
 
-fn normalize_trigger_list_subset(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_trigger_list_subset(value: serde_json::Value) -> serde_json::Value {
     let mut triggers = value
         .get("triggers")
         .and_then(serde_json::Value::as_array)
@@ -398,7 +404,7 @@ fn normalize_trigger_list_subset(value: serde_json::Value) -> serde_json::Value 
     })
 }
 
-fn normalize_cache_stats(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_cache_stats(value: serde_json::Value) -> serde_json::Value {
     json!({
         "version": get_or_null(&value, "version"),
         "cacheHit": get_or_null(&value, "cacheHit"),
@@ -408,7 +414,7 @@ fn normalize_cache_stats(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn summarize_absolute_root_watch_response(
+pub(crate) fn summarize_absolute_root_watch_response(
     value: serde_json::Value,
     expected_watch: Option<&Path>,
 ) -> serde_json::Value {
@@ -427,7 +433,7 @@ fn summarize_absolute_root_watch_response(
     })
 }
 
-fn normalize_content_sha1hex_query(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_content_sha1hex_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value
         .get("files")
         .and_then(serde_json::Value::as_array)
@@ -460,7 +466,7 @@ fn normalize_content_sha1hex_query(value: serde_json::Value) -> serde_json::Valu
     })
 }
 
-fn normalize_name_query(mut value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_name_query(mut value: serde_json::Value) -> serde_json::Value {
     // Query result order is unspecified; every other response distinction matters.
     if let Some(files) = value.get_mut("files") {
         sort_files_array(files);
@@ -468,7 +474,7 @@ fn normalize_name_query(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
-fn summarize_big_file_query(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn summarize_big_file_query(value: serde_json::Value) -> serde_json::Value {
     let file = value
         .get("files")
         .and_then(serde_json::Value::as_array)
@@ -481,7 +487,10 @@ fn summarize_big_file_query(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn summarize_big_query_response(size: usize, value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn summarize_big_query_response(
+    size: usize,
+    value: serde_json::Value,
+) -> serde_json::Value {
     json!({
         "size": size,
         "file_count": value.get("files").and_then(serde_json::Value::as_array).map_or(0, std::vec::Vec::len),
@@ -490,7 +499,7 @@ fn summarize_big_query_response(size: usize, value: serde_json::Value) -> serde_
     })
 }
 
-fn normalize_recrawl_warning_query(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_recrawl_warning_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value["files"].as_array().cloned().unwrap_or_default();
     files.sort_by_key(file_sort_key);
     json!({
@@ -506,7 +515,7 @@ fn normalize_recrawl_warning_query(value: serde_json::Value) -> serde_json::Valu
     })
 }
 
-fn normalize_permission_denied_query(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_permission_denied_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value["files"].as_array().cloned().unwrap_or_default();
     files.sort_by_key(file_sort_key);
     json!({
@@ -521,7 +530,9 @@ fn normalize_permission_denied_query(value: serde_json::Value) -> serde_json::Va
     })
 }
 
-fn normalize_permission_denied_watch_error(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_permission_denied_watch_error(
+    value: serde_json::Value,
+) -> serde_json::Value {
     let error = value
         .get("error")
         .and_then(serde_json::Value::as_str)
@@ -537,7 +548,7 @@ fn normalize_permission_denied_watch_error(value: serde_json::Value) -> serde_js
     })
 }
 
-fn normalize_fields_contract_query(
+pub(crate) fn normalize_fields_contract_query(
     value: serde_json::Value,
     stat: &std::fs::Metadata,
 ) -> serde_json::Value {
@@ -592,7 +603,7 @@ fn normalize_fields_contract_query(
     })
 }
 
-fn normalize_type_directory_query(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_type_directory_query(value: serde_json::Value) -> serde_json::Value {
     let mut files = value
         .get("files")
         .and_then(serde_json::Value::as_array)
@@ -614,7 +625,7 @@ fn normalize_type_directory_query(value: serde_json::Value) -> serde_json::Value
     })
 }
 
-fn normalize_error_contains(
+pub(crate) fn normalize_error_contains(
     value: serde_json::Value,
     expected_substring: &str,
 ) -> serde_json::Value {
@@ -629,18 +640,14 @@ fn normalize_error_contains(
     })
 }
 
-fn normalize_named_file_listing(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_named_file_listing(value: serde_json::Value) -> serde_json::Value {
     let mut files = value
         .get("files")
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .map(|entry| {
-            json!({
-                "name": get_or_null(&entry, "name"),
-            })
-        })
+        .map(|entry| json!(file_name(&entry)))
         .collect::<Vec<_>>();
     files.sort_by_key(file_sort_key);
     json!({
@@ -650,51 +657,25 @@ fn normalize_named_file_listing(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn summarize_expected_named_listing(
-    value: serde_json::Value,
-    expected_names: &[String],
-) -> serde_json::Value {
-    let mut actual_names = value
+fn listed_names(value: &serde_json::Value) -> Vec<&str> {
+    value
         .get("files")
         .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|entry| file_name(&entry).map(str::to_owned))
-        .collect::<Vec<_>>();
-    actual_names.sort();
-
-    let mut expected_names = expected_names.to_vec();
-    expected_names.sort();
-
-    json!({
-        "file_count": actual_names.len(),
-        "matches_expected_names": actual_names == expected_names,
-        "has_foo_dir": actual_names.binary_search(&"foo".to_string()).is_ok(),
-        "has_first_burst_file": actual_names.binary_search(&"foo/0".to_string()).is_ok(),
-        "has_last_burst_file": actual_names.binary_search(&"foo/19999".to_string()).is_ok(),
-        "clock": value.get("clock").cloned(),
-        "version": value.get("version").cloned(),
-    })
+        .map_or_default(|files| files.iter().filter_map(file_name).collect())
 }
 
-fn query_matches_expected_names(value: &serde_json::Value, expected_names: &[String]) -> bool {
-    let mut actual_names = value
-        .get("files")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|entry| file_name(&entry).map(str::to_owned))
-        .collect::<Vec<_>>();
-    actual_names.sort();
-
-    let mut expected_names = expected_names.to_vec();
-    expected_names.sort();
-    actual_names == expected_names
+pub(crate) fn query_matches_expected_names(
+    value: &serde_json::Value,
+    expected_names: &[impl AsRef<str>],
+) -> bool {
+    let mut actual = listed_names(value);
+    actual.sort_unstable();
+    let mut expected = expected_names.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    expected.sort_unstable();
+    actual == expected
 }
 
-fn normalize_root_removed_error(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_root_removed_error(value: serde_json::Value) -> serde_json::Value {
     let error = value
         .get("error")
         .and_then(serde_json::Value::as_str)
@@ -709,7 +690,7 @@ fn normalize_root_removed_error(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn normalize_single_find_stat_entry(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_single_find_stat_entry(value: serde_json::Value) -> serde_json::Value {
     let entry = value
         .get("files")
         .and_then(serde_json::Value::as_array)
@@ -725,7 +706,7 @@ fn normalize_single_find_stat_entry(value: serde_json::Value) -> serde_json::Val
     })
 }
 
-fn normalize_debug_poison_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_debug_poison_response(value: serde_json::Value) -> serde_json::Value {
     json!({
         "version": get_or_null(&value, "version"),
         "poison": get_or_null(&value, "poison"),
@@ -733,7 +714,7 @@ fn normalize_debug_poison_response(value: serde_json::Value) -> serde_json::Valu
     })
 }
 
-fn normalize_drop_privs(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_drop_privs(value: serde_json::Value) -> serde_json::Value {
     json!({
         "version": get_or_null(&value, "version"),
         "owner": get_or_null(&value, "owner"),
@@ -741,21 +722,21 @@ fn normalize_drop_privs(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn normalize_error_presence(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_error_presence(value: serde_json::Value) -> serde_json::Value {
     json!({
         "has_error": value.get("error").is_some(),
         "version": get_or_null(&value, "version"),
     })
 }
 
-fn normalize_error_message(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_error_message(value: serde_json::Value) -> serde_json::Value {
     json!({
         "error": get_or_null(&value, "error"),
         "version": get_or_null(&value, "version"),
     })
 }
 
-fn summarize_sockname_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn summarize_sockname_response(value: serde_json::Value) -> serde_json::Value {
     json!({
         "has_sockname": value.get("sockname").is_some(),
         "has_unix_domain": value.get("unix_domain").is_some(),
@@ -764,7 +745,7 @@ fn summarize_sockname_response(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn summarize_bser_sockname_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn summarize_bser_sockname_response(value: serde_json::Value) -> serde_json::Value {
     let decoded = get_or_null(&value, "decoded");
     json!({
         "uses_v1_framing": get_or_null(&value, "uses_v1_framing"),
@@ -773,7 +754,7 @@ fn summarize_bser_sockname_response(value: serde_json::Value) -> serde_json::Val
     })
 }
 
-fn summarize_scm_subscription_response(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn summarize_scm_subscription_response(value: serde_json::Value) -> serde_json::Value {
     let files = value
         .get("files")
         .and_then(serde_json::Value::as_array)
@@ -797,7 +778,7 @@ fn summarize_scm_subscription_response(value: serde_json::Value) -> serde_json::
     })
 }
 
-fn summarize_fat_clock(value: Option<&serde_json::Value>) -> serde_json::Value {
+pub(crate) fn summarize_fat_clock(value: Option<&serde_json::Value>) -> serde_json::Value {
     let Some(value) = value else {
         return serde_json::Value::Null;
     };
@@ -833,7 +814,7 @@ fn summarize_fat_clock(value: Option<&serde_json::Value>) -> serde_json::Value {
     }
 }
 
-fn summarize_scm_state_event(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn summarize_scm_state_event(value: serde_json::Value) -> serde_json::Value {
     json!({
         "state-enter": get_or_null(&value, "state-enter"),
         "state-leave": get_or_null(&value, "state-leave"),
@@ -843,7 +824,9 @@ fn summarize_scm_state_event(value: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn render_subscription_result(result: watchman::pdu::QueryResult<NameOnly>) -> serde_json::Value {
+pub(crate) fn render_subscription_result(
+    result: watchman::pdu::QueryResult<NameOnly>,
+) -> serde_json::Value {
     json!({
         "version": result.version,
         "is_fresh_instance": result.is_fresh_instance,
@@ -852,34 +835,28 @@ fn render_subscription_result(result: watchman::pdu::QueryResult<NameOnly>) -> s
     })
 }
 
-fn write_trigger_script(dir: &Path, output: &Path) -> PathBuf {
+/// A trigger command that appends its environment probe, arguments and stdin
+/// to the file named by its first argument.
+pub(crate) fn write_trigger_script(dir: &Path) -> PathBuf {
     let script = dir.join("record-trigger.sh");
     write_executable(
         &script,
-        format!(
-            "#!/bin/sh\nout=\"$1\"\nshift\nprintf 'since_set=%s\\n' \"${{WATCHMAN_SINCE+true}}\" >> \"{}\"\nprintf 'args=%s\\n' \"$*\" >> \"{}\"\ncat >> \"{}\"\n",
-            output.display(),
-            output.display(),
-            output.display(),
-        ),
+        "#!/bin/sh\nout=\"$1\"\nshift\nprintf 'since_set=%s\\n' \"${WATCHMAN_SINCE+true}\" >> \"$out\"\nprintf 'args=%s\\n' \"$*\" >> \"$out\"\ncat >> \"$out\"\n",
     );
     script
 }
 
-fn write_sleepy_trigger_script(dir: &Path, output: &Path) -> PathBuf {
+/// Like [`write_trigger_script`], but each run takes a second to finish.
+pub(crate) fn write_sleepy_trigger_script(dir: &Path) -> PathBuf {
     let script = dir.join("sleepy-trigger.sh");
     write_executable(
         &script,
-        format!(
-            "#!/bin/sh\nout=\"$1\"\nshift\nprintf 'start args=%s\\n' \"$*\" >> \"{}\"\nsleep 1\nprintf 'end args=%s\\n' \"$*\" >> \"{}\"\n",
-            output.display(),
-            output.display(),
-        ),
+        "#!/bin/sh\nout=\"$1\"\nshift\nprintf 'start args=%s\\n' \"$*\" >> \"$out\"\nsleep 1\nprintf 'end args=%s\\n' \"$*\" >> \"$out\"\n",
     );
     script
 }
 
-fn write_contract_trigger_script(dir: &Path) -> PathBuf {
+pub(crate) fn write_contract_trigger_script(dir: &Path) -> PathBuf {
     let script = dir.join("contract-trigger.sh");
     write_executable(
         &script,
@@ -888,7 +865,7 @@ fn write_contract_trigger_script(dir: &Path) -> PathBuf {
     script
 }
 
-fn write_fake_hg_script(dir: &Path) -> PathBuf {
+pub(crate) fn write_fake_hg_script(dir: &Path) -> PathBuf {
     let script = dir.join("hg");
     write_executable(
         &script,
@@ -897,9 +874,7 @@ fn write_fake_hg_script(dir: &Path) -> PathBuf {
     script
 }
 
-/// Starts the daemon with the shim from `write_fake_hg_script` first on PATH and
-/// named as Eden's hg binary.
-fn start_daemon_with_fake_hg(
+pub(crate) fn start_daemon_with_fake_hg(
     implementation: &Implementation,
     paths: &ScenarioPaths,
     fake_hg: &Path,
@@ -916,14 +891,14 @@ fn start_daemon_with_fake_hg(
     let mut daemon = spawn_daemon_with(
         implementation,
         paths,
-        implementation.daemon_args(paths),
+        daemon_args(paths),
         &[("PATH", Path::new(&path)), ("EDEN_HG_BINARY", fake_hg)],
     );
     wait_for_socket(&mut daemon, &paths.sock);
     daemon
 }
 
-fn write_fake_hg_mergebase(root: &Path, bookmark: &str, mergebase: &str) {
+pub(crate) fn write_fake_hg_mergebase(root: &Path, bookmark: &str, mergebase: &str) {
     fs::create_dir_all(root.join(".hg/watchman-shim")).unwrap();
     fs::write(
         root.join(".hg/watchman-shim")
@@ -933,7 +908,7 @@ fn write_fake_hg_mergebase(root: &Path, bookmark: &str, mergebase: &str) {
     .unwrap();
 }
 
-fn write_fake_hg_changed_files(root: &Path, mergebase: &str, paths: &[&str]) {
+pub(crate) fn write_fake_hg_changed_files(root: &Path, mergebase: &str, paths: &[&str]) {
     fs::create_dir_all(root.join(".hg/watchman-shim")).unwrap();
     let mut contents = paths.join("\n");
     if !contents.is_empty() {
@@ -947,19 +922,19 @@ fn write_fake_hg_changed_files(root: &Path, mergebase: &str, paths: &[&str]) {
     .unwrap();
 }
 
-fn touch_fake_hg_dirstate(root: &Path, marker: &str) {
+pub(crate) fn touch_fake_hg_dirstate(root: &Path, marker: &str) {
     fs::create_dir_all(root.join(".hg")).unwrap();
     fs::write(root.join(".hg/dirstate"), marker).unwrap();
 }
 
-fn touch_path(path: &Path) {
+pub(crate) fn touch_path(path: &Path) {
     let now = std::time::SystemTime::now();
     fs::File::open(path)
         .and_then(|file| file.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now)))
         .unwrap_or_else(|err| panic!("failed to touch {}: {err}", path.display()));
 }
 
-fn parse_trigger_probe_output(path: &Path) -> serde_json::Value {
+pub(crate) fn parse_trigger_probe_output(path: &Path) -> serde_json::Value {
     let contents = fs::read_to_string(path).unwrap_or_else(|err| {
         panic!(
             "failed to read trigger probe output {}: {err}",
@@ -989,7 +964,7 @@ fn parse_trigger_probe_output(path: &Path) -> serde_json::Value {
     serde_json::Value::Object(result)
 }
 
-fn summarize_trigger_overflow_probe(
+pub(crate) fn summarize_trigger_overflow_probe(
     probe: serde_json::Value,
     expected_names: &[&str],
 ) -> serde_json::Value {
@@ -1013,14 +988,28 @@ fn summarize_trigger_overflow_probe(
     serde_json::Value::Object(object.clone())
 }
 
-fn git_available() -> bool {
-    scm_command("git", std::env::temp_dir().as_path())
-        .arg("--version")
-        .output()
-        .is_ok()
+pub(crate) fn git_available() -> bool {
+    Command::new("git").arg("--version").output().is_ok()
 }
 
-fn init_git_repo(root: &Path) {
+/// A git command in `cwd` with a fixed identity and dates, so both daemons see
+/// identical commit hashes.
+fn deterministic_git(cwd: &Path) -> Command {
+    let mut command = common::git_command(cwd);
+    for (key, value) in [
+        ("GIT_AUTHOR_NAME", "Watchman Test"),
+        ("GIT_AUTHOR_EMAIL", "watchman@example.com"),
+        ("GIT_COMMITTER_NAME", "Watchman Test"),
+        ("GIT_COMMITTER_EMAIL", "watchman@example.com"),
+        ("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z"),
+        ("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z"),
+    ] {
+        command.env(key, value);
+    }
+    command
+}
+
+pub(crate) fn init_git_repo(root: &Path) {
     git_run(root, &["init", "-b", "main"]);
     git_run(root, &["config", "user.email", "watchman@example.com"]);
     git_run(root, &["config", "user.name", "Watchman Test"]);
@@ -1029,17 +1018,12 @@ fn init_git_repo(root: &Path) {
     git_run(root, &["commit", "-m", "base"]);
 }
 
-fn git_run(cwd: &Path, args: &[&str]) {
-    let output = scm_command("git", cwd).args(args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+pub(crate) fn git_run(cwd: &Path, args: &[&str]) {
+    git_output(cwd, args);
 }
 
-fn git_output(cwd: &Path, args: &[&str]) -> String {
-    let output = scm_command("git", cwd).args(args).output().unwrap();
+pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> String {
+    let output = deterministic_git(cwd).args(args).output().unwrap();
     assert!(
         output.status.success(),
         "git {args:?} failed: {}",
@@ -1048,102 +1032,34 @@ fn git_output(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-fn scm_command(program: &str, cwd: &Path) -> Command {
-    let mut command = if program == "git" {
-        Command::new("/usr/bin/git")
-    } else {
-        Command::new(program)
-    };
-    command.current_dir(cwd);
-    if program == "git" {
-        command.env_clear();
-        command.env("PATH", "/usr/bin:/bin");
-        command.env("HOME", cwd);
-        command.env("XDG_CONFIG_HOME", cwd.join(".config"));
-        command.env("GIT_CONFIG_NOSYSTEM", "1");
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-        command.env("GIT_PAGER", "cat");
-        command.env("GIT_AUTHOR_NAME", "Watchman Test");
-        command.env("GIT_AUTHOR_EMAIL", "watchman@example.com");
-        command.env("GIT_COMMITTER_NAME", "Watchman Test");
-        command.env("GIT_COMMITTER_EMAIL", "watchman@example.com");
-        command.env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z");
-        command.env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z");
-    }
-    command
-}
-
-fn decode_bser_v1_response(frame: &[u8]) -> serde_json::Value {
-    assert!(
-        frame.len() >= 2 && frame[..2] == [0, 1],
-        "expected BSER v1 header, got: {frame:?}"
-    );
-    let mut normalized = Vec::with_capacity(frame.len() + 4);
-    normalized.extend_from_slice(&[0, 2, 0, 0, 0, 0]);
-    normalized.extend_from_slice(&frame[2..]);
-    decode_bser_response(&normalized).expect("normalized BSER v1 decode should succeed")
-}
-
-fn decode_bser_response(frame: &[u8]) -> Result<serde_json::Value, String> {
+pub(crate) fn decode_bser_response(frame: &[u8]) -> Result<serde_json::Value, String> {
     let value: BserValue = serde_bser::from_slice(frame).map_err(|err| err.to_string())?;
     Ok(bser_value_to_json(value))
 }
 
-fn read_bser_frame(stream: &mut StdUnixStream) -> Option<Vec<u8>> {
-    let mut frame = Vec::new();
-    loop {
-        let mut byte = [0; 1];
-        let read = stream.read(&mut byte).expect("frame read should succeed");
-        if read == 0 {
-            return if frame.is_empty() {
-                None
-            } else {
-                panic!("daemon closed connection mid-frame");
-            };
-        }
-        frame.push(byte[0]);
-        if let Some(expected_len) = bser_frame_len(&frame) {
-            while frame.len() < expected_len {
-                let mut chunk = vec![0; expected_len - frame.len()];
-                let read = stream.read(&mut chunk).expect("frame read should succeed");
-                assert!(
-                    read > 0,
-                    "daemon closed connection before full frame arrived"
-                );
-                frame.extend_from_slice(&chunk[..read]);
-            }
-            return Some(frame);
-        }
-    }
-}
-
-fn bser_frame_len(buffer: &[u8]) -> Option<usize> {
-    serde_bser::frame::parse_frame_length(buffer)
-        .unwrap_or_else(|error| panic!("unexpected BSER frame: {error}"))
-}
-
-fn normalize_snapshot(value: serde_json::Value, paths: &ScenarioPaths) -> serde_json::Value {
+pub(crate) fn normalize_snapshot(
+    value: serde_json::Value,
+    paths: &ScenarioPaths,
+) -> serde_json::Value {
     install_parity_trace_hook();
     let mut state = NormalizationState::default();
     normalize_value(value, None, paths, &mut state)
 }
 
 #[derive(Default)]
-struct NormalizationState {
-    // These maps are deliberately test-local: they encode comparator identity
-    // relations, not a production identity service or public representation.
+pub(crate) struct NormalizationState {
     clocks: HashMap<String, String>,
     identities: HashMap<(String, IdentityValue), String>,
     identity_counts: HashMap<String, usize>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
-enum IdentityValue {
+pub(crate) enum IdentityValue {
     Text(String),
     Bytes(Vec<u8>),
 }
 
-fn normalize_value(
+pub(crate) fn normalize_value(
     value: serde_json::Value,
     parent_key: Option<&str>,
     paths: &ScenarioPaths,
@@ -1228,18 +1144,18 @@ fn normalize_value(
     }
 }
 
-fn normalize_known_path_byte_string(
+pub(crate) fn normalize_known_path_byte_string(
     object: &serde_json::Map<String, serde_json::Value>,
     paths: &ScenarioPaths,
 ) -> Option<serde_json::Value> {
     let value = serde_json::Value::Object(object.clone());
-    let bytes = watchman::protocol_value::as_byte_string(&value)?;
+    let bytes = watchman::wire_value::as_byte_string(&value)?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let rewritten = rewrite_known_paths_in_text(text, paths)?;
-    Some(watchman::protocol_value::byte_string_value(rewritten))
+    Some(watchman::wire_value::byte_string_value(rewritten))
 }
 
-fn numeric_identity(
+pub(crate) fn numeric_identity(
     number: &serde_json::Number,
     field: &str,
     state: &mut NormalizationState,
@@ -1251,7 +1167,7 @@ fn numeric_identity(
     ))
 }
 
-fn normalize_identity_value(
+pub(crate) fn normalize_identity_value(
     value: IdentityValue,
     field: &str,
     state: &mut NormalizationState,
@@ -1272,7 +1188,7 @@ fn normalize_identity_value(
     marker
 }
 
-fn normalize_socket_byte_string(
+pub(crate) fn normalize_socket_byte_string(
     object: &serde_json::Map<String, serde_json::Value>,
     parent_key: Option<&str>,
     paths: &ScenarioPaths,
@@ -1283,16 +1199,16 @@ fn normalize_socket_byte_string(
     }
 
     let value = serde_json::Value::Object(object.clone());
-    let bytes = watchman::protocol_value::as_byte_string(&value)?;
+    let bytes = watchman::wire_value::as_byte_string(&value)?;
     if bytes != paths.sock.as_os_str().as_bytes() {
         return None;
     }
 
     let marker = normalize_identity_value(IdentityValue::Bytes(bytes), "sockname", state);
-    Some(watchman::protocol_value::byte_string_value(marker))
+    Some(watchman::wire_value::byte_string_value(marker))
 }
 
-fn normalize_implementation_version_byte_string(
+pub(crate) fn normalize_implementation_version_byte_string(
     object: &serde_json::Map<String, serde_json::Value>,
     parent_key: Option<&str>,
     state: &mut NormalizationState,
@@ -1301,17 +1217,13 @@ fn normalize_implementation_version_byte_string(
         return None;
     }
 
-    // This is the typed counterpart of `normalize_string`'s pre-existing
-    // `version` identity rule. Only a genuine tagged BSER byte string directly
-    // under `version` is normalized; the tag remains, and byte values in every
-    // other field retain both their bytes and distinct identity.
     let value = serde_json::Value::Object(object.clone());
-    let bytes = watchman::protocol_value::as_byte_string(&value)?;
+    let bytes = watchman::wire_value::as_byte_string(&value)?;
     let marker = normalize_identity_value(IdentityValue::Bytes(bytes), "version", state);
-    Some(watchman::protocol_value::byte_string_value(marker))
+    Some(watchman::wire_value::byte_string_value(marker))
 }
 
-fn normalize_string(
+pub(crate) fn normalize_string(
     text: String,
     parent_key: Option<&str>,
     paths: &ScenarioPaths,
@@ -1398,7 +1310,7 @@ fn normalize_string(
     json!(text)
 }
 
-fn rewrite_known_paths_in_text(text: &str, paths: &ScenarioPaths) -> Option<String> {
+pub(crate) fn rewrite_known_paths_in_text(text: &str, paths: &ScenarioPaths) -> Option<String> {
     let replacements = [
         (&paths.sock, "<sockname>"),
         (&paths.root, "<root>"),
@@ -1420,13 +1332,13 @@ fn rewrite_known_paths_in_text(text: &str, paths: &ScenarioPaths) -> Option<Stri
     changed.then_some(rewritten)
 }
 
-fn normalize_trigger_output_probe(text: &str) -> Option<String> {
+pub(crate) fn normalize_trigger_output_probe(text: &str) -> Option<String> {
     let rest = text.strip_prefix("since_set=")?;
     let (_, suffix) = rest.split_once('\n')?;
     Some(format!("since_set=<normalized>\n{suffix}"))
 }
 
-fn parse_trigger_since_lines(text: &str) -> serde_json::Value {
+pub(crate) fn parse_trigger_since_lines(text: &str) -> serde_json::Value {
     let entries = text
         .lines()
         .filter_map(|line| {
@@ -1439,7 +1351,7 @@ fn parse_trigger_since_lines(text: &str) -> serde_json::Value {
     json!(entries)
 }
 
-fn summarize_trigger_recording(text: &str, names: &[&str]) -> serde_json::Value {
+pub(crate) fn summarize_trigger_recording(text: &str, names: &[&str]) -> serde_json::Value {
     json!({
         "contains_names": names
             .iter()
@@ -1450,7 +1362,7 @@ fn summarize_trigger_recording(text: &str, names: &[&str]) -> serde_json::Value 
     })
 }
 
-fn normalize_poison_text(text: &str) -> Option<String> {
+pub(crate) fn normalize_poison_text(text: &str) -> Option<String> {
     let marker = "The triggering condition was at timestamp=";
     let start = text.find(marker)?;
     let value_start = start + marker.len();
@@ -1461,7 +1373,7 @@ fn normalize_poison_text(text: &str) -> Option<String> {
     Some(normalized)
 }
 
-fn path_renderings(path: &Path) -> Vec<String> {
+pub(crate) fn path_renderings(path: &Path) -> Vec<String> {
     let mut renderings = Vec::new();
     if let Some(raw) = path.to_str() {
         renderings.push(raw.to_string());
@@ -1482,11 +1394,11 @@ fn path_renderings(path: &Path) -> Vec<String> {
     renderings
 }
 
-fn paths_match(candidate: &Path, expected: &Path) -> bool {
+pub(crate) fn paths_match(candidate: &Path, expected: &Path) -> bool {
     candidate == expected || canonicalize_path(candidate) == canonicalize_path(expected)
 }
 
-fn strip_known_prefix(candidate: &Path, expected: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_known_prefix(candidate: &Path, expected: &Path) -> Option<PathBuf> {
     candidate
         .strip_prefix(expected)
         .ok()
@@ -1494,7 +1406,7 @@ fn strip_known_prefix(candidate: &Path, expected: &Path) -> Option<PathBuf> {
         .or_else(|| strip_canonical_prefix(candidate, expected))
 }
 
-fn strip_canonical_prefix(candidate: &Path, expected: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_canonical_prefix(candidate: &Path, expected: &Path) -> Option<PathBuf> {
     let candidate_text = canonicalize_path(candidate)?;
     let expected_text = canonicalize_path(expected)?;
     let suffix = candidate_text.strip_prefix(&expected_text)?;
@@ -1502,7 +1414,7 @@ fn strip_canonical_prefix(candidate: &Path, expected: &Path) -> Option<PathBuf> 
     Some(PathBuf::from(suffix))
 }
 
-fn canonicalize_path(path: &Path) -> Option<String> {
+pub(crate) fn canonicalize_path(path: &Path) -> Option<String> {
     fs::canonicalize(path)
         .ok()
         .map(|canonical| canonical.to_string_lossy().into_owned())
@@ -1512,13 +1424,13 @@ fn canonicalize_path(path: &Path) -> Option<String> {
         })
 }
 
-fn sort_string_array(value: &mut serde_json::Value) {
+pub(crate) fn sort_string_array(value: &mut serde_json::Value) {
     if let Some(items) = value.as_array_mut() {
         sort_strings(items);
     }
 }
 
-fn sort_strings(items: &mut [serde_json::Value]) {
+pub(crate) fn sort_strings(items: &mut [serde_json::Value]) {
     items.sort_by(|left, right| {
         left.as_str()
             .unwrap_or_default()
@@ -1526,7 +1438,7 @@ fn sort_strings(items: &mut [serde_json::Value]) {
     });
 }
 
-fn sort_by_name(items: &mut [serde_json::Value]) {
+pub(crate) fn sort_by_name(items: &mut [serde_json::Value]) {
     items.sort_by(|left, right| {
         left["name"]
             .as_str()
@@ -1535,22 +1447,23 @@ fn sort_by_name(items: &mut [serde_json::Value]) {
     });
 }
 
-fn get_or_null(value: &serde_json::Value, key: &str) -> serde_json::Value {
+pub(crate) fn get_or_null(value: &serde_json::Value, key: &str) -> serde_json::Value {
     value.get(key).cloned().unwrap_or(serde_json::Value::Null)
 }
 
-fn normalize_capabilities(value: &mut serde_json::Value) {
+pub(crate) fn normalize_capabilities(value: &mut serde_json::Value) {
     let Some(items) = value.as_array_mut() else {
         return;
     };
+    let omitted = omitted_optional_capabilities();
     items.retain(|item| {
         item.as_str()
-            .is_some_and(|capability| SMOKE_CAPABILITIES.contains(&capability))
+            .is_some_and(|capability| !omitted.iter().any(|name| name == capability))
     });
     sort_string_array(value);
 }
 
-fn normalize_files_array(
+pub(crate) fn normalize_files_array(
     value: &mut serde_json::Value,
     parent_key: Option<&str>,
     paths: &ScenarioPaths,
@@ -1566,7 +1479,10 @@ fn normalize_files_array(
     sort_files_array(value);
 }
 
-fn normalize_since_null_clock_entry(value: &mut serde_json::Value, paths: &ScenarioPaths) {
+pub(crate) fn normalize_since_null_clock_entry(
+    value: &mut serde_json::Value,
+    paths: &ScenarioPaths,
+) {
     let Some(entry) = value.as_object_mut() else {
         return;
     };
@@ -1578,41 +1494,41 @@ fn normalize_since_null_clock_entry(value: &mut serde_json::Value, paths: &Scena
     }
 }
 
-fn sort_files_array(value: &mut serde_json::Value) {
+pub(crate) fn sort_files_array(value: &mut serde_json::Value) {
     let Some(items) = value.as_array_mut() else {
         return;
     };
     items.sort_by_key(file_sort_key);
 }
 
-fn file_name(value: &serde_json::Value) -> Option<&str> {
+pub(crate) fn file_name(value: &serde_json::Value) -> Option<&str> {
     value
         .as_str()
         .or_else(|| value.get("name").and_then(serde_json::Value::as_str))
 }
 
-fn file_sort_key(value: &serde_json::Value) -> Vec<u8> {
+pub(crate) fn file_sort_key(value: &serde_json::Value) -> Vec<u8> {
     if let Some(text) = file_name(value) {
         return text.as_bytes().to_vec();
     }
-    if let Some(bytes) = watchman::protocol_value::as_byte_string(value) {
+    if let Some(bytes) = watchman::wire_value::as_byte_string(value) {
         return bytes;
     }
     value.get("name").map_or_default(file_sort_key)
 }
 
-fn sort_triggers_array(value: &mut serde_json::Value) {
+pub(crate) fn sort_triggers_array(value: &mut serde_json::Value) {
     if let Some(items) = value.as_array_mut() {
         sort_by_name(items);
     }
 }
 
 #[test]
-fn normalize_value_sorts_unordered_surfaces() {
-    let paths = scenario_paths("normalize");
+pub(crate) fn normalize_value_sorts_unordered_surfaces() {
+    let paths = scenario_paths();
     let normalized = normalize_snapshot(
         json!({
-            "capabilities": ["cmd-version", "unknown-capability", "bser-v2"],
+            "capabilities": ["cmd-version", "cmd-debug-status", "unknown-capability", "bser-v2"],
             "roots": [paths.root.join("b"), paths.root.join("a")],
             "files": [{"name": "z"}, {"name": "a"}],
             "triggers": [{"name": "z"}, {"name": "a"}],
@@ -1627,7 +1543,7 @@ fn normalize_value_sorts_unordered_surfaces() {
     assert_eq!(
         normalized,
         json!({
-            "capabilities": ["bser-v2", "cmd-version"],
+            "capabilities": ["bser-v2", "cmd-version", "unknown-capability"],
             "roots": ["<root>/a", "<root>/b"],
             "files": [{"name": "a"}, {"name": "z"}],
             "triggers": [{"name": "a"}, {"name": "z"}],
@@ -1640,39 +1556,124 @@ fn normalize_value_sorts_unordered_surfaces() {
 }
 
 #[test]
-fn comparator_sorts_byte_string_file_results_without_changing_type_or_multiplicity() {
-    let paths = scenario_paths("byte-file-order");
-    let first = watchman::protocol_value::byte_string_value(b"a");
-    let second = watchman::protocol_value::byte_string_value(b"z");
+pub(crate) fn comparator_sorts_byte_string_file_results_without_changing_type_or_multiplicity() {
+    let paths = scenario_paths();
+    let first = watchman::wire_value::byte_string_value(b"a");
+    let second = watchman::wire_value::byte_string_value(b"z");
     let rust = normalize_snapshot(
         json!({"files": [second.clone(), first.clone(), first]}),
         &paths,
     );
     let cpp = normalize_snapshot(
-        json!({"files": [watchman::protocol_value::byte_string_value(b"a"), watchman::protocol_value::byte_string_value(b"a"), watchman::protocol_value::byte_string_value(b"z")]}),
+        json!({"files": [watchman::wire_value::byte_string_value(b"a"), watchman::wire_value::byte_string_value(b"a"), watchman::wire_value::byte_string_value(b"z")]}),
         &paths,
     );
 
     assert_eq!(rust, cpp, "file traversal order is not contractual");
     assert_eq!(rust["files"].as_array().unwrap().len(), 3);
     assert_eq!(
-        watchman::protocol_value::as_byte_string(&rust["files"][0]),
+        watchman::wire_value::as_byte_string(&rust["files"][0]),
         Some(b"a".to_vec()),
         "normalization must retain byte-string file names"
     );
 }
 
+/// Each case is two snapshots and whether normalization must leave them equal.
 #[test]
-fn comparator_rejects_wrong_freshness() {
-    let paths = scenario_paths("wrong-freshness");
-    let rust = normalize_snapshot(json!({"is_fresh_instance": true}), &paths);
-    let cpp = normalize_snapshot(json!({"is_fresh_instance": false}), &paths);
-    assert_ne!(rust, cpp);
+pub(crate) fn comparator_separates_real_differences_and_equates_run_specific_ones() {
+    let paths = scenario_paths();
+    for (case, left, right, equal) in [
+        (
+            "freshness",
+            json!({"is_fresh_instance": true}),
+            json!({"is_fresh_instance": false}),
+            false,
+        ),
+        (
+            "singleton shape",
+            json!({"files": [{"name": "one", "size": 1}]}),
+            json!({"files": [{"name": "one", "size": [1]}]}),
+            false,
+        ),
+        (
+            "omitted file",
+            json!({"files": [{"name": "same"}, {"name": "same"}, {"name": "gone"}]}),
+            json!({"files": [{"name": "same"}, {"name": "same"}]}),
+            false,
+        ),
+        (
+            "duplicate file",
+            json!({"files": [{"name": "same"}, {"name": "same"}]}),
+            json!({"files": [{"name": "same"}]}),
+            false,
+        ),
+        (
+            "omitted file in a nested query",
+            json!({"initial_query": {"files": [{"name": "without-extension"}]}}),
+            json!({"initial_query": {"files": []}}),
+            false,
+        ),
+        (
+            "non-file array order",
+            json!({"argv": ["second", "first"]}),
+            json!({"argv": ["first", "second"]}),
+            false,
+        ),
+        ("missing and null", json!({}), json!({"value": null}), false),
+        (
+            "error object shape",
+            json!({"error": {"code": "invalid", "message": "bad request"}}),
+            json!({"error": {"code": "invalid", "message": "bad request", "details": {}}}),
+            false,
+        ),
+        (
+            "structured and text error",
+            json!({"error": {"code": "invalid", "message": "bad request"}}),
+            json!({"error": "bad request"}),
+            false,
+        ),
+        (
+            "false and empty array",
+            json!({"value": false}),
+            json!({"value": []}),
+            false,
+        ),
+        (
+            "repeated and different clocks",
+            json!({"first": {"clock": "c:one"}, "second": {"clock": "c:one"}}),
+            json!({"first": {"clock": "c:one"}, "second": {"clock": "c:two"}}),
+            false,
+        ),
+        (
+            "repeated clocks of another run",
+            json!({"first": {"clock": "c:one"}, "second": {"clock": "c:one"}}),
+            json!({"first": {"clock": "c:other"}, "second": {"clock": "c:other"}}),
+            true,
+        ),
+        (
+            "aliased and split inodes",
+            json!({"files": [{"name": "a", "ino": 7}, {"name": "b", "ino": 7}]}),
+            json!({"files": [{"name": "a", "ino": 7}, {"name": "b", "ino": 8}]}),
+            false,
+        ),
+        (
+            "aliased inodes of another run",
+            json!({"files": [{"name": "a", "ino": 7}, {"name": "b", "ino": 7}]}),
+            json!({"files": [{"name": "a", "ino": 70}, {"name": "b", "ino": 70}]}),
+            true,
+        ),
+    ] {
+        assert_eq!(
+            normalize_snapshot(left, &paths) == normalize_snapshot(right, &paths),
+            equal,
+            "{case}"
+        );
+    }
 }
 
 #[test]
-fn query_summaries_preserve_errors_missing_fields_and_invalid_shapes() {
-    let paths = scenario_paths("query-response-distinction");
+pub(crate) fn query_summaries_preserve_errors_missing_fields_and_invalid_shapes() {
+    let paths = scenario_paths();
     let summarize = normalize_name_query;
     let responses = [
         json!({"files": []}),
@@ -1700,113 +1701,8 @@ fn query_summaries_preserve_errors_missing_fields_and_invalid_shapes() {
 }
 
 #[test]
-fn comparator_rejects_wrong_singleton_shape() {
-    let paths = scenario_paths("wrong-singleton-shape");
-    let rust = normalize_snapshot(json!({"files": [{"name": "one", "size": 1}]}), &paths);
-    let cpp = normalize_snapshot(json!({"files": [{"name": "one", "size": [1]}]}), &paths);
-    assert_ne!(rust, cpp);
-}
-
-#[test]
-fn comparator_rejects_omitted_file_and_preserves_duplicates() {
-    let paths = scenario_paths("omitted-file");
-    let rust = normalize_snapshot(
-        json!({"files": [{"name": "same"}, {"name": "same"}, {"name": "gone"}]}),
-        &paths,
-    );
-    let cpp = normalize_snapshot(
-        json!({"files": [{"name": "same"}, {"name": "same"}]}),
-        &paths,
-    );
-    assert_ne!(rust, cpp);
-    assert_eq!(rust["files"].as_array().unwrap().len(), 3);
-}
-
-#[test]
-fn comparator_does_not_filter_omitted_files_from_nested_queries() {
-    let paths = scenario_paths("nested-omitted-file");
-    let rust = normalize_snapshot(
-        json!({"initial_query": {"files": [{"name": "without-extension"}]}}),
-        &paths,
-    );
-    let cpp = normalize_snapshot(json!({"initial_query": {"files": []}}), &paths);
-    assert_ne!(rust, cpp);
-}
-
-#[test]
-fn comparator_preserves_ordering_and_missing_value_distinctions() {
-    let paths = scenario_paths("comparator-distinction");
-    let ordered = normalize_snapshot(json!({"argv": ["second", "first"]}), &paths);
-    assert_eq!(ordered["argv"], json!(["second", "first"]));
-
-    let missing = normalize_snapshot(json!({}), &paths);
-    let null = normalize_snapshot(json!({"value": null}), &paths);
-    assert_ne!(missing, null);
-}
-
-#[test]
-fn comparator_preserves_stable_error_structure_and_value_types() {
-    let paths = scenario_paths("error-structure");
-    let structured = normalize_snapshot(
-        json!({"error": {"code": "invalid", "message": "bad request"}}),
-        &paths,
-    );
-    let changed_shape = normalize_snapshot(
-        json!({"error": {"code": "invalid", "message": "bad request", "details": {}}}),
-        &paths,
-    );
-    let text_error = normalize_snapshot(json!({"error": "bad request"}), &paths);
-    assert_ne!(structured, changed_shape);
-    assert_ne!(structured, text_error);
-
-    let false_value = normalize_snapshot(json!({"value": false}), &paths);
-    let empty_value = normalize_snapshot(json!({"value": []}), &paths);
-    assert_ne!(false_value, empty_value);
-}
-
-#[test]
-fn comparator_preserves_clock_relations() {
-    let paths = scenario_paths("clock-relations");
-    let repeated = normalize_snapshot(
-        json!({"first": {"clock": "c:one"}, "second": {"clock": "c:one"}}),
-        &paths,
-    );
-    let different = normalize_snapshot(
-        json!({"first": {"clock": "c:one"}, "second": {"clock": "c:two"}}),
-        &paths,
-    );
-    assert_ne!(repeated, different);
-
-    let other_instance = normalize_snapshot(
-        json!({"first": {"clock": "c:other"}, "second": {"clock": "c:other"}}),
-        &paths,
-    );
-    assert_eq!(repeated, other_instance);
-}
-
-#[test]
-fn comparator_preserves_stable_identity_aliasing() {
-    let paths = scenario_paths("identity-aliasing");
-    let aliases = normalize_snapshot(
-        json!({"files": [{"name": "a", "ino": 7}, {"name": "b", "ino": 7}]}),
-        &paths,
-    );
-    let split_identity = normalize_snapshot(
-        json!({"files": [{"name": "a", "ino": 7}, {"name": "b", "ino": 8}]}),
-        &paths,
-    );
-    let aliases_from_other_instance = normalize_snapshot(
-        json!({"files": [{"name": "a", "ino": 70}, {"name": "b", "ino": 70}]}),
-        &paths,
-    );
-
-    assert_ne!(aliases, split_identity);
-    assert_eq!(aliases, aliases_from_other_instance);
-}
-
-#[test]
-fn comparator_preserves_cookie_multiplicity_and_path_bytes() {
-    let paths = scenario_paths("cookie-and-path-bytes");
+pub(crate) fn comparator_preserves_cookie_multiplicity_and_path_bytes() {
+    let paths = scenario_paths();
     let cookies = normalize_snapshot(
         json!({
             "cookie_files": [
@@ -1828,19 +1724,18 @@ fn comparator_preserves_cookie_multiplicity_and_path_bytes() {
 }
 
 #[test]
-fn comparator_normalizes_byte_string_socket_identities_without_hiding_other_bytes() {
-    let rust_paths = scenario_paths("byte-socket-rust");
-    let cpp_paths = scenario_paths("byte-socket-cpp");
-    let rust_socket = watchman::protocol_value::byte_string_value(
-        rust_paths.sock.as_os_str().as_bytes().to_vec(),
-    );
+pub(crate) fn comparator_normalizes_byte_string_socket_identities_without_hiding_other_bytes() {
+    let rust_paths = scenario_paths();
+    let cpp_paths = scenario_paths();
+    let rust_socket =
+        watchman::wire_value::byte_string_value(rust_paths.sock.as_os_str().as_bytes().to_vec());
     let cpp_socket =
-        watchman::protocol_value::byte_string_value(cpp_paths.sock.as_os_str().as_bytes().to_vec());
+        watchman::wire_value::byte_string_value(cpp_paths.sock.as_os_str().as_bytes().to_vec());
 
     let rust = normalize_snapshot(json!({"sockname": rust_socket}), &rust_paths);
     let cpp = normalize_snapshot(json!({"sockname": cpp_socket}), &cpp_paths);
     let changed = normalize_snapshot(
-        json!({"sockname": watchman::protocol_value::byte_string_value(b"/tmp/other.sock")}),
+        json!({"sockname": watchman::wire_value::byte_string_value(b"/tmp/other.sock")}),
         &rust_paths,
     );
 
@@ -1849,7 +1744,7 @@ fn comparator_normalizes_byte_string_socket_identities_without_hiding_other_byte
         "per-run temporary socket identities should compare"
     );
     assert!(
-        watchman::protocol_value::as_byte_string(&rust["sockname"]).is_some(),
+        watchman::wire_value::as_byte_string(&rust["sockname"]).is_some(),
         "normalization must retain the BSER byte-string type"
     );
     assert_ne!(
@@ -1859,26 +1754,27 @@ fn comparator_normalizes_byte_string_socket_identities_without_hiding_other_byte
 }
 
 #[test]
-fn comparator_normalizes_byte_string_implementation_versions_without_hiding_other_bytes() {
-    let paths = scenario_paths("byte-version");
+pub(crate) fn comparator_normalizes_byte_string_implementation_versions_without_hiding_other_bytes()
+{
+    let paths = scenario_paths();
     let rust = normalize_snapshot(
         json!({
-            "version": watchman::protocol_value::byte_string_value(b"0.1.0"),
-            "nested": {"version": watchman::protocol_value::byte_string_value(b"0.1.0")},
+            "version": watchman::wire_value::byte_string_value(b"0.1.0"),
+            "nested": {"version": watchman::wire_value::byte_string_value(b"0.1.0")},
         }),
         &paths,
     );
     let cpp = normalize_snapshot(
         json!({
-            "version": watchman::protocol_value::byte_string_value(b"4.9.0"),
-            "nested": {"version": watchman::protocol_value::byte_string_value(b"4.9.0")},
+            "version": watchman::wire_value::byte_string_value(b"4.9.0"),
+            "nested": {"version": watchman::wire_value::byte_string_value(b"4.9.0")},
         }),
         &paths,
     );
     let split_version_alias = normalize_snapshot(
         json!({
-            "version": watchman::protocol_value::byte_string_value(b"4.9.0"),
-            "nested": {"version": watchman::protocol_value::byte_string_value(b"4.9.1")},
+            "version": watchman::wire_value::byte_string_value(b"4.9.0"),
+            "nested": {"version": watchman::wire_value::byte_string_value(b"4.9.1")},
         }),
         &paths,
     );
@@ -1889,15 +1785,15 @@ fn comparator_normalizes_byte_string_implementation_versions_without_hiding_othe
         "repeated implementation versions must retain their aliasing"
     );
     assert!(
-        watchman::protocol_value::as_byte_string(&rust["version"]).is_some(),
+        watchman::wire_value::as_byte_string(&rust["version"]).is_some(),
         "normalization must retain the BSER byte-string type"
     );
     assert_ne!(
         normalize_snapshot(
             json!({
-                "version": watchman::protocol_value::byte_string_value(b"0.1.0"),
-                "nested": {"version": watchman::protocol_value::byte_string_value(b"0.1.0")},
-                "name": watchman::protocol_value::byte_string_value(b"different"),
+                "version": watchman::wire_value::byte_string_value(b"0.1.0"),
+                "nested": {"version": watchman::wire_value::byte_string_value(b"0.1.0")},
+                "name": watchman::wire_value::byte_string_value(b"different"),
             }),
             &paths,
         ),
@@ -1911,8 +1807,8 @@ fn comparator_normalizes_byte_string_implementation_versions_without_hiding_othe
 }
 
 #[test]
-fn comparator_preserves_text_byte_object_and_null_distinctions() {
-    let paths = scenario_paths("text-byte-object");
+pub(crate) fn comparator_preserves_text_byte_object_and_null_distinctions() {
+    let paths = scenario_paths();
     let text = normalize_snapshot(json!({"name": "bad\\xff"}), &paths);
     let bytes = normalize_snapshot(
         json!({"name": bser_value_to_json(BserValue::ByteString(
@@ -1963,8 +1859,8 @@ fn comparator_preserves_text_byte_object_and_null_distinctions() {
 }
 
 #[test]
-fn first_comparator_failure_retains_operation_and_wire_trace() {
-    let paths = scenario_paths("failure-trace");
+pub(crate) fn first_comparator_failure_retains_operation_and_wire_trace() {
+    let paths = scenario_paths();
     begin_parity_trace(
         &Implementation::Rust {
             bin: paths.base.join("rust"),

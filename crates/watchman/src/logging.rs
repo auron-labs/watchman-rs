@@ -50,7 +50,6 @@ impl LogLevel {
         }
     }
 
-    /// The `--log-level` startup spelling accepted by [`Self::from_startup_value`].
     pub fn startup_value(self) -> u8 {
         match self {
             Self::Off => 0,
@@ -76,7 +75,6 @@ struct LoggingState {
     stderr_errors: bool,
 }
 
-/// Serializes rotation and appends to the log file.
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 static STATE: RwLock<LoggingState> = RwLock::new(LoggingState {
@@ -86,11 +84,7 @@ static STATE: RwLock<LoggingState> = RwLock::new(LoggingState {
     stderr_errors: false,
 });
 
-pub fn initialize(log_path: Option<&Path>, level: LogLevel, verbose: bool) -> io::Result<()> {
-    initialize_with_stderr(log_path, level, verbose, false)
-}
-
-pub(crate) fn initialize_with_stderr(
+pub fn initialize(
     log_path: Option<&Path>,
     level: LogLevel,
     verbose: bool,
@@ -120,7 +114,8 @@ pub fn log_path() -> Option<PathBuf> {
     sync::read(&STATE).log_path.clone()
 }
 
-pub fn log_level() -> LogLevel {
+#[cfg(test)]
+pub(crate) fn log_level() -> LogLevel {
     sync::read(&STATE).level
 }
 
@@ -129,11 +124,21 @@ pub fn set_log_level(level: LogLevel) {
     state.level = level;
 }
 
-pub fn is_verbose() -> bool {
+#[cfg(test)]
+pub(crate) fn is_verbose() -> bool {
     sync::read(&STATE).verbose
 }
 
-pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
+/// Logs `text`, reporting a failure to write it on stderr: a daemon that cannot
+/// log must not fail the work it was logging about.
+pub fn write_log(level: LogLevel, text: &str) {
+    if let Err(err) = try_write_log(level, text) {
+        let _ = writeln!(io::stderr(), "failed to write log: {err}");
+    }
+}
+
+/// Logs `text`, returning the write failure for the caller that must report it.
+pub fn try_write_log(level: LogLevel, text: &str) -> io::Result<()> {
     let (path, verbose, stderr_errors, current_level) = {
         let state = sync::read(&STATE);
         (
@@ -148,11 +153,7 @@ pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
     }
     let mut line = format!("[{}] {text}", level.as_str());
     if line.len() >= MAX_LOG_SIZE {
-        let mut boundary = MAX_LOG_SIZE - 1;
-        while !line.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        line.truncate(boundary);
+        line.truncate(line.floor_char_boundary(MAX_LOG_SIZE - 1));
     }
     line.push('\n');
     if let Some(path) = path {
@@ -167,7 +168,8 @@ pub fn write_log(level: LogLevel, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn reset_for_test() {
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
     let mut state = sync::write(&STATE);
     state.log_path = None;
     state.level = LogLevel::Err;
@@ -213,9 +215,7 @@ fn rotate_if_needed(path: &Path, incoming_bytes: u64) -> io::Result<()> {
 }
 
 pub(crate) fn rotated_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".1");
-    path.with_file_name(name)
+    path.with_added_extension("1")
 }
 
 #[cfg(test)]
@@ -224,15 +224,15 @@ mod tests {
 
     #[test]
     fn log_file_rotation_keeps_active_and_previous_files_bounded() {
-        let _guard = crate::test_support::env_lock();
+        let _guard = test_support::env_lock();
         reset_for_test();
 
-        let dir = crate::test_support::tempdir();
+        let dir = test_support::tempdir();
         let path = dir.path().join("watchman.log");
-        initialize(Some(&path), LogLevel::Debug, false).unwrap();
+        initialize(Some(&path), LogLevel::Debug, false, false).unwrap();
 
-        write_log(LogLevel::Debug, &"x".repeat(MAX_LOG_SIZE + 1)).unwrap();
-        write_log(LogLevel::Debug, "after rotation").unwrap();
+        try_write_log(LogLevel::Debug, &"x".repeat(MAX_LOG_SIZE + 1)).unwrap();
+        try_write_log(LogLevel::Debug, "after rotation").unwrap();
         reset_for_test();
 
         assert!(
@@ -243,9 +243,44 @@ mod tests {
             std::fs::metadata(rotated_path(&path)).unwrap().len() <= MAX_LOG_SIZE_BYTES,
             "rotated log exceeded the size limit"
         );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "[debug] after rotation\n"
+        let active = std::fs::read_to_string(&path).unwrap();
+        assert!(active.contains("after rotation"), "{active}");
+        assert!(
+            !active.contains("xxxx"),
+            "the oversized line was not rotated out"
         );
+    }
+
+    #[test]
+    fn verbose_flag_implies_debug_level_when_no_logfile_is_set() {
+        let _lock = test_support::env_lock();
+        reset_for_test();
+        initialize(None, LogLevel::Err, true, false).unwrap();
+
+        assert!(is_verbose());
+        assert_eq!(log_level(), LogLevel::Debug);
+
+        reset_for_test();
+    }
+
+    #[test]
+    fn verbose_flag_keeps_explicit_log_level_when_logfile_is_set() {
+        let _lock = test_support::env_lock();
+        reset_for_test();
+        let (_dir, log_dir) = test_support::temp_root();
+        let log_path = log_dir.join("watchman.log");
+        initialize(Some(&log_path), LogLevel::Err, true, false).unwrap();
+
+        try_write_log(LogLevel::Debug, "debug-below-explicit-level").unwrap();
+        try_write_log(LogLevel::Err, "verbose-with-logfile").unwrap();
+
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(contents.contains("verbose-with-logfile"));
+        assert!(
+            !contents.contains("debug-below-explicit-level"),
+            "{contents}"
+        );
+
+        reset_for_test();
     }
 }

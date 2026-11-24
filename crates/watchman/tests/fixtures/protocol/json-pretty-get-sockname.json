@@ -1,9 +1,0 @@
-{
-  "normalized_response": {
-    "sockname": "<sockname>",
-    "version": "<version>"
-  },
-  "request_text": "[\n\"get-sockname\"\n]",
-  "response_text": "{\n    \"version\": \"4.9.0\",\n    \"sockname\": \"/tmp/watchman-protocol-cpp-oracle-json-pretty-get-sockname/sock\"\n}\n",
-  "scenario": "json-pretty-get-sockname"
-}

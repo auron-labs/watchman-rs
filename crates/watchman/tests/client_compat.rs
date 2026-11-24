@@ -26,7 +26,6 @@ const _: fn(watchman_client::named_pipe::NamedPipe) -> watchman::named_pipe::Nam
     |value| value;
 
 mod old_import_path {
-    use serde::Deserialize;
     use watchman::prelude::*;
 
     query_result_type! {
