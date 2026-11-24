@@ -1,19 +1,8 @@
-scope: project
+extends:
+    - core
+    - rust
 agent:
-  - codex
-  - opencode
-  - claude
-skills:
-  - source: https://github.com/Jeffallan/claude-skills
-    skills:
-      - api-designer
-      - architecture-designer
-      - code-documenter
-      - fullstack-guardian
-      - rust-engineer
-
-      - test-master
-      - the-fool
-      - cli-developer
-      - debugging-wizard
-extends: [workflow]
+    - codex
+    - opencode
+    - claude-code
+scope: project
