@@ -16,7 +16,7 @@ use serde::forward_to_deserialize_any;
 use super::Deserializer;
 use super::read::DeRead;
 use crate::errors::{Error, Result};
-use crate::header::{BSER_NULL, BSER_SKIP};
+use crate::opcode::{BSER_NULL, BSER_SKIP};
 
 // This is ugly because #[serde(borrow)] can't be used with collections directly
 // at the moment. See
@@ -25,10 +25,10 @@ use crate::header::{BSER_NULL, BSER_SKIP};
 // serialized as BSER_BYTESTRING instances. (These keys are used as struct field
 // identifiers, which are Unicode strings so can't be directly matched up with
 // bytestrings.)
-#[derive(Clone, Debug, Deserialize)]
-pub struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+#[derive(Deserialize)]
+pub(crate) struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
 
-pub fn validate_keys(keys: &[Key<'_>]) -> Result<()> {
+pub(crate) fn validate_keys(keys: &[Key<'_>]) -> Result<()> {
     if keys.is_empty() {
         return Err(Error::DeCustom {
             msg: "BSER template must contain at least one key".into(),
@@ -60,14 +60,14 @@ pub fn validate_keys(keys: &[Key<'_>]) -> Result<()> {
 ///
 /// The special value BSER_SKIP is used if a particular object doesn't have a
 /// key.
-pub struct Template<'a, 'de, R> {
+pub(crate) struct Template<'a, 'de, R> {
     de: &'a mut Deserializer<R>,
     keys: Vec<Key<'de>>,
     remaining: usize,
 }
 
 impl<'a, 'de, R: 'a> Template<'a, 'de, R> {
-    pub fn new(de: &'a mut Deserializer<R>, keys: Vec<Key<'de>>, nitems: usize) -> Self {
+    pub(crate) fn new(de: &'a mut Deserializer<R>, keys: Vec<Key<'de>>, nitems: usize) -> Self {
         Template {
             de,
             keys,
@@ -111,7 +111,6 @@ where
 {
     type Error = Error;
 
-    #[inline]
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
@@ -119,7 +118,6 @@ where
         visitor.visit_map(TemplateObject::new(&mut *self.de, self.keys))
     }
 
-    #[inline]
     fn deserialize_newtype_struct<V>(self, _name: &'static str, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
@@ -127,22 +125,10 @@ where
         visitor.visit_newtype_struct(self)
     }
 
-    fn deserialize_enum<V>(
-        self,
-        _name: &'static str,
-        _variants: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value>
-    where
-        V: de::Visitor<'de>,
-    {
-        visitor.visit_map(TemplateObject::new(&mut *self.de, self.keys))
-    }
-
     forward_to_deserialize_any! {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
         byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
-        ignored_any option
+        ignored_any option enum
     }
 }
 
@@ -174,8 +160,8 @@ where
         while self.cur < self.keys.len() {
             let cur = self.cur;
             self.cur += 1;
-            if self.de.bunser.peek()? == BSER_SKIP {
-                self.de.bunser.discard();
+            if self.de.peek()? == BSER_SKIP {
+                self.de.discard();
                 continue;
             }
             let key = match &self.keys[cur].0 {
@@ -205,39 +191,32 @@ where
 {
     type Error = Error;
 
-    #[inline]
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
     {
-        // The only new thing here compared to the main Deserializer is that it
-        // is possible to skip this value with BSER_SKIP.
-        match self.de.bunser.peek()? {
+        match self.de.peek()? {
             BSER_SKIP => {
-                self.de.bunser.discard();
+                self.de.discard();
                 visitor.visit_none()
             }
             _ => self.de.deserialize_any(visitor),
         }
     }
 
-    /// Parse a BSER_SKIP or a null as a None, and anything else as a
-    /// `Some(...)`.
-    #[inline]
     fn deserialize_option<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
     {
-        match self.de.bunser.peek()? {
+        match self.de.peek()? {
             BSER_SKIP | BSER_NULL => {
-                self.de.bunser.discard();
+                self.de.discard();
                 visitor.visit_none()
             }
             _ => visitor.visit_some(self),
         }
     }
 
-    #[inline]
     fn deserialize_newtype_struct<V>(self, _name: &str, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
@@ -245,7 +224,6 @@ where
         visitor.visit_newtype_struct(self)
     }
 
-    #[inline]
     fn deserialize_enum<V>(
         self,
         name: &'static str,

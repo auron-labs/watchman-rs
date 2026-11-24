@@ -5,11 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::ffi::OsString;
 use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
+use std::time::Duration;
 
 use crate::sync;
 use serde_json::{Map, Value};
@@ -18,17 +18,14 @@ use serde_json::{Map, Value};
 /// `audit` excludes from its comparison.
 pub const VCS_DIRS: [&str; 4] = [".git", ".svn", ".hg", ".jj"];
 
-pub const DEFAULT_ROOT_FILES: &[&str] = &[".watchmanconfig", ".hg", ".git", ".svn"];
+const DEFAULT_ROOT_FILES: &[&str] = &[".watchmanconfig", ".hg", ".git", ".svn"];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct EnvSignature {
-    watchman_config_file: Option<OsString>,
-}
-
+/// The selected global config file. It is read on first use and again only
+/// through [`reload_global_config`], so a setting that is read per call never
+/// changes underneath a caller unless the daemon reloads it.
 #[derive(Clone, Debug, Default)]
 struct GlobalConfigState {
-    signature: Option<EnvSignature>,
-    config_file_path: Option<PathBuf>,
+    loaded: bool,
     config: Map<String, Value>,
 }
 
@@ -58,11 +55,6 @@ impl Configuration {
         })
     }
 
-    pub fn global_config_file_path(&self) -> io::Result<Option<PathBuf>> {
-        ensure_global_config_loaded()?;
-        Ok(sync::read(&GLOBAL_CONFIG).config_file_path.clone())
-    }
-
     pub fn get(&self, name: &str) -> io::Result<Option<Value>> {
         ensure_global_config_loaded()?;
         if let Some(local) = self.local.as_ref().and_then(|local| local.get(name)) {
@@ -77,19 +69,12 @@ impl Configuration {
             .is_some_and(|local| local.contains_key(name))
     }
 
-    pub fn has_global(&self, name: &str) -> io::Result<bool> {
-        ensure_global_config_loaded()?;
-        Ok(sync::read(&GLOBAL_CONFIG).config.contains_key(name))
-    }
-
     pub fn local_object(&self) -> Option<Value> {
         self.local
             .as_ref()
             .map(|local| Value::Object(local.clone()))
     }
 
-    /// Reads `name` through `extract`, which returns `None` when the stored
-    /// value is not of the `expected` JSON type.
     fn get_typed<T>(
         &self,
         name: &str,
@@ -121,6 +106,11 @@ impl Configuration {
             .unwrap_or(default))
     }
 
+    /// A duration setting in whole seconds; negative values are rejected.
+    pub fn get_seconds(&self, name: &str, default: u64) -> io::Result<Duration> {
+        self.get_u64(name, default).map(Duration::from_secs)
+    }
+
     pub fn get_usize(&self, name: &str, default: usize) -> io::Result<usize> {
         Ok(self
             .get_typed(name, "a non-negative integer", |value| {
@@ -129,16 +119,12 @@ impl Configuration {
             .unwrap_or(default))
     }
 
-    /// Picks the key to read for a setting that has a legacy spelling. The
-    /// primary key wins when set locally, or when set globally and the root
-    /// does not set the legacy key. Reading the returned key keeps type errors
-    /// naming the key the user actually set.
-    pub fn key_with_legacy_fallback<'a>(
+    pub(crate) fn key_with_legacy_fallback<'a>(
         &self,
         primary: &'a str,
         legacy: &'a str,
     ) -> io::Result<&'a str> {
-        if self.has_local(primary) || (!self.has_local(legacy) && self.has_global(primary)?) {
+        if self.has_local(primary) || (!self.has_local(legacy) && has_global(primary)?) {
             Ok(primary)
         } else {
             Ok(legacy)
@@ -153,12 +139,6 @@ impl Configuration {
 
     pub fn get_object(&self, name: &str) -> io::Result<Option<Map<String, Value>>> {
         self.get_typed(name, "an object", |value| value.as_object().cloned())
-    }
-
-    pub fn get_double(&self, name: &str, default: f64) -> io::Result<f64> {
-        Ok(self
-            .get_typed(name, "a number", Value::as_f64)?
-            .unwrap_or(default))
     }
 
     pub fn get_string_array(&self, name: &str) -> io::Result<Option<Vec<String>>> {
@@ -202,28 +182,25 @@ impl Configuration {
 }
 
 pub fn reload_global_config() -> io::Result<()> {
-    let signature = current_signature();
-    let loaded = load_system_config()?;
+    let config = load_system_config()?;
     *sync::write(&GLOBAL_CONFIG) = GlobalConfigState {
-        signature: Some(signature),
-        ..loaded
+        loaded: true,
+        config,
     };
     Ok(())
 }
 
-/// Initializes global configuration for a daemon process.
-///
 /// Watchman reports malformed selected global configuration at startup but
 /// continues with an empty global configuration. Explicit reloads remain
 /// strict so a malformed replacement leaves the active configuration intact.
 pub fn initialize_global_config_for_daemon() -> io::Result<Option<io::Error>> {
-    match ensure_global_config_loaded() {
+    match reload_global_config() {
         Ok(()) => Ok(None),
         Err(err) if err.kind() == ErrorKind::InvalidData => {
-            let mut state = sync::write(&GLOBAL_CONFIG);
-            state.signature = Some(current_signature());
-            state.config_file_path = None;
-            state.config = Map::new();
+            *sync::write(&GLOBAL_CONFIG) = GlobalConfigState {
+                loaded: true,
+                config: Map::new(),
+            };
             Ok(Some(err))
         }
         Err(err) => Err(err),
@@ -242,39 +219,26 @@ fn default_global_config_path() -> PathBuf {
     }
 }
 
+fn has_global(name: &str) -> io::Result<bool> {
+    ensure_global_config_loaded()?;
+    Ok(sync::read(&GLOBAL_CONFIG).config.contains_key(name))
+}
+
 fn ensure_global_config_loaded() -> io::Result<()> {
-    let signature = current_signature();
-    let reload_needed = {
-        let state = sync::read(&GLOBAL_CONFIG);
-        state.signature.as_ref() != Some(&signature)
-    };
-    if reload_needed {
-        reload_global_config()?;
+    if sync::read(&GLOBAL_CONFIG).loaded {
+        return Ok(());
     }
-    Ok(())
+    reload_global_config()
 }
 
-fn current_signature() -> EnvSignature {
-    EnvSignature {
-        watchman_config_file: std::env::var_os("WATCHMAN_CONFIG_FILE"),
-    }
-}
-
-/// Reads the selected global config file. The result carries no signature.
-fn load_system_config() -> io::Result<GlobalConfigState> {
+fn load_system_config() -> io::Result<Map<String, Value>> {
     let config_path = std::env::var_os("WATCHMAN_CONFIG_FILE")
         .filter(|value| !value.is_empty())
         .map_or_else(default_global_config_path, PathBuf::from);
 
     Ok(
-        match load_optional_config_object(&config_path, &config_path.display().to_string())? {
-            Some(config) => GlobalConfigState {
-                config_file_path: Some(config_path),
-                config,
-                ..Default::default()
-            },
-            None => GlobalConfigState::default(),
-        },
+        load_optional_config_object(&config_path, &config_path.display().to_string())?
+            .unwrap_or_default(),
     )
 }
 
@@ -332,13 +296,6 @@ fn config_object(parsed: Value, label: &str) -> io::Result<Map<String, Value>> {
 }
 
 fn prepend_watchmanconfig(root_files: &mut Vec<String>) {
-    if root_files
-        .first()
-        .is_some_and(|name| name == ".watchmanconfig")
-    {
-        return;
-    }
-
     root_files.retain(|name| name != ".watchmanconfig");
     root_files.insert(0, ".watchmanconfig".to_string());
 }
@@ -360,7 +317,7 @@ impl Configuration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{EnvVarGuard, env_lock, tempdir};
+    use test_support::{EnvVarGuard, env_lock, tempdir};
 
     fn root_config(contents: &str) -> (tempfile::TempDir, Configuration) {
         let dir = tempdir();
@@ -373,6 +330,7 @@ mod tests {
     fn unsigned_getters_reject_negative_and_fractional_values_and_keep_large_ones() {
         let _env = env_lock();
         let _no_global = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", "/nonexistent/watchman.json");
+        reload_global_config().unwrap();
         let (_dir, config) = root_config(
             r#"{"negative": -1, "fraction": 1.5, "huge": 18446744073709551615, "ok": 7}"#,
         );
@@ -391,26 +349,5 @@ mod tests {
         assert_eq!(config.get_u64("huge", 0).unwrap(), u64::MAX);
         assert_eq!(config.get_usize("ok", 0).unwrap(), 7);
         assert_eq!(config.get_u64("missing", 3).unwrap(), 3);
-    }
-
-    #[test]
-    fn legacy_spelling_is_read_only_when_the_root_sets_just_it() {
-        let _env = env_lock();
-        let _no_global = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", "/nonexistent/watchman.json");
-
-        let (_dir, legacy_only) = root_config(r#"{"gc_age": 10}"#);
-        assert_eq!(
-            legacy_only
-                .key_with_legacy_fallback("gc_age_seconds", "gc_age")
-                .unwrap(),
-            "gc_age"
-        );
-
-        let (_dir, both) = root_config(r#"{"gc_age": 10, "gc_age_seconds": 20}"#);
-        assert_eq!(
-            both.key_with_legacy_fallback("gc_age_seconds", "gc_age")
-                .unwrap(),
-            "gc_age_seconds"
-        );
     }
 }

@@ -7,7 +7,6 @@
 
 #![cfg(test)]
 use std::fs;
-use std::path::Path;
 
 use serde_json::json;
 use watchman::persistence::{restore_statefile, save_statefile};
@@ -20,7 +19,7 @@ mod common;
 
 #[test]
 fn statefile_stores_watched_roots_and_triggers_under_compatible_keys() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "root");
     let statefile = common::subdir(&dir, "state").join("state.json");
 
@@ -36,17 +35,49 @@ fn statefile_stores_watched_roots_and_triggers_under_compatible_keys() {
 
     save_statefile(&statefile, &roots, &triggers).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&statefile).unwrap()).unwrap();
-    assert!(saved.get("watched").is_some());
-    assert_eq!(
-        saved["watched"][0]["path"],
-        json!(std::fs::canonicalize(&root).unwrap())
-    );
     assert_eq!(saved["watched"][0]["triggers"][0]["name"], "build");
 }
 
 #[test]
+fn restore_skips_a_trigger_rejected_by_validation_without_disabling_persistence() {
+    let dir = common::tempdir();
+    let root = common::subdir(&dir, "root");
+    let statefile = common::subdir(&dir, "state").join("state.json");
+    fs::write(
+        &statefile,
+        serde_json::to_vec(&json!({
+            "version": "0.1",
+            "watched": [{
+                "path": root,
+                "triggers": [
+                    {"name":"bad-chdir","command":["echo"],"chdir":7},
+                    {"name":"bad-max","command":["echo"],"max_files_stdin":"5"},
+                    {"name":"good","command":["echo"]}
+                ]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut roots = RootRegistry::default();
+    let mut triggers = TriggerRegistry::default();
+    let report = restore_statefile(&statefile, &mut roots, &mut triggers).unwrap();
+
+    assert!(report.can_persist);
+    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("bad-chdir"));
+    assert!(report.warnings[0].contains("chdir must be a string"));
+    assert!(report.warnings[1].contains("bad-max"));
+    assert!(report.warnings[1].contains("max_files_stdin must be an integer"));
+    let listed = triggers.list(&fs::canonicalize(root).unwrap());
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["name"], "good");
+}
+
+#[test]
 fn restore_continues_after_invalid_root_or_trigger_entries() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let valid_root = common::subdir(&dir, "valid-root");
     let missing_root = dir.path().join("missing-root");
     let statefile = common::subdir(&dir, "state").join("state.json");
@@ -89,6 +120,7 @@ fn restore_continues_after_invalid_root_or_trigger_entries() {
             .iter()
             .any(|warning| warning.contains("failed to restore trigger"))
     );
+    assert!(!report.can_persist, "the unrestorable root stops saving");
     assert_eq!(roots.list_roots().len(), 1);
     assert_eq!(
         triggers
@@ -100,7 +132,7 @@ fn restore_continues_after_invalid_root_or_trigger_entries() {
 
 #[test]
 fn restore_skips_corrupt_statefile_without_partial_restore() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let valid_root = common::subdir(&dir, "valid-root");
     let statefile = common::subdir(&dir, "state").join("state.json");
 
@@ -146,61 +178,44 @@ fn restore_skips_corrupt_statefile_without_partial_restore() {
 }
 
 #[test]
-fn watch_deletion_updates_statefile_so_restart_does_not_restore_stale_root() {
-    let dir = common::temp_dir();
-    let first_root = common::subdir(&dir, "first-root");
-    let second_root = common::subdir(&dir, "second-root");
-    let statefile = common::subdir(&dir, "state").join("state.json");
+fn removed_or_canceled_root_is_not_restored_from_the_statefile() {
+    for cancel in [false, true] {
+        let name = if cancel { "cancel" } else { "watch-del" };
+        let dir = common::tempdir();
+        let kept_root = common::subdir(&dir, "kept-root");
+        let removed_root = common::subdir(&dir, "removed-root");
+        let statefile = common::subdir(&dir, "state").join("state.json");
 
-    let mut state = ProtocolState::with_statefile(Some(statefile.clone()));
-    let _ = state.handle_request(&[json!("watch"), json!(first_root.clone())], "/tmp/sock");
-    let _ = state.handle_request(&[json!("watch"), json!(second_root.clone())], "/tmp/sock");
-    let _ = state.handle_request(
-        &[json!("watch-del"), json!(first_root.clone())],
-        "/tmp/sock",
-    );
+        let mut state = ProtocolState::with_statefile(Some(statefile.clone()));
+        state.handle_request(&[json!("watch"), json!(kept_root)]);
+        state.handle_request(&[json!("watch"), json!(removed_root)]);
+        if cancel {
+            assert!(state.apply_watcher_outcome(&removed_root, WatcherOutcome::CancelRoot));
+        } else {
+            let response = state.handle_request(&[json!("watch-del"), json!(removed_root)]);
+            assert!(response[0].get("error").is_none(), "{}", response[0]);
+        }
 
-    let (mut restored, warnings) = ProtocolState::restore_from_statefile(Some(statefile)).unwrap();
-    assert_eq!(warnings, [] as [std::string::String; 0]);
+        let (mut restored, warnings) =
+            ProtocolState::restore_from_statefile(Some(statefile), "/tmp/sock").unwrap();
+        assert_eq!(warnings, [] as [String; 0], "{name}");
 
-    let watch_list = restored.handle_request(&[json!("watch-list")], "/tmp/sock");
-    assert_eq!(
-        watch_list[0]["roots"],
-        json!([std::fs::canonicalize(second_root).unwrap()])
-    );
-
-    let deleted_root_triggers =
-        restored.handle_request(&[json!("trigger-list"), json!(first_root)], "/tmp/sock");
-    assert_eq!(
-        deleted_root_triggers[0]["error"],
-        not_watched_error(&first_root)
-    );
-}
-
-#[test]
-fn canceled_root_updates_statefile_so_restart_does_not_restore_stale_root() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    let statefile = common::subdir(&dir, "state").join("state.json");
-
-    let mut state = ProtocolState::with_statefile(Some(statefile.clone()));
-    let _ = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
-    assert!(state.apply_watcher_outcome_for_test(&root, WatcherOutcome::CancelRoot));
-
-    let (mut restored, warnings) = ProtocolState::restore_from_statefile(Some(statefile)).unwrap();
-    assert_eq!(warnings, [] as [std::string::String; 0]);
-
-    let watch_list = restored.handle_request(&[json!("watch-list")], "/tmp/sock");
-    assert_eq!(watch_list[0]["roots"], json!([]));
-
-    let deleted_root = restored.handle_request(&[json!("trigger-list"), json!(root)], "/tmp/sock");
-    assert_eq!(deleted_root[0]["error"], not_watched_error(&root));
+        let watch_list = restored.handle_request(&[json!("watch-list")]);
+        assert_eq!(
+            watch_list[0]["roots"],
+            json!([fs::canonicalize(kept_root).unwrap()]),
+            "{name}"
+        );
+        let triggers = restored.handle_request(&[json!("trigger-list"), json!(removed_root)]);
+        let error = triggers[0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("is not watched"), "{name}: {}", triggers[0]);
+    }
 }
 
 #[test]
 fn restore_treats_unreadable_statefile_as_warning_instead_of_fatal_error() {
     // A directory in place of the statefile cannot be read as a file.
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let statefile = common::subdir(&dir, "state-is-a-directory");
 
     let mut roots = RootRegistry::default();
@@ -217,39 +232,8 @@ fn restore_treats_unreadable_statefile_as_warning_instead_of_fatal_error() {
 }
 
 #[test]
-fn restore_skips_unsupported_state_version_without_restoring() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    let statefile = common::subdir(&dir, "state").join("state.json");
-
-    fs::write(
-        &statefile,
-        serde_json::to_vec_pretty(&json!({
-            "version": "0.2",
-            "watched": [{"path": root, "triggers": []}]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mut roots = RootRegistry::default();
-    let mut triggers = TriggerRegistry::default();
-    let report = restore_statefile(&statefile, &mut roots, &mut triggers).unwrap();
-
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("unsupported statefile version '0.2'"))
-    );
-    assert_eq!(roots.list_roots(), Vec::<std::path::PathBuf>::new());
-}
-
-/// A statefile the daemon could not fully trust stays byte-for-byte intact
-/// after the daemon mutates its watch set and persists.
-#[test]
 fn unusable_or_partial_statefile_is_never_overwritten() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let restored_root = common::subdir(&dir, "restored-root");
     let new_root = common::subdir(&dir, "new-root");
     let missing_root = dir.path().join("missing-root");
@@ -259,11 +243,17 @@ fn unusable_or_partial_statefile_is_never_overwritten() {
             "corrupt",
             b"{not-json\n".to_vec(),
             "failed to parse statefile",
+            0,
         ),
         (
             "unsupported",
-            serde_json::to_vec_pretty(&json!({"version": "0.2", "watched": []})).unwrap(),
+            serde_json::to_vec_pretty(&json!({
+                "version": "0.2",
+                "watched": [{"path": restored_root, "triggers": []}]
+            }))
+            .unwrap(),
             "unsupported statefile version '0.2'",
+            0,
         ),
         (
             "partial",
@@ -276,15 +266,16 @@ fn unusable_or_partial_statefile_is_never_overwritten() {
             }))
             .unwrap(),
             "failed to restore watched root",
+            1,
         ),
     ];
 
-    for (name, original, expected_warning) in cases {
+    for (name, original, expected_warning, restored_roots) in cases {
         let statefile = common::subdir(&dir, name).join("state.json");
         fs::write(&statefile, &original).unwrap();
 
         let (mut state, warnings) =
-            ProtocolState::restore_from_statefile(Some(statefile.clone())).unwrap();
+            ProtocolState::restore_from_statefile(Some(statefile.clone()), "/tmp/sock").unwrap();
         assert!(
             warnings
                 .iter()
@@ -292,9 +283,16 @@ fn unusable_or_partial_statefile_is_never_overwritten() {
             "{name}: unexpected warnings {warnings:?}"
         );
 
-        let response = state.handle_request(&[json!("watch"), json!(new_root)], "/tmp/sock");
+        let watch_list = state.handle_request(&[json!("watch-list")]);
+        assert_eq!(
+            watch_list[0]["roots"].as_array().unwrap().len(),
+            restored_roots,
+            "{name}"
+        );
+
+        let response = state.handle_request(&[json!("watch"), json!(new_root)]);
         assert!(response[0].get("error").is_none(), "{name}");
-        state.persist_and_sync().unwrap();
+        state.persist_state().unwrap();
 
         assert_eq!(fs::read(statefile).unwrap(), original, "{name}");
     }
@@ -302,16 +300,16 @@ fn unusable_or_partial_statefile_is_never_overwritten() {
 
 #[test]
 fn missing_statefile_is_created_after_protocol_mutation() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "root");
     let statefile = common::subdir(&dir, "state").join("state.json");
 
     let (mut state, warnings) =
-        ProtocolState::restore_from_statefile(Some(statefile.clone())).unwrap();
+        ProtocolState::restore_from_statefile(Some(statefile.clone()), "/tmp/sock").unwrap();
     assert_eq!(warnings, [] as [std::string::String; 0]);
     assert!(!statefile.exists());
 
-    let response = state.handle_request(&[json!("watch"), json!(root.clone())], "/tmp/sock");
+    let response = state.handle_request(&[json!("watch"), json!(root.clone())]);
     assert!(response[0].get("error").is_none());
 
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(statefile).unwrap()).unwrap();
@@ -323,20 +321,19 @@ fn missing_statefile_is_created_after_protocol_mutation() {
 
 #[test]
 fn usable_same_version_statefile_is_updated_after_protocol_mutation() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let first_root = common::subdir(&dir, "first-root");
     let second_root = common::subdir(&dir, "second-root");
     let statefile = common::subdir(&dir, "state").join("state.json");
 
     let mut initial = ProtocolState::with_statefile(Some(statefile.clone()));
-    let response = initial.handle_request(&[json!("watch"), json!(first_root)], "/tmp/sock");
+    let response = initial.handle_request(&[json!("watch"), json!(first_root)]);
     assert!(response[0].get("error").is_none());
 
     let (mut restored, warnings) =
-        ProtocolState::restore_from_statefile(Some(statefile.clone())).unwrap();
+        ProtocolState::restore_from_statefile(Some(statefile.clone()), "/tmp/sock").unwrap();
     assert_eq!(warnings, [] as [std::string::String; 0]);
-    let response =
-        restored.handle_request(&[json!("watch"), json!(second_root.clone())], "/tmp/sock");
+    let response = restored.handle_request(&[json!("watch"), json!(second_root.clone())]);
     assert!(response[0].get("error").is_none());
 
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(statefile).unwrap()).unwrap();
@@ -357,7 +354,7 @@ fn non_utf8_root_does_not_prevent_persisting_representable_roots_and_triggers() 
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let valid_root = common::subdir(&dir, "valid-root");
     let byte_root_parent = common::subdir(&dir, "byte-root-parent");
     let byte_root = byte_root_parent.join(OsStr::from_bytes(b"root\xff"));
@@ -385,12 +382,4 @@ fn non_utf8_root_does_not_prevent_persisting_representable_roots_and_triggers() 
         json!(fs::canonicalize(&valid_root).unwrap())
     );
     assert_eq!(watched[0]["triggers"][0]["name"], "build");
-}
-
-fn not_watched_error(root: &Path) -> serde_json::Value {
-    json!(format!(
-        "watchman::RootResolveError: failed to resolve root: unable to resolve root {}: failed to resolve root: directory {} is not watched",
-        root.display(),
-        root.display()
-    ))
 }

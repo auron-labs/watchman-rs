@@ -27,9 +27,9 @@ archive_daemon_cli=
 archive_daemon_runtime=
 archive_daemon_pidfile=
 
-run_archive_shutdown() {
-  [[ -n "$archive_daemon_cli" && -n "$archive_daemon_runtime" ]] || return 0
-
+# Runs a packaged binary with the daemon-selection environment cleared and the
+# runtime directory of the current archive smoke.
+run_packaged() {
   env \
     -u WATCHMAN_SOCK \
     -u WATCHMAN_CPP_BINARY \
@@ -37,8 +37,18 @@ run_archive_shutdown() {
     -u WATCHMAN_USE_RUST \
     -u WATCHMAN_RUST_BINARY \
     -u WATCHMAN_CONFIG_FILE \
+    -u UNISON_FSMONITOR_WATCHMAN \
+    -u UNISON_FSMONITOR_BACKEND \
     XDG_RUNTIME_DIR="$archive_daemon_runtime" \
-    "$archive_daemon_cli" --no-spawn shutdown-server >/dev/null 2>&1 || true
+    "$@"
+}
+
+run_archive_shutdown() {
+  [[ -n "$archive_daemon_cli" && -n "$archive_daemon_runtime" ]] || return 0
+
+  # Shutdown is best effort; run_packaged is a single env command with no set -e dependence.
+  # shellcheck disable=SC2310
+  run_packaged "$archive_daemon_cli" --no-spawn shutdown-server >/dev/null 2>&1 || true
 }
 
 is_archive_daemon_process() {
@@ -68,7 +78,6 @@ stop_archive_daemon() {
   # This is a predicate: ps failures are explicitly converted to an
   # unverified result by is_archive_daemon_process, and must never authorize a
   # signal to the PID.
-  # Recheck the same fail-closed predicate immediately before SIGKILL.
   # shellcheck disable=SC2310
   if ! is_archive_daemon_process "$pid"; then
     echo "refusing to signal unverified archive daemon PID $pid" >&2
@@ -178,32 +187,16 @@ for archive in "${archives[@]}"; do
   root=$(validated_archive_root "$archive")
   [[ "$root" =~ ^[^./][^/]*$ && "$root" != -* ]] || fail "unsafe archive root: $archive"
 
-  # A release host can execute only its own target archive. Still validate all
-  # archives above, then smoke both binaries from the one native archive.
+  # A release host can execute only its own target archive.
   [[ "$host_archive_os" != unsupported && "$host_archive_arch" != unsupported ]] || continue
   [[ "$archive" =~ _${host_archive_os}_${host_archive_arch}\.tar\.gz$ ]] || continue
   native_archives+=("$archive")
 done
 
-run_packaged() {
-  env \
-    -u WATCHMAN_SOCK \
-    -u WATCHMAN_CPP_BINARY \
-    -u WATCHMAN_BINARY \
-    -u WATCHMAN_USE_RUST \
-    -u WATCHMAN_RUST_BINARY \
-    -u WATCHMAN_CONFIG_FILE \
-    -u UNISON_FSMONITOR_WATCHMAN \
-    -u UNISON_FSMONITOR_BACKEND \
-    XDG_RUNTIME_DIR="$archive_runtime" \
-    "$@"
-}
-
 archive_smoke() {
   local package_dir=$1
   local watchman="$package_dir/watchman"
   local helper="$package_dir/unison-fsmonitor"
-  local archive_runtime
   local archive_root
   local runtime_socket
   local statefile
@@ -212,12 +205,11 @@ archive_smoke() {
   local subscription_output
   local discovered=
 
-  archive_runtime=$(mktemp -d "$temporary_dir/runtime.XXXXXX")
+  archive_daemon_runtime=$(mktemp -d "$temporary_dir/runtime.XXXXXX")
   archive_daemon_cli=$watchman
-  archive_daemon_runtime=$archive_runtime
-  archive_daemon_pidfile="$archive_runtime/watchman.pid"
-  chmod 700 "$archive_runtime"
-  runtime_socket="$archive_runtime/watchman/watchman-$(id -u).sock"
+  archive_daemon_pidfile="$archive_daemon_runtime/watchman.pid"
+  chmod 700 "$archive_daemon_runtime"
+  runtime_socket="$archive_daemon_runtime/watchman/watchman-$(id -u).sock"
   statefile="${runtime_socket%.sock}.state"
   archive_root=$(mktemp -d "$temporary_dir/root.XXXXXX")
   chmod 700 "$archive_root"
@@ -225,18 +217,13 @@ archive_smoke() {
   printf 'archive smoke\n' >"$archive_root/archive-smoke.txt"
   run_packaged "$watchman" --version
 
-  # This request starts the detached daemon through the archive's own CLI.
   # Do not pre-start a foreground daemon: discovery and auto-spawn are part of
   # the installed-artifact contract being checked here.
   watch_output=$(run_packaged "$watchman" --pidfile "$archive_daemon_pidfile" watch-project "$archive_root")
   grep -Fq '"watch"' <<<"$watch_output" ||
     fail "packaged watchman did not watch the archive smoke root"
 
-  # Probe the packaged CLI until the auto-spawned daemon has published its
-  # endpoint. This checks discovery instead of injecting WATCHMAN_SOCK.
   for _ in {1..100}; do
-    # A failed probe is the expected not-ready result; retry it, but preserve
-    # the command status explicitly instead of relying on a conditional call.
     set +e
     discovered=$(run_packaged "$watchman" --no-spawn get-sockname 2>/dev/null)
     discovery_status=$?
@@ -262,20 +249,9 @@ archive_smoke() {
   grep -Fq '"subscription":"archive-smoke"' <<<"$subscription_output" ||
     fail "packaged watchman did not emit the archive smoke subscription result"
 
-  # Forced Watchman mode cannot fall back to native notifications. The helper
-  # receives the archive's daemon explicitly, while WATCHMAN_SOCK stays unset
-  # so its connector must discover the daemon through that packaged binary.
+  # Forced Watchman mode cannot fall back to native notifications.
   helper_output=$(
-    env \
-      -u WATCHMAN_SOCK \
-      -u WATCHMAN_CPP_BINARY \
-      -u WATCHMAN_BINARY \
-      -u WATCHMAN_USE_RUST \
-      -u WATCHMAN_RUST_BINARY \
-      -u WATCHMAN_CONFIG_FILE \
-      UNISON_FSMONITOR_BACKEND=watchman \
-      UNISON_FSMONITOR_WATCHMAN="$watchman" \
-      XDG_RUNTIME_DIR="$archive_runtime" \
+    run_packaged UNISON_FSMONITOR_BACKEND=watchman UNISON_FSMONITOR_WATCHMAN="$watchman" \
       "$helper" <<EOF
 VERSION 1
 START archive-smoke $archive_root .

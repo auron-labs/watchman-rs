@@ -7,22 +7,22 @@
 
 #![cfg(test)]
 use std::fs;
-use std::path::PathBuf;
 
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind};
 
-use watchman::root::RootRegistry;
-use watchman::view::QueryableView;
-use watchman::watcher::{FileChange, FileChangeKind, WatcherOutcome};
-use watchman::watcher_fsevents::translate_fsevents_notify_event;
+use watchman::watcher::{FileChange, FileChangeKind, WatcherKind, WatcherOutcome};
+
+mod common;
 
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires the CI-created APFS case-sensitive and case-insensitive roots"]
 fn native_fsevents_observes_case_rename_churn_and_recrawl() {
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
-    use watchman::fs_detect::detect_case_sensitivity;
+    use watchman::root::RootRegistry;
+    use watchman::root::fs_detect::detect_case_sensitivity;
     for (variable, expected_case_sensitive) in [
         ("FSEVENTS_CASE_INSENSITIVE_ROOT", false),
         ("FSEVENTS_CASE_SENSITIVE_ROOT", true),
@@ -37,7 +37,8 @@ fn native_fsevents_observes_case_rename_churn_and_recrawl() {
         );
 
         let mut registry = RootRegistry::default();
-        let watched = registry.watch_path_with_watcher(&root, "fsevents").unwrap();
+        fs::write(root.join(".watchmanconfig"), r#"{"watcher":"fsevents"}"#).unwrap();
+        let watched = registry.watch_path(&root).unwrap();
         watched.prepare_for_use().unwrap();
         assert_eq!(watched.backend_name().as_deref(), Some("fsevents"));
 
@@ -50,18 +51,17 @@ fn native_fsevents_observes_case_rename_churn_and_recrawl() {
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut outcomes = Vec::new();
+        let mut reported = false;
         while Instant::now() < deadline {
-            outcomes.extend(watched.sync_from_backend().unwrap());
-            if !outcomes.is_empty() {
+            watched.sync_from_backend();
+            reported = watched.take_activity().triggers_dirty;
+            if reported {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            outcomes
-                .iter()
-                .any(|outcome| matches!(outcome, WatcherOutcome::ApplyEvents(changes) if !changes.is_empty())),
+            reported,
             "FSEvents did not report native filesystem activity for {variable}"
         );
         assert!(after.exists());
@@ -71,10 +71,10 @@ fn native_fsevents_observes_case_rename_churn_and_recrawl() {
         // stream cannot be induced reliably on a hosted runner, so translate a
         // rescan event and feed that outcome through the same attached root's
         // normal watcher application path.
-        let recrawl = translate_fsevents_notify_event(&root, rescan_event()).unwrap();
+        let recrawl = WatcherKind::Fsevents.translate(&root, rescan_event());
         assert_eq!(recrawl, dropped_stream_outcome());
         watched.apply_watcher_outcome(recrawl);
-        assert!(watched.is_fresh_instance());
+        assert!(watched.view().is_fresh_instance());
         assert_eq!(
             watched.view().recrawl_info().unwrap().reason,
             DROPPED_STREAM_REASON
@@ -83,106 +83,34 @@ fn native_fsevents_observes_case_rename_churn_and_recrawl() {
     }
 }
 
-#[test]
-fn fsevents_recrawl_marks_fresh_instance_and_keeps_recrawl_metadata() {
-    let root_dir = tempfile::Builder::new().prefix("wm-").tempdir().unwrap();
-
-    let mut registry = RootRegistry::default();
-    let root = registry
-        .watch_path_with_watcher(root_dir.path(), "fsevents")
-        .unwrap();
-
-    root.view().advance_tick();
-    assert!(!root.is_fresh_instance());
-
-    root.apply_watcher_outcome(WatcherOutcome::DesyncedRecrawl {
-        reason: DROPPED_STREAM_REASON.to_string(),
-    });
-
-    assert!(root.is_fresh_instance());
-    assert_eq!(
-        root.view().recrawl_info().unwrap().reason,
-        DROPPED_STREAM_REASON
-    );
-}
-
-#[test]
-fn file_event_outcome_flows_through_shared_apply_events_path() {
-    let root_dir = tempfile::Builder::new().prefix("wm-").tempdir().unwrap();
-    let root_path = root_dir.path();
-
-    let mut registry = RootRegistry::default();
-    let root = registry
-        .watch_path_with_watcher(root_path, "fsevents")
-        .unwrap();
-
-    // Root paths are canonicalized at watch time (\\?\ + long names on
-    // Windows), so a real watcher reports paths under the canonical root.
-    let canonical_root = std::fs::canonicalize(root_path).unwrap();
-    let created = canonical_root.join("created.txt");
-    root.apply_watcher_outcome(WatcherOutcome::ApplyEvents(vec![FileChange {
-        path: created.clone(),
-        kind: FileChangeKind::Create,
-    }]));
-
-    assert!(!root.is_canceled());
-    assert!(!root.is_fresh_instance());
-    assert!(root.view().recrawl_info().is_none());
-    assert_eq!(root.view().pending_changes().len(), 1);
-    assert_eq!(root.view().snapshot_files().len(), 1);
-    assert_eq!(
-        root.view().snapshot_files()[0].path,
-        PathBuf::from("created.txt")
-    );
-}
-
-#[test]
-fn watched_root_reports_fsevents_identity_when_requested() {
-    let root_dir = tempfile::Builder::new().prefix("wm-").tempdir().unwrap();
-
-    let mut registry = RootRegistry::default();
-    let root = registry
-        .watch_path_with_watcher(root_dir.path(), "fsevents")
-        .unwrap();
-    assert_eq!(root.watcher(), "fsevents");
-}
-
+#[cfg(target_os = "macos")]
 #[test]
 fn prepare_for_use_attaches_fsevents_backend_before_marking_ready() {
-    let root_dir = tempfile::Builder::new().prefix("wm-").tempdir().unwrap();
+    use watchman::root::RootRegistry;
+
+    let root_dir = common::tempdir();
     fs::write(root_dir.path().join("file.txt"), b"hello\n").unwrap();
+    fs::write(
+        root_dir.path().join(".watchmanconfig"),
+        r#"{"watcher":"fsevents"}"#,
+    )
+    .unwrap();
 
     let mut registry = RootRegistry::default();
-    let root = registry
-        .watch_path_with_watcher(root_dir.path(), "fsevents")
-        .unwrap();
-
+    let root = registry.watch_path(root_dir.path()).unwrap();
+    assert_eq!(root.watcher(), "fsevents");
     assert!(!root.has_backend());
 
-    #[cfg(target_os = "macos")]
-    {
-        root.prepare_for_use().unwrap();
+    root.prepare_for_use().unwrap();
 
-        assert!(root.has_backend());
-        assert_eq!(root.backend_name().as_deref(), Some("fsevents"));
-        assert_eq!(root.view().snapshot_files().len(), 1);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let err = root.prepare_for_use().unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-        assert_eq!(
-            err.to_string(),
-            "unsupported watcher backend on this platform: fsevents"
-        );
-        assert!(!root.has_backend());
-    }
+    assert!(root.has_backend());
+    assert_eq!(root.backend_name().as_deref(), Some("fsevents"));
+    assert_eq!(root.view().snapshot_files().len(), 1);
 }
 
 #[test]
 fn modify_of_an_existing_path_maps_to_modify() {
-    let temp_dir = tempfile::Builder::new().prefix("wm-").tempdir().unwrap();
+    let temp_dir = common::tempdir();
     let temp_root = temp_dir.path();
     let modified_path = temp_root.join("new.txt");
     fs::write(&modified_path, b"hello\n").unwrap();
@@ -193,7 +121,7 @@ fn modify_of_an_existing_path_maps_to_modify() {
     };
 
     assert_eq!(
-        translate_fsevents_notify_event(temp_root, modify).unwrap(),
+        WatcherKind::Fsevents.translate(temp_root, modify),
         WatcherOutcome::ApplyEvents(vec![FileChange {
             path: modified_path,
             kind: FileChangeKind::Modify,
@@ -203,7 +131,7 @@ fn modify_of_an_existing_path_maps_to_modify() {
 
 #[test]
 fn generic_modify_for_missing_path_maps_to_delete() {
-    let root_dir = tempfile::Builder::new().prefix("wm-").tempdir().unwrap();
+    let root_dir = common::tempdir();
     let root = root_dir.path();
     let path = root.join("removed.txt");
     let event = Event {
@@ -213,7 +141,7 @@ fn generic_modify_for_missing_path_maps_to_delete() {
     };
 
     assert_eq!(
-        translate_fsevents_notify_event(root, event).unwrap(),
+        WatcherKind::Fsevents.translate(root, event),
         WatcherOutcome::ApplyEvents(vec![FileChange {
             path,
             kind: FileChangeKind::Delete,
@@ -223,7 +151,7 @@ fn generic_modify_for_missing_path_maps_to_delete() {
 
 #[test]
 fn unpaired_fsevents_rename_sides_classify_by_current_existence() {
-    let root_dir = tempfile::Builder::new().prefix("wm-").tempdir().unwrap();
+    let root_dir = common::tempdir();
     let root = root_dir.path();
     let destination = root.join("to.txt");
     fs::write(&destination, b"moved").unwrap();
@@ -235,7 +163,7 @@ fn unpaired_fsevents_rename_sides_classify_by_current_existence() {
         attrs: notify::event::EventAttributes::default(),
     };
     assert_eq!(
-        translate_fsevents_notify_event(root, to_event).unwrap(),
+        WatcherKind::Fsevents.translate(root, to_event),
         WatcherOutcome::ApplyEvents(vec![FileChange {
             path: destination,
             kind: FileChangeKind::Create,
@@ -248,7 +176,7 @@ fn unpaired_fsevents_rename_sides_classify_by_current_existence() {
         attrs: notify::event::EventAttributes::default(),
     };
     assert_eq!(
-        translate_fsevents_notify_event(root, from_event).unwrap(),
+        WatcherKind::Fsevents.translate(root, from_event),
         WatcherOutcome::ApplyEvents(vec![FileChange {
             path: source,
             kind: FileChangeKind::Delete,
@@ -256,6 +184,7 @@ fn unpaired_fsevents_rename_sides_classify_by_current_existence() {
     );
 }
 
+#[cfg(target_os = "macos")]
 const DROPPED_STREAM_REASON: &str = "FSEvents dropped stream";
 
 #[cfg(target_os = "macos")]

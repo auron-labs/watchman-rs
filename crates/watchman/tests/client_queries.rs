@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use watchman::expr::{DirNameTerm, Expr, MatchTerm, NameTerm, PcreTerm, RelOp};
 use watchman::fields::NameOnly;
 use watchman::pdu::{Clock, ClockSpec, QueryRequestCommon, SubscribeRequest, SyncTimeout};
+use watchman::prelude::*;
 use watchman::protocol::ProtocolState;
 
 mod common;
@@ -23,9 +24,8 @@ const POSITIVE_SYNC_TIMEOUT: std::time::Duration =
 
 #[tokio::test]
 async fn stale_since_clock_is_a_fresh_instance() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
     let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
@@ -53,9 +53,8 @@ async fn stale_since_clock_is_a_fresh_instance() {
 
 #[tokio::test]
 async fn null_since_is_fresh_instance() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
     let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
@@ -78,9 +77,8 @@ async fn null_since_is_fresh_instance() {
 
 #[tokio::test]
 async fn subscribe_reports_asserted_states_and_delivers_initial_files() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
     let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
@@ -108,12 +106,11 @@ async fn subscribe_reports_asserted_states_and_delivers_initial_files() {
 
 #[tokio::test]
 async fn typed_and_raw_query_generators_fields_and_clocks() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     fs::create_dir_all(root.join("nested")).unwrap();
     fs::write(root.join("tracked.txt"), b"tracked").unwrap();
     fs::write(root.join("nested/child.rs"), b"child").unwrap();
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     std::os::unix::fs::symlink("tracked.txt", root.join("link.txt")).unwrap();
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
@@ -328,13 +325,12 @@ async fn typed_and_raw_query_generators_fields_and_clocks() {
 
 #[tokio::test]
 async fn typed_expression_terms_select_files() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
     fs::create_dir_all(root.join("src/inner")).unwrap();
     fs::write(root.join("src/main.rs"), b"main").unwrap();
     fs::write(root.join("src/inner/helper.TXT"), b"helper").unwrap();
     fs::write(root.join("empty.txt"), b"").unwrap();
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
     let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
@@ -439,43 +435,46 @@ async fn typed_expression_terms_select_files() {
     server.finished().await;
 }
 
+query_result_type! {
+    struct TimestampQueryResultFields {
+        name: NameField,
+        atime_ms: ATimeInMillisecondsField,
+        mtime_us: MTimeInMicrosecondsField,
+        ctime_ns: CTimeInNanosecondsField,
+    }
+}
+
 #[tokio::test]
-async fn since_oclock_and_mtime_expressions_select_files_changed_since_a_timestamp() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join("tracked.txt"), b"tracked").unwrap();
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+async fn timestamp_fields_deserialize_in_their_suffix_units() {
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
+    let tracked = fs::File::create(root.join("tracked.txt")).unwrap();
+    // 2023-11-14T22:13:20.123456Z
+    let epoch_offset = std::time::Duration::new(1_700_000_000, 123_456_000);
+    let stamp = std::time::UNIX_EPOCH + epoch_offset;
+    tracked
+        .set_times(fs::FileTimes::new().set_accessed(stamp).set_modified(stamp))
+        .unwrap();
+    drop(tracked);
     let sock = dir.path().join("sock");
     let server = common::spawn_state_server(&sock, ProtocolState::default());
-    let (client, _resolved) = common::connect_and_resolve(&sock, &root).await;
+    let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let result: watchman::pdu::QueryResult<TimestampQueryResultFields> = client
+        .query(&resolved, QueryRequestCommon::default())
+        .await
+        .unwrap();
+
+    let file = result
+        .files
         .unwrap()
-        .as_secs();
-
-    for clock_kind in ["oclock", "mtime"] {
-        let response: serde_json::Value = client
-            .generic_request(vec![
-                serde_json::json!("query"),
-                serde_json::json!(root.clone()),
-                serde_json::json!({
-                    "fields": ["name"],
-                    "expression": ["since", now, clock_kind],
-                }),
-            ])
-            .await
-            .unwrap();
-        assert!(response.get("error").is_none(), "{clock_kind}: {response}");
-        assert!(
-            response["files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry == "tracked.txt"),
-            "{clock_kind}: {response}"
-        );
-    }
+        .into_iter()
+        .find(|file| file.name.to_string_lossy() == "tracked.txt")
+        .unwrap();
+    assert_eq!(*file.atime_ms, 1_700_000_000_123);
+    assert_eq!(*file.mtime_us, 1_700_000_000_123_456);
+    // The change time is set by the write above, so it is far later than the stamp.
+    assert!(*file.ctime_ns > 1_700_000_000_123_456_000);
 
     drop(client);
     server.finished().await;

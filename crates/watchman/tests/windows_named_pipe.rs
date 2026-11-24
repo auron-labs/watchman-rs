@@ -12,7 +12,7 @@ use std::io;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use watchman::Connector;
 use watchman::named_pipe::NamedPipe;
 
@@ -37,19 +37,17 @@ impl Server {
         Self { child }
     }
 
-    async fn wait_for_exit(&mut self) {
-        for _ in 0..100 {
-            if let Some(status) = self
-                .child
-                .try_wait()
-                .expect("server status should be readable")
-            {
-                assert!(status.success(), "server exited unsuccessfully: {status}");
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("server did not exit after shutdown-server");
+    fn wait_for_exit(&mut self) {
+        use process_control::{ChildExt, Control};
+
+        let status = self
+            .child
+            .controlled()
+            .time_limit(Duration::from_secs(10))
+            .wait()
+            .expect("server status should be readable")
+            .expect("server did not exit after shutdown-server");
+        assert!(status.success(), "server exited unsuccessfully: {status}");
     }
 }
 
@@ -65,7 +63,7 @@ impl Drop for Server {
 async fn connect(pipe: &std::path::Path) -> NamedPipe {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        match NamedPipe::connect(pipe.to_path_buf()).await {
+        match watchman_client::connect_endpoint(&watchman_client::Endpoint::from_path(pipe)).await {
             Ok(stream) => return stream,
             Err(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -87,19 +85,16 @@ async fn request_json(pipe: &std::path::Path, request: serde_json::Value) -> ser
 }
 
 async fn read_json_line(stream: &mut NamedPipe) -> serde_json::Value {
-    let mut response = Vec::new();
-    loop {
-        let mut byte = [0];
-        let read = stream
-            .read(&mut byte)
-            .await
-            .expect("response should be readable");
-        assert_ne!(read, 0, "server closed pipe before responding");
-        if byte[0] == b'\n' {
-            return serde_json::from_slice(&response).expect("response should be JSON");
-        }
-        response.push(byte[0]);
-    }
+    let mut line = Vec::new();
+    BufReader::new(stream)
+        .read_until(b'\n', &mut line)
+        .await
+        .expect("response should be readable");
+    assert!(
+        line.ends_with(b"\n"),
+        "server closed pipe before responding"
+    );
+    serde_json::from_slice(&line).expect("response should be JSON")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -168,14 +163,12 @@ async fn foreground_named_pipe_handles_framing_concurrent_clients_and_shutdown()
 
     let shutdown = request_json(&pipe, serde_json::json!(["shutdown-server"])).await;
     assert_eq!(shutdown["shutdown-server"], true);
-    server.wait_for_exit().await;
+    server.wait_for_exit();
 
-    let Err(err) = NamedPipe::connect(pipe).await else {
+    let Err(io_err) =
+        watchman_client::connect_endpoint(&watchman_client::Endpoint::from_path(&pipe)).await
+    else {
         panic!("named pipe should close after shutdown");
-    };
-    let io_err = match err {
-        watchman::Error::Connect { source, .. } => source,
-        other => panic!("unexpected connection error after shutdown: {other}"),
     };
     assert!(
         matches!(

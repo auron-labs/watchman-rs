@@ -25,10 +25,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust stable with verification components
+      - name: Install Rust 1.100.0 with verification components
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          toolchain: 1.100.0
           components: rustfmt, clippy
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -43,13 +43,15 @@ jobs:
       - name: Lint workspace
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Check release publication guardrails
+        # yq is preinstalled on GitHub's Ubuntu runner images; mise.toml pins it locally.
         run: bash scripts/check-release-publication-order.sh
       - name: Test release archive verifier
         run: bash scripts/test-verify-release-archives.sh
-      - name: Test modern oracle identity checks
-        run: python3 tests/compatibility-consumers/test_modern_oracle.py
-      - name: Test parity result validation
-        run: python3 tests/compatibility-consumers/test_parity_results.py
+      - name: Test parity and downstream tooling
+        run: |
+          python3 -m pip install --user --disable-pip-version-check -r tests/compatibility-consumers/requirements.txt
+          python3 -m unittest discover -s tests/compatibility-consumers -p 'test_*.py'
+          python3 -m unittest discover -s tests/compatibility-consumers/downstream -p 'test_*.py'
 
   audit:
     runs-on: ubuntu-22.04
@@ -81,10 +83,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust stable
+      - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          toolchain: 1.100.0
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Verify declared runner architecture
@@ -145,10 +147,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust stable
+      - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          toolchain: 1.100.0
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build workspace

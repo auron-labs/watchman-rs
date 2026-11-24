@@ -14,55 +14,39 @@ pub fn request_shutdown() {
     STOP_REQUESTED.store(true, Ordering::Relaxed);
 }
 
-pub fn request_reload() {
-    RELOAD_REQUESTED.store(true, Ordering::Relaxed);
-}
-
 pub fn should_stop() -> bool {
     STOP_REQUESTED.load(Ordering::Relaxed)
-}
-
-pub fn should_reload() -> bool {
-    RELOAD_REQUESTED.load(Ordering::Relaxed)
 }
 
 pub fn consume_reload_request() -> bool {
     RELOAD_REQUESTED.swap(false, Ordering::Relaxed)
 }
 
+/// SIGTERM and SIGINT request shutdown; SIGHUP requests a config reload.
 #[cfg(unix)]
-extern "C" fn termination_signal_handler(signal: libc::c_int) {
-    if signal == libc::SIGTERM || signal == libc::SIGINT {
-        request_shutdown();
-    } else if signal == libc::SIGHUP {
-        request_reload();
-    }
+pub fn install_signal_handlers() -> std::io::Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    use signal_hook::flag::register;
+
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    let mut result = Ok(());
+    INSTALLED.call_once(|| {
+        result = register(SIGTERM, &STOP_REQUESTED)
+            .and_then(|_| register(SIGINT, &STOP_REQUESTED))
+            .and_then(|_| register(SIGHUP, &RELOAD_REQUESTED))
+            .map(drop);
+    });
+    result
 }
 
-#[cfg(unix)]
-pub fn install_signal_handlers() {
-    use nix::sys::signal::{SigHandler, Signal, signal};
-
-    for signum in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
-        // SAFETY: the handler only stores to atomics, which is async-signal-safe.
-        let _ = unsafe { signal(signum, SigHandler::Handler(termination_signal_handler)) };
-    }
-}
-
-#[cfg(not(unix))]
-pub fn install_signal_handlers() {}
-
-pub fn reset_stop_state_for_test() {
-    STOP_REQUESTED.store(false, Ordering::Relaxed);
-}
-
-pub fn reset_reload_state_for_test() {
-    RELOAD_REQUESTED.store(false, Ordering::Relaxed);
-}
-
-#[cfg(unix)]
-pub fn handle_signal_for_test(signal: libc::c_int) {
-    termination_signal_handler(signal);
+/// Windows has no signal handling; console control events are not handled.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the fallible Unix signature"
+)]
+pub fn install_signal_handlers() -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -71,12 +55,12 @@ mod tests {
 
     #[test]
     fn installed_handler_turns_sighup_into_reload_request() {
-        reset_reload_state_for_test();
-        install_signal_handlers();
+        consume_reload_request();
+        install_signal_handlers().unwrap();
 
-        nix::sys::signal::raise(nix::sys::signal::Signal::SIGHUP).unwrap();
+        signal_hook::low_level::raise(signal_hook::consts::SIGHUP).unwrap();
 
         assert!(consume_reload_request());
-        assert!(!should_reload());
+        assert!(!consume_reload_request());
     }
 }

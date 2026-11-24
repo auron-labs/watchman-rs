@@ -1,19 +1,11 @@
-// Source: both pinned main.cpp build_command_from_stdin paths decode one PDU;
-// --persistent forwards the acknowledgement and later unilateral responses.
-#[tokio::test]
-async fn rust_live_cli_scenario_runs_without_an_oracle() {
-    run_live_cli_scenario(Implementation::Rust {
-        bin: PathBuf::from(env!("CARGO_BIN_EXE_watchman")),
-    })
-    .await;
-}
+use super::*;
 
-fn spawn_live_cli(
+pub(crate) fn spawn_live_cli(
     implementation: &Implementation,
     paths: &ScenarioPaths,
     encoding: &str,
     persistent: bool,
-) -> (ChildGuard, std::process::ChildStdin, StdUnixStream) {
+) -> (ChildGuard, std::process::ChildStdin, JsonSession) {
     let (output, stdout) = StdUnixStream::pair().unwrap();
     output
         .set_read_timeout(Some(if encoding == "json" {
@@ -45,11 +37,11 @@ fn spawn_live_cli(
             child,
         },
         stdin,
-        output,
+        JsonSession::from_stream(output),
     )
 }
 
-fn write_live_cli_request(
+pub(crate) fn write_live_cli_request(
     stdin: &mut std::process::ChildStdin,
     encoding: &str,
     request: &serde_json::Value,
@@ -69,15 +61,15 @@ fn write_live_cli_request(
     stdin.flush().unwrap();
 }
 
-fn read_live_cli_response(
-    output: &mut StdUnixStream,
-    buffer: &mut Vec<u8>,
+pub(crate) fn read_live_cli_response(
+    output: &mut JsonSession,
     encoding: &str,
 ) -> serde_json::Value {
     let response = if encoding == "json" {
-        read_next_json_matching(output, buffer, |_| true)
+        output.read_matching(|_| true)
     } else {
-        let frame = read_bser_frame(output)
+        let frame = output
+            .read_bser_frame()
             .expect("CLI must emit a BSER response while stdin remains open");
         assert_eq!(frame[1], if encoding == "bser" { 1 } else { 2 });
         decode_parity_response(
@@ -92,20 +84,13 @@ fn read_live_cli_response(
     response
 }
 
-async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Value {
-    let paths = scenario_paths(&format!("live-cli-{}", implementation.name()));
-    fs::create_dir_all(&paths.root).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}\n").unwrap();
+pub(crate) async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Value {
+    let paths = scenario_paths();
+    write_watchmanconfig(&paths.root, b"{}\n");
     fs::write(paths.root.join("initial.txt"), b"initial\n").unwrap();
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
-    let mut control = connect_json_socket(&paths.sock);
-    let mut buffer = Vec::new();
-    let watch = socket_json_request(
-        &mut control,
-        &mut buffer,
-        &serde_json::to_vec(&json!(["watch-project", paths.root])).unwrap(),
-    );
+    let mut daemon = start_daemon(&implementation, &paths);
+    let mut control = JsonSession::connect(&paths.sock);
+    let watch = control.request_json(&json!(["watch-project", paths.root]));
     assert_eq!(
         watch["watch"],
         json!(fs::canonicalize(&paths.root).unwrap())
@@ -114,9 +99,8 @@ async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Va
     for encoding in ["json", "bser", "bser-v2"] {
         let (mut cli, mut stdin, mut output) =
             spawn_live_cli(&implementation, &paths, encoding, false);
-        let mut cli_buffer = Vec::new();
         write_live_cli_request(&mut stdin, encoding, &json!(["get-sockname"]));
-        let one_shot = read_live_cli_response(&mut output, &mut cli_buffer, encoding);
+        let one_shot = read_live_cli_response(&mut output, encoding);
         assert_eq!(one_shot["sockname"], json!(paths.sock));
         cli.wait_for_shutdown();
         assert!(cli.try_wait().unwrap().success());
@@ -124,7 +108,6 @@ async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Va
 
         let (mut cli, mut stdin, mut output) =
             spawn_live_cli(&implementation, &paths, encoding, true);
-        let mut cli_buffer = Vec::new();
         write_live_cli_request(
             &mut stdin,
             encoding,
@@ -132,15 +115,15 @@ async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Va
                 "subscribe", paths.root, "live", {"fields": ["name"], "expression": ["suffix", "txt"]}
             ]),
         );
-        let ack = read_live_cli_response(&mut output, &mut cli_buffer, encoding);
+        let ack = read_live_cli_response(&mut output, encoding);
         assert_eq!(ack["subscribe"], "live");
-        let initial = read_live_cli_response(&mut output, &mut cli_buffer, encoding);
+        let initial = read_live_cli_response(&mut output, encoding);
         assert_eq!(initial["files"], json!(["initial.txt"]));
         assert_eq!(initial["is_fresh_instance"], true);
         assert_eq!(initial["unilateral"], true);
         assert_eq!(initial["subscription"], "live");
         fs::write(paths.root.join("after.txt"), b"after acknowledgement\n").unwrap();
-        let changed = read_live_cli_response(&mut output, &mut cli_buffer, encoding);
+        let changed = read_live_cli_response(&mut output, encoding);
         assert_eq!(changed["files"], json!(["after.txt"]));
         assert_eq!(changed["is_fresh_instance"], false);
         assert_eq!(changed["unilateral"], true);
@@ -162,26 +145,24 @@ async fn run_live_cli_scenario(implementation: Implementation) -> serde_json::Va
         drop(stdin);
         fs::remove_file(paths.root.join("after.txt")).unwrap();
         // Complete deletion before the next subscription's initial snapshot.
-        let response = socket_json_request(&mut control, &mut buffer,
-            &serde_json::to_vec(&json!(["query", paths.root, {"fields": ["name"], "expression": ["name", "after.txt"]}])).unwrap());
+        let response = control.request_json(&json!(["query", paths.root, {"fields": ["name"], "expression": ["name", "after.txt"]}]));
         assert_eq!(response["files"], json!([]));
     }
-    socket_json_request(&mut control, &mut buffer, br#"["shutdown-server"]"#);
+    control.request(br#"["shutdown-server"]"#);
     daemon.wait_for_shutdown();
     normalize_snapshot(json!(observations), &paths)
 }
 
 #[test]
-fn process_timeout_cannot_be_reported_as_a_successful_shutdown() {
-    let paths = scenario_paths("process-timeout");
+pub(crate) fn process_timeout_cannot_be_reported_as_a_successful_shutdown() {
+    let paths = scenario_paths();
     let mut child = ChildGuard {
         implementation: "negative control",
-        log: paths.log,
+        log: paths.log.clone(),
         child: Command::new("sleep").arg("30").spawn().unwrap(),
     };
     let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         child.wait(Duration::from_millis(10));
     }));
     assert!(failure.is_err());
-    // ChildGuard owns termination and reaping, including after a failed wait.
 }

@@ -1,9 +1,8 @@
 """Observe real client calls without modifying requests, responses, or fallbacks."""
 
-import json
 import os
-import subprocess
-import sys
+
+from contract import append_row
 
 
 def clean(value):
@@ -23,9 +22,7 @@ def clean(value):
 
 
 def record(value):
-    value["client_pid"] = os.getpid()
-    with open(os.environ["WM_TRACE"], "a") as log:
-        log.write(json.dumps(clean(value), default=repr) + "\n")
+    append_row(os.environ["WM_TRACE"], clean({**value, "client_pid": os.getpid()}))
 
 
 def observe(module):
@@ -73,21 +70,3 @@ def uisetup(ui):
     # Mercurial uses its bundled client, rather than the PyPI pywatchman module.
     from hgext.fsmonitor import pywatchman
     observe(pywatchman)
-
-
-if __name__ == "__main__":
-    args = sys.argv[1:]
-    request = sys.stdin.buffer.read() if any(a in {"-j", "--json-command"} for a in args) else None
-    result = subprocess.run([os.environ["WM_BIN"], "--sockname=" + os.environ["WATCHMAN_SOCK"],
-                             "--no-spawn", "--no-local", "--statefile=/work/runtime/daemon/state",
-                             "--pidfile=/work/runtime/pid", "--logfile=/work/results/watchman.log",
-                             "--no-save-state", "--output-encoding=json", *args],
-                            input=request, stdout=subprocess.PIPE)
-    try:
-        response = json.loads(result.stdout)
-    except (ValueError, UnicodeDecodeError):
-        response = {"error": "Non-JSON CLI response"}
-    record({"command": json.loads(request) if request else args, "response": response,
-            "exit_code": result.returncode})
-    sys.stdout.buffer.write(result.stdout)
-    sys.exit(result.returncode)

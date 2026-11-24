@@ -11,11 +11,9 @@ use serde::de;
 use serde::ser;
 use thiserror::Error;
 
-use crate::frame::FrameError;
-use crate::frame::MAX_FRAME_BYTES;
-use crate::header::header_byte_desc;
+use crate::opcode::header_byte_desc;
 
-pub type Result<T> = ::std::result::Result<T, Error>;
+pub(crate) type Result<T> = ::std::result::Result<T, Error>;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -49,6 +47,12 @@ pub enum Error {
     #[error("Invalid magic header: {:?}", .magic)]
     DeInvalidMagic { magic: Vec<u8> },
 
+    #[error("invalid UTF-8 in BSER string")]
+    DeInvalidUtf8 {
+        #[source]
+        source: ::std::str::Utf8Error,
+    },
+
     #[error("reader error while deserializing")]
     DeReader {
         #[source]
@@ -69,32 +73,8 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn de_reader_error(source: ::std::io::Error) -> Self {
+    pub(crate) fn de_reader_error(source: ::std::io::Error) -> Self {
         Self::DeReader { source }
-    }
-}
-
-impl From<FrameError> for Error {
-    fn from(error: FrameError) -> Self {
-        match error {
-            FrameError::NegativeLength { length } => Error::DeInvalidLength {
-                kind: "PDU payload".into(),
-                length,
-            },
-            FrameError::LengthOverflow => Error::DeLengthTooLarge {
-                kind: "BSER frame".into(),
-                length: usize::MAX,
-                max: MAX_FRAME_BYTES,
-            },
-            FrameError::FrameTooLarge { length } => Error::DeLengthTooLarge {
-                kind: "BSER frame".into(),
-                length,
-                max: MAX_FRAME_BYTES,
-            },
-            FrameError::InvalidHeader | FrameError::InvalidLengthOpcode { .. } => Error::DeCustom {
-                msg: error.to_string(),
-            },
-        }
     }
 }
 

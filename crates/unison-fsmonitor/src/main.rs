@@ -3,9 +3,11 @@ use std::io;
 
 use tokio::io::{AsyncWriteExt, BufReader};
 use unison_fsmonitor::logging;
-use unison_fsmonitor::protocol::{ProtocolError, ReadLineError, Response, parse, read_line};
+use unison_fsmonitor::monitor::Monitor;
+use unison_fsmonitor::protocol::{
+    Command, ProtocolError, ReadLineError, Response, parse, read_line,
+};
 use unison_fsmonitor::runtime_backend::RuntimeBackend;
-use unison_fsmonitor::{Config, Monitor};
 
 #[tokio::main]
 #[expect(clippy::print_stderr, reason = "a fatal error is reported on stderr")]
@@ -22,11 +24,10 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     logging::init();
-    let config = Config::from_env()?;
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut partial_line = Vec::new();
     let mut stdout = tokio::io::stdout();
-    let mut monitor = Monitor::new(RuntimeBackend::new(config));
+    let mut monitor = Monitor::new(RuntimeBackend::from_env()?);
 
     loop {
         tokio::select! {
@@ -38,7 +39,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     Err(ReadLineError::Io(error)) => return Err(Box::new(error)),
                 };
                 let responses = match parse(&line) {
-                    Ok(command) => monitor.command(command).await,
+                    Ok(command) => {
+                        if matches!(command, Command::Debug) {
+                            logging::enable_debug();
+                        }
+                        monitor.command(command).await
+                    }
                     Err(error) => Err(error),
                 };
                 match responses {
@@ -61,7 +67,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Report a protocol error to the peer, then end the session with it.
 async fn fail(stdout: &mut tokio::io::Stdout, error: ProtocolError) -> Result<(), Box<dyn Error>> {
     write_responses(stdout, [Response::Error(error.to_string())]).await?;
     Err(Box::new(error))
@@ -74,7 +79,6 @@ async fn write_responses(
     let mut wrote = false;
     for response in responses {
         stdout.write_all(response.encode().as_bytes()).await?;
-        stdout.write_all(b"\n").await?;
         wrote = true;
     }
     if wrote {

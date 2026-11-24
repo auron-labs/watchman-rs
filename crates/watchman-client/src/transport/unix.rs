@@ -12,8 +12,6 @@ use std::sync::Mutex;
 
 use tokio::net::UnixStream;
 
-use crate::Error;
-
 // Unix has no connectat(2), so a path that exceeds sun_path must be reached by
 // its basename while the parent directory is the working directory. The lock
 // keeps that window from overlapping another such connect; code outside this
@@ -58,14 +56,12 @@ fn connect_by_basename(path: &Path) -> io::Result<StdUnixStream> {
     result
 }
 
-#[expect(
-    clippy::unused_async,
-    reason = "keeps the signature shared with the async Windows transport"
-)]
-pub(super) async fn connect(path: PathBuf) -> Result<UnixStream, Error> {
-    let stream = connect_unix_socket(&path).map_err(Error::ConnectionError)?;
-    stream
-        .set_nonblocking(true)
-        .map_err(Error::ConnectionError)?;
-    UnixStream::from_std(stream).map_err(Error::ConnectionError)
+pub(super) async fn connect(path: PathBuf) -> io::Result<UnixStream> {
+    // Blocking connect (and, for long paths, the working-directory swap) must
+    // stay off the async worker threads.
+    let stream = tokio::task::spawn_blocking(move || connect_unix_socket(&path))
+        .await
+        .map_err(io::Error::other)??;
+    stream.set_nonblocking(true)?;
+    UnixStream::from_std(stream)
 }

@@ -1,29 +1,22 @@
-use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::backend::{
-    Backend, BackendEvent, BackendWatch, TaggedBackendEvent, WatchRequest, backend_error,
-    nearest_existing_dir,
+    Backend, BackendEvent, BackendWatch, TaggedBackendEvent, backend_error, nearest_existing_dir,
 };
-use crate::event_queue::EventQueue;
+use crate::event_queue::WatchSet;
 use crate::protocol::ProtocolError;
 
-/// Recursive native-notification backend. The watcher callback never touches
-/// protocol state: it only sends normalized events to the process task.
+/// Recursive native-notification backend.
 pub struct NotifyBackend {
-    queue: EventQueue,
-    watches: HashMap<u64, RecommendedWatcher>,
-    next: u64,
+    watches: WatchSet<RecommendedWatcher>,
 }
 
 impl Default for NotifyBackend {
     fn default() -> Self {
         Self {
-            queue: EventQueue::new(),
-            watches: HashMap::new(),
-            next: 1,
+            watches: WatchSet::new(),
         }
     }
 }
@@ -34,23 +27,20 @@ impl Default for NotifyBackend {
 )]
 impl Backend for NotifyBackend {
     fn event_generation(&self) -> u64 {
-        self.queue.generation()
+        self.watches.generation()
     }
 
     async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
-        // Every notify failure is terminal, so there is no dead-watch filter
-        // here; the monitor drops failures from watches it already removed.
-        self.queue.next(|_| false).await
+        self.watches.next().await
     }
 
-    async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
-        let path = nearest_existing_dir(&request.path)
+    async fn watch(&mut self, path: PathBuf) -> Result<BackendWatch, ProtocolError> {
+        // The directory can vanish after the monitor resolved it.
+        let path = nearest_existing_dir(&path)
             .ok_or(ProtocolError::InvalidPath)?
             .to_path_buf();
-        let id = self.next;
-        self.next = self.next.saturating_add(1);
-        let tag = BackendWatch(id);
-        let sink = self.queue.sink();
+        let tag = self.watches.allocate();
+        let sink = self.watches.sink();
         let rescan_root = path.clone();
         let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
             for event in normalize(result, &rescan_root) {
@@ -63,20 +53,19 @@ impl Backend for NotifyBackend {
         watcher
             .watch(&path, RecursiveMode::Recursive)
             .map_err(backend_error("add native recursive watch"))?;
-        self.watches.insert(id, watcher);
+        self.watches.insert(tag, watcher);
         tracing::debug!(watch = %path.display(), "added native recursive watch");
-
         Ok(tag)
     }
 
     async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
-        self.watches.remove(&watch.0);
+        self.watches.remove(watch);
         tracing::debug!(watch = watch.0, "removed native recursive watch");
         Ok(())
     }
 
     async fn shutdown(&mut self) -> Result<(), ProtocolError> {
-        self.watches.clear();
+        self.watches.take_all();
         Ok(())
     }
 }
@@ -104,14 +93,31 @@ mod tests {
 
     #[test]
     fn terminal_watcher_failure_is_not_a_recoverable_rescan() {
-        let rescan_root = Path::new("/watched");
         assert_eq!(
-            normalize(Err(notify::Error::generic("runtime error")), rescan_root),
+            normalize(
+                Err(notify::Error::generic("runtime error")),
+                Path::new("/watched")
+            ),
             vec![BackendEvent::Failed]
         );
+    }
+
+    #[test]
+    fn an_event_without_paths_rescans_the_watched_root() {
+        let rescan_root = Path::new("/watched");
         assert_eq!(
             normalize(Ok(Event::default()), rescan_root),
             vec![BackendEvent::RescanRequired(rescan_root.to_path_buf())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_start_directory_that_vanished_watches_its_nearest_existing_ancestor() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let mut backend = NotifyBackend::default();
+        backend
+            .watch(dir.path().join("gone/deeper"))
+            .await
+            .expect("watch falls back to the existing ancestor");
     }
 }

@@ -1,12 +1,14 @@
 //! Deterministic backend for the monitor's unit tests.
 
-use crate::backend::{Backend, BackendEvent, BackendWatch, TaggedBackendEvent, WatchRequest};
-use crate::event_queue::EventQueue;
+use std::path::PathBuf;
+
+use crate::backend::{Backend, BackendEvent, BackendWatch, TaggedBackendEvent};
+use crate::event_queue::WatchSet;
 use crate::protocol::ProtocolError;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Operation {
-    Watch(WatchRequest, BackendWatch),
+    Watch(PathBuf, BackendWatch),
     Unwatch(BackendWatch),
     Shutdown,
 }
@@ -14,16 +16,14 @@ pub enum Operation {
 /// Records watch operations and delivers injected events through the same
 /// queue as the real backends.
 pub struct FakeBackend {
-    queue: EventQueue,
+    watches: WatchSet<()>,
     operations: Vec<Operation>,
-    next_handle: u64,
 }
 
 impl FakeBackend {
-    /// Queue an event attributed to a physical watch.
     pub fn emit_for(&self, watch: BackendWatch, event: BackendEvent) {
         assert!(
-            self.queue.sink().send(Some(watch), event),
+            self.watches.sink().send(Some(watch), event),
             "queue consumer is alive"
         );
     }
@@ -43,11 +43,9 @@ impl FakeBackend {
 
 impl Default for FakeBackend {
     fn default() -> Self {
-        let queue = EventQueue::new();
         Self {
-            queue,
+            watches: WatchSet::new(),
             operations: Vec::new(),
-            next_handle: 1,
         }
     }
 }
@@ -58,21 +56,22 @@ impl Default for FakeBackend {
 )]
 impl Backend for FakeBackend {
     fn event_generation(&self) -> u64 {
-        self.queue.generation()
+        self.watches.generation()
     }
 
     async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
-        self.queue.next(|_| false).await
+        self.watches.next().await
     }
 
-    async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
-        let handle = BackendWatch(self.next_handle);
-        self.next_handle = self.next_handle.saturating_add(1);
-        self.operations.push(Operation::Watch(request, handle));
+    async fn watch(&mut self, path: PathBuf) -> Result<BackendWatch, ProtocolError> {
+        let handle = self.watches.allocate();
+        self.watches.insert(handle, ());
+        self.operations.push(Operation::Watch(path, handle));
         Ok(handle)
     }
 
     async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
+        self.watches.remove(watch);
         self.operations.push(Operation::Unwatch(watch));
         Ok(())
     }

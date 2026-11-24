@@ -17,13 +17,15 @@ path = "src/main.rs"
 notify = "8.2.0"
 percent-encoding = "2.3"
 thiserror = "2.0"
-tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 watchman-client = { path = "../watchman-client", version = "0.2.0" }
 
 [dev-dependencies]
 tempfile = "3"
+test-support = { path = "../test-support", version = "0.0.0" }
+tokio = { version = "1.45", features = ["net", "process"] }
 
 [lints]
 workspace = true

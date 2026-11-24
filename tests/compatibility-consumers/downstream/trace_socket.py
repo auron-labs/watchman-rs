@@ -9,8 +9,8 @@ import sys
 
 import pywatchman.bser as bser
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trace_clients
+from contract import append_row
 
 
 class FrameDecoder:
@@ -59,9 +59,7 @@ class ProtocolTrace:
         self.pending = deque()
 
     def _record(self, value):
-        row = trace_clients.clean(value)
-        with self.trace_path.open("a") as output:
-            output.write(json.dumps(row, default=repr) + "\n")
+        append_row(self.trace_path, trace_clients.clean(value))
 
     def client_frame(self, value):
         self.pending.append(trace_clients.clean(value))
@@ -71,10 +69,9 @@ class ProtocolTrace:
         if isinstance(response, dict) and ("subscription" in response or "log" in response):
             self._record({"received": response})
         elif self.pending:
-            command = self.pending.popleft()
-            error = response.get("error") if isinstance(response, dict) else None
-            self._record({"command": command, "response": response,
-                          "exit_code": int(error is not None), **({"error": error} if error else {})})
+            self._record({"command": self.pending.popleft(), "response": response})
+        else:
+            log_event("unpaired_reply", reply=response)
 
 
 def log_event(event, **details):
@@ -91,7 +88,6 @@ async def relay(reader, writer, peer, decoder):
         try:
             decoder.feed(chunk)
         except Exception as error:
-            # Observation must never rewrite or stall bytes sent to either peer.
             log_event("decode_error", error=repr(error))
 
 

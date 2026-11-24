@@ -194,7 +194,7 @@ failed semantic scenario until it passes.
 Check orchestration locally, then run all projects on Boat:
 
 ```sh
-python3 tests/compatibility-consumers/downstream/test_runner.py
+python3 -m unittest discover -s tests/compatibility-consumers/downstream -p 'test_*.py'
 python3 scripts/run-downstream-boat.py --output "$qualification_dir/downstream"
 ```
 
@@ -240,7 +240,7 @@ job or an earlier sandbox pass does not qualify a different candidate.
 
 Build a small replayable harness around isolated daemon processes and existing
 fixtures. Reuse the comparison patterns in
-[the parity tests](../../crates/watchman/tests/cpp_smoketest.rs).
+[the parity tests](../../crates/watchman/tests/cpp_smoketest/main.rs).
 Create equivalent trees for Rust and upstream, then replay identical seeded
 operations. Keep filesystem mutation logs and wire traces for every run.
 

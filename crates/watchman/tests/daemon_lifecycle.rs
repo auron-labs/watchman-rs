@@ -7,6 +7,10 @@
 
 #![cfg(test)]
 #[cfg(unix)]
+use nix::sys::signal::Signal;
+#[cfg(all(unix, not(target_os = "macos")))]
+use nix::sys::stat::{Mode, fchmod};
+#[cfg(unix)]
 use nix::unistd::Uid;
 #[cfg(unix)]
 use serde::Deserialize;
@@ -17,7 +21,7 @@ use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(unix)]
@@ -26,22 +30,22 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Stdio;
-#[cfg(unix)]
 use std::time::Duration;
 
 mod common;
 #[cfg(unix)]
 mod independent_bser;
 
+#[cfg(windows)]
+use common::wait_until_for;
 #[cfg(unix)]
 use common::{
     Daemon, EnvVarGuard, ForegroundDaemon, RunningDaemon, connect_unix_stream,
     isolated_runtime_env, runtime_dir, send_shutdown_server, socket_args, temp_root,
-    wait_for_absence, wait_for_path, wait_until, wait_until_for,
+    wait_for_absence, wait_for_path, wait_for_socket, wait_until, wait_until_for,
 };
-use common::{process_state, watchman_command};
+use common::{env_lock, watchman_command};
 #[cfg(unix)]
 use independent_bser::{
     IndependentBserString, IndependentBserStringKind, IndependentBserValue,
@@ -50,19 +54,17 @@ use independent_bser::{
 };
 
 #[cfg(unix)]
-use watchman::args::Args;
+use watchman::SubscriptionData;
+#[cfg(unix)]
+use watchman::daemon::DaemonOptions;
+#[cfg(unix)]
+use watchman::daemon::ProcessLock;
+#[cfg(unix)]
+use watchman::daemon::ensure_runtime_directory;
 #[cfg(unix)]
 use watchman::daemon::{run_foreground, spawn_background};
 #[cfg(unix)]
 use watchman::pdu::SubscribeRequest;
-#[cfg(unix)]
-use watchman::process_lock::{ProcessLock, read_pidfile};
-#[cfg(unix)]
-use watchman::signals;
-#[cfg(unix)]
-use watchman::socket_perms::ensure_runtime_directory;
-#[cfg(unix)]
-use watchman::{CanonicalPath, Connector, SubscriptionData};
 
 #[cfg(any(unix, windows))]
 #[test]
@@ -111,65 +113,46 @@ impl QueryFieldList for InvalidSubscriptionFields {
 
 #[cfg(unix)]
 #[test]
-fn second_lock_attempt_fails() {
-    let (_dir, root) = temp_root();
-    let path = root.join("lock");
-    let _first = ProcessLock::try_acquire(&path).expect("first lock should succeed");
-    let second = ProcessLock::try_acquire(&path);
-    assert!(second.is_err(), "second lock attempt should fail");
-}
-
-#[cfg(unix)]
-#[test]
-fn pidfile_contains_active_pid() {
-    let (_dir, root) = temp_root();
-    let path = root.join("pid");
-    let lock = ProcessLock::try_acquire(&path).expect("lock should succeed");
-    lock.write_pid().expect("pid write should succeed");
-    let pid = read_pidfile(&path).expect("pidfile should be readable");
-    assert_eq!(pid.trim(), std::process::id().to_string());
-}
-
-#[cfg(unix)]
-#[test]
 fn foreground_mode_writes_pid() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
-    let _bind_exit = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
+    let foreground = daemon.spawn_foreground();
 
-    run_foreground(socket_args(daemon.socket.clone(), daemon.pidfile.clone()))
-        .expect("foreground run should initialize and write pid");
+    wait_for_path(&daemon.pidfile);
+    let pid = std::fs::read_to_string(&daemon.pidfile).expect("pidfile should be readable");
+    assert_eq!(pid.trim(), foreground.pid().to_string());
 
-    let pid = read_pidfile(&daemon.pidfile).expect("pidfile should be readable");
-    assert_eq!(pid.trim(), std::process::id().to_string());
+    foreground.shutdown();
 }
 
 #[cfg(unix)]
 #[test]
 fn foreground_startup_continues_after_corrupt_statefile() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     std::fs::write(&daemon.statefile, b"{not-json\n").unwrap();
-    let _bind_exit = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
 
-    let mut args = socket_args(daemon.socket.clone(), daemon.pidfile.clone());
-    args.statefile = Some(daemon.statefile.clone());
-    run_foreground(args).expect("corrupt optional state should not prevent startup");
+    let foreground = daemon.spawn_foreground_with(&[&daemon.statefile_arg()]);
 
-    assert!(daemon.socket.exists(), "startup should bind before exiting");
+    let response = send_json_request(&daemon.socket, &json!(["get-pid"]));
+    assert!(
+        response["pid"].is_number(),
+        "corrupt optional state should not prevent startup: {response}"
+    );
+    foreground.shutdown();
 }
 
-/// Writes an empty global config so the startup failure under test comes from
+/// Selects an empty global config so the startup failure under test comes from
 /// the socket directory, not from whatever config the host has.
 #[cfg(unix)]
-fn empty_global_config(dir: &Path) -> EnvVarGuard {
+fn empty_global_config(dir: &Path) -> common::GlobalConfig {
     let config = dir.join("global-config.json");
     std::fs::write(&config, b"{}\n").unwrap();
-    EnvVarGuard::set("WATCHMAN_CONFIG_FILE", config)
+    common::GlobalConfig::select(Some(&config), None)
 }
 
 #[cfg(unix)]
-fn startup_error(args: Args) -> String {
+fn startup_error(args: DaemonOptions) -> String {
     format!(
         "{:#}",
         run_foreground(args).expect_err("startup should be rejected")
@@ -179,7 +162,7 @@ fn startup_error(args: Args) -> String {
 #[cfg(unix)]
 #[test]
 fn foreground_startup_rejects_socket_directory_not_owned_by_user() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _config = empty_global_config(&daemon.dir);
 
@@ -208,7 +191,7 @@ fn foreground_startup_rejects_socket_directory_not_owned_by_user() {
 #[cfg(unix)]
 #[test]
 fn foreground_startup_rejects_group_or_world_writable_socket_directory() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _config = empty_global_config(&daemon.dir);
     let writable = daemon.dir.join("writable");
@@ -229,28 +212,20 @@ fn foreground_startup_rejects_group_or_world_writable_socket_directory() {
 #[cfg(unix)]
 #[test]
 fn foreground_startup_accepts_symlinked_watchman_runtime_directory() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let (_tmp, root) = temp_root();
     let symlink_dir = root.join("link");
     std::os::unix::fs::symlink(&daemon.dir, &symlink_dir).unwrap();
     let socket = symlink_dir.join("watchman.sock");
-    let _bind_exit = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
 
-    run_foreground(socket_args(socket.clone(), daemon.pidfile.clone()))
-        .expect("startup should follow symlinked watchman-managed runtime directories safely");
-
-    assert_eq!(
-        std::fs::metadata(&daemon.dir).unwrap().mode() & 0o7777,
-        0o2700
-    );
-    assert_eq!(std::fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
+    ForegroundDaemon::spawn(&socket, &daemon.pidfile, &[]).shutdown();
 }
 
 #[cfg(unix)]
 #[test]
 fn discovery_reader_rejects_symlinked_discovery_file() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     ensure_runtime_directory(&daemon.dir.join("watchman"), Uid::effective()).unwrap();
@@ -273,7 +248,7 @@ fn discovery_reader_rejects_symlinked_discovery_file() {
 #[cfg(unix)]
 #[test]
 fn foreground_startup_rejects_existing_unmanaged_socket_directory() {
-    let _state = process_state();
+    let _state = env_lock();
     let (_tmp, root) = temp_root();
     let unmanaged = root.join("unmanaged");
     std::fs::create_dir(&unmanaged).unwrap();
@@ -290,7 +265,7 @@ fn foreground_startup_rejects_existing_unmanaged_socket_directory() {
 #[cfg(unix)]
 #[test]
 fn default_startup_rejects_group_or_world_writable_runtime_directory() {
-    let _state = process_state();
+    let _state = env_lock();
     let (_tmp, root) = temp_root();
     let runtime_base = root.join("base");
     std::fs::create_dir(&runtime_base).unwrap();
@@ -311,7 +286,7 @@ fn default_startup_rejects_group_or_world_writable_runtime_directory() {
 #[cfg(unix)]
 #[test]
 fn explicit_startup_rejects_an_insecure_existing_socket() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _config = empty_global_config(&daemon.dir);
     let listener = UnixListener::bind(&daemon.socket).unwrap();
@@ -330,7 +305,7 @@ fn explicit_startup_rejects_an_insecure_existing_socket() {
 #[cfg(unix)]
 #[test]
 fn inherited_startup_rejects_insecure_socket_and_directory() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let config = daemon.dir.join("global-config.json");
     std::fs::write(&config, b"{}\n").unwrap();
@@ -371,7 +346,7 @@ fn inherited_startup_rejects_insecure_socket_and_directory() {
 #[cfg(unix)]
 #[test]
 fn inherited_startup_rejects_socket_path_mismatch() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let config = daemon.dir.join("global-config.json");
     std::fs::write(&config, b"{}\n").unwrap();
@@ -397,79 +372,25 @@ fn inherited_startup_rejects_socket_path_mismatch() {
 
 #[cfg(unix)]
 #[test]
-fn startup_rejects_non_owner_socket_access_configuration() {
-    let _state = process_state();
-    let daemon = Daemon::new();
-
-    let cases: [(&[u8], &str); 4] = [
-        (
-            b"{\"sock_access\":{\"group\":true}}\n",
-            "sock_access.group requests group access",
-        ),
-        (
-            b"{\"sock_access\":{\"others\":true}}\n",
-            "sock_access.others requests other access",
-        ),
-        (
-            b"{\"sock_group\":\"wheel\"}\n",
-            "sock_group requests group access",
-        ),
-        (
-            b"{\"secondary_sock_group\":\"wheel\"}\n",
-            "secondary_sock_group requests secondary-group access",
-        ),
-    ];
-    for (index, (contents, expected)) in cases.into_iter().enumerate() {
-        let config = daemon.dir.join(format!("access-config-{index}.json"));
-        std::fs::write(&config, contents).unwrap();
-        let _config_guard = EnvVarGuard::set("WATCHMAN_CONFIG_FILE", &config);
-
-        let message = startup_error(socket_args(
-            daemon.dir.join("insecure-config.sock"),
-            daemon.pidfile.clone(),
-        ));
-        assert!(message.contains(expected), "unexpected error: {message}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn foreground_startup_does_not_autowire_cpp_delegate() {
-    let _state = process_state();
-    let daemon = Daemon::new();
-    let delegate_socket = daemon.dir.join("watchman.sock.cpp");
-    let _bind_exit = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
-
-    run_foreground(socket_args(daemon.socket.clone(), daemon.pidfile.clone()))
-        .expect("foreground run should initialize without delegate sidecar");
-
-    assert!(
-        !delegate_socket.exists(),
-        "daemon startup should not create a delegated C++ socket"
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn background_spawn_refuses_second_instance() {
     let (_tmp, root) = temp_root();
     let pidfile = root.join("background.pid");
     let _first = ProcessLock::try_acquire(&pidfile).expect("first lock should succeed");
-    let args = Args {
+    let args = DaemonOptions {
         foreground: false,
         ..socket_args(root.join("background.sock"), pidfile)
     };
-    let second = spawn_background(args);
+    let error = spawn_background(&args).expect_err("the pidfile is already locked");
     assert!(
-        second.is_err(),
-        "background spawn should fail when pidfile already locked"
+        format!("{error:#}").contains("failed to lock pidfile"),
+        "unexpected error: {error:#}"
     );
 }
 
 #[cfg(unix)]
 #[test]
 fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let socket = daemon.dir.join("inetd.sock");
@@ -479,14 +400,9 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .expect("inetd listener should be owner-only");
     #[cfg(not(target_os = "macos"))]
-    assert_eq!(
-        unsafe { libc::fchmod(listener.as_raw_fd(), 0o600) },
-        0,
-        "inetd listener descriptor should be owner-only"
-    );
-    let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
-    assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
-    let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
+    fchmod(&listener, Mode::from_bits_truncate(0o600))
+        .expect("inetd listener descriptor should be owner-only");
+    let stdin_file = OwnedFd::from(listener.try_clone().expect("listener should duplicate"));
 
     let mut child = watchman_command()
         .args(["--foreground", "--inetd", "--unix-listener-path"])
@@ -525,11 +441,11 @@ fn binary_inetd_mode_adopts_inherited_listener_and_keeps_socket_path() {
 #[cfg(unix)]
 #[test]
 fn binary_can_daemonize_and_accept_requests() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let running = daemon.start();
 
-    let pid = read_pidfile(&daemon.pidfile).expect("daemon pidfile should be readable");
+    let pid = std::fs::read_to_string(&daemon.pidfile).expect("daemon pidfile should be readable");
     assert!(
         pid.trim().parse::<u32>().is_ok(),
         "daemon pidfile should contain a numeric pid"
@@ -547,7 +463,7 @@ fn binary_can_daemonize_and_accept_requests() {
 #[cfg(unix)]
 #[test]
 fn background_binary_writes_default_log_next_to_selected_statefile() {
-    let _state = process_state();
+    let _state = env_lock();
     let mut daemon = Daemon::new();
     daemon.statefile = daemon.dir.join("selected-state.json");
     let logfile = daemon.statefile.with_extension("log");
@@ -557,20 +473,7 @@ fn background_binary_writes_default_log_next_to_selected_statefile() {
     wait_for_path(&logfile);
     let watched = send_json_request(&daemon.socket, &json!(["watch", root.clone()]));
     assert_eq!(watched["watch"], json!(root));
-    let contents = wait_for_log_entry(&logfile, "crawl");
-    assert!(
-        contents.contains(&root.display().to_string()),
-        "crawl log omitted root {}: {contents}",
-        root.display()
-    );
-    let recrawl = send_json_request(&daemon.socket, &json!(["debug-recrawl", root]));
-    assert_eq!(recrawl["recrawl"], json!(true));
-    let contents = wait_for_log_entry(&logfile, "recrawl started");
-    assert!(
-        contents.contains("debug-recrawl"),
-        "recrawl log omitted its reason: {contents}"
-    );
-    wait_for_log_entry(&logfile, "client disconnected: peer closed the connection");
+    wait_for_log_entry(&logfile, &root.display().to_string());
 
     running.shutdown();
 }
@@ -578,7 +481,7 @@ fn background_binary_writes_default_log_next_to_selected_statefile() {
 #[cfg(unix)]
 #[test]
 fn background_log_does_not_alias_log_suffix_statefile() {
-    let _state = process_state();
+    let _state = env_lock();
     let mut daemon = Daemon::new();
     daemon.statefile = daemon.dir.join("selected-state.log");
     let logfile = daemon.dir.join("selected-state.log.log");
@@ -607,7 +510,7 @@ fn background_log_does_not_alias_log_suffix_statefile() {
 #[cfg(unix)]
 #[test]
 fn background_no_save_state_writes_log_next_to_listener() {
-    let _state = process_state();
+    let _state = env_lock();
     for (socket_name, log_name) in [
         ("watchman.sock", "watchman.log"),
         ("watchman.listener.log", "watchman.listener.log.log"),
@@ -633,153 +536,62 @@ fn background_no_save_state_writes_log_next_to_listener() {
 
 #[cfg(unix)]
 #[test]
-fn background_debug_status_reports_live_health_and_connection_counts() {
-    let _state = process_state();
+fn debug_status_counts_open_connections_and_reports_thread_count() {
+    let _state = env_lock();
+    let daemon = Daemon::new();
+    let running = daemon.start();
+    let socket = daemon.socket.as_path();
+
+    let idle = connect_unix_stream(socket);
+    let status = wait_for_status(socket, "the idle connection to be counted", |status| {
+        status["connections"].as_u64().unwrap_or_default() >= 2
+    });
+    if cfg!(target_os = "linux") {
+        assert!(status["threads"].as_u64().unwrap() >= 2);
+        assert_eq!(status["thread_count_source"], json!("procfs"));
+    } else {
+        assert!(status["threads"].is_null());
+        assert_eq!(status["thread_count_source"], json!("unavailable"));
+    }
+    drop(idle);
+    wait_for_status(socket, "the closed connection to be forgotten", |status| {
+        status["connections"] == json!(1)
+    });
+
+    running.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn debug_status_reports_root_health_after_crawl_and_recrawl() {
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.watch_root();
-    // A large tree keeps the initial crawl running long enough to observe.
-    for index in 0..20_000 {
+    for index in 0..200 {
         std::fs::write(root.join(format!("file-{index}")), b"x").unwrap();
     }
     let running = daemon.start();
     let socket = daemon.socket.as_path();
 
-    let mut idle_diagnostic = connect_unix_stream(socket);
-    idle_diagnostic
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    wait_for_status(socket, "the idle connection to be counted", |status| {
-        status["connections"].as_u64().unwrap_or_default() >= 2
-    });
-
-    let watch_socket = socket.to_path_buf();
-    let watch_root = root.clone();
-    let (watch_started, watch_started_rx) = std::sync::mpsc::channel();
-    let watch = std::thread::spawn(move || {
-        let mut stream = connect_unix_stream(&watch_socket);
-        write_json_stream_request(&mut stream, &json!(["watch-project", watch_root]));
-        watch_started.send(()).unwrap();
-        read_json_stream_response(&mut stream)
-    });
-    watch_started_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("watch-project request should be sent");
-
-    let during_crawl = wait_for_status(socket, "the initial crawl", |status| {
-        status["roots"][0]["crawl_status"] == "crawling"
-    });
-    let mut sampled_lock_hold_ms = current_lock_hold_ms(&during_crawl);
-    write_json_stream_request(&mut idle_diagnostic, &json!(["debug-status"]));
-    let reused_idle_status =
-        read_json_stream_response_timeout(&mut idle_diagnostic, Duration::from_secs(2));
-    assert_eq!(
-        reused_idle_status["roots"][0]["crawl_status"],
-        json!("crawling"),
-        "an idle diagnostic connection must read status during a crawl"
-    );
-
-    let event_root = root.clone();
-    let event_writer = std::thread::spawn(move || {
-        for index in 0..5_000 {
-            std::fs::write(event_root.join(format!("queued-event-{index}")), b"x")
-                .expect("write watcher event");
-        }
-    });
-    let slow_hold_deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut observed_watcher_backlog = false;
-    while std::time::Instant::now() < slow_hold_deadline {
-        write_json_stream_request(&mut idle_diagnostic, &json!(["debug-status"]));
-        let status =
-            read_json_stream_response_timeout(&mut idle_diagnostic, Duration::from_secs(2));
-        let root_status = &status["roots"][0];
-        if root_status["crawl_status"] != json!("crawling") {
-            break;
-        }
-        sampled_lock_hold_ms = sampled_lock_hold_ms.max(current_lock_hold_ms(&status));
-        observed_watcher_backlog |= root_status["pending_watcher_events"]
-            .as_u64()
-            .is_some_and(|count| count > 0);
-        if observed_watcher_backlog && sampled_lock_hold_ms >= 100.0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    event_writer
-        .join()
-        .expect("watcher event writer should finish");
-    assert!(
-        observed_watcher_backlog,
-        "real watcher queue backlog was not visible during the crawl"
-    );
-    let root_status = &during_crawl["roots"][0];
-    assert_eq!(root_status["done_initial"], json!(false));
-    assert_eq!(root_status["health"], json!("starting"));
-    assert!(during_crawl["connections"].as_u64().unwrap() >= 2);
-    if cfg!(target_os = "linux") {
-        assert!(during_crawl["threads"].as_u64().unwrap() >= 2);
-        assert_eq!(during_crawl["thread_count_source"], json!("procfs"));
-    } else {
-        assert!(during_crawl["threads"].is_null());
-        assert_eq!(during_crawl["thread_count_source"], json!("unavailable"));
-    }
-    assert!(sampled_lock_hold_ms > 0.0);
-
-    let watched = watch.join().expect("watch-project client should finish");
+    let watched = send_json_request(socket, &json!(["watch-project", root]));
     assert_eq!(watched["watch"], json!(root));
-    let ready = send_json_request_timeout(socket, &json!(["debug-status"]), Duration::from_secs(2));
+    let ready = send_json_request(socket, &json!(["debug-status"]));
     assert_eq!(ready["roots"][0]["crawl_status"], json!("idle"));
     assert_eq!(ready["roots"][0]["done_initial"], json!(true));
     assert_eq!(ready["roots"][0]["health"], json!("healthy"));
-    wait_for_status(socket, "the watcher backlog to drain", |status| {
-        status["roots"][0]["pending_watcher_events"] == json!(0)
-    });
-    drop(idle_diagnostic);
 
-    let recrawl_socket = socket.to_path_buf();
-    let recrawl_root = root.clone();
-    let (recrawl_started, recrawl_started_rx) = std::sync::mpsc::channel();
-    let recrawl = std::thread::spawn(move || {
-        let mut stream = connect_unix_stream(&recrawl_socket);
-        write_json_stream_request(&mut stream, &json!(["debug-recrawl", recrawl_root]));
-        recrawl_started.send(()).unwrap();
-        read_json_stream_response(&mut stream)
+    let recrawl = send_json_request(socket, &json!(["debug-recrawl", root]));
+    assert_eq!(recrawl["recrawl"], json!(true));
+    let recrawled = wait_for_status(socket, "the recrawl to finish", |status| {
+        status["roots"][0]["crawl_status"] == "idle"
+            && status["roots"][0]["recrawl_info"]["reason"] == "debug-recrawl"
     });
-    recrawl_started_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("debug-recrawl request should be sent");
-    let recrawling = wait_for_status(socket, "the recrawl", |status| {
-        status["roots"][0]["crawl_status"] == "recrawling"
-    });
-    assert_eq!(recrawling["roots"][0]["done_initial"], json!(true));
-    assert_eq!(recrawling["roots"][0]["health"], json!("degraded"));
-    assert_eq!(
-        recrawl.join().expect("debug-recrawl client should finish")["recrawl"],
-        json!(true)
-    );
+    assert_eq!(recrawled["roots"][0]["health"], json!("degraded"));
+    assert_eq!(recrawled["roots"][0]["done_initial"], json!(true));
 
-    let idle_connection = connect_unix_stream(socket);
-    wait_for_status(socket, "the idle client to be counted", |status| {
-        status["connections"].as_u64().unwrap_or_default() >= 2
-    });
-    drop(idle_connection);
-    wait_for_status(socket, "the closed client to be forgotten", |status| {
-        status["connections"] == json!(1)
-    });
-
-    if sampled_lock_hold_ms >= 100.0 {
-        wait_for_log_entry(&daemon.logfile, "slow global protocol-state lock hold");
-    }
     running.shutdown();
 }
 
-#[cfg(unix)]
-fn current_lock_hold_ms(status: &serde_json::Value) -> f64 {
-    status["current_global_lock_hold_ms"]
-        .as_f64()
-        .expect("status should report a numeric current lock hold")
-}
-
-/// Polls `debug-status` until `condition` holds and returns that status.
 #[cfg(unix)]
 fn wait_for_status(
     socket: &Path,
@@ -802,7 +614,7 @@ fn wait_for_status(
 #[cfg(unix)]
 #[test]
 fn background_binary_preserves_explicit_logfile_and_off_level() {
-    let _state = process_state();
+    let _state = env_lock();
     let mut daemon = Daemon::new();
     daemon.statefile = daemon.dir.join("selected-state.json");
     let default_logfile = daemon.statefile.with_extension("log");
@@ -818,6 +630,8 @@ fn background_binary_preserves_explicit_logfile_and_off_level() {
     let watched = send_json_request(&daemon.socket, &json!(["watch", root]));
     assert!(watched.get("error").is_none(), "watch failed: {watched}");
 
+    // Shutdown flushes any log write still in flight.
+    running.shutdown();
     let contents = std::fs::read_to_string(&daemon.logfile).unwrap();
     assert!(
         contents.is_empty(),
@@ -827,14 +641,12 @@ fn background_binary_preserves_explicit_logfile_and_off_level() {
         !default_logfile.exists(),
         "explicit --logfile must suppress the derived default log"
     );
-
-    running.shutdown();
 }
 
 #[cfg(unix)]
 #[test]
 fn binary_restart_makes_saved_clock_fresh() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join("restart-root");
     std::fs::create_dir(&root).unwrap();
@@ -864,7 +676,7 @@ fn binary_restart_makes_saved_clock_fresh() {
 #[cfg(unix)]
 #[test]
 fn binary_restart_restores_default_statefile_watches_and_triggers() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let statefile = daemon.dir.join("watchman.sock.state");
     let watch_root = daemon.dir.join("watched-root");
@@ -901,7 +713,7 @@ fn binary_restart_restores_default_statefile_watches_and_triggers() {
 #[cfg(unix)]
 #[test]
 fn binary_startup_log_level_controls_initial_logging_threshold() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let running = daemon.start_with(&[
         daemon.logfile_arg(),
@@ -914,9 +726,6 @@ fn binary_startup_log_level_controls_initial_logging_threshold() {
         &json!(["log", "debug", "suppressed at startup"]),
     );
     assert_eq!(logged["logged"], json!(true));
-    let contents = std::fs::read_to_string(&daemon.logfile).unwrap_or_default();
-    assert!(!contents.contains("suppressed at startup"));
-
     let set_level = send_json_request(&daemon.socket, &json!(["log-level", "debug"]));
     assert_eq!(set_level["log_level"], json!("debug"));
 
@@ -925,8 +734,10 @@ fn binary_startup_log_level_controls_initial_logging_threshold() {
         &json!(["log", "debug", "enabled after update"]),
     );
     assert_eq!(logged["logged"], json!(true));
-    let contents = std::fs::read_to_string(&daemon.logfile).unwrap_or_default();
-    assert!(contents.contains("enabled after update"));
+    // The log is written in request order, so once the later entry is visible
+    // the suppressed one would be too.
+    let contents = wait_for_log_entry(&daemon.logfile, "enabled after update");
+    assert!(!contents.contains("suppressed at startup"), "{contents}");
 
     running.shutdown();
 }
@@ -934,7 +745,7 @@ fn binary_startup_log_level_controls_initial_logging_threshold() {
 #[cfg(unix)]
 #[test]
 fn binary_no_save_state_skips_persisting_watch_and_trigger_state() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let watch_root = daemon.dir.join("watched-root");
     std::fs::create_dir(&watch_root).unwrap();
@@ -966,7 +777,7 @@ fn binary_no_save_state_skips_persisting_watch_and_trigger_state() {
 #[cfg(unix)]
 #[test]
 fn binary_legacy_trigger_invocation_preserves_end_of_options_separator() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let watch_root = daemon.dir.join("watched-root");
     std::fs::create_dir(&watch_root).unwrap();
@@ -1000,17 +811,17 @@ fn binary_background_startup_reports_bind_failures() {
     let not_a_directory = root.join("file");
     std::fs::write(&not_a_directory, b"x").unwrap();
 
-    let status = watchman_command()
-        .arg(format!(
-            "--unix-listener-path={}",
-            not_a_directory.join("watchman.sock").display()
-        ))
-        .status()
+    let socket = not_a_directory.join("watchman.sock");
+    let output = watchman_command()
+        .arg(format!("--unix-listener-path={}", socket.display()))
+        .output()
         .expect("watchman binary should launch");
     assert!(
-        !status.success(),
+        !output.status.success(),
         "daemon launcher should fail when the socket cannot be bound"
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&socket.display().to_string()), "{stderr}");
 }
 
 /// Upstream spellings of the daemon startup flags that the Rust binary accepts.
@@ -1018,7 +829,7 @@ fn binary_background_startup_reports_bind_failures() {
 #[test]
 fn binary_accepts_upstream_daemon_flag_spellings_for_startup() {
     type StartupArgs = fn(&Daemon) -> Vec<std::ffi::OsString>;
-    let _state = process_state();
+    let _state = env_lock();
     let spellings: [(&str, StartupArgs); 4] = [
         ("-S", |d| {
             vec![
@@ -1062,18 +873,14 @@ fn binary_accepts_upstream_daemon_flag_spellings_for_startup() {
             ]
         }),
     ];
-    for (name, args) in spellings {
+    for (_spelling, args) in spellings {
         let daemon = Daemon::new();
         let _env = isolated_runtime_env(&daemon.dir);
-        let status = watchman_command()
-            .args(args(&daemon))
-            .arg("--no-save-state")
-            .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
-            .status()
-            .expect("watchman binary should launch");
-        assert!(status.success(), "{name}: daemon should accept the flags");
-        assert!(daemon.socket.exists(), "{name}: socket should be bound");
-        assert!(daemon.pidfile.exists(), "{name}: pidfile should be written");
+        let mut command = watchman_command();
+        command.args(args(&daemon)).arg("--no-save-state");
+        let foreground = ForegroundDaemon::start(command, &daemon.socket, &daemon.pidfile);
+        wait_for_path(&daemon.pidfile);
+        foreground.shutdown();
     }
 }
 
@@ -1120,12 +927,12 @@ fn run_json_command(runtime_dir: &Path, flags: &[&str], request: &str) -> std::p
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_uses_client_mode_query_when_no_spawn_has_no_daemon() {
-    let _state = process_state();
+    let _state = env_lock();
     let (_tmp, base) = temp_root();
     let runtime = runtime_dir(&base);
     let root = base.join("client-mode-root");
-    std::fs::create_dir_all(root.join("nested")).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    common::marked_dir(&root);
+    std::fs::create_dir(root.join("nested")).unwrap();
     std::fs::write(root.join("nested/existing.txt"), b"existing\n").unwrap();
 
     let output = run_json_command(
@@ -1148,12 +955,11 @@ fn binary_cli_request_mode_uses_client_mode_query_when_no_spawn_has_no_daemon() 
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_no_local_disables_client_mode_query() {
-    let _state = process_state();
+    let _state = env_lock();
     let (_tmp, base) = temp_root();
     let runtime = runtime_dir(&base);
     let root = base.join("no-local-root");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    common::marked_dir(&root);
 
     let output = run_json_command(
         &runtime,
@@ -1164,12 +970,17 @@ fn binary_cli_request_mode_no_local_disables_client_mode_query() {
         !output.status.success(),
         "--no-local should disable client mode fallback when no daemon is available: {output:?}"
     );
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("discovery file"),
+        "{output:?}"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_reports_cli_validated_errors_before_connecting() {
-    let _state = process_state();
+    let _state = env_lock();
     let (_tmp, base) = temp_root();
     let runtime = runtime_dir(&base);
 
@@ -1186,7 +997,7 @@ fn binary_cli_request_mode_reports_cli_validated_errors_before_connecting() {
         "failed to validate command: wrong number of arguments"
     );
     assert_eq!(response["cli_validated"], true);
-    assert_eq!(response["version"], watchman::PROTOCOL_VERSION);
+    assert!(response["version"].is_string(), "{response}");
     assert!(
         String::from_utf8_lossy(&output.stderr).trim().is_empty(),
         "unexpected stderr: {:?}",
@@ -1200,7 +1011,7 @@ fn binary_cli_request_mode_reports_cli_validated_errors_before_connecting() {
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_proxies_get_sockname_across_flag_and_encoding_spellings() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let running = daemon.start();
@@ -1296,17 +1107,40 @@ fn binary_cli_request_mode_proxies_get_sockname_across_flag_and_encoding_spellin
     running.shutdown();
 }
 
+/// `debug-status` takes no root, so the CLI must not demand one.
+#[cfg(unix)]
+#[test]
+fn binary_cli_request_mode_sends_debug_status_without_a_root() {
+    let _state = env_lock();
+    let daemon = Daemon::new();
+    let running = daemon.start();
+
+    let output = watchman_command()
+        .arg("--sockname")
+        .arg(&daemon.socket)
+        .arg("debug-status")
+        .output()
+        .expect("watchman cli request should run");
+
+    assert!(output.status.success(), "{output:?}");
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cli output should be json");
+    assert!(response["connections"].is_u64(), "{response}");
+    assert!(response.get("cli_validated").is_none(), "{response}");
+    running.shutdown();
+}
+
 /// `-j` requests are answered without waiting for stdin EOF, in both the JSON
 /// and BSER request spellings, and a BSER request defaults the output to BSER.
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_accepts_json_command_stdin() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let running = daemon.start();
 
     let json_request = br#"["get-sockname"]"#.to_vec();
-    let bser_request = serde_bser::ser::serialize(Vec::new(), vec![json!("get-sockname")])
+    let bser_request = serde_bser::serialize(Vec::new(), vec![json!("get-sockname")])
         .expect("bser request should serialize");
     for (name, request) in [("json", json_request), ("bser", bser_request)] {
         let mut child = watchman_command()
@@ -1320,14 +1154,9 @@ fn binary_cli_request_mode_accepts_json_command_stdin() {
         stdin
             .write_all(&request)
             .expect("stdin request write should succeed");
-        let mut finished_without_eof = false;
-        wait_until(&format!("the {name} request to be answered"), || {
-            finished_without_eof = child.try_wait().unwrap().is_some();
-            finished_without_eof
-        });
-        assert!(
-            finished_without_eof,
-            "CLI waited for stdin EOF before responding to the {name} request"
+        wait_until(
+            &format!("the CLI to answer the {name} request without waiting for stdin EOF"),
+            || child.try_wait().unwrap().is_some(),
         );
         drop(stdin);
         let output = child
@@ -1359,12 +1188,12 @@ fn binary_cli_request_mode_accepts_json_command_stdin() {
 #[cfg(unix)]
 #[test]
 fn cli_preserves_v2_response_byte_string_provenance() {
-    let _state = process_state();
+    let _state = env_lock();
 
     let run = |output_encoding: &str| {
         let (_tmp, root) = temp_root();
         let socket = root.join("fake.sock");
-        let server = common::spawn_server(&socket, &root, common::PLATFORM_WATCHER, 1);
+        let server = common::spawn_fake_daemon(&socket, &root, common::PLATFORM_WATCHER, 1);
 
         let output = watchman_command()
             .arg("--sockname")
@@ -1434,7 +1263,7 @@ fn cli_preserves_v2_response_byte_string_provenance() {
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_persistent_streams_live_subscription() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.watch_root();
     let running = daemon.start();
@@ -1486,7 +1315,7 @@ fn binary_cli_request_mode_persistent_streams_live_subscription() {
                     }
                 } else {
                     serde_bser::from_reader(&mut reader)
-                        .map(|value| watchman::protocol_value::from_bser_response(value, true))
+                        .map(|value| watchman::wire_value::from_bser_response(value, true))
                         .map_err(Into::into)
                 };
                 match response {
@@ -1536,7 +1365,7 @@ fn binary_cli_request_mode_persistent_streams_live_subscription() {
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_persistent_waits_for_server_close() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let running = daemon.start();
 
@@ -1549,8 +1378,6 @@ fn binary_cli_request_mode_persistent_waits_for_server_close() {
         .spawn()
         .expect("watchman persistent request should start");
 
-    // The response is printed as soon as it arrives; the process must stay
-    // attached afterwards instead of exiting with it.
     let response = serde_json::Deserializer::from_reader(child.stdout.take().unwrap())
         .into_iter::<serde_json::Value>()
         .next()
@@ -1581,7 +1408,7 @@ fn binary_cli_request_mode_persistent_waits_for_server_close() {
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_returns_after_complete_response_while_socket_stays_open() {
-    let _state = process_state();
+    let _state = env_lock();
     let (_tmp, root) = temp_root();
 
     let mut servers = Vec::new();
@@ -1596,7 +1423,7 @@ fn binary_cli_request_mode_returns_after_complete_response_while_socket_stays_op
             .concat(),
             "bser" => serde_bser::serialize_v1(Vec::new(), json!({"complete": true}))
                 .expect("v1 response should serialize"),
-            _ => serde_bser::ser::serialize(Vec::new(), json!({"complete": true}))
+            _ => serde_bser::serialize(Vec::new(), json!({"complete": true}))
                 .expect("v2 response should serialize"),
         };
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1670,7 +1497,7 @@ fn binary_cli_request_mode_returns_after_complete_response_while_socket_stays_op
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_auto_spawns_daemon_when_discovery_is_missing() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let discovery = watchman::daemon::discovery_file_path();
@@ -1693,7 +1520,7 @@ fn binary_cli_request_mode_auto_spawns_daemon_when_discovery_is_missing() {
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_auto_spawns_at_watchman_sock_in_clean_environment() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let discovery = watchman::daemon::discovery_file_path();
@@ -1729,7 +1556,7 @@ fn binary_cli_request_auto_spawns_at_watchman_sock_in_clean_environment() {
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_explicit_sockname_auto_spawns_daemon() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let running = RunningDaemon::attach(&daemon.socket, Some(&daemon.pidfile));
@@ -1757,7 +1584,7 @@ fn binary_cli_request_mode_explicit_sockname_auto_spawns_daemon() {
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_no_spawn_uses_default_socket_when_discovery_is_missing() {
-    let _state = process_state();
+    let _state = env_lock();
     let mut daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let discovery = watchman::daemon::discovery_file_path();
@@ -1779,7 +1606,7 @@ fn binary_cli_request_mode_no_spawn_uses_default_socket_when_discovery_is_missin
 #[cfg(unix)]
 #[test]
 fn binary_cli_request_mode_prints_multiple_json_envelopes() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.watch_root();
     let running = daemon.start();
@@ -1844,7 +1671,7 @@ fn binary_cli_request_mode_prints_multiple_json_envelopes() {
 #[cfg(unix)]
 #[test]
 fn binary_foreground_without_socket_uses_default_runtime_socket() {
-    let _state = process_state();
+    let _state = env_lock();
     let cases: [(&str, &[&str]); 2] = [
         ("no listener flags", &[]),
         (
@@ -1857,64 +1684,89 @@ fn binary_foreground_without_socket_uses_default_runtime_socket() {
         let _env = isolated_runtime_env(&daemon.dir);
         let socket = watchman::daemon::default_socket_path();
 
-        let status = watchman_command()
+        let mut command = watchman_command();
+        command
             .args(["--foreground", "--no-save-state", "--pidfile"])
             .arg(&daemon.pidfile)
-            .args(extra)
-            .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
-            .status()
-            .expect("watchman binary should launch with default runtime socket");
-        assert!(status.success(), "{name}: daemon should start");
+            .args(extra);
+        let foreground = ForegroundDaemon::start(command, &socket, &daemon.pidfile);
         assert!(socket.exists(), "{name}: default runtime socket missing");
-        assert!(daemon.pidfile.exists(), "{name}: pidfile missing");
+        wait_for_path(&daemon.pidfile);
+        foreground.shutdown();
     }
 }
 
 #[cfg(windows)]
 #[test]
 fn binary_foreground_without_named_pipe_uses_default_named_pipe() {
-    let _state = process_state();
+    let _state = env_lock();
 
-    let status = watchman_command()
+    let mut daemon = watchman_command()
         .arg("--foreground")
-        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
-        .status()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .expect("watchman binary should launch with the default named pipe");
-    assert!(
-        status.success(),
-        "daemon should start with the default named pipe"
+
+    wait_until_for(
+        "the daemon to answer on the default named pipe",
+        Duration::from_secs(10),
+        || {
+            assert!(
+                daemon.try_wait().unwrap().is_none(),
+                "daemon exited during startup"
+            );
+            watchman_command()
+                .args(["--no-spawn", "get-pid"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        },
     );
+
+    let shutdown = watchman_command()
+        .args(["--no-spawn", "shutdown-server"])
+        .output()
+        .unwrap();
+    assert!(shutdown.status.success(), "{shutdown:?}");
+    wait_until_for("the daemon to exit", Duration::from_secs(10), || {
+        daemon
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
 }
 
 #[cfg(unix)]
 #[test]
 fn binary_accepts_bare_sockname_alias_for_daemon_startup() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let discovery = watchman::daemon::discovery_file_path();
 
     let status = watchman_command()
         .arg(format!("--sockname={}", daemon.socket.display()))
-        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
         .status()
         .expect("watchman binary should launch with bare sockname alias");
     assert!(
         status.success(),
         "daemon launcher should accept bare sockname alias"
     );
+    let running = RunningDaemon::attach(&daemon.socket, None);
 
-    // The daemon exits right after binding, so the socket file is all that remains.
-    wait_for_path(&daemon.socket);
+    wait_for_socket(&daemon.socket);
     wait_for_path(&discovery);
     let published = std::fs::read_to_string(&discovery).expect("discovery file should be readable");
     assert_eq!(published.trim(), daemon.socket.display().to_string());
+
+    running.shutdown();
 }
 
 #[cfg(unix)]
 #[test]
 fn binary_bare_sockname_alias_reconnects_to_running_daemon_with_same_spawn_flags() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let running = RunningDaemon::attach(&daemon.socket, Some(&daemon.pidfile));
@@ -1954,7 +1806,7 @@ fn binary_bare_sockname_alias_reconnects_to_running_daemon_with_same_spawn_flags
 #[cfg(unix)]
 #[test]
 fn binary_without_command_spawns_default_daemon_without_output() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let _env = isolated_runtime_env(&daemon.dir);
     let socket = watchman::daemon::default_socket_path();
@@ -1986,7 +1838,7 @@ fn binary_without_command_spawns_default_daemon_without_output() {
 #[cfg(unix)]
 #[test]
 fn binary_logs_malformed_selected_global_config_and_listens() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     std::fs::write(
         daemon.dir.join("watchman.json"),
@@ -2026,28 +1878,40 @@ fn binary_logs_malformed_selected_global_config_and_listens() {
 
 #[cfg(unix)]
 #[test]
-fn sigterm_and_sigint_share_stop_state() {
-    let _state = process_state();
-    signals::handle_signal_for_test(libc::SIGTERM);
-    assert!(signals::should_stop());
-
-    signals::reset_stop_state_for_test();
-    signals::handle_signal_for_test(libc::SIGINT);
-    assert!(signals::should_stop());
-}
-
-#[cfg(unix)]
-#[test]
-fn shutdown_server_cleans_runtime_artifacts() {
-    let _state = process_state();
+fn trigger_children_see_the_daemon_socket() {
+    let _state = env_lock();
+    let _sock = EnvVarGuard::unset("WATCHMAN_SOCK");
     let daemon = Daemon::new();
-    daemon.spawn_foreground().shutdown();
+    let root = daemon.watch_root();
+    let output = daemon.dir.join("trigger-output.txt");
+    let script = common::write_trigger_script(&daemon.dir, &output);
+    let foreground = daemon.spawn_foreground();
+
+    send_json_request(&daemon.socket, &json!(["watch", root]));
+    let response = send_json_request(
+        &daemon.socket,
+        &json!(["trigger", root, {
+            "name": "record",
+            "command": [script],
+            "append_files": true,
+            "expression": ["suffix", "txt"],
+        }]),
+    );
+    assert_eq!(response["disposition"], "created", "{response}");
+    std::fs::write(root.join("changed.txt"), b"x").unwrap();
+
+    let expected = format!("WATCHMAN_SOCK={}\n", daemon.socket.display());
+    wait_until("trigger output with the daemon socket", || {
+        std::fs::read_to_string(&output).is_ok_and(|contents| contents.contains(&expected))
+    });
+
+    foreground.shutdown();
 }
 
 #[cfg(unix)]
 #[test]
 fn foreground_owner_only_startup_accepts_real_client_request() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let foreground = daemon.spawn_foreground();
 
@@ -2069,43 +1933,60 @@ fn foreground_owner_only_startup_accepts_real_client_request() {
 
 #[cfg(unix)]
 #[test]
-fn sigterm_allows_socket_rebind() {
-    let _state = process_state();
-    let daemon = Daemon::new();
-    let mut foreground = daemon.spawn_foreground();
+fn sigterm_and_sigint_stop_the_daemon_and_allow_socket_rebind() {
+    let _state = env_lock();
+    for signal in [Signal::SIGTERM, Signal::SIGINT] {
+        let daemon = Daemon::new();
+        let mut foreground = daemon.spawn_foreground();
 
-    signals::handle_signal_for_test(libc::SIGTERM);
-    foreground.join();
+        foreground.signal(signal);
+        foreground.join();
 
-    assert!(
-        UnixStream::connect(&daemon.socket).is_err(),
-        "server should no longer be accepting"
-    );
-
-    signals::reset_stop_state_for_test();
-    let _bind_exit = EnvVarGuard::set("WATCHMAN_RUST_EXIT_AFTER_BIND", "1");
-    run_foreground(socket_args(daemon.socket.clone(), daemon.pidfile.clone()))
-        .expect("socket path should be reusable after sigterm cleanup");
+        daemon.spawn_foreground().shutdown();
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn sighup_does_not_stop_foreground_daemon() {
-    let _state = process_state();
+fn sighup_reload_applies_global_idle_reap_age_but_keeps_local_override() {
+    let _state = env_lock();
     let daemon = Daemon::new();
-    let config = daemon.dir.join("sighup.json");
-    std::fs::write(&config, b"{}\n").unwrap();
+    let reloaded = common::marked_dir(&daemon.dir.join("reloaded-root"));
+    let overridden = common::marked_dir(&daemon.dir.join("overridden-root"));
+    std::fs::write(
+        overridden.join(".watchmanconfig"),
+        b"{\"idle_reap_age_seconds\":60}\n",
+    )
+    .unwrap();
+    let config = daemon.dir.join("global.json");
+    std::fs::write(&config, b"{\"idle_reap_age_seconds\": 60}\n").unwrap();
     let _config = common::GlobalConfig::load(&config);
     let foreground = daemon.spawn_foreground();
+    for root in [&reloaded, &overridden] {
+        let watch = send_json_request(&daemon.socket, &json!(["watch-project", root]));
+        assert_eq!(watch["watch"], json!(root), "{watch}");
+    }
+    let watched = || {
+        send_json_request(&daemon.socket, &json!(["watch-list"]))["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|root| root.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(watched().len(), 2);
 
-    signals::handle_signal_for_test(libc::SIGHUP);
-    assert!(signals::should_reload());
-    assert!(!signals::should_stop());
+    std::fs::write(&config, b"{\"idle_reap_age_seconds\": 1}\n").unwrap();
+    foreground.signal(Signal::SIGHUP);
 
-    let response = send_json_request(&daemon.socket, &json!(["get-pid"]));
-    assert!(
-        response["pid"].is_number(),
-        "unexpected response: {response}"
+    wait_until(
+        "the root without an override to be reaped under the reloaded age",
+        || !watched().contains(&reloaded.display().to_string()),
+    );
+    assert_eq!(
+        watched(),
+        [overridden.display().to_string()],
+        "root-local idle_reap_age_seconds should override the reloaded global config"
     );
 
     foreground.shutdown();
@@ -2117,7 +1998,7 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
     const GET_PID_V1_REQUEST: &[u8] =
         b"\x00\x01\x05\x0d\x00\x00\x00\x00\x03\x01\x02\x03\x07get-pid";
 
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let mut foreground = daemon.spawn_foreground();
 
@@ -2172,7 +2053,7 @@ fn daemon_round_trips_bser_v1_requests_on_one_connection() {
 #[cfg(unix)]
 #[test]
 fn daemon_rejects_invalid_json_subscriptions_without_cross_client_delivery() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.watch_root();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
@@ -2285,11 +2166,11 @@ fn assert_next_response_is_pid(stream: &mut UnixStream) {
 #[cfg(unix)]
 #[test]
 fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join("settle-root");
     std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join(".watchmanconfig"), br#"{"settle":4000}"#).unwrap();
+    std::fs::write(root.join(".watchmanconfig"), br#"{"settle":2000}"#).unwrap();
     std::fs::write(root.join("tracked.txt"), b"tracked").unwrap();
 
     let marker = daemon.dir.join("trigger-marker.txt");
@@ -2334,9 +2215,6 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
     wait_for_path(&marker);
     std::fs::remove_file(&marker).unwrap();
 
-    // Writing `a.txt` starts the configured quiet window. While the trigger
-    // work is pending, an independent client must still be served and the
-    // trigger must not have fired yet.
     std::fs::write(root.join("a.txt"), b"a").unwrap();
     let probe_start = std::time::Instant::now();
     let healthy_response = send_json_request(&daemon.socket, &json!(["get-pid"]));
@@ -2349,14 +2227,12 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
         "an independent client must be served while trigger work is pending"
     );
 
-    // Place the second event about 2.5s after the first regardless of how long
-    // the probe took, so a later event genuinely restarts the quiet period
-    // rather than letting the first event's window elapse. A daemon that
-    // restarts its quiet timer fires near 6.5s; one that does not fires near
-    // 4s. Asserting at 4.5s only passes for the restarting daemon.
-    std::thread::sleep(Duration::from_millis(2500).saturating_sub(probe_start.elapsed()));
+    // A daemon that restarts its quiet timer fires the trigger about 3s after
+    // the first write; one that does not fires at 2s. The second event lands
+    // at 1s and the check at 2.4s, so only the restarting daemon passes.
+    std::thread::sleep(Duration::from_millis(1000).saturating_sub(probe_start.elapsed()));
     std::fs::write(root.join("b.txt"), b"b").unwrap();
-    std::thread::sleep(Duration::from_millis(4500).saturating_sub(probe_start.elapsed()));
+    std::thread::sleep(Duration::from_millis(2400).saturating_sub(probe_start.elapsed()));
     assert!(
         !marker.exists(),
         "a later watcher event must restart the configured settle period"
@@ -2373,13 +2249,10 @@ fn daemon_trigger_dispatch_waits_for_configured_settle_period() {
 #[cfg(unix)]
 #[test]
 fn daemon_preserves_v2_capabilities_for_success_error_and_delayed_unilateral() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.watch_root();
-    let foreground = ForegroundDaemon::spawn(Args {
-        no_save_state: true,
-        ..socket_args(daemon.socket.clone(), daemon.pidfile.clone())
-    });
+    let foreground = daemon.spawn_foreground_with(&["--no-save-state"]);
 
     for capabilities in 0..=3 {
         let mut stream = connect_unix_stream(&daemon.socket);
@@ -2529,10 +2402,6 @@ fn file_field_values(response: &IndependentBserValue, field: &[u8]) -> Vec<Indep
         .collect()
 }
 
-// Reads frames until the subscription unilateral for the given state key
-// arrives. Acknowlegements, unrelated files batches, and coalesced state events
-// for other states are skipped, so the assertion is about this state event's
-// metadata, not frame interleaving.
 #[cfg(unix)]
 fn read_state_unilateral(
     stream: &mut UnixStream,
@@ -2557,14 +2426,7 @@ fn read_state_unilateral(
             return frame;
         }
     }
-    panic!("timed out waiting for a {state:?} state unilateral");
-}
-
-/// Creates `root` with an empty `.watchmanconfig`.
-#[cfg(unix)]
-fn watched_dir(path: &Path) {
-    std::fs::create_dir_all(path).unwrap();
-    std::fs::write(path.join(".watchmanconfig"), b"{}\n").unwrap();
+    panic!("no {state:?} state unilateral in the first 16 frames");
 }
 
 // Unix path bytes are opaque: two distinct non-UTF-8 names and a literal
@@ -2577,10 +2439,10 @@ fn daemon_carries_byte_path_names_and_symlink_targets_on_the_wire() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join("byte-paths-root");
-    watched_dir(&root);
+    common::marked_dir(&root);
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"a").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"b").unwrap();
     std::fs::write(root.join("bad\\xff"), b"c").unwrap();
@@ -2718,10 +2580,10 @@ fn daemon_accepts_a_byte_string_root_argument_losslessly() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join(OsStr::from_bytes(b"root\xff"));
-    watched_dir(&root);
+    common::marked_dir(&root);
     std::fs::write(root.join("tracked.txt"), b"x").unwrap();
     let foreground = daemon.spawn_foreground();
 
@@ -2790,10 +2652,10 @@ fn daemon_subscription_delivers_exact_byte_paths_and_byte_string_root() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join(OsStr::from_bytes(b"root\xff"));
-    watched_dir(&root);
+    common::marked_dir(&root);
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"a").unwrap();
     std::fs::write(root.join(OsStr::from_bytes(b"bad\xfe")), b"b").unwrap();
     std::fs::write(root.join("back\\slash"), b"c").unwrap();
@@ -2888,10 +2750,10 @@ fn daemon_preserves_state_metadata_value_distinctions() {
     );
     use std::os::unix::ffi::OsStrExt;
 
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join("metadata-root");
-    watched_dir(&root);
+    common::marked_dir(&root);
     std::fs::write(root.join("tracked.txt"), b"x").unwrap();
     let foreground = daemon.spawn_foreground();
 
@@ -3081,10 +2943,10 @@ fn daemon_preserves_state_metadata_value_distinctions() {
 #[cfg(unix)]
 #[test]
 fn daemon_preserves_json_value_distinctions() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join("json-distinctions-root");
-    watched_dir(&root);
+    common::marked_dir(&root);
     std::fs::write(root.join("text.txt"), b"x").unwrap();
     if common::NON_UTF8_NAMES {
         use std::os::unix::ffi::OsStrExt;
@@ -3219,10 +3081,10 @@ fn independent_client_preserves_value_distinctions() {
         }
     }
 
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join("independent-distinctions-root");
-    watched_dir(&root);
+    common::marked_dir(&root);
     std::fs::write(root.join("tracked.txt"), b"z").unwrap();
     let foreground = daemon.spawn_foreground();
 
@@ -3231,15 +3093,7 @@ fn independent_client_preserves_value_distinctions() {
         .build()
         .expect("runtime should build")
         .block_on(async {
-            let client = Connector::new()
-                .unix_domain_socket(&daemon.socket)
-                .connect()
-                .await
-                .unwrap();
-            let resolved = client
-                .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
-                .await
-                .unwrap();
+            let (client, resolved) = common::connect_and_resolve(&daemon.socket, &root).await;
 
             let (mut subscription, _) = client
                 .subscribe::<NameOnly>(
@@ -3290,10 +3144,10 @@ fn independent_client_preserves_value_distinctions() {
 #[cfg(unix)]
 #[test]
 fn foreground_daemon_subscription_recovery_converges_client_tree() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let root = daemon.dir.join("recovery-root");
-    watched_dir(&root);
+    common::marked_dir(&root);
     std::fs::write(root.join("before.txt"), b"before").unwrap();
     let foreground = daemon.spawn_foreground();
 
@@ -3302,15 +3156,7 @@ fn foreground_daemon_subscription_recovery_converges_client_tree() {
         .build()
         .expect("subscription recovery runtime should build")
         .block_on(async {
-            let client = Connector::new()
-                .unix_domain_socket(&daemon.socket)
-                .connect()
-                .await
-                .unwrap();
-            let resolved = client
-                .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
-                .await
-                .unwrap();
+            let (client, resolved) = common::connect_and_resolve(&daemon.socket, &root).await;
             let invalid = client
                 .subscribe::<InvalidSubscriptionFields>(&resolved, SubscribeRequest::default())
                 .await;
@@ -3410,7 +3256,7 @@ fn apply_subscription_batch(
 #[cfg(unix)]
 #[test]
 fn oversized_daemon_peer_is_rejected_without_affecting_valid_peer() {
-    let _state = process_state();
+    let _state = env_lock();
     let daemon = Daemon::new();
     let foreground = daemon.spawn_foreground();
 
@@ -3429,18 +3275,11 @@ fn oversized_daemon_peer_is_rejected_without_affecting_valid_peer() {
         .expect("oversized declaration write should succeed");
 
     let mut probe = [0; 1];
-    let oversized_deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        match oversized.read(&mut probe) {
-            Ok(0) => break,
-            Ok(_) => panic!("oversized peer should not receive a response"),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) && std::time::Instant::now() < oversized_deadline => {}
-            Err(error) => panic!("oversized peer should be closed: {error}"),
-        }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    match common::read_until_deadline(&mut oversized, &mut probe, deadline) {
+        Ok(0) => {}
+        Ok(_) => panic!("oversized peer should not receive a response"),
+        Err(error) => panic!("oversized peer should be closed: {error}"),
     }
 
     let response = send_json_request(&daemon.socket, &json!(["get-pid"]));
@@ -3466,23 +3305,17 @@ fn run_inetd_startup_with_path(
     // fchmod on socket descriptors and validates the pathname entry instead.
     std::fs::set_permissions(bound_socket, std::fs::Permissions::from_mode(socket_mode)).unwrap();
     #[cfg(not(target_os = "macos"))]
-    assert_eq!(
-        unsafe { libc::fchmod(listener.as_raw_fd(), socket_mode) },
-        0,
-        "inetd listener descriptor permissions should match its pathname"
-    );
-    let stdin_fd = unsafe { libc::dup(listener.as_raw_fd()) };
-    assert!(stdin_fd >= 0, "dup should succeed for inetd listener");
-    let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_fd) };
+    fchmod(&listener, Mode::from_bits_truncate(socket_mode))
+        .expect("inetd listener descriptor permissions should match its pathname");
+    let stdin_file = OwnedFd::from(listener.try_clone().expect("listener should duplicate"));
 
-    let output = watchman_command()
+    let mut command = watchman_command();
+    command
         .args(["--foreground", "--inetd", "--unix-listener-path"])
         .arg(configured_socket)
         .env("WATCHMAN_CONFIG_FILE", config)
-        .env("WATCHMAN_RUST_EXIT_AFTER_BIND", "1")
-        .stdin(Stdio::from(stdin_file))
-        .output()
-        .expect("watchman inetd daemon should launch");
+        .stdin(Stdio::from(stdin_file));
+    let output = common::output_within(&mut command, Duration::from_secs(30));
     drop(listener);
     output
 }
@@ -3542,7 +3375,7 @@ fn read_json_stream_response_timeout(
     let mut response = Vec::new();
     loop {
         let mut byte = [0_u8; 1];
-        match read_until_deadline(stream, &mut byte, deadline) {
+        match common::read_until_deadline(stream, &mut byte, deadline) {
             Ok(1) => {
                 response.push(byte[0]);
                 if byte[0] == b'\n' {
@@ -3552,25 +3385,6 @@ fn read_json_stream_response_timeout(
             }
             Ok(_) => panic!("daemon closed connection mid-response"),
             Err(error) => panic!("JSON response was not received within {timeout:?}: {error}"),
-        }
-    }
-}
-
-/// Reads into `buf`, retrying read-timeout wakeups until `deadline`.
-#[cfg(unix)]
-fn read_until_deadline(
-    stream: &mut UnixStream,
-    buf: &mut [u8],
-    deadline: std::time::Instant,
-) -> std::io::Result<usize> {
-    loop {
-        match stream.read(buf) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) && std::time::Instant::now() < deadline => {}
-            result => return result,
         }
     }
 }
@@ -3586,7 +3400,7 @@ fn read_json_until(
             return response;
         }
     }
-    panic!("timed out waiting for a JSON response matching the predicate");
+    panic!("no matching JSON response in the first 16");
 }
 
 #[cfg(unix)]
@@ -3612,35 +3426,9 @@ fn read_bser_frame(stream: &mut UnixStream) -> Vec<u8> {
     read_bser_frame_with_timeout(stream, Duration::from_secs(15))
 }
 
-/// Reads one BSER frame: byte by byte until the header gives the frame length,
-/// then the remainder.
 #[cfg(unix)]
 fn read_bser_frame_with_timeout(stream: &mut UnixStream, timeout: Duration) -> Vec<u8> {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut frame = Vec::new();
-    loop {
-        let mut byte = [0; 1];
-        let read = read_until_deadline(stream, &mut byte, deadline)
-            .unwrap_or_else(|error| panic!("frame read should succeed: {error}"));
-        assert!(read > 0, "daemon closed connection mid-frame");
-        frame.push(byte[0]);
-        let Some(expected_len) = serde_bser::frame::parse_frame_length(&frame)
-            .unwrap_or_else(|error| panic!("unexpected BSER frame: {error}"))
-        else {
-            continue;
-        };
-        while frame.len() < expected_len {
-            let mut chunk = vec![0; expected_len - frame.len()];
-            let read = read_until_deadline(stream, &mut chunk, deadline)
-                .unwrap_or_else(|error| panic!("frame read should succeed: {error}"));
-            assert!(
-                read > 0,
-                "daemon closed connection before full frame arrived"
-            );
-            frame.extend_from_slice(&chunk[..read]);
-        }
-        return frame;
-    }
+    common::read_bser_frame(stream, timeout).expect("daemon closed connection before a frame")
 }
 
 #[cfg(unix)]

@@ -17,7 +17,7 @@ This repo is useful if you want to:
 - embed Watchman client support in a Rust application, or
 - read and write BSER data in Rust.
 
-The workspace has four crates:
+The workspace has four crates, plus the unpublished `crates/test-support` test fixtures:
 
 - `crates/watchman`: the `watchman` daemon binary and diagnostics CLI
 - `crates/watchman-client`: the standalone `watchman_client` Rust client API
@@ -161,7 +161,7 @@ for optional-state removal and uninstall or downgrade steps.
 
 ## A few things worth knowing up front
 
-- On Unix, omitting `--foreground` causes a double-fork daemon launch. Use `--foreground` when you want logs and startup errors in the current terminal.
+- On Unix, omitting `--foreground` starts a background daemon (the binary re-executes itself). Use `--foreground` when you want logs and startup errors in the current terminal.
 - Daemon mode and subcommand mode are separate. Do not combine daemon flags such as `--foreground` or `--unix-listener-path` with `audit` or `diag`.
 - The daemon and client use Unix domain sockets on Unix and named pipes on Windows. `--named-pipe-path` is accepted on Unix for CLI compatibility and ignored there.
 - `watchman_client::Connector::new()` initializes its endpoint from `WATCHMAN_SOCK` when set, and otherwise falls back to `watchman --output-encoding bser-v2 get-sockname`. Calling `unix_domain_socket` or `watchman_cli_path` on the builder overrides the corresponding default. The daemon's `audit` and `diag` subcommands expose these as `--socket` and `--watchman-cli-path`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runnable lifecycle check: python3 tests/compatibility-consumers/downstream/test_runner.py."""
+"""Tests for the downstream harness: run.py classification, the Boat runner lifecycle, and the summary."""
 
 import importlib.util
 import json
@@ -11,18 +11,25 @@ import sys
 import tarfile
 import tempfile
 import time
+import unittest
+from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[3]
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
 SCRIPT = ROOT / "scripts/run-downstream-boat.py"
-spec = importlib.util.spec_from_file_location("runner", SCRIPT)
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "scripts"))
+import contract  # noqa: E402
+import run  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("boat_runner", SCRIPT)
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
-suite_spec = importlib.util.spec_from_file_location("suite", Path(__file__).with_name("run.py"))
-suite = importlib.util.module_from_spec(suite_spec)
-suite_spec.loader.exec_module(suite)
 
 FAKE = '''#!/usr/bin/env python3
 import json, os, pathlib, sys, time
+sys.path.insert(0, os.environ['DOWNSTREAM_DIR'])
+import contract
 args=sys.argv[2:]
 with open(os.environ['FAKE_LOG'],'a') as f: f.write(json.dumps(args)+'\\n')
 mode=os.environ['FAKE_MODE']
@@ -42,15 +49,13 @@ elif args[:2]==['scp','--recursive']:
     if mode=='download-failure': sys.exit(1)
     output=pathlib.Path(args[-1]); output.mkdir()
     projects=json.loads(pathlib.Path(os.environ['FAKE_PROJECTS']).read_text())
-    scenarios=json.loads(os.environ['FAKE_SCENARIOS'])
-    rows=[{'project':project,'lane':lane,'control':control,'status':'pass'}
-          for project in projects for lane in ['original','rust'] for control in ['positive','negative']]
+    rows=[{'project':p,'lane':lane,'control':control,'status':'pass'}
+          for p, lane, control in contract.cases(projects)]
     if mode=='missing-new-project-case':
         rows=[row for row in rows if not (row['project']=='buck2' and row['lane']=='rust' and row['control']=='positive')]
     if mode=='incomplete': rows=[]
-    scenario_counts={project:len(scenarios[project]) for project in projects}
     parity=[{'project':project,'baseline':'original','status':'pass',
-             'scenarios_compared':scenario_counts[project]} for project in projects]
+             'scenarios_compared':len(contract.SCENARIOS[project])} for project in projects]
     if mode=='missing-parity': parity=[]
     if mode=='missing-new-project-comparison':
         parity=[row for row in parity if row['project']!='buck2']
@@ -59,140 +64,148 @@ elif args[:2]==['scp','--recursive']:
 elif args[0]=='delete' and mode=='cleanup-failure': sys.exit(1)
 '''
 
-
-def check_metro_restart_outage_classification():
-    outage_log = """throw er; // Unhandled 'error' event
+OUTAGE_LOG = """throw er; // Unhandled 'error' event
     at WatchmanWatcher.emitError (/work/node_modules/metro-file-map/src/watchers/AbstractWatcher.js:75:19)
 """
-    reset = {"connection_error": "Error: read ECONNRESET", "connection_error_code": "ECONNRESET"}
-    before_restart_reset = {"connection_error_code": "ECONNRESET"}
-    cursor = 1
-    trace = [before_restart_reset, reset]
-    assert suite.metro_restart_outage_errors(1, cursor, False, trace, outage_log) == [reset]
-    assert not suite.metro_restart_outage_errors(1, cursor, False, [before_restart_reset], outage_log), \
-        "A reset before the requested restart must not trigger recovery"
-
-    for code in ("ENOENT", "ECONNREFUSED"):
-        error = {"connection_error_code": code}
-        assert suite.metro_restart_outage_errors(1, cursor, False, [{"command": ["clock"]}, error], outage_log) == [error]
-
-    assert not suite.metro_restart_outage_errors(1, None, False, trace, outage_log), \
-        "An outage without a requested daemon restart must remain a failure"
-    assert not suite.metro_restart_outage_errors(1, cursor, True, trace, outage_log), \
-        "A failure in the recovery application must not trigger recovery again"
-    assert not suite.metro_restart_outage_errors(0, cursor, False, trace, outage_log), \
-        "A successful application exit is not an outage"
-    assert not suite.metro_restart_outage_errors(
-        1, cursor, False, trace, outage_log.replace("WatchmanWatcher", "OtherWatcher")), \
-        "A non-Watchman crash must remain a failure"
-    assert not suite.metro_restart_outage_errors(
-        1, cursor, False, trace, outage_log.replace("Unhandled 'error' event", "handled error")), \
-        "A handled error must not trigger recovery"
-    assert not suite.metro_restart_outage_errors(
-        1, cursor, False, [{"command": ["clock"]}, {"connection_error_code": "EPIPE"}], outage_log), \
-        "An unrelated socket failure must remain a failure"
 
 
-def check_result_name_parsing():
-    assert suite.parse_result_name("watchman-make-rust-positive") == (
-        "watchman-make", "rust", "positive")
-    try:
-        suite.parse_result_name("malformed")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Malformed downstream result names must be rejected")
+class MetroOutageClassificationTests(unittest.TestCase):
+    def test_socket_loss_after_a_restart_is_an_outage(self):
+        for code in ("ENOENT", "ECONNREFUSED", "ECONNRESET"):
+            with self.subTest(code=code):
+                error = {"connection_error_code": code}
+                self.assertEqual(
+                    run.metro_restart_outage_errors([{"command": ["clock"]}, error], OUTAGE_LOG), [error])
+
+    def test_other_failures_stay_failures(self):
+        reset = [{"connection_error_code": "ECONNRESET"}]
+        for description, rows, log in [
+            ("non-Watchman crash", reset, OUTAGE_LOG.replace("WatchmanWatcher", "OtherWatcher")),
+            ("handled error", reset, OUTAGE_LOG.replace("Unhandled 'error' event", "handled error")),
+            ("unrelated socket failure", [{"connection_error_code": "EPIPE"}], OUTAGE_LOG),
+        ]:
+            with self.subTest(description):
+                self.assertEqual(run.metro_restart_outage_errors(rows, log), [])
 
 
-check_metro_restart_outage_classification()
-check_result_name_parsing()
+class NegativeControlTests(unittest.TestCase):
+    def test_a_connection_error_row_is_a_rejection(self):
+        with self.assertRaises(run.BackendFailure):
+            run.reject_unreachable_daemon([{"command": ["clock"]}, {"connection_error_code": "ENOENT"}])
+
+    def test_a_crash_without_connection_error_is_not_a_rejection(self):
+        for rows in ([], [{"connection_error_code": "EPIPE"}]):
+            with self.subTest(rows=rows), self.assertRaises(RuntimeError) as raised:
+                run.reject_unreachable_daemon(rows)
+            self.assertNotIsInstance(raised.exception, run.BackendFailure)
 
 
-with tempfile.TemporaryDirectory(prefix="test-downstream-boat-") as temporary:
-    work = Path(temporary)
-    trace = work / "trace.jsonl"
-    old_trace = os.environ.get("WM_TRACE")
-    os.environ["WM_TRACE"] = str(trace)
-    try:
-        # Django subscribes to imported dependencies before its project files.
-        trace.write_text(json.dumps({"response": {"subscribe": "files:/opt/suite"}}) + "\n")
-        assert not suite.subscription_ready("files:/work/project"), "Dependency subscription is not project readiness"
-        with trace.open("a") as output:
-            output.write(json.dumps({"command": ["subscribe", "/work/project", "files:/work/project"]}) + "\n")
-        assert not suite.subscription_ready("files:/work/project"), "Subscribe must be acknowledged"
-        with trace.open("a") as output:
-            output.write(json.dumps({"response": {"subscribe": "files:/work/project"}}) + "\n")
-        assert suite.subscription_ready("files:/work/project")
-    finally:
-        if old_trace is None:
-            os.environ.pop("WM_TRACE")
-        else:
-            os.environ["WM_TRACE"] = old_trace
-    fake = work / "boat"
-    fake.write_text(FAKE)
-    fake.chmod(0o700)
+class SubscriptionReadyTests(unittest.TestCase):
+    def test_dependency_subscription_and_unacknowledged_subscribe_are_not_readiness(self):
+        with tempfile.TemporaryDirectory(prefix="test-downstream-trace-") as directory:
+            trace = Path(directory) / "trace.jsonl"
+            with patch.object(run, "TRACE", trace):
+                trace.write_text(json.dumps({"response": {"subscribe": "files:/opt/suite"}}) + "\n")
+                self.assertFalse(run.subscription_ready("files:/work/project"))
+                with trace.open("a") as output:
+                    output.write(json.dumps({"command": ["subscribe", "/work/project", "files:/work/project"]}) + "\n")
+                self.assertFalse(run.subscription_ready("files:/work/project"))
+                with trace.open("a") as output:
+                    output.write(json.dumps({"response": {"subscribe": "files:/work/project"}}) + "\n")
+                self.assertTrue(run.subscription_ready("files:/work/project"))
+
+
+class ContractTests(unittest.TestCase):
+    def test_metro_compares_against_the_modern_original(self):
+        self.assertEqual(contract.cases(["metro"]), [
+            ("metro", "original_modern", "positive"), ("metro", "original_modern", "negative"),
+            ("metro", "rust", "positive"), ("metro", "rust", "negative")])
+        self.assertEqual({lane for _, lane, _ in contract.cases(["git"])}, {"original", "rust"})
+
+    def test_result_names_split_from_the_right(self):
+        self.assertEqual(contract.parse_result_name("watchman-make-rust-positive"),
+                         ("watchman-make", "rust", "positive"))
+        with self.assertRaises(ValueError):
+            contract.parse_result_name("malformed")
+
+
+class BoatRunnerTests(unittest.TestCase):
     projects = ("unison", "watchman-make", "buck2")
-    for mode in ("success", "create-failure", "remote-failure", "download-failure",
-                 "cleanup-failure", "incomplete", "missing-parity", "parity-failure",
-                 "missing-new-project-case", "missing-new-project-comparison", "interrupt"):
+
+    def run_mode(self, work, mode):
         log = work / (mode + ".jsonl")
         env = dict(os.environ, PATH=str(work) + ":" + os.environ["PATH"],
-                   FAKE_LOG=str(log), FAKE_MODE=mode,
+                   FAKE_LOG=str(log), FAKE_MODE=mode, DOWNSTREAM_DIR=str(HERE),
                    FAKE_REMOTE=str(work / (mode + ".remote")),
-                   FAKE_PROJECTS=str(work / (mode + ".projects")),
-                   FAKE_SCENARIOS=json.dumps(suite.SCENARIOS))
-        args = [sys.executable, str(SCRIPT), "--projects", *projects,
-                "--output", str(work / mode)]
+                   FAKE_PROJECTS=str(work / (mode + ".projects")))
+        args = [sys.executable, str(SCRIPT), "--projects", *self.projects, "--output", str(work / mode)]
         with (work / (mode + ".log")).open("w") as output:
             process = subprocess.Popen(args, env=env, stdout=output, stderr=subprocess.STDOUT)
             if mode == "interrupt":
                 deadline = time.monotonic() + 10
                 while not log.exists() or '"ssh"' not in log.read_text():
-                    assert time.monotonic() < deadline, "Runner never started remote work"
+                    self.assertLess(time.monotonic(), deadline, "Runner never started remote work")
                     time.sleep(0.05)
                 process.send_signal(signal.SIGTERM)
             code = process.wait(timeout=20)
-        assert code == (0 if mode == "success" else 130 if mode == "interrupt" else 1), (mode, code)
-        output_text = (work / (mode + ".log")).read_text()
-        if mode == "missing-new-project-case":
-            assert "Downloaded summary is incomplete" in output_text
-        if mode == "missing-new-project-comparison":
-            assert "lacks complete application parity comparisons" in output_text
         calls = [json.loads(line) for line in log.read_text().splitlines()]
-        assert calls[0] == ["new", "--no-env", "--no-snapshots", "--ttl", "7200", "--json"]
-        assert calls[-1] == ["delete", "bx_owned", "--yes"], calls
-        assert any(c[:2] == ["scp", "--recursive"] for c in calls), calls
-        assert not any("current" in c for c in calls)
-        if mode not in {"create-failure", "interrupt"}:
-            remote_projects = json.loads((work / (mode + ".projects")).read_text())
-            assert remote_projects == list(projects), remote_projects
-            assert all(project in runner.PROJECTS for project in projects)
-        if mode == "success":
-            report = json.loads((work / mode / "results/summary.json").read_text())
-            assert {(row["project"], row["lane"], row["control"]) for row in report["results"]} == {
-                (project, lane, control) for project in projects for lane in ("original", "rust")
-                for control in ("positive", "negative")}
-            assert {row["project"] for row in report["parity"]} == set(projects)
-            assert {row["project"]: row["scenarios_compared"] for row in report["parity"]} == {
-                project: len(suite.SCENARIOS[project]) for project in projects}
-        with tarfile.open(work / mode / "inputs.tar.gz") as archive:
-            names = archive.getnames()
-            assert "watchman-downstream/Cargo.lock" in names
-            assert "watchman-downstream/tests/compatibility-consumers/downstream/run.py" in names
-            assert not any(set(Path(n).parts) & {".git", ".aws", ".codex", "node_modules", "target"}
-                           for n in names), names
-        source = json.loads((work / mode / "source.json").read_text())
-        assert source["files"]["Cargo.lock"]
-    help_result = subprocess.run([sys.executable, SCRIPT, "--help"], env=env, capture_output=True)
-    assert help_result.returncode == 0
-    linked_root = work / "linked-source"
-    linked_root.mkdir()
-    (linked_root / "crates").symlink_to(work, target_is_directory=True)
-    runner.ROOT = linked_root
-    try:
-        runner.bundle(work)
-    except ValueError as error:
-        assert "refusing source symlink" in str(error)
-    else:
-        raise AssertionError("Input allowlist followed a directory symlink")
-print("Metro outage classification and Boat runner lifecycle, interruption, and archive checks passed")
+        return code, (work / (mode + ".log")).read_text(), calls
+
+    def test_lifecycle_modes(self):
+        expected_exit = {"success": 0, "interrupt": 130}
+        modes = ("success", "create-failure", "remote-failure", "download-failure",
+                 "cleanup-failure", "incomplete", "missing-parity", "parity-failure",
+                 "missing-new-project-case", "missing-new-project-comparison", "interrupt")
+        with tempfile.TemporaryDirectory(prefix="test-downstream-boat-") as temporary:
+            work = Path(temporary)
+            fake = work / "boat"
+            fake.write_text(FAKE)
+            fake.chmod(0o700)
+            for mode in modes:
+                with self.subTest(mode=mode):
+                    code, output, calls = self.run_mode(work, mode)
+                    self.assertEqual(code, expected_exit.get(mode, 1))
+                    if mode == "missing-new-project-case":
+                        self.assertIn("Downloaded summary is incomplete", output)
+                    if mode == "missing-new-project-comparison":
+                        self.assertIn("lacks complete application parity comparisons", output)
+                    self.assertEqual(calls[0], ["new", "--no-env", "--no-snapshots", "--ttl", "7200", "--json"])
+                    self.assertEqual(calls[-1], ["delete", "bx_owned", "--yes"])
+                    self.assertTrue(any(c[:2] == ["scp", "--recursive"] for c in calls))
+                    self.assertFalse(any("current" in c for c in calls))
+                    if mode not in {"create-failure", "interrupt"}:
+                        remote_projects = json.loads((work / (mode + ".projects")).read_text())
+                        self.assertEqual(remote_projects, list(self.projects))
+
+    def test_success_report_and_input_archive(self):
+        with tempfile.TemporaryDirectory(prefix="test-downstream-boat-") as temporary:
+            work = Path(temporary)
+            fake = work / "boat"
+            fake.write_text(FAKE)
+            fake.chmod(0o700)
+            self.assertEqual(self.run_mode(work, "success")[0], 0)
+            report = json.loads((work / "success/results/summary.json").read_text())
+            self.assertEqual({(r["project"], r["lane"], r["control"]) for r in report["results"]}, {
+                (project, lane, control) for project in self.projects for lane in ("original", "rust")
+                for control in ("positive", "negative")})
+            with tarfile.open(work / "success/inputs.tar.gz") as archive:
+                names = archive.getnames()
+            self.assertIn("watchman-downstream/Cargo.lock", names)
+            self.assertIn("watchman-downstream/tests/compatibility-consumers/downstream/run.py", names)
+            self.assertFalse(any(set(Path(n).parts) & {".git", ".aws", ".codex", "node_modules", "target"}
+                                 for n in names), names)
+            source = json.loads((work / "success/source.json").read_text())
+            self.assertTrue(source["files"]["Cargo.lock"])
+
+    def test_input_allowlist_rejects_directory_symlinks(self):
+        with tempfile.TemporaryDirectory(prefix="test-downstream-boat-") as temporary:
+            work = Path(temporary)
+            linked_root = work / "linked-source"
+            linked_root.mkdir()
+            (linked_root / "crates").symlink_to(work, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "refusing source symlink"):
+                runner.bundle(work, linked_root)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,127 +1,51 @@
 {
-  "daemon_targets": {
-    "cpp-oracle": {
-      "binary_env": "WATCHMAN_BINARY",
-      "runtime_path_keys": [
-        "unix_listener_path",
-        "named_pipe_path",
-        "logfile",
-        "statefile",
-        "pidfile"
-      ]
-    },
-    "rust-protocol": {
-      "binary_env": "WATCHMAN_RUST_BINARY",
-      "runtime_path_keys": [
-        "unix_listener_path",
-        "named_pipe_path",
-        "logfile",
-        "statefile",
-        "pidfile"
-      ]
-    }
-  },
   "scenarios": [
     {
       "id": "json-compact-get-sockname",
-      "transport": "cli-stdin",
-      "request_encoding": "json",
       "response_encoding": "json",
-      "request_shape": "command-array",
-      "response_shape": "get-sockname",
       "fixture_file": "json-compact-get-sockname.json",
       "normalization": {
         "replace": {
           "sockname": "<sockname>",
           "version": "<version>"
         }
-      },
-      "rust_command": [
-        "get-sockname"
-      ],
-      "request_text": "[\"get-sockname\"]"
-    },
-    {
-      "id": "json-pretty-get-sockname",
-      "transport": "cli-stdin",
-      "request_encoding": "json",
-      "response_encoding": "json",
-      "request_shape": "command-array",
-      "response_shape": "get-sockname",
-      "fixture_file": "json-pretty-get-sockname.json",
-      "normalization": {
-        "replace": {
-          "sockname": "<sockname>",
-          "version": "<version>"
-        }
-      },
-      "rust_command": [
-        "get-sockname"
-      ],
-      "request_text": "[\n\"get-sockname\"\n]"
+      }
     },
     {
       "id": "bser-v1-get-sockname",
-      "transport": "cli-stdin",
-      "request_encoding": "bser-v1",
       "response_encoding": "bser-v1",
-      "request_shape": "command-array",
-      "response_shape": "get-sockname",
       "fixture_file": "bser-v1-get-sockname.json",
       "normalization": {
         "replace": {
           "sockname": "<sockname>",
           "version": "<version>"
         }
-      },
-      "rust_command": [
-        "get-sockname"
-      ],
-      "bser_version": 1
+      }
     },
     {
       "id": "bser-v2-get-sockname",
-      "transport": "cli-stdin",
-      "request_encoding": "bser-v2",
       "response_encoding": "bser-v2",
-      "request_shape": "command-array",
-      "response_shape": "get-sockname",
       "fixture_file": "bser-v2-get-sockname.json",
       "normalization": {
         "replace": {
           "sockname": "<sockname>",
           "version": "<version>"
         }
-      },
-      "rust_command": [
-        "get-sockname"
-      ],
-      "bser_version": 2
+      }
     },
     {
       "id": "unknown-command-pretty",
-      "transport": "cli-args",
-      "request_encoding": "json-pretty",
       "response_encoding": "json-pretty",
-      "request_shape": "command-array",
-      "response_shape": "error",
       "fixture_file": "unknown-command-pretty.json",
       "normalization": {
         "replace": {
           "version": "<version>"
         }
-      },
-      "rust_command": [
-        "unknown-command"
-      ]
+      }
     },
     {
       "id": "subscribe-duplicate-name-warning",
-      "transport": "socket",
-      "request_encoding": "bser-v2",
       "response_encoding": "bser-v2",
-      "request_shape": "command-array",
-      "response_shape": "warning",
       "fixture_file": "subscribe-duplicate-name-warning.json",
       "normalization": {
         "replace": {
@@ -129,40 +53,24 @@
           "clock": "<clock>",
           "root": "<root>"
         }
-      },
-      "rust_command": [
-        "subscribe"
-      ]
+      }
     },
     {
       "id": "subscribe-initial-response",
-      "transport": "socket",
-      "request_encoding": "bser-v2",
       "response_encoding": "bser-v2",
-      "request_shape": "command-array",
-      "response_shape": "subscribe-response",
       "fixture_file": "subscribe-initial-response.json",
-      "typed_decode": "SubscribeResponse",
       "normalization": {
         "replace": {
           "version": "<version>",
           "clock": "<clock>",
           "root": "<root>"
         }
-      },
-      "rust_command": [
-        "subscribe"
-      ]
+      }
     },
     {
       "id": "subscribe-unilateral-envelope",
-      "transport": "socket",
-      "request_encoding": "bser-v2",
       "response_encoding": "bser-v2",
-      "request_shape": "command-array",
-      "response_shape": "unilateral-envelope",
       "fixture_file": "subscribe-unilateral-envelope.json",
-      "typed_decode": "QueryResult<NameOnly>",
       "normalization": {
         "remove": [
           "files",
@@ -173,10 +81,7 @@
           "clock": "<clock>",
           "root": "<root>"
         }
-      },
-      "rust_command": [
-        "subscribe"
-      ]
+      }
     }
   ]
 }

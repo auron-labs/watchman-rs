@@ -9,7 +9,6 @@ FROM node:24.3.0-bookworm-slim AS node
 
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
-# ponytail: record OS package versions; pin an Ubuntu snapshot for exact rebuilds.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git perl python3 python3-venv python3-dev build-essential \
     libpcre3 libpcre2-8-0 libssl3t64 libstdc++6 zstd && rm -rf /var/lib/apt/lists/*

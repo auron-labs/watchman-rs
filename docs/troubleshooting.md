@@ -21,7 +21,7 @@ When `--unix-listener-path` is omitted, the default path is
 watchman --foreground --unix-listener-path=/tmp/watchman-rs.sock
 ```
 
-**Related code:** `crates/watchman/src/main.rs`, `crates/watchman/src/args.rs`, `crates/watchman/src/daemon.rs`.
+**Related code:** `crates/watchman/src/main.rs`, `crates/watchman/src/cli/args.rs`, `crates/watchman/src/daemon/`.
 
 ## `watchman` subcommands connect to the wrong server
 
@@ -67,7 +67,7 @@ the first watch is activated.
 
 **Symptom:** `watchman audit ...` or `watchman diag ...` fails with `daemon flags cannot be combined with subcommands`.
 
-**Cause:** `crates/watchman/src/args.rs` rejects invocations that combine daemon flags such as `--foreground` or `--unix-listener-path` with a subcommand.
+**Cause:** `crates/watchman/src/cli/args.rs` rejects invocations that combine daemon flags such as `--foreground` or `--unix-listener-path` with a subcommand.
 
 **Fix:** Use one mode per invocation:
 
@@ -87,7 +87,7 @@ discovery.
 Share the resulting `watchman diag` report rather than raw logs, state files,
 configuration, environment values, command arguments, or local paths.
 
-**Related code:** `crates/watchman/src/diag.rs`.
+**Related code:** `crates/watchman/src/cli/diag.rs`.
 
 ## Stop, remove, or downgrade
 
@@ -168,7 +168,7 @@ Recent protocol errors also mention the requested path, suggest `watch-project`,
 - `1` — the filesystem and Watchman disagreed.
 - `2` — the Watchman query failed or timed out.
 
-**Related code:** `crates/watchman/src/audit.rs`.
+**Related code:** `crates/watchman/src/cli/audit.rs`.
 
 ## When source does not explain the failure
 

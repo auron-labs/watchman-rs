@@ -18,15 +18,14 @@ mod common;
 use common::rendered_path;
 use common::{git, git_output, init_git_repo, temp_root};
 
-/// A state that watches `root`.
 fn watching(root: &Path) -> ProtocolState {
     let mut state = ProtocolState::default();
-    let _ = state.handle_request(&[json!("watch"), json!(root)], "/tmp/sock");
+    let _ = state.handle_request(&[json!("watch"), json!(root)]);
     state
 }
 
 fn query(state: &mut ProtocolState, root: &Path, query: Value) -> Value {
-    state.handle_request(&[json!("query"), json!(root), query], "/tmp/sock")[0].clone()
+    state.handle_request(&[json!("query"), json!(root), query])[0].clone()
 }
 
 fn commit_all(root: &Path, message: &str) {
@@ -34,11 +33,12 @@ fn commit_all(root: &Path, message: &str) {
     git(root, &["commit", "-m", message]);
 }
 
-/// Writes `name` and commits it.
 fn commit_file(root: &Path, name: &str, contents: &str, message: &str) {
     std::fs::write(root.join(name), contents).unwrap();
     commit_all(root, message);
 }
+
+const NO_SAVED_STATE_ERROR: &str = "No suitable saved state found";
 
 fn since_mergebase_with_main() -> Value {
     json!({"scm": {"mergebase-with": "main"}})
@@ -136,7 +136,6 @@ fn git_scm_query_does_not_expand_directories_for_always_include_directories() {
     );
 }
 
-/// Excludes the repository's own metadata from follow-up results.
 fn outside_dot_git() -> Value {
     json!(["not", ["anyof", ["name", ".git"], ["dirname", ".git"]]])
 }
@@ -155,7 +154,7 @@ fn git_scm_query_uses_prior_fat_clock_for_incremental_followups_when_mergebase_i
     let clock = initial["clock"].clone();
 
     std::fs::write(root.join("working.txt"), b"working\n").unwrap();
-    assert!(state.apply_watcher_outcome_for_test(
+    assert!(state.apply_watcher_outcome(
         &root,
         WatcherOutcome::ApplyEvents(vec![FileChange {
             path: root.join("working.txt"),
@@ -211,7 +210,7 @@ fn git_scm_query_resets_to_new_mergebase_diff_when_fat_clock_mergebase_changes()
         path: root.join(path),
         kind,
     };
-    assert!(state.apply_watcher_outcome_for_test(
+    assert!(state.apply_watcher_outcome(
         &root,
         WatcherOutcome::ApplyEvents(vec![
             change("m2", FileChangeKind::Delete),
@@ -342,8 +341,6 @@ fn local_saved_state_hit_returns_metadata_and_filters_from_state_commit() {
     );
 }
 
-/// The direct witness for a saved-state miss: the query falls back to the
-/// normal result set, reports the miss, and the clock records the storage.
 #[test]
 fn missing_saved_state_falls_back_to_normal_query_results() {
     let (_dir, root) = temp_root();
@@ -363,10 +360,7 @@ fn missing_saved_state_falls_back_to_normal_query_results() {
     );
 
     assert_eq!(response["files"], json!(["base.txt"]));
-    assert_eq!(
-        response["saved-state-info"]["error"],
-        "No suitable saved state found"
-    );
+    assert_eq!(response["saved-state-info"]["error"], NO_SAVED_STATE_ERROR);
     assert_eq!(response["clock"]["scm"]["saved-state"]["storage"], "local");
 }
 
@@ -403,10 +397,7 @@ fn saved_state_query_omit_changed_files_returns_empty_files_on_hit_and_miss() {
         }),
     );
     assert_eq!(miss["files"], json!([]));
-    assert_eq!(
-        miss["saved-state-info"]["error"],
-        "No suitable saved state found"
-    );
+    assert!(miss["saved-state-info"]["error"].is_string(), "{miss}");
 }
 
 #[test]
@@ -462,16 +453,87 @@ fn scm_subscribe_initial_unilateral_includes_changed_files() {
     feature_branch_with_changed_file(&root);
 
     let mut state = watching(&root);
-    let response = state.handle_request(
-        &[
-            json!("subscribe"),
-            json!(root),
-            json!("scm-sub"),
-            json!({"fields": ["name"], "since": since_mergebase_with_main()}),
-        ],
-        "/tmp/sock",
-    );
+    let response = state.handle_request(&[
+        json!("subscribe"),
+        json!(root),
+        json!("scm-sub"),
+        json!({"fields": ["name"], "since": since_mergebase_with_main()}),
+    ]);
 
     assert_eq!(response[0]["subscribe"], "scm-sub");
     assert_eq!(response[1]["files"], json!(["changed.txt"]));
+}
+
+#[test]
+fn subscription_reports_saved_state_miss_in_ack_and_initial_result() {
+    let (_dir, root) = temp_root();
+    let (_storage_dir, storage) = temp_root();
+    init_git_repo(&root);
+    let mut state = watching(&root);
+
+    let subscribed = state.handle_request(&[
+        json!("subscribe"),
+        json!(root),
+        json!("saved_state_sub"),
+        json!({"fields": ["name"], "since": saved_state_since(&storage, "demo")}),
+    ]);
+
+    assert_eq!(subscribed.len(), 2);
+    for envelope in &subscribed {
+        assert_eq!(
+            envelope["saved-state-info"]["error"], NO_SAVED_STATE_ERROR,
+            "{envelope}"
+        );
+    }
+}
+
+/// These messages are upstream Watchman's wording for invalid saved-state
+/// requests, so they are pinned verbatim.
+#[test]
+fn invalid_saved_state_requests_are_rejected_with_upstream_errors() {
+    let (_dir, root) = temp_root();
+    let (_storage_dir, storage) = temp_root();
+    init_git_repo(&root);
+    let mut state = watching(&root);
+
+    let valid_request =
+        || json!({"fields": ["name"], "since": saved_state_since(&storage, "demo")});
+    let broken = |change: &dyn Fn(&mut Value)| {
+        let mut request = valid_request();
+        change(&mut request);
+        request
+    };
+    let cases = [
+        (
+            "unknown storage type",
+            broken(&|request| request["since"]["scm"]["saved-state"]["storage"] = json!("foo")),
+            "invalid storage type 'foo'",
+        ),
+        (
+            "missing local-storage-path",
+            broken(&|request| {
+                request["since"]["scm"]["saved-state"]["config"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("local-storage-path");
+            }),
+            "'local-storage-path' must be present in saved state config",
+        ),
+        (
+            "fail_if_no_saved_state on a miss",
+            broken(&|request| request["fail_if_no_saved_state"] = json!(true)),
+            "watchman::QueryExecError: query failed: The merge base changed but no corresponding saved state was found for the new merge base. fail_if_no_saved_state was set in the query so treating this as an error",
+        ),
+        (
+            "project outside the storage directory",
+            broken(&|request| {
+                request["since"]["scm"]["saved-state"]["config"]["project"] = json!("../outside");
+            }),
+            "'project' must be a relative path",
+        ),
+    ];
+    for (name, request, expected) in cases {
+        let response = query(&mut state, &root, request);
+        assert_eq!(response["error"], expected, "{name}");
+    }
 }

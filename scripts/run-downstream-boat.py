@@ -3,32 +3,33 @@
 
 import argparse
 import datetime
-import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
 
+from filehash import sha256_file
+
 ROOT = Path(__file__).resolve().parent.parent
-PROJECTS = ("git", "jest", "django", "metro", "mercurial", "unison", "watchman-make", "buck2")
+sys.path.insert(0, str(ROOT / "tests/compatibility-consumers/downstream"))
+from contract import PROJECTS, cases
 
 
-def bundle(destination):
-    # An allowlist includes working-tree edits without uploading homes, caches,
-    # credentials, Git metadata, or symlinks pointing outside the source tree.
-    inputs = [ROOT / p for p in ("Cargo.toml", "Cargo.lock", "crates",
+def bundle(destination, root=ROOT):
+    inputs = [root / p for p in ("Cargo.toml", "Cargo.lock", "crates",
               "docs/compatibility-profile.json", "tests/compatibility-consumers",
               "scripts/run-downstream-boat-remote.sh")]
     files = []
     for item in inputs:
-        if any(path.is_symlink() for path in (item, *item.parents) if ROOT in path.parents):
-            raise ValueError(f"refusing source symlink: {item.relative_to(ROOT)}")
+        if any(path.is_symlink() for path in (item, *item.parents) if root in path.parents):
+            raise ValueError(f"refusing source symlink: {item.relative_to(root)}")
         for path in sorted(item.rglob("*") if item.is_dir() else [item]):
-            relative = path.relative_to(ROOT)
+            relative = path.relative_to(root)
             if any(part in {"target", "node_modules", "__pycache__", ".git"}
                    or part.startswith(".") for part in relative.parts):
                 continue
@@ -37,16 +38,16 @@ def bundle(destination):
             if path.is_file():
                 files.append(path)
     manifest = {
-        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
+        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
                                              text=True).strip(),
-        "files": {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+        "files": {str(p.relative_to(root)): sha256_file(p)
                   for p in files},
     }
     (destination / "source.json").write_text(json.dumps(manifest, indent=2) + "\n")
     archive = destination / "inputs.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         for path in files:
-            tar.add(path, arcname="watchman-downstream/" + str(path.relative_to(ROOT)),
+            tar.add(path, arcname="watchman-downstream/" + str(path.relative_to(root)),
                     recursive=False)
         tar.add(destination / "source.json", arcname="watchman-downstream/source.json")
     return archive
@@ -93,7 +94,7 @@ def main():
         return 0
 
     def command(arguments, log, timeout, input=None):
-        print("boat " + " ".join(arguments), flush=True)
+        print(shlex.join(["boat", *arguments]), flush=True)
         with (args.output / log).open("w") as output:
             return subprocess.run([boat, "--no-update", *arguments], stdout=output,
                                   stderr=subprocess.STDOUT, timeout=timeout, input=input).returncode
@@ -120,7 +121,7 @@ def main():
         remote = ("set -eu\nmkdir -p /home/user/watchman-downstream\n"
                   "tar -xzf /home/user/inputs.tar.gz -C /home/user\n"
                   "exec bash /home/user/watchman-downstream/scripts/run-downstream-boat-remote.sh "
-                  + " ".join(args.projects) + "\n")
+                  + shlex.join(args.projects) + "\n")
         status = command(["ssh", sandbox, "--", "bash", "-s"], "remote.log", 6600,
                          input=remote.encode())
     except KeyboardInterrupt:
@@ -129,7 +130,6 @@ def main():
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(str(error), file=sys.stderr)
     finally:
-        # Cleanup is bounded, runs after failures, and never uses Boat's 'current'.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if sandbox:
@@ -153,10 +153,8 @@ def main():
     if exported and summary.exists():
         report = json.loads(summary.read_text())
         for row in report["results"]:
-            print(f"{row['project']:10} {row['lane']:6} {row['control']:8} {row['status']}")
-        expected = {(p, lane, control) for p in args.projects
-                    for lane in (("original_modern", "rust") if p == "metro" else ("original", "rust"))
-                    for control in ("positive", "negative")}
+            print(f"{row['project']:10} {row['lane']:15} {row['control']:8} {row['status']}")
+        expected = set(cases(args.projects))
         actual = {(r["project"], r["lane"], r["control"]) for r in report["results"]}
         if actual != expected or len(report["results"]) != len(expected):
             print("Downloaded summary is incomplete; see remote.log.", file=sys.stderr)

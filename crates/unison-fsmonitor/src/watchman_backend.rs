@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -9,141 +11,226 @@ use watchman_client::pdu::{SubscribeRequest, SyncTimeout};
 use watchman_client::{CanonicalPath, Client, Connector, SubscriptionData};
 
 use crate::backend::{
-    Backend, BackendEvent, BackendLimits, BackendWatch, TaggedBackendEvent, WatchRequest,
-    backend_error, nearest_existing_dir,
+    Backend, BackendEvent, BackendWatch, TaggedBackendEvent, backend_error, nearest_existing_dir,
 };
-use crate::event_queue::{EventQueue, EventSink};
+use crate::event_queue::{EventSink, WatchSet};
 use crate::protocol::ProtocolError;
 
-/// Watchman subscription backend. Each physical watch owns a pump task which
-/// translates Watchman unilateral messages to the common backend event stream.
+/// How a lost Watchman connection is retried.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryLimits {
+    /// One reconnect attempt per entry, after sleeping that long, before the
+    /// backend reports terminal failure.
+    pub delays: Vec<Duration>,
+    /// Bound on each connect-plus-version probe, including the first one.
+    pub connect_timeout: Duration,
+}
+
+impl Default for RecoveryLimits {
+    fn default() -> Self {
+        Self {
+            delays: vec![
+                Duration::from_millis(100),
+                Duration::from_millis(500),
+                Duration::from_secs(2),
+            ],
+            connect_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Bound on cancelling a Watchman subscription once its pump is told to stop.
+const SUBSCRIPTION_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on a pump task exiting after cancellation before it is aborted.
+const PUMP_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Watchman subscription backend with one pump task per physical watch.
 pub struct WatchmanBackend {
     client: Client,
     connector: Connector,
-    queue: EventQueue,
-    watches: HashMap<u64, WatchSlot>,
-    next: u64,
-    recovery_delays: Vec<Duration>,
-    recovery_connect_timeout: Duration,
+    watches: WatchSet<WatchSlot>,
+    limits: RecoveryLimits,
+    /// A reconnect in progress. It is polled by `next_event`, which a caller
+    /// may drop between polls, so it lives here rather than in that future.
+    recovery: Option<Recovery>,
 }
 
 struct WatchSlot {
-    request: WatchRequest,
-    joined_after: u64,
+    path: PathBuf,
     cancel: oneshot::Sender<()>,
     task: JoinHandle<()>,
+}
+
+type Recovery = Pin<Box<dyn Future<Output = Option<Recovered>> + Send>>;
+
+struct Recovered {
+    client: Client,
+    watches: HashMap<BackendWatch, WatchSlot>,
+    live_from: u64,
 }
 
 impl WatchmanBackend {
     pub async fn connect(
         connector: Connector,
-        limits: BackendLimits,
-    ) -> Result<Self, ProtocolError> {
-        let client = connector.clone().connect().await.map_err(|error| {
-            tracing::debug!(%error, "Watchman connection failed");
-            ProtocolError::Backend
-        })?;
-        client.version().await.map_err(|error| {
-            tracing::debug!(%error, "Watchman version probe failed");
-            ProtocolError::Backend
-        })?;
+        limits: RecoveryLimits,
+    ) -> Result<Self, ConnectError> {
+        let client = connect_client(&connector, limits.connect_timeout).await?;
         Ok(Self {
             client,
             connector,
-            queue: EventQueue::new(),
-            watches: HashMap::new(),
-            next: 1,
-            recovery_delays: limits.recovery_delays,
-            recovery_connect_timeout: limits.recovery_connect_timeout,
+            watches: WatchSet::new(),
+            limits,
+            recovery: None,
         })
     }
 
-    async fn recover(&mut self) -> Result<(), ProtocolError> {
-        let requests: Vec<_> = self
-            .watches
-            .iter()
-            .map(|(&id, slot)| (id, slot.request.clone()))
-            .collect();
-        self.cancel_all().await;
-        for delay in self.recovery_delays.clone() {
-            sleep(delay).await;
-            tracing::debug!(
-                backoff_ms = delay.as_millis(),
-                "retrying Watchman connection"
-            );
-            let connect_timeout = self.recovery_connect_timeout;
-            let Ok(Ok(client)) = timeout(connect_timeout, self.connector.clone().connect()).await
-            else {
-                continue;
-            };
-            let Ok(Ok(_)) = timeout(connect_timeout, client.version()).await else {
-                continue;
-            };
-            let mut replacement = HashMap::new();
-            let mut failed = false;
-            for (id, request) in requests.iter().cloned() {
-                let Some(recovery_path) = nearest_existing_dir(&request.path)
-                    .and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
-                else {
-                    failed = true;
-                    break;
-                };
-                // Fall back only for this subscription attempt. Keep the
-                // original target in the replacement slot so later recovery
-                // retries also monitor its eventual recreation.
-                let subscription_request = WatchRequest {
-                    path: recovery_path,
-                    ..request.clone()
-                };
-                let joined_after = self.event_generation();
-                if let Ok((_, cancel, task)) = subscribe(
-                    client.clone(),
-                    self.queue.sink(),
-                    BackendWatch(id),
-                    subscription_request,
-                )
-                .await
-                {
-                    replacement.insert(
-                        id,
-                        WatchSlot {
-                            request,
-                            joined_after,
-                            cancel,
-                            task,
-                        },
-                    );
-                } else {
-                    failed = true;
-                    break;
-                }
-            }
-            if failed {
-                cancel_slots(replacement).await;
-                continue;
-            }
-            self.client = client;
-            self.watches = replacement;
-            tracing::warn!("Watchman recovery succeeded; scheduling conservative rescan");
-            return Ok(());
-        }
-        Err(ProtocolError::Backend)
+    fn begin_recovery(&mut self) {
+        self.recovery = Some(Box::pin(recover(
+            self.connector.clone(),
+            self.limits.clone(),
+            self.watches.sink(),
+            self.watches.take_all(),
+        )));
     }
 
-    async fn cancel_all(&mut self) {
-        let watches = std::mem::take(&mut self.watches);
-        cancel_slots(watches).await;
+    /// Run a reconnect in progress to its end and queue its outcome: a
+    /// whole-replica rescan, because the gap is inherently uncertain, or a
+    /// terminal failure once the schedule is exhausted.
+    async fn finish_recovery(&mut self) {
+        let Some(recovery) = self.recovery.as_mut() else {
+            return;
+        };
+        let outcome = recovery.await;
+        self.recovery = None;
+        let sink = self.watches.sink();
+        if let Some(recovered) = outcome {
+            self.client = recovered.client;
+            self.watches
+                .replace_all(recovered.watches, recovered.live_from);
+            tracing::warn!("Watchman recovery succeeded; scheduling conservative rescan");
+            let _ignored = sink.send(None, BackendEvent::RescanRequired(PathBuf::new()));
+        } else {
+            tracing::error!("Watchman recovery exhausted; helper will terminate");
+            let _ignored = sink.send(None, BackendEvent::Failed);
+        }
     }
+}
+
+/// Why connecting to Watchman failed. Callers choose the log level: `auto`
+/// mode expects it when Watchman is not installed.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    #[error(transparent)]
+    Client(#[from] watchman_client::Error),
+    #[error("timed out")]
+    TimedOut,
+}
+
+/// Connect and probe the version.
+async fn connect_client(connector: &Connector, limit: Duration) -> Result<Client, ConnectError> {
+    let probe = async {
+        let client = connector.clone().connect().await?;
+        client.version().await?;
+        Ok::<_, watchman_client::Error>(client)
+    };
+    timeout(limit, probe)
+        .await
+        .map_err(|_| ConnectError::TimedOut)?
+        .map_err(ConnectError::from)
+}
+
+/// Replace every subscription on a fresh connection, retrying on the
+/// configured schedule. The old pumps are stopped first so that
+/// `Recovered::live_from` separates their leftover events from the new ones.
+async fn recover(
+    connector: Connector,
+    limits: RecoveryLimits,
+    sink: EventSink,
+    old: HashMap<BackendWatch, WatchSlot>,
+) -> Option<Recovered> {
+    let targets: Vec<_> = old
+        .iter()
+        .map(|(&watch, slot)| (watch, slot.path.clone()))
+        .collect();
+    cancel_slots(old).await;
+    let ((client, watches), live_from) = retry_on_schedule(limits.delays, &sink, || async {
+        let client = connect_client(&connector, limits.connect_timeout)
+            .await
+            .map_err(|error| tracing::warn!(%error, "Watchman reconnection failed"))
+            .ok()?;
+        let watches = resubscribe(&client, &sink, &targets).await?;
+        Some((client, watches))
+    })
+    .await?;
+    Some(Recovered {
+        client,
+        watches,
+        live_from,
+    })
+}
+
+/// Run `attempt` after each delay until one succeeds, returning its value with
+/// the generation read just before that attempt. An attempt must stop its own
+/// partial work before failing, so a failure it queued is older than the next
+/// attempt's generation and is dropped as late rather than read as live.
+async fn retry_on_schedule<T, Fut>(
+    delays: Vec<Duration>,
+    sink: &EventSink,
+    mut attempt: impl FnMut() -> Fut,
+) -> Option<(T, u64)>
+where
+    Fut: Future<Output = Option<T>>,
+{
+    for delay in delays {
+        sleep(delay).await;
+        tracing::debug!(
+            backoff_ms = delay.as_millis(),
+            "retrying Watchman connection"
+        );
+        let live_from = sink.generation();
+        if let Some(value) = attempt().await {
+            return Some((value, live_from));
+        }
+    }
+    None
+}
+
+/// Subscribe every target, or none. A deleted target falls back to its
+/// nearest existing ancestor for this attempt only; the slot keeps the
+/// original path so later recoveries also pick up its recreation.
+async fn resubscribe(
+    client: &Client,
+    sink: &EventSink,
+    targets: &[(BackendWatch, PathBuf)],
+) -> Option<HashMap<BackendWatch, WatchSlot>> {
+    let mut slots = HashMap::new();
+    for (watch, path) in targets {
+        let subscribed = match nearest_existing_dir(path) {
+            Some(ancestor) => subscribe(client.clone(), sink.clone(), *watch, ancestor).await,
+            None => Err(ProtocolError::InvalidPath),
+        };
+        let Ok(slot) = subscribed else {
+            cancel_slots(slots).await;
+            return None;
+        };
+        slots.insert(
+            *watch,
+            WatchSlot {
+                path: path.clone(),
+                ..slot
+            },
+        );
+    }
+    Some(slots)
 }
 
 async fn subscribe(
     client: Client,
     sink: EventSink,
     watch: BackendWatch,
-    request: WatchRequest,
-) -> Result<(PathBuf, oneshot::Sender<()>, JoinHandle<()>), ProtocolError> {
-    let canonical =
-        CanonicalPath::canonicalize(&request.path).map_err(|_| ProtocolError::InvalidPath)?;
+    path: &Path,
+) -> Result<WatchSlot, ProtocolError> {
+    let canonical = CanonicalPath::canonicalize(path).map_err(|_| ProtocolError::InvalidPath)?;
     let canonical_path = canonical.clone().into_path_buf();
     let root = client
         .resolve_root(canonical)
@@ -169,7 +256,7 @@ async fn subscribe(
         loop {
             tokio::select! {
                 _ = &mut cancel_rx => {
-                    let _ignored = timeout(Duration::from_secs(1), subscription.cancel()).await;
+                    let _ignored = timeout(SUBSCRIPTION_CANCEL_TIMEOUT, subscription.cancel()).await;
                     return;
                 }
                 result = subscription.next() => match result {
@@ -203,35 +290,23 @@ async fn subscribe(
             }
         }
     });
-    Ok((canonical_path, cancel_tx, task))
-}
-
-/// Whether an event is a terminal failure tagged with a watch the backend no
-/// longer owns, or produced before its subscription was replaced during
-/// recovery. It must be dropped rather than trigger recovery or surface
-/// globally.
-fn is_dead_watch_failure(watches: &HashMap<u64, WatchSlot>, event: &TaggedBackendEvent) -> bool {
-    matches!(event.event, BackendEvent::Failed)
-        && event.watch.is_some_and(|watch| {
-            watches
-                .get(&watch.0)
-                .is_none_or(|slot| event.generation < slot.joined_after)
-        })
+    Ok(WatchSlot {
+        path: canonical_path,
+        cancel: cancel_tx,
+        task,
+    })
 }
 
 async fn cancel_slot(mut slot: WatchSlot) {
     let _ignored = slot.cancel.send(());
-    if timeout(Duration::from_secs(2), &mut slot.task)
-        .await
-        .is_err()
-    {
+    if timeout(PUMP_STOP_TIMEOUT, &mut slot.task).await.is_err() {
         slot.task.abort();
         let _ignored = slot.task.await;
     }
     tracing::debug!("canceled Watchman subscription");
 }
 
-async fn cancel_slots(slots: HashMap<u64, WatchSlot>) {
+async fn cancel_slots(slots: HashMap<BackendWatch, WatchSlot>) {
     for slot in slots.into_values() {
         cancel_slot(slot).await;
     }
@@ -239,75 +314,43 @@ async fn cancel_slots(slots: HashMap<u64, WatchSlot>) {
 
 impl Backend for WatchmanBackend {
     fn event_generation(&self) -> u64 {
-        self.queue.generation()
+        self.watches.generation()
     }
 
     async fn next_event(&mut self) -> Option<TaggedBackendEvent> {
-        let watches = &self.watches;
-        let event = self
-            .queue
-            .next(|failure| is_dead_watch_failure(watches, failure))
-            .await?;
-        if !matches!(event.event, BackendEvent::Failed) {
-            return Some(event);
-        }
-        tracing::warn!("Watchman subscription ended; attempting bounded recovery");
-        // Recovery takes every subscription out of `watches` before rebuilding
-        // them, so it must not be cancelled midway. The caller polls this
-        // future inside `select!` and would drop it on the next command;
-        // blocking runs recovery to completion instead.
-        let recovered = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.recover())
-        });
-        if recovered.is_ok() {
-            // The connection gap is inherently uncertain. Conservatively
-            // rescan every replica instead of relying on the first batch from
-            // a replacement subscription.
-            Some(
-                self.queue
-                    .global(BackendEvent::RescanRequired(PathBuf::new())),
-            )
-        } else {
-            tracing::error!("Watchman recovery exhausted; helper will terminate");
-            Some(self.queue.global(BackendEvent::Failed))
+        loop {
+            self.finish_recovery().await;
+            let event = self.watches.next().await?;
+            // Only a watch's own failure triggers recovery. A global one is
+            // the outcome of an exhausted recovery.
+            if event.watch.is_none() || !matches!(event.event, BackendEvent::Failed) {
+                return Some(event);
+            }
+            tracing::warn!("Watchman subscription ended; attempting bounded recovery");
+            self.begin_recovery();
         }
     }
 
-    async fn watch(&mut self, request: WatchRequest) -> Result<BackendWatch, ProtocolError> {
-        let id = self.next;
-        self.next = self.next.saturating_add(1);
-        let joined_after = self.event_generation();
-        let (canonical_path, cancel, task) = subscribe(
-            self.client.clone(),
-            self.queue.sink(),
-            BackendWatch(id),
-            request.clone(),
-        )
-        .await?;
-        self.watches.insert(
-            id,
-            WatchSlot {
-                request: WatchRequest {
-                    path: canonical_path,
-                    ..request
-                },
-                joined_after,
-                cancel,
-                task,
-            },
-        );
-        Ok(BackendWatch(id))
+    async fn watch(&mut self, path: PathBuf) -> Result<BackendWatch, ProtocolError> {
+        self.finish_recovery().await;
+        let watch = self.watches.allocate();
+        let slot = subscribe(self.client.clone(), self.watches.sink(), watch, &path).await?;
+        self.watches.insert(watch, slot);
+        Ok(watch)
     }
 
     async fn unwatch(&mut self, watch: BackendWatch) -> Result<(), ProtocolError> {
-        if let Some(slot) = self.watches.remove(&watch.0) {
+        self.finish_recovery().await;
+        if let Some(slot) = self.watches.remove(watch) {
             cancel_slot(slot).await;
         }
         Ok(())
     }
 
     async fn shutdown(&mut self) -> Result<(), ProtocolError> {
-        self.cancel_all().await;
+        // Dropping a slot's cancel sender also stops its pump.
+        self.recovery = None;
+        cancel_slots(self.watches.take_all()).await;
         Ok(())
     }
 }
@@ -316,63 +359,38 @@ impl Backend for WatchmanBackend {
 mod tests {
     use super::*;
 
-    fn failure(watch: u64, generation: u64) -> TaggedBackendEvent {
-        TaggedBackendEvent {
-            watch: Some(BackendWatch(watch)),
-            generation,
-            event: BackendEvent::Failed,
-        }
-    }
-
-    /// Slots only need their join generation; the pump task has already ended.
-    fn slots(entries: &[(u64, u64)]) -> HashMap<u64, WatchSlot> {
-        entries
-            .iter()
-            .map(|&(id, joined_after)| {
-                let (cancel, _) = oneshot::channel();
-                let slot = WatchSlot {
-                    request: WatchRequest {
-                        logical_id: 1,
-                        generation: 1,
-                        path: PathBuf::from("/watched"),
-                    },
-                    joined_after,
-                    cancel,
-                    task: tokio::spawn(async {}),
-                };
-                (id, slot)
-            })
-            .collect()
-    }
-
+    /// A subscription of a failed attempt can report its own end before that
+    /// attempt is abandoned; the later successful attempt must not treat it as
+    /// a new failure.
     #[tokio::test]
-    async fn a_failure_is_dead_once_its_watch_is_removed_or_replaced() {
-        let watches = slots(&[(7, 2)]);
+    async fn a_failure_queued_by_an_abandoned_attempt_is_not_live_after_a_later_success() {
+        let watch = BackendWatch(1);
+        let mut set = WatchSet::<u8>::new();
+        set.insert(watch, 0);
+        let sink = set.sink();
+        set.take_all();
 
-        // The watch was removed after the failure was produced.
-        assert!(is_dead_watch_failure(&watches, &failure(1, 5)));
-        // A replacement subscription rejects failures produced before it joined.
-        assert!(is_dead_watch_failure(&watches, &failure(7, 1)));
-        assert!(!is_dead_watch_failure(&watches, &failure(7, 2)));
-    }
-
-    #[tokio::test]
-    async fn only_failures_tagged_with_a_watch_can_be_dead() {
-        let watches = slots(&[]);
-        let changed = TaggedBackendEvent {
-            watch: Some(BackendWatch(1)),
-            generation: 1,
-            event: BackendEvent::Changed("path".into()),
-        };
-
-        assert!(!is_dead_watch_failure(&watches, &changed));
-        assert!(!is_dead_watch_failure(
-            &watches,
-            &TaggedBackendEvent {
-                watch: None,
-                generation: 1,
-                event: BackendEvent::Failed,
+        let mut attempts = 0;
+        let (watches, live_from) = retry_on_schedule(vec![Duration::ZERO; 2], &sink, || {
+            attempts += 1;
+            let first = attempts == 1;
+            let sink = sink.clone();
+            async move {
+                if first {
+                    assert!(sink.send(Some(watch), BackendEvent::Failed));
+                    return None;
+                }
+                Some(HashMap::from([(watch, 1)]))
             }
-        ));
+        })
+        .await
+        .expect("second attempt succeeds");
+        set.replace_all(watches, live_from);
+        assert!(sink.send(Some(watch), BackendEvent::Changed("fresh".into())));
+
+        assert_eq!(
+            set.next().await.map(|tagged| tagged.event),
+            Some(BackendEvent::Changed("fresh".into()))
+        );
     }
 }

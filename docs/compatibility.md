@@ -69,9 +69,10 @@ source revision `8e0ba724d85de2c89f48161807e878667b9ed089` with the exact
 command in `scripts/install-pinned-macos-watchman.sh`; it rejects any other
 revision and never substitutes a Homebrew `watchman` binary. Its build receipt
 records the clean checkout remote/revision, source directory, executable path,
-reported version, and executable SHA-256. The gate recomputes those live
-checkout and executable values; this digest identifies one local build and is
-not claimed to reproduce across hosts.
+reported version, and executable SHA-256. The parity gate recomputes those
+live checkout and executable values on macOS
+(`scripts/modern-watchman-oracle.py check --target legacy`). This digest identifies
+one local build and is not claimed to reproduce across hosts.
 
 | Surface | Supported profile |
 | --- | --- |
@@ -85,14 +86,48 @@ not claimed to reproduce across hosts.
 | Trigger settling | The local `.watchmanconfig` `settle` quiet period (upstream default 20 ms); upstream query `settle_period`/`settle_timeout` fields are not claimed |
 | Rust build | Stable Rust, with the revision and toolchain recorded in the machine-readable profile and parity evidence |
 
+## Glob matching
+
+The `glob` generator and the `match`/`imatch` expression terms use a port of
+upstream Watchman's `wildmatch.c` (facebook/watchman `765774121b`) over path
+bytes, including its `WM_PERIOD` handling. It is applied as upstream applies it:
+
+- The `glob` generator splits a pattern at `/`. Each ordinary component is
+  matched without `WM_PATHNAME` against one path component, so `*`, `?` and
+  bracket expressions (`[abc]`, `[!a]`, `[a-z]`, `[[:alpha:]]`) cannot cross a
+  `/` there. A component that starts with `**` takes the rest of the pattern,
+  which is matched with `WM_PATHNAME` against the rest of the path.
+- The `match` term matches the base name without `WM_PATHNAME`, or with
+  `scope: "wholename"` the whole relative name with it.
+- Under `WM_PATHNAME`, `**` must be a whole component (`a/**/b`, `**/b`,
+  `a/**`); `a**b` there is malformed and matches nothing. `**/` may match no
+  directory. Without `WM_PATHNAME`, `**` is the same as `*`.
+- Unless dotfiles are included (`glob_includedotfiles`, or the `includedotfiles`
+  option of `match`), `WM_PERIOD` applies. It is not fnmatch's rule: a name
+  that starts with `.` is rejected only when the pattern reaches a `*` before
+  any literal byte has matched, so `?hidden` and `[.]hidden` match `.hidden`
+  while `*` and `?*` do not. Under `WM_PATHNAME` a `/.` in the path needs a
+  literal `.` after the pattern's `/`, except that the `*/` shortcut skips the
+  check, and `**` crosses a nested dot directory when the pattern continues
+  with a literal `.` (`**/.eslintrc.js`) or ends in `**`.
+- A backslash escapes the next byte unless `glob_noescape` (`noescape`) is set;
+  brackets treat a backslash as an escape either way. `imatch`,
+  `case_sensitive: false` and `iname` fold ASCII case in the path and in
+  unescaped pattern bytes outside brackets, so `[A]x` and `\Ax` never match
+  under case folding, as upstream.
+- A run of `/` in a pattern matches a single `/`; a run of `/` in the path is
+  not collapsed.
+
+`**` backtracking is pruned with upstream's abort codes, so patterns with
+several `**` stay linear in the path length.
+
 ## Response shape
 
 The pinned 4.9.0 response shape is preserved at the protocol boundary. A
 `version` response omits `buildinfo` when the oracle has no build information;
 `get-sockname` returns `version` and `sockname` without the Rust-only
 `unix_domain` alias; and regular `query`/`since` responses omit the upstream
-`debug` object. The `BUILDINFO` value remains
-available to standalone Rust diagnostics, and the client keeps optional
+`debug` object. The client keeps optional
 response fields tolerant for other Watchman servers.
 
 The current source reports `4.9.0` in protocol `version` fields so clients with
@@ -108,7 +143,7 @@ unset. Unless `--no-save-state` is supplied, the normal default socket uses the
 adjacent `$XDG_RUNTIME_DIR/watchman/watchman-<euid>.state` statefile, or
 `${TMPDIR:-/tmp}/watchman-<euid>/watchman-<euid>.state` with the temporary-directory
 fallback. A custom listener `/path/name` uses `/path/name.state`, so a custom
-`/path/name.sock` listener uses `/path/name.sock.state`. The profile records a 16 MiB request-frame limit,
+`/path/name.sock` listener uses `/path/name.sock.state`. The profile records a 16 MiB request-frame limit (with at most 1,000,000 items per request array, object or template), which the daemon applies to what clients send; responses read by `watchman-client`, the CLI and `unison-fsmonitor` are not size limited. It also records
 60-second query-lock and synchronization defaults, a 20-millisecond local
 `settle` trigger quiet period, and a 256-entry pending
 unilateral-event limit. Scenario runs use a five-second readiness bound, a
@@ -267,7 +302,7 @@ it describes that run and must be regenerated after relevant inputs change.
 Failures before scenario execution remain setup failures in the wrapper output.
 
 The required test configuration is the process harness at
-`crates/watchman/tests/cpp_smoketest.rs`, invoked with
+`crates/watchman/tests/cpp_smoketest/main.rs`, invoked with
 `--ignored --test-threads=1 --nocapture`, one semantic attempt, and no approved
 skips. Every scenario named by `test_configuration.required_scenarios` must
 complete successfully, with no extra executed scenario. The readiness,

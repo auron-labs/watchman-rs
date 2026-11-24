@@ -57,17 +57,7 @@ impl std::ops::Deref for ByteString {
     }
 }
 
-impl std::ops::DerefMut for ByteString {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.0
-    }
-}
-
 impl ByteString {
-    pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
     }

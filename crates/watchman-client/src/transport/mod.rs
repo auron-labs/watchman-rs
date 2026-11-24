@@ -5,39 +5,83 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Platform-native transports for the private client connection task.
-
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(unix)]
 pub use unix::connect_unix_socket;
-#[cfg(windows)]
-pub use windows::NamedPipe;
+
+use std::io;
+use std::path::Path;
+use std::path::PathBuf;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::{Endpoint, Error};
+use crate::Error;
 
-/// A stream usable by the Watchman client task.
+/// A platform-native Watchman connection endpoint.
 ///
-/// This remains crate-private so the public client API is independent of the
-/// platform-specific connection implementation.
+/// Watchman uses Unix domain sockets on Unix platforms and named pipes on
+/// Windows.  This type lets callers choose an endpoint without making the
+/// connection and discovery APIs platform-specific.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Endpoint {
+    /// A Unix domain socket path.
+    #[cfg(unix)]
+    UnixSocket(PathBuf),
+
+    /// A Windows named-pipe path.
+    #[cfg(windows)]
+    NamedPipe(PathBuf),
+}
+
+impl Endpoint {
+    /// The endpoint kind native to this platform at `path`.
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        #[cfg(unix)]
+        return Self::UnixSocket(path.into());
+        #[cfg(windows)]
+        return Self::NamedPipe(path.into());
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            #[cfg(unix)]
+            Self::UnixSocket(path) => path,
+            #[cfg(windows)]
+            Self::NamedPipe(path) => path,
+        }
+    }
+}
+
 pub(crate) trait ReadWriteStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T> ReadWriteStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
-pub(crate) async fn connect(endpoint: Endpoint) -> Result<Box<dyn ReadWriteStream>, Error> {
+/// The stream type of a connection to a Watchman endpoint on this platform.
+#[cfg(unix)]
+pub type EndpointStream = tokio::net::UnixStream;
+/// The stream type of a connection to a Watchman endpoint on this platform.
+#[cfg(windows)]
+pub type EndpointStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+/// Connect to `endpoint`, keeping the OS error kind for callers that must
+/// tell a missing listener from a refused one.
+pub async fn connect_endpoint(endpoint: &Endpoint) -> io::Result<EndpointStream> {
+    let path = endpoint.path().to_path_buf();
     #[cfg(unix)]
-    let stream = match endpoint {
-        Endpoint::UnixSocket(path) => unix::connect(path).await?,
-    };
-
+    return unix::connect(path).await;
     #[cfg(windows)]
-    let stream = match endpoint {
-        Endpoint::NamedPipe(path) => windows::connect(path).await?,
-    };
+    return windows::connect(path).await;
+}
 
-    Ok(Box::new(stream))
+pub(crate) async fn connect(endpoint: Endpoint) -> Result<Box<dyn ReadWriteStream>, Error> {
+    match connect_endpoint(&endpoint).await {
+        Ok(stream) => Ok(Box::new(stream)),
+        Err(source) => Err(Error::Connect {
+            endpoint: endpoint.path().to_path_buf(),
+            source: Box::new(source),
+        }),
+    }
 }

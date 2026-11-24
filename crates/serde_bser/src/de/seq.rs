@@ -11,7 +11,7 @@ use super::Deserializer;
 use super::read::DeRead;
 use crate::errors::{Error, Result};
 
-pub struct SeqAccess<'a, R> {
+pub(crate) struct SeqAccess<'a, R> {
     de: &'a mut Deserializer<R>,
     remaining: usize,
 }
@@ -20,7 +20,7 @@ impl<'a, 'de, R> SeqAccess<'a, R>
 where
     R: 'a + DeRead<'de>,
 {
-    pub fn new(de: &'a mut Deserializer<R>, nitems: usize) -> Self {
+    pub(crate) fn new(de: &'a mut Deserializer<R>, nitems: usize) -> Self {
         SeqAccess {
             de,
             remaining: nitems,

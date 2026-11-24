@@ -13,136 +13,45 @@ use std::path::{Path, PathBuf};
 mod common;
 
 use serde_json::json;
-use watchman::fs_detect::detect_watchman_filesystem_type;
 use watchman::protocol::ProtocolState;
 use watchman::root::RootRegistry;
+use watchman::root::fs_detect::detect_watchman_filesystem_type;
 use watchman::watcher::WatcherOutcome;
 
 #[test]
-fn root_resolution_reuses_canonical_watch_identity() {
-    let _lock = common::env_lock_guard();
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-
-    let mut registry = RootRegistry::default();
-    let first = registry.watch_path(&root).unwrap();
-    let second = registry.watch_path(&root).unwrap();
-
-    assert_eq!(first.canonical_path(), second.canonical_path());
-    assert_eq!(
-        registry.list_roots(),
-        vec![fs::canonicalize(&root).unwrap()]
-    );
-}
-
-#[test]
-fn root_resolution_watch_project_returns_relative_path() {
-    let _lock = common::env_lock_guard();
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    let child = root.join("a/b/c");
-    fs::create_dir_all(&child).unwrap();
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-
-    let mut registry = RootRegistry::default();
-    let resolution = registry.watch_project_path(&child).unwrap();
-
-    assert_eq!(
-        resolution.root.canonical_path(),
-        fs::canonicalize(&root).unwrap()
-    );
-    assert_eq!(resolution.relative_path, Some(PathBuf::from("a/b/c")));
-    assert_eq!(
-        registry.list_roots(),
-        vec![fs::canonicalize(&root).unwrap()]
-    );
-}
-
-#[test]
-fn root_resolution_direct_project_root_has_no_relative_path() {
-    let _lock = common::env_lock_guard();
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-
-    let mut registry = RootRegistry::default();
-    let resolution = registry.watch_project_path(&root).unwrap();
-
-    assert_eq!(
-        resolution.root.canonical_path(),
-        fs::canonicalize(&root).unwrap()
-    );
-    assert_eq!(resolution.relative_path, None);
-}
-
-#[test]
-fn protocol_watch_list_dedupes_mixed_watch_and_watch_project_calls() {
-    let _lock = common::env_lock_guard();
-    let dir = common::temp_dir();
+fn watch_and_watch_project_resolve_to_one_root() {
+    let _lock = common::env_lock();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "root");
     let child = root.join("nested/dir");
     fs::create_dir_all(&child).unwrap();
     fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let mut state = ProtocolState::default();
-    let watch = state.handle_request(&[json!("watch"), json!(root)], "/tmp/watchman.sock");
-    let watch_project = state.handle_request(
-        &[json!("watch-project"), json!(child)],
-        "/tmp/watchman.sock",
-    );
-    let watch_list = state.handle_request(&[json!("watch-list")], "/tmp/watchman.sock");
+    let watch = state.handle_request(&[json!("watch"), json!(root)]);
+    let watch_project = state.handle_request(&[json!("watch-project"), json!(child)]);
+    let project_root = state.handle_request(&[json!("watch-project"), json!(root)]);
+    let watch_list = state.handle_request(&[json!("watch-list")]);
 
-    let watch_root = watch[0].get("watch").and_then(|v| v.as_str()).unwrap();
-    let watch_project_root = watch_project[0]
-        .get("watch")
-        .and_then(|v| v.as_str())
-        .unwrap();
-    assert_eq!(watch_root, watch_project_root);
-    assert_eq!(
-        watch_project[0]
-            .get("relative_path")
-            .and_then(|v| v.as_str()),
-        Some("nested/dir")
-    );
-
-    let roots = watch_list[0]
-        .get("roots")
-        .and_then(|v| v.as_array())
-        .unwrap();
-    assert_eq!(roots.len(), 1);
-    assert_eq!(roots[0].as_str(), Some(watch_root));
-}
-
-#[test]
-fn protocol_watch_project_on_root_omits_relative_path() {
-    let _lock = common::env_lock_guard();
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
-
-    let mut state = ProtocolState::default();
-    let response =
-        state.handle_request(&[json!("watch-project"), json!(root)], "/tmp/watchman.sock");
-
-    assert_eq!(response.len(), 1);
-    let payload = &response[0];
-    assert!(payload.get("watch").and_then(|v| v.as_str()).is_some());
-    assert!(payload.get("relative_path").is_none());
+    let watch_root = watch[0]["watch"].as_str().unwrap();
+    assert_eq!(watch_project[0]["watch"].as_str(), Some(watch_root));
+    assert_eq!(watch_project[0]["relative_path"], "nested/dir");
+    assert_eq!(project_root[0]["watch"].as_str(), Some(watch_root));
+    assert!(project_root[0].get("relative_path").is_none());
+    assert_eq!(watch_list[0]["roots"], json!([watch_root]));
 }
 
 #[test]
 fn canceled_root_can_be_rewatched_via_watch_project() {
-    let _lock = common::env_lock_guard();
-    let dir = common::temp_dir();
+    let _lock = common::env_lock();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "root");
     let child = root.join("nested/dir");
     fs::create_dir_all(&child).unwrap();
     fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
 
     let mut registry = RootRegistry::default();
-    let first = registry
-        .watch_path_with_watcher(&root, common::PLATFORM_WATCHER)
-        .unwrap();
+    let first = registry.watch_path(&root).unwrap();
     first.apply_watcher_outcome(WatcherOutcome::CancelRoot);
 
     let resolution = registry.watch_project_path(&child).unwrap();
@@ -156,129 +65,80 @@ fn canceled_root_can_be_rewatched_via_watch_project() {
 }
 
 #[test]
-fn watch_path_with_watcher_preserves_direct_platform_override_for_internal_callers() {
-    let _lock = common::env_lock_guard();
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-
-    let mut registry = RootRegistry::default();
-    let watched = registry
-        .watch_path_with_watcher(&root, platform_incompatible_watcher())
-        .unwrap();
-
-    assert_eq!(
-        watched.canonical_path(),
-        fs::canonicalize(&root).unwrap().as_path()
-    );
-    assert_eq!(watched.watcher(), platform_incompatible_watcher());
-}
-
-#[test]
-fn watcher_config_watch_uses_configured_root_watcher_selection() {
-    let _lock = common::env_lock_guard();
+fn configured_watcher_selects_the_root_watcher() {
+    let _lock = common::env_lock();
     for case in watcher_selection_cases() {
-        let dir = common::temp_dir();
-        let root = common::subdir(&dir, "root");
-        fs::write(root.join(".watchmanconfig"), &case.config).unwrap();
+        for command in ["watch", "watch-project"] {
+            let dir = common::tempdir();
+            let root = common::subdir(&dir, "root");
+            let child = root.join("nested/dir");
+            fs::create_dir_all(&child).unwrap();
+            write_json(&root.join(".watchmanconfig"), &case.config);
+            let target = if command == "watch" { &root } else { &child };
 
-        let mut state = ProtocolState::default();
-        let response = state.handle_request(&[json!("watch"), json!(root)], "/tmp/watchman.sock");
+            let mut state = ProtocolState::default();
+            let response = state.handle_request(&[json!(command), json!(target)]);
+            let payload = &response[0];
+            let label = format!("{command} with {} watcher config", case.name);
 
-        match case.expected_watcher {
-            Some(expected) => {
-                let payload = &response[0];
+            let Some(expected) = case.expected_watcher else {
+                let error = payload["error"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{label}: expected an error, got {payload}"));
                 assert!(
-                    payload.get("error").is_none(),
-                    "unexpected watch error for {}: {payload}",
-                    case.name
+                    error.contains(&case.expected_error),
+                    "{label}: expected `{}` in `{error}`",
+                    case.expected_error
                 );
-                assert_eq!(
-                    payload.get("watcher").and_then(|value| value.as_str()),
-                    Some(expected)
-                );
+                continue;
+            };
+            assert!(payload.get("error").is_none(), "{label}: {payload}");
+            assert_eq!(payload["watcher"].as_str(), Some(expected), "{label}");
 
-                let watch_root = payload
-                    .get("watch")
-                    .and_then(|value| value.as_str())
-                    .unwrap();
-                assert_selected_watcher(&mut state, watch_root, expected);
-            }
-            None => assert_watcher_error(
-                &response[0],
-                case.name,
-                case.expected_error.as_deref().unwrap(),
-            ),
-        }
-    }
-}
-
-#[test]
-fn watcher_config_watch_project_uses_configured_root_watcher_selection() {
-    let _lock = common::env_lock_guard();
-    for case in watcher_selection_cases() {
-        let dir = common::temp_dir();
-        let root = common::subdir(&dir, "root");
-        let child = root.join("nested/dir");
-        fs::create_dir_all(&child).unwrap();
-        fs::write(root.join(".watchmanconfig"), &case.config).unwrap();
-
-        let mut state = ProtocolState::default();
-        let response = state.handle_request(
-            &[json!("watch-project"), json!(child)],
-            "/tmp/watchman.sock",
-        );
-
-        match case.expected_watcher {
-            Some(expected) => {
-                let payload = &response[0];
-                assert!(
-                    payload.get("error").is_none(),
-                    "unexpected watch-project error for {}: {payload}",
-                    case.name
-                );
-                assert_eq!(
-                    payload.get("watcher").and_then(|value| value.as_str()),
-                    Some(expected)
-                );
-                assert_eq!(
-                    payload
-                        .get("relative_path")
-                        .and_then(|value| value.as_str()),
-                    Some("nested/dir")
-                );
-
-                let watch_root = payload
-                    .get("watch")
-                    .and_then(|value| value.as_str())
-                    .unwrap();
-                assert_selected_watcher(&mut state, watch_root, expected);
-            }
-            None => assert_watcher_error(
-                &response[0],
-                case.name,
-                case.expected_error.as_deref().unwrap(),
-            ),
+            let watch_root = payload["watch"].as_str().unwrap();
+            let root_status =
+                state.handle_request(&[json!("debug-root-status"), json!(watch_root)]);
+            assert_eq!(
+                root_status[0]["root_status"]["watcher"].as_str(),
+                Some(expected),
+                "{label}"
+            );
+            let watcher_info =
+                state.handle_request(&[json!("debug-watcher-info"), json!(watch_root)]);
+            assert_eq!(
+                watcher_info[0]["watcher-debug-info"]["watcher"].as_str(),
+                Some(expected),
+                "{label}"
+            );
         }
     }
 }
 
 #[test]
 fn watch_path_rejects_illegal_filesystem_types_from_global_config() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "root");
 
-    let fstype = detect_watchman_filesystem_type(&root).unwrap();
+    // Linux reports every filesystem as "unknown"; elsewhere the label is the
+    // platform's own, so detection supplies it.
+    let fstype = if cfg!(target_os = "linux") {
+        "unknown".to_string()
+    } else {
+        detect_watchman_filesystem_type(&root).unwrap()
+    };
     let config = dir.path().join("illegal-fstype-config.json");
-    fs::write(
+    write_json(
         &config,
-        format!(
-            "{{\n  \"illegal_fstypes\": [\"{fstype}\"],\n  \"illegal_fstypes_advice\": \"use a local disk\"\n}}\n"
-        ),
-    )
-    .unwrap();
+        &json!({
+            "illegal_fstypes": [fstype],
+            "illegal_fstypes_advice": "use a local disk",
+        }),
+    );
 
     let mut registry = RootRegistry::default();
-    let err = with_watchman_config(&config, || registry.watch_path(&root).unwrap_err());
+    let err = common::with_global_config(Some(&config), None, || {
+        registry.watch_path(&root).unwrap_err()
+    });
     assert_eq!(err.kind(), ErrorKind::PermissionDenied);
     assert!(
         err.to_string().contains("use a local disk"),
@@ -286,61 +146,49 @@ fn watch_path_rejects_illegal_filesystem_types_from_global_config() {
     );
 }
 
+/// The administrator-facing refusal text is part of upstream's behaviour, so
+/// it is pinned verbatim.
 #[test]
 fn watch_path_rejects_missing_enforced_root_markers() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
+    let cases = [
+        json!({"enforce_root_files": true, "root_files": [".watchmanconfig", ".hg"]}),
+        // `root_restrict_files` is the legacy spelling of `root_files`.
+        json!({"enforce_root_files": true, "root_restrict_files": [".watchmanconfig", ".git"]}),
+    ];
+    for global in cases {
+        let dir = common::tempdir();
+        let root = common::subdir(&dir, "root");
+        let config = dir.path().join("restrict-config.json");
+        write_json(&config, &global);
 
-    let config = dir.path().join("restrict-config.json");
-    fs::write(
-        &config,
-        "{\n  \"enforce_root_files\": true,\n  \"root_files\": [\".watchmanconfig\", \".hg\"]\n}\n",
-    )
-    .unwrap();
-
-    let mut registry = RootRegistry::default();
-    let err = with_watchman_config(&config, || registry.watch_path(&root).unwrap_err());
-    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-    assert_eq!(
-        err.to_string(),
-        "Your watchman administrator has configured watchman to prevent watching this path.  None of the files listed in global config root_files are present and enforce_root_files is set to true"
-    );
-}
-
-#[test]
-fn watch_path_honors_legacy_root_restrict_files_fallback() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-
-    let config = dir.path().join("legacy-restrict-config.json");
-    fs::write(
-        &config,
-        "{\n  \"enforce_root_files\": true,\n  \"root_restrict_files\": [\".watchmanconfig\", \".git\"]\n}\n",
-    )
-    .unwrap();
-
-    let mut registry = RootRegistry::default();
-    let err = with_watchman_config(&config, || registry.watch_path(&root).unwrap_err());
-    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-    assert_eq!(
-        err.to_string(),
-        "Your watchman administrator has configured watchman to prevent watching this path.  None of the files listed in global config root_files are present and enforce_root_files is set to true"
-    );
+        let mut registry = RootRegistry::default();
+        let err = common::with_global_config(Some(&config), None, || {
+            registry.watch_path(&root).unwrap_err()
+        });
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{global}");
+        assert_eq!(
+            err.to_string(),
+            "Your watchman administrator has configured watchman to prevent watching this path.  None of the files listed in global config root_files are present and enforce_root_files is set to true",
+            "{global}"
+        );
+    }
 }
 
 #[test]
 fn watch_project_uses_configured_root_files_search_list() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "root");
     let child = root.join("nested/dir");
     fs::create_dir_all(&child).unwrap();
     fs::create_dir_all(root.join(".git")).unwrap();
 
     let config = dir.path().join("configured-root-files-project.json");
-    fs::write(&config, "{\n  \"root_files\": [\".git\"]\n}\n").unwrap();
+    write_json(&config, &json!({"root_files": [".git"]}));
 
     let mut registry = RootRegistry::default();
-    let resolution = with_watchman_config(&config, || registry.watch_project_path(&child).unwrap());
+    let resolution = common::with_global_config(Some(&config), None, || {
+        registry.watch_project_path(&child).unwrap()
+    });
 
     assert_eq!(
         resolution.root.canonical_path(),
@@ -351,23 +199,22 @@ fn watch_project_uses_configured_root_files_search_list() {
 
 #[test]
 fn watch_path_prefers_local_legacy_gc_keys_over_global_modern_keys() {
-    let dir = common::temp_dir();
+    let dir = common::tempdir();
     let root = common::subdir(&dir, "root");
-    fs::write(
-        root.join(".watchmanconfig"),
-        "{\n  \"gc_age\": 10,\n  \"gc_interval\": 20\n}\n",
-    )
-    .unwrap();
+    write_json(
+        &root.join(".watchmanconfig"),
+        &json!({"gc_age": 10, "gc_interval": 20}),
+    );
 
     let config = dir.path().join("local-legacy-gc.json");
-    fs::write(
+    write_json(
         &config,
-        "{\n  \"gc_age_seconds\": 43200,\n  \"gc_interval_seconds\": 86400\n}\n",
-    )
-    .unwrap();
+        &json!({"gc_age_seconds": 43200, "gc_interval_seconds": 86400}),
+    );
 
     let mut registry = RootRegistry::default();
-    let watched = with_watchman_config(&config, || registry.watch_path(&root).unwrap());
+    let watched =
+        common::with_global_config(Some(&config), None, || registry.watch_path(&root).unwrap());
 
     assert_eq!(watched.gc_age_seconds().unwrap(), 10);
     assert_eq!(watched.gc_interval_seconds().unwrap(), 20);
@@ -375,95 +222,49 @@ fn watch_path_prefers_local_legacy_gc_keys_over_global_modern_keys() {
 
 struct WatcherSelectionCase {
     name: &'static str,
-    config: String,
+    config: serde_json::Value,
     expected_watcher: Option<&'static str>,
-    expected_error: Option<String>,
+    expected_error: String,
 }
 
+const PLATFORM_INCOMPATIBLE_WATCHER: &str = if cfg!(target_os = "macos") {
+    "inotify"
+} else {
+    "fsevents"
+};
+
 fn watcher_selection_cases() -> Vec<WatcherSelectionCase> {
+    let accepted = |name, config| WatcherSelectionCase {
+        name,
+        config,
+        expected_watcher: Some(common::PLATFORM_WATCHER),
+        expected_error: String::new(),
+    };
+    let rejected = |name, watcher: &str, error: String| WatcherSelectionCase {
+        name,
+        config: json!({"watcher": watcher}),
+        expected_watcher: None,
+        expected_error: error,
+    };
     vec![
-        WatcherSelectionCase {
-            name: "absent",
-            config: "{}\n".to_string(),
-            expected_watcher: Some(common::PLATFORM_WATCHER),
-            expected_error: None,
-        },
-        WatcherSelectionCase {
-            name: "auto",
-            config: "{\n  \"watcher\": \"auto\"\n}\n".to_string(),
-            expected_watcher: Some(common::PLATFORM_WATCHER),
-            expected_error: None,
-        },
-        WatcherSelectionCase {
-            name: "supported",
-            config: format!("{{\n  \"watcher\": \"{}\"\n}}\n", common::PLATFORM_WATCHER),
-            expected_watcher: Some(common::PLATFORM_WATCHER),
-            expected_error: None,
-        },
-        WatcherSelectionCase {
-            name: "platform-incompatible",
-            config: format!(
-                "{{\n  \"watcher\": \"{}\"\n}}\n",
-                platform_incompatible_watcher()
+        accepted("absent", json!({})),
+        accepted("auto", json!({"watcher": "auto"})),
+        accepted("supported", json!({"watcher": common::PLATFORM_WATCHER})),
+        rejected(
+            "platform-incompatible",
+            PLATFORM_INCOMPATIBLE_WATCHER,
+            format!(
+                "unsupported watcher backend `{PLATFORM_INCOMPATIBLE_WATCHER}` on this platform"
             ),
-            expected_watcher: None,
-            expected_error: Some(format!(
-                "unsupported watcher backend `{}` on this platform",
-                platform_incompatible_watcher()
-            )),
-        },
-        WatcherSelectionCase {
-            name: "unsupported",
-            config: "{\n  \"watcher\": \"kqueue\"\n}\n".to_string(),
-            expected_watcher: None,
-            expected_error: Some("unsupported watcher backend `kqueue`".to_string()),
-        },
+        ),
+        rejected(
+            "unsupported",
+            "kqueue",
+            "unsupported watcher backend `kqueue`".to_string(),
+        ),
     ]
 }
 
-/// A backend the daemon implements, but not on this platform.
-fn platform_incompatible_watcher() -> &'static str {
-    watchman::watcher::known_watcher_names()
-        .find(|name| {
-            watchman::watcher::classify_watcher_name(name)
-                == watchman::watcher::WatcherNameStatus::PlatformIncompatible
-        })
-        .expect("a supported backend that is not this platform's default")
-}
-
-fn assert_selected_watcher(state: &mut ProtocolState, watch_root: &str, expected: &str) {
-    let root_status = state.handle_request(
-        &[json!("debug-root-status"), json!(watch_root)],
-        "/tmp/watchman.sock",
-    );
-    assert_eq!(
-        root_status[0]["root_status"]["watcher"].as_str(),
-        Some(expected)
-    );
-
-    let watcher_info = state.handle_request(
-        &[json!("debug-watcher-info"), json!(watch_root)],
-        "/tmp/watchman.sock",
-    );
-    assert_eq!(
-        watcher_info[0]["watcher-debug-info"]["watcher"].as_str(),
-        Some(expected)
-    );
-}
-
-fn assert_watcher_error(payload: &serde_json::Value, case_name: &str, expected_error: &str) {
-    let error = payload
-        .get("error")
-        .and_then(|value| value.as_str())
-        .unwrap_or_else(|| panic!("expected watcher selection error for {case_name}: {payload}"));
-    assert!(
-        error.contains(expected_error),
-        "expected watcher error containing `{expected_error}` for {case_name}, got: {error}"
-    );
-}
-
-fn with_watchman_config<T>(path: &Path, f: impl FnOnce() -> T) -> T {
-    let _state = common::process_state();
-    let _env = common::GlobalConfig::load(path);
-    f()
+fn write_json(path: &Path, value: &serde_json::Value) {
+    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }

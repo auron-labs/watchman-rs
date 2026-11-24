@@ -1,18 +1,17 @@
 #![cfg(test)]
-use std::path::Path;
-
-use tokio::process::Command;
-
 mod common;
 
-use common::{Helper, exercise_file_and_missing_routes, helper_command, temporary_root};
+use common::{Helper, arg, exercise_file_and_missing_routes, helper_command};
+use test_support::temp_root;
 
-/// A file created after `START` reaches a waiter, whichever way the helper
-/// ended up selecting the native backend.
-async fn created_file_reaches_a_waiter(command: Command, root: &Path) {
+#[tokio::test]
+async fn auto_backend_falls_back_to_native_before_the_first_watch() {
+    let (_dir, root) = temp_root();
+    let mut command = helper_command("auto");
+    command.env("WATCHMAN_SOCK", root.join("missing-watchman.sock"));
     let mut helper = Helper::start(command);
     helper
-        .send(&format!("START replica {} .\n", root.display()))
+        .send(&format!("START replica {} .\n", arg(&root)))
         .await;
     helper.expect("OK", "start acknowledgement").await;
     std::fs::write(root.join("changed.txt"), b"changed").expect("create changed file");
@@ -24,22 +23,8 @@ async fn created_file_reaches_a_waiter(command: Command, root: &Path) {
 }
 
 #[tokio::test]
-async fn native_backend_reports_a_created_file_to_a_waiter() {
-    let (_dir, root) = temporary_root();
-    created_file_reaches_a_waiter(helper_command("notify"), &root).await;
-}
-
-#[tokio::test]
-async fn auto_backend_falls_back_to_native_before_the_first_watch() {
-    let (_dir, root) = temporary_root();
-    let mut command = helper_command("auto");
-    command.env("WATCHMAN_SOCK", root.join("missing-watchman.sock"));
-    created_file_reaches_a_waiter(command, &root).await;
-}
-
-#[tokio::test]
 async fn native_backend_routes_file_and_missing_start_paths() {
-    let (_dir, root) = temporary_root();
+    let (_dir, root) = temp_root();
     let mut helper = Helper::start(helper_command("notify"));
 
     exercise_file_and_missing_routes(&mut helper, &root).await;
@@ -50,7 +35,7 @@ async fn native_backend_routes_file_and_missing_start_paths() {
 #[cfg(unix)]
 #[tokio::test]
 async fn native_backend_reports_common_mutations_and_keeps_replica_drains_independent() {
-    let (_dir, base) = temporary_root();
+    let (_dir, base) = temp_root();
     let first = base.join("first");
     let second = base.join("second");
     std::fs::create_dir_all(&first).expect("create first replica root");
@@ -60,8 +45,8 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
     helper
         .send(&format!(
             "START first {} .\nSTART second {} .\n",
-            first.display(),
-            second.display()
+            arg(&first),
+            arg(&second)
         ))
         .await;
     helper.expect("OK", "first acknowledgement").await;
@@ -86,7 +71,7 @@ async fn native_backend_reports_common_mutations_and_keeps_replica_drains_indepe
 
 #[tokio::test]
 async fn native_backend_keeps_a_shared_watch_alive_for_the_last_replica() {
-    let (_dir, root) = temporary_root();
+    let (_dir, root) = temp_root();
     let mut helper = Helper::start(helper_command("notify"));
 
     // Two replicas on one root share a physical watch, which must outlive
@@ -94,7 +79,7 @@ async fn native_backend_keeps_a_shared_watch_alive_for_the_last_replica() {
     helper
         .send(&format!(
             "START first {0} .\nSTART second {0} .\n",
-            root.display()
+            arg(&root)
         ))
         .await;
     helper.expect("OK", "first acknowledgement").await;
@@ -119,7 +104,7 @@ async fn native_backend_keeps_a_shared_watch_alive_for_the_last_replica() {
         .await;
 
     helper
-        .send(&format!("RESET second\nSTART third {} .\n", root.display()))
+        .send(&format!("RESET second\nSTART third {} .\n", arg(&root)))
         .await;
     helper.expect("OK", "replacement acknowledgement").await;
     std::fs::write(root.join("live.txt"), b"live").expect("write live change");
@@ -136,7 +121,7 @@ async fn native_backend_keeps_a_shared_watch_alive_for_the_last_replica() {
 async fn native_backend_reports_followed_link_changes_through_the_link_path() {
     use std::os::unix::fs::symlink;
 
-    let (_dir, base) = temporary_root();
+    let (_dir, base) = temp_root();
     let root = base.join("root");
     let target = base.join("target");
     std::fs::create_dir_all(&root).expect("create replica root");
@@ -147,7 +132,7 @@ async fn native_backend_reports_followed_link_changes_through_the_link_path() {
     helper
         .send(&format!(
             "START replica {} .\nLINK linked\nDONE\n",
-            root.display()
+            arg(&root)
         ))
         .await;
     helper.expect("OK", "root acknowledgement").await;

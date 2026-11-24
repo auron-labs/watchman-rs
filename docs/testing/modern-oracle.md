@@ -87,7 +87,7 @@ step does not claim to resolve the recorded 29 parity failures.
 Focused checks for the oracle machinery:
 
 ```sh
-python3 tests/compatibility-consumers/test_modern_oracle.py
+python3 -m unittest discover -s tests/compatibility-consumers -p 'test_*.py'
 mise exec -- cargo test --locked -p watchman --test cpp_smoketest compatibility_profile_is_complete -- --exact
 mise exec -- cargo test --locked -p watchman --test cpp_smoketest parity_gate_rejects_same_and_mismatched_oracle_binaries -- --exact
 ```

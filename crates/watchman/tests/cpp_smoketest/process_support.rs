@@ -1,16 +1,21 @@
-// Daemon processes, CLI invocations and sockets driven by the parity scenarios.
+use super::*;
 
 /// Permission-denied behavior is unobservable to root, so those scenarios fail
 /// loudly instead of silently comparing readable files.
-fn assert_not_root(what: &str) {
-    assert_ne!(
-        nix::unistd::geteuid().as_raw(),
-        0,
-        "PARITY_SKIP: {what} requires a non-root user"
+pub(crate) fn assert_not_root(what: &str) {
+    require_prerequisite(
+        nix::unistd::geteuid().as_raw() != 0,
+        &format!("{what} requires a non-root user"),
     );
 }
 
-fn signal_daemon(daemon: &ChildGuard, signal: Signal) {
+/// The `PARITY_SKIP` marker makes the parity result check reject a run whose
+/// prerequisite is missing.
+pub(crate) fn require_prerequisite(met: bool, what: &str) {
+    assert!(met, "PARITY_SKIP: {what}");
+}
+
+pub(crate) fn signal_daemon(daemon: &ChildGuard, signal: Signal) {
     let pid = nix::unistd::Pid::from_raw(daemon.child.id().try_into().expect("pid should fit"));
     nix::sys::signal::kill(pid, signal).unwrap_or_else(|err| {
         panic!(
@@ -20,37 +25,24 @@ fn signal_daemon(daemon: &ChildGuard, signal: Signal) {
     });
 }
 
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-struct ScenarioPaths {
-    base: PathBuf,
-    root: PathBuf,
-    sock: PathBuf,
-    log: PathBuf,
-    state: PathBuf,
-    pid: PathBuf,
-    /// Removes the scenario directory when the paths are dropped.
+pub(crate) struct ScenarioPaths {
+    pub(crate) base: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) sock: PathBuf,
+    pub(crate) log: PathBuf,
+    pub(crate) state: PathBuf,
+    pub(crate) pid: PathBuf,
     _dir: tempfile::TempDir,
 }
 
-fn scenario_paths(name: &str) -> ScenarioPaths {
-    let slug: String = name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(12)
-        .collect();
-    // The listener path under this directory must fit in sockaddr_un.
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("wm-{slug}-"))
-        .tempdir()
-        .expect("scenario directory should be creatable");
-    // Canonicalize to avoid macOS /var vs /private/var aliasing reaching the C++ daemon.
-    let base = dir.path().canonicalize().expect("base dir should exist");
+/// A fresh scenario directory with a watchman-managed runtime directory for the
+/// listener socket.
+pub(crate) fn scenario_paths() -> ScenarioPaths {
+    let (dir, base) = common::temp_root();
     fs::create_dir_all(base.join("root")).unwrap();
-
     ScenarioPaths {
         root: base.join("root"),
-        sock: base.join("runtime").join("s"),
+        sock: common::runtime_dir(&base).join("s"),
         log: base.join("log"),
         state: base.join("st"),
         pid: base.join("pid"),
@@ -59,30 +51,34 @@ fn scenario_paths(name: &str) -> ScenarioPaths {
     }
 }
 
-struct ChildGuard {
-    implementation: &'static str,
-    log: PathBuf,
-    child: Child,
+pub(crate) struct ChildGuard {
+    pub(crate) implementation: &'static str,
+    pub(crate) log: PathBuf,
+    pub(crate) child: Child,
 }
 
 impl ChildGuard {
-    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+    pub(crate) fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
         self.child.try_wait().expect("try_wait should succeed")
     }
 
-    fn wait(&mut self, timeout: Duration) {
-        let exited = poll_until(timeout, POLL_INTERVAL, || self.try_wait());
+    pub(crate) fn wait(&mut self, timeout: Duration) {
+        let exited = common::poll_until(timeout, || self.try_wait().is_some());
         assert!(
-            exited.is_some(),
+            exited,
             "{} process did not exit within {timeout:?}; log {}: {}",
             self.implementation,
             self.log.display(),
-            fs::read_to_string(&self.log).unwrap_or_default()
+            self.log_contents()
         );
     }
 
-    fn wait_for_shutdown(&mut self) {
+    pub(crate) fn wait_for_shutdown(&mut self) {
         self.wait(parity_shutdown_timeout());
+    }
+
+    fn log_contents(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
     }
 }
 
@@ -95,39 +91,20 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Polls `check` until it returns a value or `timeout` elapses.
-fn poll_until<T>(
-    timeout: Duration,
-    interval: Duration,
-    mut check: impl FnMut() -> Option<T>,
-) -> Option<T> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(value) = check() {
-            return Some(value);
-        }
-        std::thread::sleep(interval);
-    }
-    None
+pub(crate) fn spawn_daemon(implementation: &Implementation, paths: &ScenarioPaths) -> ChildGuard {
+    spawn_daemon_with(implementation, paths, daemon_args(paths), &[])
 }
 
-fn spawn_daemon(implementation: &Implementation, paths: &ScenarioPaths) -> ChildGuard {
-    spawn_daemon_with(
-        implementation,
-        paths,
-        implementation.daemon_args(paths),
-        &[],
-    )
-}
-
-fn spawn_daemon_with(
+pub(crate) fn spawn_daemon_with(
     implementation: &Implementation,
     paths: &ScenarioPaths,
     args: Vec<String>,
     envs: &[(&str, &Path)],
 ) -> ChildGuard {
     begin_parity_trace(implementation, paths);
-    prepare_socket_parent(paths);
+    // Rust only mutates an existing explicit socket parent when it carries its
+    // runtime marker, which the C++ oracle ignores.
+    common::runtime_dir(&paths.base);
     let child = Command::new(implementation.bin())
         .args(args)
         .envs(envs.iter().map(|(key, value)| (*key, value.as_os_str())))
@@ -149,21 +126,20 @@ fn spawn_daemon_with(
     }
 }
 
-/// Spawns the daemon and waits until its socket accepts connections.
-fn start_daemon(implementation: &Implementation, paths: &ScenarioPaths) -> ChildGuard {
+pub(crate) fn start_daemon(implementation: &Implementation, paths: &ScenarioPaths) -> ChildGuard {
     let mut daemon = spawn_daemon(implementation, paths);
     wait_for_socket(&mut daemon, &paths.sock);
     daemon
 }
 
-async fn connect_client(
+pub(crate) async fn connect_client(
     implementation: &Implementation,
     paths: &ScenarioPaths,
 ) -> watchman::Client {
     connect_named_client(implementation, paths, "client").await
 }
 
-async fn connect_named_client(
+pub(crate) async fn connect_named_client(
     implementation: &Implementation,
     paths: &ScenarioPaths,
     role: &str,
@@ -175,30 +151,7 @@ async fn connect_named_client(
         .unwrap_or_else(|err| panic!("{} {role} connect failed: {err}", implementation.name()))
 }
 
-fn prepare_socket_parent(paths: &ScenarioPaths) {
-    let parent = paths
-        .sock
-        .parent()
-        .expect("socket path should have a parent");
-    fs::create_dir_all(parent).expect("socket parent should be creatable");
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-        .expect("socket parent permissions should be settable");
-
-    // Rust only mutates an existing explicit socket parent when it carries
-    // its owner-only runtime marker. The marker is inert to the C++ oracle,
-    // so both implementations still receive the same listener location.
-    write_file_with_mode(&parent.join(".watchman-runtime"), b"", 0o600);
-}
-
-fn write_file_with_mode(path: &Path, contents: impl AsRef<[u8]>, mode: u32) {
-    fs::write(path, contents)
-        .unwrap_or_else(|err| panic!("cannot write {}: {err}", path.display()));
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .unwrap_or_else(|err| panic!("cannot set mode on {}: {err}", path.display()));
-}
-
-struct CliInvocation<'a> {
-    /// Names the trace entries and failure messages for this invocation.
+pub(crate) struct CliInvocation<'a> {
     op: &'a str,
     bin: &'a Path,
     args: &'a [&'a str],
@@ -206,13 +159,16 @@ struct CliInvocation<'a> {
     cwd: Option<&'a Path>,
 }
 
-fn cli_launch_failure(op: &str, args: &[&str], err: &std::io::Error) -> ! {
+pub(crate) fn cli_launch_failure(op: &str, args: &[&str], err: &std::io::Error) -> ! {
     panic!("CLI {op} {args:?} failed to launch: {err}")
 }
 
 impl CliInvocation<'_> {
-    /// Runs the CLI, records its wire output, and asserts the expected exit outcome.
-    fn run(&self, trace_request: serde_json::Value, expect_success: bool) -> std::process::Output {
+    pub(crate) fn run(
+        &self,
+        trace_request: serde_json::Value,
+        expect_success: bool,
+    ) -> std::process::Output {
         let Self {
             op,
             bin,
@@ -272,7 +228,7 @@ impl CliInvocation<'_> {
     }
 }
 
-fn run_cli_json_request(bin: &Path, args: &[&str]) -> serde_json::Value {
+pub(crate) fn run_cli_json_request(bin: &Path, args: &[&str]) -> serde_json::Value {
     let call = CliInvocation {
         op: "cli.json_request",
         bin,
@@ -287,7 +243,11 @@ fn run_cli_json_request(bin: &Path, args: &[&str]) -> serde_json::Value {
     value
 }
 
-fn run_cli_json_request_in_dir(bin: &Path, args: &[&str], cwd: &Path) -> serde_json::Value {
+pub(crate) fn run_cli_json_request_in_dir(
+    bin: &Path,
+    args: &[&str],
+    cwd: &Path,
+) -> serde_json::Value {
     let call = CliInvocation {
         op: "cli.json_request_in_dir",
         bin,
@@ -307,7 +267,7 @@ fn run_cli_json_request_in_dir(bin: &Path, args: &[&str], cwd: &Path) -> serde_j
     value
 }
 
-fn run_cli_raw_request(bin: &Path, args: &[&str]) -> serde_json::Value {
+pub(crate) fn run_cli_raw_request(bin: &Path, args: &[&str]) -> serde_json::Value {
     let call = CliInvocation {
         op: "cli.raw_request",
         bin,
@@ -326,7 +286,7 @@ fn run_cli_raw_request(bin: &Path, args: &[&str]) -> serde_json::Value {
     value
 }
 
-fn run_cli_json_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
+pub(crate) fn run_cli_json_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
     let call = CliInvocation {
         op: "cli.json_command",
         bin,
@@ -345,8 +305,7 @@ fn run_cli_json_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::
     value
 }
 
-/// Sends one JSON request on stdin to the CLI's `-j` mode against the scenario daemon.
-fn run_json_command(
+pub(crate) fn run_json_command(
     implementation: &Implementation,
     paths: &ScenarioPaths,
     stdin: impl AsRef<[u8]>,
@@ -358,7 +317,7 @@ fn run_json_command(
     )
 }
 
-fn run_json_request(
+pub(crate) fn run_json_request(
     implementation: &Implementation,
     paths: &ScenarioPaths,
     request: &serde_json::Value,
@@ -370,7 +329,11 @@ fn run_json_request(
     )
 }
 
-fn run_cli_bser_stdin_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
+pub(crate) fn run_cli_bser_stdin_command(
+    bin: &Path,
+    args: &[&str],
+    stdin: &[u8],
+) -> serde_json::Value {
     let call = CliInvocation {
         op: "cli.bser_stdin",
         bin,
@@ -382,17 +345,17 @@ fn run_cli_bser_stdin_command(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_
     let value = json!({
         "uses_v1_framing": output.stdout.starts_with(&[0, 1]),
         "uses_v2_framing": output.stdout.starts_with(&[0, 2]),
-        "decoded": if output.stdout.starts_with(&[0, 1]) {
-            decode_bser_v1_response(&output.stdout)
-        } else {
-            decode_bser_response(&output.stdout).expect("BSER stdin response should decode")
-        },
+        "decoded": decode_bser_response(&output.stdout).expect("BSER stdin response should decode"),
     });
     record_parity_trace("cli.bser_stdin", json!({"args": args}), value.clone());
     value
 }
 
-fn run_cli_json_command_failure(bin: &Path, args: &[&str], stdin: &[u8]) -> serde_json::Value {
+pub(crate) fn run_cli_json_command_failure(
+    bin: &Path,
+    args: &[&str],
+    stdin: &[u8],
+) -> serde_json::Value {
     let call = CliInvocation {
         op: "cli.json_command_failure",
         bin,
@@ -404,7 +367,7 @@ fn run_cli_json_command_failure(bin: &Path, args: &[&str], stdin: &[u8]) -> serd
     summarize_encoding_failure(&output)
 }
 
-fn run_cli_bser_request(bin: &Path, args: &[&str], v1: bool) -> serde_json::Value {
+pub(crate) fn run_cli_bser_request(bin: &Path, args: &[&str]) -> serde_json::Value {
     let call = CliInvocation {
         op: "cli.bser_request",
         bin,
@@ -412,18 +375,14 @@ fn run_cli_bser_request(bin: &Path, args: &[&str], v1: bool) -> serde_json::Valu
         stdin: None,
         cwd: None,
     };
-    let output = call.run(json!({"args": args, "v1": v1}), true);
-    let value = if v1 {
-        decode_bser_v1_response(&output.stdout)
-    } else {
-        decode_bser_response(&output.stdout)
-            .unwrap_or_else(|err| panic!("CLI BSER decode failed for {args:?}: {err}"))
-    };
+    let output = call.run(json!({"args": args}), true);
+    let value = decode_bser_response(&output.stdout)
+        .unwrap_or_else(|err| panic!("CLI BSER decode failed for {args:?}: {err}"));
     record_parity_trace("cli.bser_request", json!({"args": args}), value.clone());
     value
 }
 
-fn run_cli_request_failure(bin: &Path, args: &[&str]) -> serde_json::Value {
+pub(crate) fn run_cli_request_failure(bin: &Path, args: &[&str]) -> serde_json::Value {
     let call = CliInvocation {
         op: "cli.failure_request",
         bin,
@@ -435,7 +394,7 @@ fn run_cli_request_failure(bin: &Path, args: &[&str]) -> serde_json::Value {
     summarize_encoding_failure(&output)
 }
 
-fn summarize_encoding_failure(output: &std::process::Output) -> serde_json::Value {
+pub(crate) fn summarize_encoding_failure(output: &std::process::Output) -> serde_json::Value {
     let stderr = String::from_utf8_lossy(&output.stderr);
     json!({
         "status": output.status.code(),
@@ -444,8 +403,10 @@ fn summarize_encoding_failure(output: &std::process::Output) -> serde_json::Valu
     })
 }
 
-/// Asks the daemon to exit through the CLI and returns its response.
-fn shutdown_via_cli(implementation: &Implementation, paths: &ScenarioPaths) -> serde_json::Value {
+pub(crate) fn shutdown_via_cli(
+    implementation: &Implementation,
+    paths: &ScenarioPaths,
+) -> serde_json::Value {
     run_cli_json_request(
         implementation.bin(),
         &[
@@ -456,24 +417,19 @@ fn shutdown_via_cli(implementation: &Implementation, paths: &ScenarioPaths) -> s
     )
 }
 
-fn run_socket_bser_command(sock: &Path, request: &[u8], v1: bool) -> serde_json::Value {
-    let mut stream =
-        StdUnixStream::connect(sock).unwrap_or_else(|err| panic!("socket connect failed: {err}"));
-    set_socket_timeouts(&stream, Duration::from_secs(2));
+pub(crate) fn run_socket_bser_command(sock: &Path, request: &[u8]) -> serde_json::Value {
+    let mut stream = common::connect_unix_stream(sock);
+    set_read_timeout(&stream, Duration::from_secs(2));
     stream
         .write_all(request)
         .unwrap_or_else(|err| panic!("socket BSER write failed: {err}"));
 
-    if let Some(response) = read_bser_frame(&mut stream) {
+    if let Some(response) = common::read_bser_frame(&mut stream, parity_socket_response_timeout()) {
         let value = json!({
             "closed_without_response": false,
             "uses_v1_framing": response.starts_with(&[0, 1]),
             "uses_v2_framing": response.starts_with(&[0, 2]),
-            "decoded": if v1 {
-                decode_bser_v1_response(&response)
-            } else {
-                decode_bser_response(&response).expect("BSER response should decode")
-            },
+            "decoded": decode_bser_response(&response).expect("BSER response should decode"),
         });
         record_parity_trace(
             "socket.bser_request",
@@ -488,320 +444,257 @@ fn run_socket_bser_command(sock: &Path, request: &[u8], v1: bool) -> serde_json:
     }
 }
 
-fn daemon_log(daemon: &ChildGuard) -> String {
-    fs::read_to_string(&daemon.log).unwrap_or_else(|_| "<log unreadable>".into())
+pub(crate) fn set_read_timeout(stream: &StdUnixStream, timeout: Duration) {
+    stream
+        .set_read_timeout(Some(timeout))
+        .expect("socket read timeout should be settable");
 }
 
-/// Best effort: callers already handle a peer that closed the socket, so a
-/// failure to set the timeouts on one is not an error.
-fn set_socket_timeouts(stream: &StdUnixStream, timeout: Duration) {
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-}
-
-fn socket_connectable(sock: &Path) -> bool {
-    StdUnixStream::connect(sock).is_ok()
-}
-
-/// Waits for the daemon's socket to accept connections, failing if the process exits first.
-fn wait_for_socket(daemon: &mut ChildGuard, sock: &Path) {
-    let ready = poll_until(parity_wait_timeout(), POLL_INTERVAL, || {
+/// Waits for the daemon's socket to accept connections, failing if the process
+/// exits first.
+pub(crate) fn wait_for_socket(daemon: &mut ChildGuard, sock: &Path) {
+    let ready = common::poll_until(parity_wait_timeout(), || {
         if let Some(status) = daemon.try_wait() {
             panic!(
                 "{} daemon exited before becoming connectable with status {status}. log {}:\n{}",
                 daemon.implementation,
                 daemon.log.display(),
-                daemon_log(daemon)
+                daemon.log_contents()
             );
         }
-        socket_connectable(sock).then_some(())
+        StdUnixStream::connect(sock).is_ok()
     });
     assert!(
-        ready.is_some(),
+        ready,
         "{} daemon did not become connectable on {} within timeout. log {}:\n{}",
         daemon.implementation,
         sock.display(),
         daemon.log.display(),
-        daemon_log(daemon)
+        daemon.log_contents()
     );
 }
 
-/// Waits for a socket owned by a daemon this test did not spawn directly.
-fn wait_for_daemon_ready_for_path(sock: &Path) {
-    let ready = poll_until(parity_wait_timeout(), POLL_INTERVAL, || {
-        socket_connectable(sock).then_some(())
-    });
-    assert!(
-        ready.is_some(),
-        "timed out waiting for {} to become connectable",
-        sock.display()
+pub(crate) fn wait_for_file(path: &Path) {
+    common::wait_until_for(
+        &format!("{} to exist", path.display()),
+        parity_wait_timeout(),
+        || path.exists(),
     );
 }
 
-fn wait_for_file(path: &Path) {
-    let found = poll_until(parity_wait_timeout(), POLL_INTERVAL, || {
-        path.exists().then_some(())
-    });
-    assert!(found.is_some(), "timed out waiting for {}", path.display());
-}
-
-fn wait_for_file_contains(path: &Path, wanted: &str) {
+pub(crate) fn wait_for_file_contains(path: &Path, wanted: &str) {
     let mut last = String::new();
-    let found = poll_until(parity_wait_timeout(), POLL_INTERVAL, || {
-        let contents = fs::read_to_string(path).ok()?;
-        if contents.contains(wanted) {
-            return Some(());
-        }
-        last = contents;
-        None
+    let found = common::poll_until(parity_wait_timeout(), || {
+        last = fs::read_to_string(path).unwrap_or_default();
+        last.contains(wanted)
     });
     assert!(
-        found.is_some(),
+        found,
         "timed out waiting for {wanted} in {}. last contents:\n{last}",
         path.display()
     );
 }
 
-fn wait_for_socket_json_response(path: &Path, request: &[u8]) -> serde_json::Value {
-    let deadline = Instant::now() + parity_socket_response_timeout();
-    while Instant::now() < deadline {
-        if let Ok(mut stream) = StdUnixStream::connect(path) {
-            set_socket_timeouts(&stream, Duration::from_millis(250));
-            if stream.write_all(request).is_ok() && stream.write_all(b"\n").is_ok() {
-                let mut read_buffer = Vec::new();
-                while Instant::now() < deadline {
-                    match try_read_next_non_unilateral_json(&mut stream, &mut read_buffer) {
-                        Ok(Some(value)) => return value,
-                        Ok(None) => {}
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-
-    panic!(
-        "timed out waiting for socket response on {}",
-        path.display()
-    );
-}
-
-fn connect_json_socket(path: &Path) -> StdUnixStream {
-    let mut last_err = None;
-    let stream = poll_until(
-        parity_wait_timeout(),
-        POLL_INTERVAL,
-        || match StdUnixStream::connect(path) {
-            Ok(stream) => Some(stream),
-            Err(err) => {
-                last_err = Some(err);
-                None
-            }
-        },
-    );
-    let Some(stream) = stream else {
-        panic!(
-            "timed out connecting persistent socket {}: {}",
-            path.display(),
-            last_err.map_or_else(|| "unknown error".to_string(), |err| err.to_string())
-        );
-    };
-    set_socket_timeouts(&stream, Duration::from_millis(250));
-    stream
-}
-
-fn socket_json_request(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    request: &[u8],
-) -> serde_json::Value {
-    stream
-        .write_all(request)
-        .expect("socket request write should succeed");
-    stream
-        .write_all(b"\n")
-        .expect("socket request newline write should succeed");
-    let response = read_next_non_unilateral_json(stream, read_buffer);
-    record_parity_trace(
-        "socket.json_request",
-        json!({
-            "raw_request": String::from_utf8_lossy(request),
-            "wire_request": trace_bytes(request),
-        }),
-        response.clone(),
-    );
-    response
-}
-
-fn socket_json_request_collect_packets(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    request: &[u8],
-) -> (serde_json::Value, Vec<serde_json::Value>) {
-    stream
-        .write_all(request)
-        .expect("socket request write should succeed");
-    stream
-        .write_all(b"\n")
-        .expect("socket request newline write should succeed");
-
-    let mut packets = Vec::new();
-    let response = loop {
-        let value = read_next_json_matching(stream, read_buffer, |_| true);
-        if !is_unilateral(&value) {
-            break value;
-        }
-        packets.push(value);
-    };
-    while let Some(value) =
-        try_wait_for_json_matching(stream, read_buffer, |_| true, Duration::from_millis(250))
-    {
-        packets.push(value);
-    }
-    record_parity_trace(
-        "socket.json_request_collect_packets",
-        json!({
-            "raw_request": String::from_utf8_lossy(request),
-            "wire_request": trace_bytes(request),
-        }),
-        json!({"response": response.clone(), "packets": packets.clone()}),
-    );
-    (response, packets)
-}
-
-fn is_unilateral(value: &serde_json::Value) -> bool {
+pub(crate) fn is_unilateral(value: &serde_json::Value) -> bool {
     value
         .get("unilateral")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
 }
 
-fn wait_for_watch_list(
+/// A newline-delimited JSON connection to the daemon. Unterminated bytes stay
+/// buffered across read timeouts, so a response is never split or lost.
+pub(crate) struct JsonSession {
+    reader: std::io::BufReader<StdUnixStream>,
+    pending: Vec<u8>,
+}
+
+impl JsonSession {
+    pub(crate) fn connect(path: &Path) -> Self {
+        let stream = common::connect_unix_stream(path);
+        set_read_timeout(&stream, Duration::from_millis(250));
+        Self::from_stream(stream)
+    }
+
+    pub(crate) fn from_stream(stream: StdUnixStream) -> Self {
+        Self {
+            reader: std::io::BufReader::new(stream),
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) fn read_bser_frame(&mut self) -> Option<Vec<u8>> {
+        common::read_bser_frame(&mut self.reader, parity_wait_timeout())
+    }
+
+    /// Sends one request and returns the first response that is not a
+    /// unilateral notification.
+    pub(crate) fn request(&mut self, request: impl AsRef<[u8]>) -> serde_json::Value {
+        let request = request.as_ref();
+        self.send(request);
+        let response = self.read_matching(|value| !is_unilateral(value));
+        record_parity_trace(
+            "socket.json_request",
+            json!({
+                "raw_request": String::from_utf8_lossy(request),
+                "wire_request": trace_bytes(request),
+            }),
+            response.clone(),
+        );
+        response
+    }
+
+    pub(crate) fn request_json(&mut self, request: &serde_json::Value) -> serde_json::Value {
+        self.request(serde_json::to_vec(request).expect("request should serialize"))
+    }
+
+    /// Like [`Self::request`], also returning the unilateral packets that
+    /// arrived before the response and during the quiet period after it.
+    pub(crate) fn request_collect_packets(
+        &mut self,
+        request: &serde_json::Value,
+    ) -> (serde_json::Value, Vec<serde_json::Value>) {
+        let request = serde_json::to_vec(request).expect("request should serialize");
+        self.send(&request);
+        let mut packets = Vec::new();
+        let response = loop {
+            let value = self.read_matching(|_| true);
+            if !is_unilateral(&value) {
+                break value;
+            }
+            packets.push(value);
+        };
+        while let Some(value) = self.try_read_matching(|_| true, Duration::from_millis(250)) {
+            packets.push(value);
+        }
+        record_parity_trace(
+            "socket.json_request_collect_packets",
+            json!({
+                "raw_request": String::from_utf8_lossy(&request),
+                "wire_request": trace_bytes(&request),
+            }),
+            json!({"response": response.clone(), "packets": packets.clone()}),
+        );
+        (response, packets)
+    }
+
+    /// Waits for the next unilateral notification.
+    pub(crate) fn read_unilateral(&mut self) -> serde_json::Value {
+        self.read_matching(is_unilateral)
+    }
+
+    pub(crate) fn read_matching(
+        &mut self,
+        predicate: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        self.try_read_matching(&predicate, parity_wait_timeout())
+            .unwrap_or_else(|| panic!("timed out waiting for persistent socket JSON response"))
+    }
+
+    /// The next message accepted by `predicate`, or `None` if none arrives
+    /// within `timeout`. A closed or undecodable stream panics: it is not an
+    /// absence of messages.
+    pub(crate) fn try_read_matching(
+        &mut self,
+        predicate: impl Fn(&serde_json::Value) -> bool,
+        timeout: Duration,
+    ) -> Option<serde_json::Value> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let read = self.reader.read_until(b'\n', &mut self.pending);
+            match read {
+                Ok(0) => panic!("persistent socket closed while waiting for response"),
+                Ok(_) if self.pending.last() != Some(&b'\n') => {
+                    panic!("persistent socket closed mid-message: {:?}", self.pending)
+                }
+                Ok(_) => {
+                    let line = std::mem::take(&mut self.pending);
+                    let line = line.trim_ascii();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let value: serde_json::Value =
+                        serde_json::from_slice(line).unwrap_or_else(|err| {
+                            panic!("socket JSON decode failed: {err}; bytes={line:?}")
+                        });
+                    if predicate(&value) {
+                        return Some(value);
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(err) => panic!("persistent socket read failed: {err}"),
+            }
+        }
+        None
+    }
+
+    fn send(&mut self, request: &[u8]) {
+        let stream = self.reader.get_mut();
+        stream
+            .write_all(request)
+            .and_then(|()| stream.write_all(b"\n"))
+            .expect("socket request write should succeed");
+    }
+}
+
+/// Connects to the socket (retrying until it accepts), sends one request once,
+/// and returns its response.
+pub(crate) fn wait_for_socket_json_response(
+    path: &Path,
+    request: &serde_json::Value,
+) -> serde_json::Value {
+    let mut session = JsonSession::connect(path);
+    session.send(&serde_json::to_vec(request).expect("request should serialize"));
+    session
+        .try_read_matching(
+            |value| !is_unilateral(value),
+            parity_socket_response_timeout(),
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "timed out waiting for socket response on {}",
+                path.display()
+            )
+        })
+}
+
+pub(crate) fn wait_for_watch_list(
     bin: &Path,
     sock: &Path,
     predicate: impl Fn(&[serde_json::Value]) -> bool,
     description: &str,
 ) -> serde_json::Value {
     let mut last = serde_json::Value::Null;
-    let matched = poll_until(parity_wait_timeout(), Duration::from_millis(100), || {
-        let value = normalize_watch_list_response(run_cli_json_request(
+    let matched = common::poll_until(parity_wait_timeout(), || {
+        last = normalize_watch_list_response(run_cli_json_request(
             bin,
             &["--sockname", sock.to_str().unwrap(), "watch-list"],
         ));
-        let roots = value
+        let roots = last
             .get("roots")
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if predicate(&roots) {
-            return Some(value);
-        }
-        last = value;
-        None
+        predicate(&roots)
     });
-    matched.unwrap_or_else(|| {
-        panic!(
-            "timed out waiting for {description}; last watch-list: {}",
-            serde_json::to_string_pretty(&last).unwrap()
-        )
-    })
+    assert!(
+        matched,
+        "timed out waiting for {description}; last watch-list: {}",
+        serde_json::to_string_pretty(&last).unwrap()
+    );
+    last
 }
 
-fn read_next_non_unilateral_json(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-) -> serde_json::Value {
-    read_next_json_matching(stream, read_buffer, |value| !is_unilateral(value))
-}
-
-fn read_next_json_matching(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    predicate: impl Fn(&serde_json::Value) -> bool,
-) -> serde_json::Value {
-    let deadline = Instant::now() + parity_wait_timeout();
-    loop {
-        match try_read_next_json_matching(stream, read_buffer, &predicate) {
-            Ok(Some(value)) => return value,
-            Ok(None) => {}
-            Err(err) => panic!("{err}"),
-        }
-
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for persistent socket JSON response"
-        );
-    }
-}
-
-fn try_read_next_non_unilateral_json(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-) -> Result<Option<serde_json::Value>, String> {
-    try_read_next_json_matching(stream, read_buffer, |value| !is_unilateral(value))
-}
-
-fn try_wait_for_json_matching(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    predicate: impl Fn(&serde_json::Value) -> bool,
-    timeout: Duration,
-) -> Option<serde_json::Value> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        match try_read_next_json_matching(stream, read_buffer, &predicate) {
-            Ok(Some(value)) => return Some(value),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
-fn try_read_next_json_matching(
-    stream: &mut StdUnixStream,
-    read_buffer: &mut Vec<u8>,
-    predicate: impl Fn(&serde_json::Value) -> bool,
-) -> Result<Option<serde_json::Value>, String> {
-    loop {
-        while let Some(newline) = read_buffer.iter().position(|byte| *byte == b'\n') {
-            let line = read_buffer.drain(..=newline).collect::<Vec<_>>();
-            let trimmed = line
-                .split_last().map_or_else(|| line.as_slice(), |(_, rest)| rest);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let value: serde_json::Value = serde_json::from_slice(trimmed)
-                .map_err(|err| format!("socket JSON decode failed: {err}; bytes={trimmed:?}"))?;
-            if !predicate(&value) {
-                continue;
-            }
-            return Ok(Some(value));
-        }
-
-        let mut chunk = [0; 4096];
-        match stream.read(&mut chunk) {
-            Ok(0) => return Err("persistent socket closed while waiting for response".into()),
-            Ok(n) => read_buffer.extend_from_slice(&chunk[..n]),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Ok(None);
-            }
-            Err(err) => return Err(format!("persistent socket read failed: {err}")),
-        }
-    }
-}
-
-fn write_watchmanconfig(root: &Path, contents: &[u8]) {
+pub(crate) fn write_watchmanconfig(root: &Path, contents: &[u8]) {
     fs::write(root.join(".watchmanconfig"), contents)
         .unwrap_or_else(|err| panic!("cannot write .watchmanconfig in {}: {err}", root.display()));
 }
 
-/// Extracts the watched root from a `watch` or `watch-project` response.
-fn watch_path(response: &serde_json::Value) -> PathBuf {
+pub(crate) fn watch_path(response: &serde_json::Value) -> PathBuf {
     PathBuf::from(
         response["watch"]
             .as_str()
@@ -809,7 +702,7 @@ fn watch_path(response: &serde_json::Value) -> PathBuf {
     )
 }
 
-async fn query(
+pub(crate) async fn query(
     client: &watchman::Client,
     root: &Path,
     spec: serde_json::Value,
@@ -817,20 +710,18 @@ async fn query(
     request_json(client, vec![json!("query"), json!(root), spec]).await
 }
 
-/// Collects the responses a scenario compares, keyed by label.
 #[derive(Default)]
-struct Observations(serde_json::Map<String, serde_json::Value>);
+pub(crate) struct Observations(serde_json::Map<String, serde_json::Value>);
 
 impl Observations {
-    /// Stores `value` under `label` and hands it back for further use.
-    fn record<T: serde::Serialize>(&mut self, label: &str, value: T) -> T {
+    pub(crate) fn record<T: serde::Serialize>(&mut self, label: &str, value: T) -> T {
         let encoded = serde_json::to_value(&value).expect("observation should serialize");
         let previous = self.0.insert(label.to_string(), encoded);
         assert!(previous.is_none(), "observation {label} was recorded twice");
         value
     }
 
-    fn into_snapshot(self) -> serde_json::Value {
+    pub(crate) fn into_snapshot(self) -> serde_json::Value {
         serde_json::Value::Object(self.0)
     }
 }

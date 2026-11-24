@@ -44,17 +44,27 @@ must not be edited manually.
 
 | Need | Use |
 | --- | --- |
-| Atomic file write | `persistence::write_file_atomically` (`crates/watchman/src/persistence.rs`) |
-| Path to and from bytes | `unison_fsmonitor::path_codec::{path_to_bytes, path_from_bytes}`; in the daemon, `protocol_value::{path_from_bytes, byte_string_value, path_value}` |
+| Atomic file write | `atomic_file::write_file_atomically` (`crates/watchman/src/atomic_file.rs`) |
+| Path to and from bytes | `unison-fsmonitor`'s `monitor::{argument_path, unison_path_bytes}` (Unison's `/`-joined relative paths); in the daemon, `wire_value::{path_to_bytes, byte_string_value, path_value}`; bytes to a daemon path: `PathBuf::try_from(serde_bser::bytestring::ByteString)` |
+| Root-relative paths: inside-the-root test, client-supplied `relative_root`, macOS `/private/var` aliasing | `root_relative::{relative_to_root, stays_inside, normalize_lexically, normalize_relative_root, prefer_private_var}` (its module comment states the backslash policy; `normalize_lexically` is the one `.`/`..` resolver, and a `..` that climbs above the start is an escape) |
+| Clock strings (`c:...`, `n:<cursor>`), `since` resolution, named cursors | `view::clock` (`parse_clock`, `render_clock`, `ClockState::resolve_since`) |
+| File-type letters (`f`, `d`, `l`, ...) | `pdu::FileType` (`Display` and `TryFrom<String>`); the query engine rejects `?` as a type term |
+| Glob matching | `query::glob::GlobMatcher` (a port of upstream `wildmatch.c`; `matches_generated` for the glob generator, `matches_term` for `match`/`imatch`) |
 | Nearest existing ancestor | `Path::ancestors` |
 | VCS marker directories | `config::VCS_DIRS` |
 | Default socket path | `daemon::default_socket_path` |
+| Request framing, request decoding, envelope encoding | `wire_codec::{split_frame, decode_request, decode_envelope, encode_envelope}` (the daemon and the CLI request client) |
 | BSER capability bits, opcodes, magic, versions | the `BSER_*` constants exported by `serde_bser` |
-| Diagnostic redaction | `redact_*` in `crates/watchman/src/diag.rs` |
-| Watcher names, `auto` resolution, notify failure reasons | `watcher::{INOTIFY, FSEVENTS, default_watcher, known_watcher_names, is_notify_failure_reason}` |
-| Temporary directories in tests | `tempfile` (short `wm-` prefix when a Unix socket path lives inside) |
-| Environment and global-config guards, temp dirs, `wait_until`/`wait_for_socket`, daemon and git fixtures, fake `watchman` CLI and daemon in tests | `crates/watchman/tests/common/` (`mod common;`) for integration tests; `watchman::test_support` for unit tests |
-| Hex fixtures in tests | `watchman_client::test_support::decode_hex_fixture` |
+| Splitting BSER frames off a byte stream, size limits | `serde_bser::frame::{complete_frame_len, FrameHeader, Limits}` |
+| Diagnostic redaction | `redact_*` in `crates/watchman/src/cli/diag.rs` |
+| Watcher names, `auto` resolution, backend selection, notify failure reasons | `watcher::{WatcherKind, default_watcher, known_watcher_names, is_notify_failure_reason}` (`WatcherKind::platform_default`, `name`, `from_name`) |
+| Temp dirs (`tempdir`, `temp_root`, `subdir`, `marked_dir`), `wait_until`/`wait_for_socket`/`connect_unix_stream`, `env_lock` + `EnvVarGuard`, `write_executable`, scripted `watchman` CLI (`FakeCli`), fake BSER daemon (`spawn_fake_daemon`) | the dev-only `test-support` crate (`crates/test-support`); a dev-dependency of `watchman`, `watchman-client` and `unison-fsmonitor`, shared by unit and integration tests |
+| Daemon-specific fixtures: `Daemon`, `ForegroundDaemon`, `RunningDaemon`, in-process state server, `GlobalConfig`, git fixtures, `output_within` | `crates/watchman/tests/common/` (`mod common;`) |
+| Driving a daemonless `ProtocolState` with exact change sets | `ProtocolState::apply_watcher_outcome` (feature `test-hooks`, enabled by the package's own dev-dependency) |
+| Connecting a client to a daemon endpoint (Unix socket or Windows named pipe) | `watchman_client::connect_endpoint` |
+| Running a child process with a deadline | the `process_control` crate (`ChildExt::controlled_with_output().time_limit`), as in `scm::command` and `common::output_within` |
+| Reading BSER frames and `with_global_config` in integration tests | `common::{read_bser_frame, with_global_config}` (`crates/watchman/tests/common/`) |
+| Hex fixtures in tests | `hex::decode` (dev-dependency), trimming the fixture text; split frames with `serde_bser::frame::complete_frame_len` |
 | Mutex/RwLock acquisition in the daemon (poison is fatal) | `crate::sync::{lock, read, write}` (`crates/watchman/src/sync.rs`) |
 | Test-only `unwrap`/`expect`/`panic` in integration-test helpers | start the test crate with `#![cfg(test)]` so `clippy.toml`'s test allowances apply |
 
@@ -78,9 +88,12 @@ alongside [CI](.github/workflows/rust.yml).
   The Unison test helper reuses an existing daemon binary and builds it only
   when missing, so `cargo test -p unison-fsmonitor` alone can use stale code.
 - Tests that mutate process environment need serialization and restoration.
-  Reuse `env_lock_guard` and `EnvVarGuard` in
-  [daemon test support](crates/watchman/tests/common/mod.rs), or the local suite's
-  existing locking pattern; retain `--test-threads=1` for process suites.
+  Hold `test_support::env_lock()` and scope changes with
+  `test_support::EnvVarGuard` (re-exported by
+  [daemon test support](crates/watchman/tests/common/mod.rs)); one lock serves
+  every test binary, so process-global state such as logging and poison is
+  covered too. Retain `--test-threads=1` for process suites. Run daemons as
+  child processes (`ForegroundDaemon`, `Daemon::start`), not in the test process.
 - Use isolated roots, sockets, and state paths for daemon tests. Root-discovery
   fixtures need their own `.watchmanconfig`. Reuse the
   [Unison process fixtures](crates/unison-fsmonitor/tests/common/mod.rs) for

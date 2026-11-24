@@ -10,33 +10,33 @@
 // don't show deprecation warnings about NewField when we build this file
 #![allow(deprecated)]
 
+use std::fmt;
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_bser::bytestring::ByteString;
 
-use crate::prelude::*;
+use crate::pdu::ClockSpec;
 
-/// This trait is used to furnish the caller with the watchman
-/// field name for an entry in the file results
 #[doc(hidden)]
 pub trait QueryFieldName {
     fn field_name() -> &'static str;
 }
 
-/// This trait is used to produce the complete list of file
-/// result field names for a query
 #[doc(hidden)]
 pub trait QueryFieldList {
     fn field_list() -> Vec<&'static str>;
 }
 
-/// This macro defines a field struct that can be composed using
-/// the `query_result_type!` macro into a struct that can be used
-/// with the `Client::query` method.
-macro_rules! define_field {(
-    $(#[$meta:meta])*
-    $tyname:ident, $ty:ty, $field_name:literal) => {
+/// Defines one struct per query field, plus a test-only table of every field
+/// name.
+macro_rules! define_fields {(
+    $(
+        $(#[$meta:meta])*
+        $tyname:ident, $ty:ty, $field_name:literal;
+    )*
+) => {
+    $(
         #[derive(Deserialize, Clone, Debug)]
         $(#[$meta])*
         pub struct $tyname {
@@ -75,192 +75,233 @@ macro_rules! define_field {(
                 &mut self.val
             }
         }
-    };
+    )*
+
+    #[cfg(test)]
+    const FIELD_NAMES: &[&str] = &[$($field_name),*];
+};}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum ContentSha1Hex {
+    Hash(String),
+    Error { error: String },
+    None,
 }
 
-define_field!(
+/// Encodes the file type field returned in query results and
+/// specified in expression terms.
+///
+/// <https://facebook.github.io/watchman/docs/expr/type.html>
+///
+/// Use this in your query file struct like this:
+///
+/// ```
+/// use serde::Deserialize;
+/// use watchman_client::prelude::*;
+/// #[derive(Deserialize, Debug, Clone)]
+/// struct NameAndType {
+///     name: std::path::PathBuf,
+///     #[serde(rename = "type")]
+///     file_type: FileType,
+/// }
+/// ```
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
+pub enum FileType {
+    BlockSpecial,
+    CharSpecial,
+    Directory,
+    Regular,
+    Fifo,
+    Symlink,
+    Socket,
+    SolarisDoor,
+    Unknown,
+}
+
+impl fmt::Display for FileType {
+    fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
+        f.write_str(match self {
+            Self::BlockSpecial => "b",
+            Self::CharSpecial => "c",
+            Self::Directory => "d",
+            Self::Regular => "f",
+            Self::Fifo => "p",
+            Self::Symlink => "l",
+            Self::Socket => "s",
+            Self::SolarisDoor => "D",
+            Self::Unknown => "?",
+        })
+    }
+}
+
+impl TryFrom<String> for FileType {
+    type Error = String;
+
+    fn try_from(code: String) -> Result<Self, String> {
+        Ok(match code.as_str() {
+            "b" => Self::BlockSpecial,
+            "c" => Self::CharSpecial,
+            "d" => Self::Directory,
+            "f" => Self::Regular,
+            "p" => Self::Fifo,
+            "l" => Self::Symlink,
+            "s" => Self::Socket,
+            "D" => Self::SolarisDoor,
+            "?" => Self::Unknown,
+            _ => return Err(format!("unknown Watchman file type {code:?}")),
+        })
+    }
+}
+
+impl From<FileType> for String {
+    fn from(file_type: FileType) -> Self {
+        file_type.to_string()
+    }
+}
+
+define_fields! {
     /// The field corresponding to the `name` of the file.
     NameField,
     PathBuf,
-    "name"
-);
+    "name";
 
-define_field!(
     /// Like NameField but does not assume UTF-8.
     BytesNameField,
     ByteString,
-    "name"
-);
+    "name";
 
-define_field!(
     /// The field corresponding to the `exists` status of the file
     ExistsField,
     bool,
-    "exists"
-);
+    "exists";
 
-define_field!(
     /// The field corresponding to the `cclock` field.
     /// the cclock is the created clock; the clock value when we first observed the file,
     /// or the clock value when it last switched from !exists to exists.
     CreatedClockField,
     ClockSpec,
-    "cclock"
-);
+    "cclock";
 
-define_field!(
     /// The field corresponding to the `oclock` field.
     /// the oclock is the observed clock; the clock value where we last observed some
     /// change in this file or its metadata.
     ObservedClockField,
     ClockSpec,
-    "oclock"
-);
+    "oclock";
 
-define_field!(
     /// The field corresponding to the `content.sha1hex` field.
     /// For regular files this evaluates to the sha1 hash of the
     /// file contents.
     ContentSha1HexField,
     ContentSha1Hex,
-    "content.sha1hex"
-);
+    "content.sha1hex";
 
-define_field!(
     /// The field corresponding to the `ctime` field.
     /// ctime is the last inode change time measured in integer seconds since the
     /// unix epoch.
     CTimeField,
     i64,
-    "ctime"
-);
+    "ctime";
 
-define_field!(
     /// The field corresponding to the `ctime_f` field.
     /// ctime is the last inode change time measured in floating point seconds
     /// (including the fractional portion) since the unix epoch.
     CTimeAsFloatField,
     f32,
-    "ctime_f"
-);
+    "ctime_f";
 
-define_field!(
     /// The field corresponding to the `ctime_ms` field.
     /// ctime is the last inode change time measured in integer milliseconds
     /// since the unix epoch.
     CTimeInMillisecondsField,
     i64,
-    "ctime_ms"
-);
+    "ctime_ms";
 
-define_field!(
     /// The field corresponding to the `ctime_us` field.
     /// ctime is the last inode change time measured in integer microseconds
     /// since the unix epoch.
     CTimeInMicrosecondsField,
     i64,
-    "ctime_us"
-);
+    "ctime_us";
 
-define_field!(
     /// The field corresponding to the `ctime_ns` field.
     /// ctime is the last inode change time measured in integer nanoseconds
     /// since the unix epoch.
     CTimeInNanosecondsField,
     i64,
-    "ctime_ns"
-);
+    "ctime_ns";
 
-define_field!(
     /// The field corresponding to the `mtime` field.
     /// mtime is the last modified time measured in integer seconds
     /// since the unix epoch.
     MTimeField,
     i64,
-    "mtime"
-);
+    "mtime";
 
-define_field!(
     /// The field corresponding to the `mtime_f` field.
     /// mtime is the last modified time measured in floating point seconds
     /// (including the fractional portion) since the unix epoch.
     MTimeAsFloatField,
     f32,
-    "mtime_f"
-);
+    "mtime_f";
 
-define_field!(
     /// The field corresponding to the `mtime_ms` field.
     /// mtime is the last modified time measured in integer milliseconds
     /// since the unix epoch.
     MTimeInMillisecondsField,
     i64,
-    "mtime_ms"
-);
+    "mtime_ms";
 
-define_field!(
     /// The field corresponding to the `mtime_us` field.
     /// mtime is the last modified time measured in integer microseconds
     /// since the unix epoch.
     MTimeInMicrosecondsField,
     i64,
-    "mtime_us"
-);
+    "mtime_us";
 
-define_field!(
     /// The field corresponding to the `mtime_ns` field.
     /// mtime is the last modified time measured in integer nanoseconds
     /// since the unix epoch.
     MTimeInNanosecondsField,
     i64,
-    "mtime_ns"
-);
+    "mtime_ns";
 
-define_field!(
     /// The field corresponding to the `atime` field.
     /// atime is the last access time measured in integer seconds
     /// since the unix epoch.
     ATimeField,
     i64,
-    "atime"
-);
+    "atime";
 
-define_field!(
     /// The field corresponding to the `atime_ms` field.
     /// atime is the last access time measured in integer milliseconds
     /// since the unix epoch.
     ATimeInMillisecondsField,
     i64,
-    "atime_ms"
-);
+    "atime_ms";
 
-define_field!(
     /// The field corresponding to the `atime_us` field.
     /// atime is the last access time measured in integer microseconds
     /// since the unix epoch.
     ATimeInMicrosecondsField,
     i64,
-    "atime_us"
-);
+    "atime_us";
 
-define_field!(
     /// The field corresponding to the `atime_ns` field.
     /// atime is the last access time measured in integer nanoseconds
     /// since the unix epoch.
     ATimeInNanosecondsField,
     i64,
-    "atime_ns"
-);
+    "atime_ns";
 
-define_field!(
     /// The field corresponding to the `size` field.
     /// This represents the size of the file in bytes.
     SizeField,
     u64,
-    "size"
-);
+    "size";
 
-define_field!(
     /// The field corresponding to the `mode` field.
     /// This encodes the full file type and permission bits.
     /// Note that most programs and users are more comfortable with
@@ -270,72 +311,56 @@ define_field!(
     /// determine just the type in a virtualized filesystem.
     ModeAndPermissionsField,
     u64,
-    "mode"
-);
+    "mode";
 
-define_field!(
     /// The field corresponding to the `uid` field.
     /// The uid field is the owning uid expressed as an integer.
     /// This field is not meaningful on Windows.
     OwnerUidField,
     u32,
-    "uid"
-);
+    "uid";
 
-define_field!(
     /// The field corresponding to the `gid` field.
     /// The gid field is the owning gid expressed as an integer.
     /// This field is not meaningful on Windows.
     OwnerGidField,
     u32,
-    "gid"
-);
+    "gid";
 
-define_field!(
     /// The field corresponding to the `ino` field.
     /// The ino field is the inode number expressed as an integer.
     /// This field is not meaningful on Windows.
     InodeNumberField,
     u64,
-    "ino"
-);
+    "ino";
 
-define_field!(
     /// The field corresponding to the `dev` field.
     /// The dev field is the device number expressed as an integer.
     /// This field is not meaningful on Windows.
     DeviceNumberField,
     u64,
-    "dev"
-);
+    "dev";
 
-define_field!(
     /// The field corresponding to the `nlink` field.
     /// The nlink field is the number of hard links to the file
     /// expressed as an integer.
     NumberOfLinksField,
     u64,
-    "nlink"
-);
+    "nlink";
 
-define_field!(
     /// The field corresponding to the `type` field.
     /// The type field encodes the type of the file.
     FileTypeField,
     FileType,
-    "type"
-);
+    "type";
 
-define_field!(
     /// The field corresponding to the `symlink_target` field.
     /// For files of type symlink this evaluates to the result
     /// of readlink(2) on the file.
     SymlinkTargetField,
     Option<String>,
-    "symlink_target"
-);
+    "symlink_target";
 
-define_field!(
     /// The field corresponding to the `new` field.
     /// The new field evaluates to true if a file is newer than
     /// the since generator criteria.
@@ -354,8 +379,8 @@ define_field!(
                          ExistsField instead")]
     NewField,
     bool,
-    "new"
-);
+    "new";
+}
 
 /// A macro to help define a type to hold file information from
 /// a query.
@@ -368,7 +393,6 @@ define_field!(
 /// list of field names:
 ///
 /// ```
-/// use serde::Deserialize;
 /// use watchman_client::prelude::*;
 ///
 /// query_result_type! {
@@ -379,16 +403,12 @@ define_field!(
 /// }
 /// ```
 ///
-/// The struct must consist of 2 or more fields; the macro subsystem
-/// won't allow for generating an appropriate type definition for a single
-/// field result.
+/// Each field type must be one of the field types provided by this crate,
+/// which supply the Watchman field name and the deserialization of the value.
+/// Watchman returns a bare value rather than an object when a query asks for
+/// a single field, so a one-field result needs [`NameOnly`] instead.
 ///
-/// If you need only a single field, look at [NameOnly](struct.NameOnly.html).
-///
-/// The field types must implement an undocumented trait that enables
-/// the automatic field naming and correct deserialization regardless
-/// of the field name in the struct.  As such, you should consider
-/// the set of fields to be limited to those provided by this crate.
+/// The expansion names `::serde`, so the calling crate must depend on `serde`.
 #[macro_export]
 macro_rules! query_result_type {(
     $struct_vis:vis struct $tyname:ident {
@@ -396,7 +416,7 @@ macro_rules! query_result_type {(
     }
     ) => (
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(::serde::Deserialize, Debug, Clone)]
 $struct_vis struct $tyname {
     $(
         #[serde(flatten)]
@@ -404,11 +424,11 @@ $struct_vis struct $tyname {
     )*
 }
 
-impl QueryFieldList for $tyname {
+impl $crate::fields::QueryFieldList for $tyname {
     fn field_list() -> Vec <&'static str> {
          vec![
         $(
-            <$field_ty>::field_name(),
+            <$field_ty as $crate::fields::QueryFieldName>::field_name(),
         )*
         ]
     }
@@ -418,8 +438,6 @@ impl QueryFieldList for $tyname {
 
 /// Use the `NameOnly` struct when your desired field list in your
 /// query results consist only of the name field.
-/// It is not possible to use the `query_result_type!` macro to define
-/// an appropriate type due to limitations in the Rust macro system.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(from = "PathBuf")]
 pub struct NameOnly {
@@ -448,39 +466,7 @@ mod tests {
     #[test]
     fn field_names_are_advertised_by_the_compatibility_profile() {
         let profile = include_str!("../../../docs/compatibility-profile.json");
-        let names = [
-            NameField::field_name(),
-            BytesNameField::field_name(),
-            ExistsField::field_name(),
-            CreatedClockField::field_name(),
-            ObservedClockField::field_name(),
-            ContentSha1HexField::field_name(),
-            CTimeField::field_name(),
-            CTimeAsFloatField::field_name(),
-            CTimeInMillisecondsField::field_name(),
-            CTimeInMicrosecondsField::field_name(),
-            CTimeInNanosecondsField::field_name(),
-            MTimeField::field_name(),
-            MTimeAsFloatField::field_name(),
-            MTimeInMillisecondsField::field_name(),
-            MTimeInMicrosecondsField::field_name(),
-            MTimeInNanosecondsField::field_name(),
-            ATimeField::field_name(),
-            ATimeInMillisecondsField::field_name(),
-            ATimeInMicrosecondsField::field_name(),
-            ATimeInNanosecondsField::field_name(),
-            SizeField::field_name(),
-            ModeAndPermissionsField::field_name(),
-            OwnerUidField::field_name(),
-            OwnerGidField::field_name(),
-            InodeNumberField::field_name(),
-            DeviceNumberField::field_name(),
-            NumberOfLinksField::field_name(),
-            FileTypeField::field_name(),
-            SymlinkTargetField::field_name(),
-            NewField::field_name(),
-        ];
-        for name in names {
+        for name in FIELD_NAMES {
             assert!(
                 profile.contains(&format!("\"field-{name}\"")),
                 "profile does not advertise field {name}"

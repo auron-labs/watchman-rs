@@ -8,7 +8,6 @@
 //! An in-process `ProtocolState` served over a Unix socket, for driving the
 //! typed client against the daemon's request handling without a process.
 
-use std::io::Write as _;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -16,7 +15,8 @@ use std::thread;
 
 use watchman::protocol::ProtocolState;
 
-/// Handle to a server started by [`spawn_state_server`].
+use super::write_envelope;
+
 pub struct StateServer(thread::JoinHandle<()>);
 
 impl StateServer {
@@ -43,28 +43,25 @@ pub fn spawn_shared_state_server(sock: &Path, state: Arc<Mutex<ProtocolState>>) 
     // Binding creates the socket file before the listen call, so binding in
     // the thread would let a client that sees the file get ECONNREFUSED.
     let listener = UnixListener::bind(sock).unwrap();
-    let sockname = sock.to_str().unwrap().to_owned();
     StateServer(thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         // A disconnect (or a malformed frame) ends the connection; the client
         // under test observes the failure.
         while let Ok(frame) = serde_bser::from_reader::<_, serde_bser::value::Value>(&mut stream) {
             // Decode the request the way the daemon does.
-            let mut request = watchman::protocol_value::from_bser_value(frame);
-            watchman::protocol_value::normalize_request_text(&mut request);
+            let mut request = watchman::wire_value::from_bser_response(frame, false);
+            watchman::wire_value::normalize_request_text(&mut request);
             let serde_json::Value::Array(request) = request else {
                 panic!("request must be an array: {request}");
             };
-            let envelopes = state.lock().unwrap().handle_request(&request, &sockname);
+            let envelopes = state.lock().unwrap().handle_request(&request);
             for envelope in envelopes {
-                let bytes = serde_bser::ser::serialize(Vec::new(), &envelope).unwrap();
-                stream.write_all(&bytes).unwrap();
+                write_envelope(&mut stream, &envelope);
             }
         }
     }))
 }
 
-/// Connects a typed client to `sock` and resolves `root` through it.
 pub async fn connect_and_resolve(
     sock: &Path,
     root: &Path,

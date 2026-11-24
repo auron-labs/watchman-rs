@@ -1,6 +1,8 @@
+use super::*;
+
 // Expected names and values come from the pinned query registries and
 // fieldlist.cpp renderers, indexed in docs/upstream-contract/queries.inventory.json.
-const QUERY_MATRIX_FIELDS: &[&str] = &[
+pub(crate) const QUERY_MATRIX_FIELDS: &[&str] = &[
     "name",
     "symlink_target",
     "exists",
@@ -33,7 +35,8 @@ const QUERY_MATRIX_FIELDS: &[&str] = &[
     "content.sha1hex",
 ];
 
-fn query_matrix_expressions() -> Vec<(&'static str, serde_json::Value, Vec<&'static str>)> {
+pub(crate) fn query_matrix_expressions() -> Vec<(&'static str, serde_json::Value, Vec<&'static str>)>
+{
     let all = vec![
         ".watchmanconfig",
         "empty.bin",
@@ -94,7 +97,7 @@ fn query_matrix_expressions() -> Vec<(&'static str, serde_json::Value, Vec<&'sta
 }
 
 #[test]
-fn query_matrix_covers_every_pinned_expression_and_field_name() {
+pub(crate) fn query_matrix_covers_every_pinned_expression_and_field_name() {
     let inventory: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../docs/upstream-contract/queries.inventory.json"
     ))
@@ -135,7 +138,7 @@ fn query_matrix_covers_every_pinned_expression_and_field_name() {
 }
 
 #[tokio::test]
-async fn rust_query_inventory_scenario_runs_without_an_oracle() {
+pub(crate) async fn rust_query_inventory_scenario_runs_without_an_oracle() {
     run_query_inventory_scenario(Implementation::Rust {
         bin: PathBuf::from(env!("CARGO_BIN_EXE_watchman")),
     })
@@ -146,7 +149,7 @@ async fn rust_query_inventory_scenario_runs_without_an_oracle() {
     clippy::cast_precision_loss,
     reason = "upstream renders integer timestamps as doubles"
 )]
-fn assert_query_matrix_field_values(file: &serde_json::Value, stat: &fs::Metadata) {
+pub(crate) fn assert_query_matrix_field_values(file: &serde_json::Value, stat: &fs::Metadata) {
     assert_eq!(file["name"], "sample.txt");
     assert_eq!(file["symlink_target"], serde_json::Value::Null);
     assert_eq!(file["type"], "f");
@@ -202,10 +205,12 @@ fn assert_query_matrix_field_values(file: &serde_json::Value, stat: &fs::Metadat
     }
 }
 
-async fn run_query_inventory_scenario(implementation: Implementation) -> serde_json::Value {
-    let paths = scenario_paths(&format!("query-inventory-{}", implementation.name()));
+pub(crate) async fn run_query_inventory_scenario(
+    implementation: Implementation,
+) -> serde_json::Value {
+    let paths = scenario_paths();
     fs::create_dir_all(paths.root.join("nested")).unwrap();
-    fs::write(paths.root.join(".watchmanconfig"), b"{}").unwrap();
+    write_watchmanconfig(&paths.root, b"{}");
     fs::write(paths.root.join("sample.txt"), b"abc").unwrap();
     fs::write(paths.root.join("empty.bin"), b"").unwrap();
     fs::write(paths.root.join("nested/other.rs"), b"rust").unwrap();
@@ -220,13 +225,8 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
         )
         .unwrap();
     let stat = fs::symlink_metadata(paths.root.join("sample.txt")).unwrap();
-    let mut daemon = spawn_daemon(&implementation, &paths);
-    wait_for_socket(&mut daemon, &paths.sock);
-    let client = Connector::new()
-        .unix_domain_socket(&paths.sock)
-        .connect()
-        .await
-        .unwrap();
+    let mut daemon = start_daemon(&implementation, &paths);
+    let client = connect_client(&implementation, &paths).await;
     let watch = request_json(&client, vec![json!("watch"), json!(paths.root)]).await;
     assert!(watch.get("watch").is_some(), "watch failed: {watch}");
     let mut observations = serde_json::Map::new();
@@ -244,7 +244,7 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
             "{name} returned the wrong files: {response}"
         );
         assert!(response.get("error").is_none(), "{name} failed: {response}");
-        observations.insert(name.to_string(), response["files"].clone());
+        observations.insert(name.to_string(), response);
     }
     let expression = json!(["name", "sample.txt", "wholename"]);
     let (hash_field, metadata_fields) = QUERY_MATRIX_FIELDS.split_last().unwrap();
@@ -321,5 +321,5 @@ async fn run_query_inventory_scenario(implementation: Implementation) -> serde_j
     request_json(&client, vec![json!("shutdown-server")]).await;
     drop(client);
     daemon.wait_for_shutdown();
-    json!({"expressions": observations, "checked_fields": QUERY_MATRIX_FIELDS})
+    json!({"expressions": observations})
 }

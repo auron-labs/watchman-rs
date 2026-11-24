@@ -39,19 +39,18 @@ class FrameDecoderTests(unittest.TestCase):
 
 
 class SocketTransparencyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_fragmented_request_and_response_are_forwarded_unchanged(self):
+    async def assert_forwarded_unchanged(self, request, response, request_chunks, response_chunks):
+        """Send fragmented bytes through the tap and expect identical bytes and one traced pair."""
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             upstream = base / "upstream.sock"
             proxy = base / "proxy.sock"
             trace_path = base / "trace.jsonl"
-            request = bser.dumps(["version", {}], version=1)
-            response = bser.dumps({"version": "fixture"}, version=1)
             received = bytearray()
 
             async def upstream_client(reader, writer):
                 received.extend(await reader.readexactly(len(request)))
-                for chunk in (response[:3], response[3:]):
+                for chunk in response_chunks:
                     writer.write(chunk)
                     await writer.drain()
                 writer.close()
@@ -66,7 +65,7 @@ class SocketTransparencyTests(unittest.IsolatedAsyncioTestCase):
             )
             try:
                 reader, writer = await asyncio.open_unix_connection(proxy)
-                for chunk in (request[:2], request[2:6], request[6:]):
+                for chunk in request_chunks:
                     writer.write(chunk)
                     await writer.drain()
                 forwarded = await reader.readexactly(len(response))
@@ -74,10 +73,12 @@ class SocketTransparencyTests(unittest.IsolatedAsyncioTestCase):
                 await writer.wait_closed()
                 self.assertEqual(bytes(received), request)
                 self.assertEqual(forwarded, response)
-                for _ in range(100):
-                    if trace_path.exists() and trace_path.read_text().count("\n") >= 1:
-                        break
-                    await asyncio.sleep(0.01)
+
+                async def traced():
+                    while not (trace_path.exists() and trace_path.read_text().count("\n") >= 1):
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(traced(), 5)
                 rows = [json.loads(line) for line in trace_path.read_text().splitlines()]
                 self.assertEqual(rows[0]["command"], ["version", {}])
                 self.assertEqual(rows[0]["response"]["version"], "fixture")
@@ -87,53 +88,17 @@ class SocketTransparencyTests(unittest.IsolatedAsyncioTestCase):
                 await proxy_server.wait_closed()
                 await upstream_server.wait_closed()
 
-    async def test_fragmented_json_request_and_response_are_forwarded_unchanged(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            upstream = base / "upstream.sock"
-            proxy = base / "proxy.sock"
-            trace_path = base / "trace.jsonl"
-            request = b'["version",{}]\n'
-            response = b'{"version":"fixture"}\n'
-            received = bytearray()
+    async def test_fragmented_bser_is_forwarded_unchanged(self):
+        request = bser.dumps(["version", {}], version=1)
+        response = bser.dumps({"version": "fixture"}, version=1)
+        await self.assert_forwarded_unchanged(
+            request, response, (request[:2], request[2:6], request[6:]), (response[:3], response[3:]))
 
-            async def upstream_client(reader, writer):
-                received.extend(await reader.readuntil(b"\n"))
-                for chunk in (response[:5], response[5:]):
-                    writer.write(chunk)
-                    await writer.drain()
-                writer.close()
-                await writer.wait_closed()
-
-            upstream_server = await asyncio.start_unix_server(upstream_client, path=upstream)
-            proxy_server = await asyncio.start_unix_server(
-                lambda reader, writer: trace_socket.handle_connection(
-                    reader, writer, str(upstream), trace_path
-                ),
-                path=proxy,
-            )
-            try:
-                reader, writer = await asyncio.open_unix_connection(proxy)
-                for chunk in (request[:2], request[2:8], request[8:]):
-                    writer.write(chunk)
-                    await writer.drain()
-                forwarded = await reader.readuntil(b"\n")
-                writer.close()
-                await writer.wait_closed()
-                self.assertEqual(bytes(received), request)
-                self.assertEqual(forwarded, response)
-                for _ in range(100):
-                    if trace_path.exists() and trace_path.read_text().count("\n") >= 1:
-                        break
-                    await asyncio.sleep(0.01)
-                rows = [json.loads(line) for line in trace_path.read_text().splitlines()]
-                self.assertEqual(rows[0]["command"], ["version", {}])
-                self.assertEqual(rows[0]["response"]["version"], "fixture")
-            finally:
-                proxy_server.close()
-                upstream_server.close()
-                await proxy_server.wait_closed()
-                await upstream_server.wait_closed()
+    async def test_fragmented_json_is_forwarded_unchanged(self):
+        request = b'["version",{}]\n'
+        response = b'{"version":"fixture"}\n'
+        await self.assert_forwarded_unchanged(
+            request, response, (request[:2], request[2:8], request[8:]), (response[:5], response[5:]))
 
 
 if __name__ == "__main__":

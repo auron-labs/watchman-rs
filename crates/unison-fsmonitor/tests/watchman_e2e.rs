@@ -9,11 +9,11 @@ use tokio::time::timeout;
 mod common;
 
 use common::{
-    DaemonFixture, Helper, exercise_file_and_missing_routes, exercise_mutations, helper_command,
-    stop,
+    DaemonFixture, Helper, arg, exercise_file_and_missing_routes, exercise_mutations,
+    helper_command,
 };
-use unison_fsmonitor::watchman_backend::WatchmanBackend;
-use unison_fsmonitor::{Backend, BackendEvent, BackendLimits, WatchRequest};
+use unison_fsmonitor::backend::{Backend, BackendEvent, BackendWatch, TaggedBackendEvent};
+use unison_fsmonitor::watchman_backend::{RecoveryLimits, WatchmanBackend};
 use watchman_client::Connector;
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -24,33 +24,21 @@ fn watchman_helper(fixture: &DaemonFixture) -> Helper {
     Helper::start(command)
 }
 
-async fn connect_backend(fixture: &DaemonFixture, limits: BackendLimits) -> WatchmanBackend {
+async fn connect_backend(fixture: &DaemonFixture, limits: RecoveryLimits) -> WatchmanBackend {
     WatchmanBackend::connect(Connector::new().unix_domain_socket(&fixture.socket), limits)
         .await
         .expect("connect Watchman backend")
 }
 
-async fn watch(
-    backend: &mut WatchmanBackend,
-    logical_id: u64,
-    path: PathBuf,
-) -> unison_fsmonitor::BackendWatch {
-    backend
-        .watch(WatchRequest {
-            logical_id,
-            generation: 1,
-            path,
-        })
-        .await
-        .expect("register logical watch")
+async fn watch(backend: &mut WatchmanBackend, path: PathBuf) -> BackendWatch {
+    backend.watch(path).await.expect("register watch")
 }
 
-/// Wait for the first backend event satisfying `wanted`.
 async fn next_matching(
     backend: &mut WatchmanBackend,
     operation: &str,
-    wanted: impl Fn(&unison_fsmonitor::TaggedBackendEvent) -> bool,
-) -> unison_fsmonitor::TaggedBackendEvent {
+    wanted: impl Fn(&TaggedBackendEvent) -> bool,
+) -> TaggedBackendEvent {
     loop {
         let event = timeout(EVENT_TIMEOUT, backend.next_event())
             .await
@@ -62,14 +50,14 @@ async fn next_matching(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn watchman_backend_recovers_after_a_daemon_restart() {
     let fixture = DaemonFixture::new();
     let mut daemon = fixture.start_daemon().await;
     let mut helper = watchman_helper(&fixture);
 
     helper
-        .send(&format!("START replica {} .\n", fixture.root.display()))
+        .send(&format!("START replica {} .\n", arg(&fixture.root)))
         .await;
     helper.expect("OK", "initial watch acknowledgement").await;
     std::fs::write(fixture.root.join("changed.txt"), b"changed").expect("write changed file");
@@ -78,8 +66,7 @@ async fn watchman_backend_recovers_after_a_daemon_restart() {
         .drain_through("replica", &["changed.txt"], "change before restart")
         .await;
 
-    stop(&mut daemon).await;
-    let _ignored = std::fs::remove_file(&fixture.socket);
+    fixture.stop_daemon(&mut daemon).await;
     daemon = fixture.start_daemon().await;
     helper.send("WAIT replica\n").await;
     helper
@@ -89,18 +76,18 @@ async fn watchman_backend_recovers_after_a_daemon_restart() {
     helper.expect("RECURSIVE ", "recovery root rescan").await;
     helper.expect("DONE", "recovery drain completion").await;
     helper.finish().await.assert_success();
-    stop(&mut daemon).await;
+    fixture.stop_daemon(&mut daemon).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn watchman_backend_recovers_when_nested_watch_path_is_deleted() {
     let fixture = DaemonFixture::new();
     let nested = fixture.root.join("nested/tree");
     std::fs::create_dir_all(&nested).expect("create nested watch path");
     let mut daemon = fixture.start_daemon().await;
-    let mut backend = connect_backend(&fixture, BackendLimits::default()).await;
-    watch(&mut backend, 1, fixture.root.clone()).await;
-    let nested_watch = watch(&mut backend, 2, nested.clone()).await;
+    let mut backend = connect_backend(&fixture, RecoveryLimits::default()).await;
+    watch(&mut backend, fixture.root.clone()).await;
+    let nested_watch = watch(&mut backend, nested.clone()).await;
 
     let marker = nested.join("before-delete-marker.txt");
     std::fs::write(&marker, b"marker").expect("write pre-delete marker");
@@ -111,8 +98,7 @@ async fn watchman_backend_recovers_when_nested_watch_path_is_deleted() {
     .await;
 
     std::fs::remove_dir_all(&nested).expect("delete nested watch path");
-    stop(&mut daemon).await;
-    let _ignored = std::fs::remove_file(&fixture.socket);
+    fixture.stop_daemon(&mut daemon).await;
     daemon = fixture.start_daemon().await;
 
     let recovered = next_matching(&mut backend, "Watchman recovery", |event| {
@@ -138,49 +124,47 @@ async fn watchman_backend_recovers_when_nested_watch_path_is_deleted() {
         .shutdown()
         .await
         .expect("shutdown recovered backend");
-    stop(&mut daemon).await;
+    fixture.stop_daemon(&mut daemon).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watchman_backend_reports_error_after_recovery_is_exhausted() {
+/// Recovery runs while the helper keeps serving stdin, and ends the session
+/// with a protocol error once the default schedule is exhausted.
+#[tokio::test]
+async fn stdin_is_served_while_watchman_recovery_is_pending() {
     let fixture = DaemonFixture::new();
     let mut daemon = fixture.start_daemon().await;
     let mut helper = watchman_helper(&fixture);
 
     helper
-        .send(&format!("START replica {} .\n", fixture.root.display()))
+        .send(&format!("START replica {} .\n", arg(&fixture.root)))
         .await;
     helper.expect("OK", "initial watch acknowledgement").await;
-    stop(&mut daemon).await;
-    let _ignored = std::fs::remove_file(&fixture.socket);
-    helper.send("WAIT replica\n").await;
+    fixture.stop_daemon(&mut daemon).await;
+    // The default schedule sleeps 2.6s in total, so recovery is still pending.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    helper.send("VERSION 1\n").await;
+    helper.expect("VERSION 1", "reply during recovery").await;
     helper
         .expect("ERROR backend%20error", "fatal recovery error")
         .await;
-    let finished = helper.finish().await;
-    assert!(
-        !finished.status.success(),
-        "helper unexpectedly succeeded after exhausted recovery"
-    );
+    assert!(!helper.finish().await.status.success());
 }
 
 /// The injected schedule bounds recovery: one immediate attempt against a
 /// stopped daemon ends in a terminal failure instead of waiting out the
 /// default back-off.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn watchman_backend_exhausts_its_injected_recovery_schedule() {
     let fixture = DaemonFixture::new();
     let mut daemon = fixture.start_daemon().await;
-    let limits = BackendLimits {
-        recovery_delays: vec![Duration::ZERO],
-        recovery_connect_timeout: Duration::from_millis(50),
-        ..BackendLimits::default()
+    let limits = RecoveryLimits {
+        delays: vec![Duration::ZERO],
+        ..RecoveryLimits::default()
     };
     let mut backend = connect_backend(&fixture, limits).await;
-    watch(&mut backend, 1, fixture.root.clone()).await;
+    watch(&mut backend, fixture.root.clone()).await;
 
-    stop(&mut daemon).await;
-    let _ignored = std::fs::remove_file(&fixture.socket);
+    fixture.stop_daemon(&mut daemon).await;
     // The initial subscription batch precedes the terminal failure.
     let failure = timeout(Duration::from_secs(5), async {
         next_matching(&mut backend, "terminal failure", |event| {
@@ -193,14 +177,14 @@ async fn watchman_backend_exhausts_its_injected_recovery_schedule() {
     assert_eq!(failure.watch, None);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_changes() {
     let fixture = DaemonFixture::new();
     let mut daemon = fixture.start_daemon().await;
     let mut helper = watchman_helper(&fixture);
 
     helper
-        .send(&format!("START replica {} .\n", fixture.root.display()))
+        .send(&format!("START replica {} .\n", arg(&fixture.root)))
         .await;
     helper.expect("OK", "directory acknowledgement").await;
     // A fresh Watchman subscription may include the fixture's root marker.
@@ -215,10 +199,10 @@ async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_ch
 
     helper.send("RESET replica\n").await;
     helper.finish().await.assert_success();
-    stop(&mut daemon).await;
+    fixture.stop_daemon(&mut daemon).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
     use std::os::unix::fs::symlink;
 
@@ -236,7 +220,7 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
     helper
         .send(&format!(
             "START link {} .\nLINK linked\nDONE\n",
-            fixture.root.display()
+            arg(&fixture.root)
         ))
         .await;
     helper.expect("OK", "link start acknowledgement").await;
@@ -265,5 +249,5 @@ async fn watchman_backend_covers_file_missing_and_followed_link_routes() {
         .await;
     helper.send("RESET file\nRESET missing\nRESET link\n").await;
     helper.finish().await.assert_success();
-    stop(&mut daemon).await;
+    fixture.stop_daemon(&mut daemon).await;
 }

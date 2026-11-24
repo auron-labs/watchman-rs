@@ -1,6 +1,4 @@
-//! Process-level fixtures shared by the unison-fsmonitor test suites. Tests
-//! that mutate process environment (`WATCHMAN_SOCK`, `PATH`) run serialized
-//! via `--test-threads=1`.
+//! Process-level fixtures shared by the unison-fsmonitor test suites.
 // Every test target compiles this module but uses only part of it.
 #![allow(dead_code)]
 
@@ -9,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -26,21 +25,6 @@ const SOCKET_PATH_BUDGET: usize = 100;
 
 pub type StdoutLines = Lines<BufReader<ChildStdout>>;
 
-/// A temporary directory and its canonical path. Backend events and routes
-/// share one path namespace only when TMPDIR is not a symlinked spelling
-/// (e.g. macOS /var -> /private/var).
-pub fn temporary_root() -> (TempDir, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("ufm-")
-        .tempdir()
-        .expect("create temporary root");
-    let root = dir.path().canonicalize().expect("canonicalize temp root");
-    (dir, root)
-}
-
-/// The profile directory (`target/debug`) holding this test executable and the
-/// workspace binaries. Derived from the executable so a relocated
-/// `CARGO_TARGET_DIR` or `--target` build resolves the same way.
 /// The Cargo profile directory (`target/debug`) that holds built binaries.
 /// Test executables live in `<profile>/deps/`, or in
 /// `<profile>/build/<package>/<hash>/out/` under Cargo's newer build-dir layout.
@@ -80,27 +64,22 @@ pub fn workspace_tempdir() -> TempDir {
         .expect("create workspace fixture directory")
 }
 
-/// Create a directory carrying the `.watchmanconfig` root marker and return
-/// its canonical path.
-pub fn marked_dir(path: &Path) -> PathBuf {
-    std::fs::create_dir_all(path).expect("create marked directory");
-    std::fs::write(path.join(".watchmanconfig"), "{}\n").expect("write root marker");
-    path.canonicalize().expect("canonicalize marked directory")
+/// A V1 protocol argument naming `path`.
+pub fn arg(path: &Path) -> String {
+    utf8_percent_encode(path.to_str().expect("UTF-8 path"), NON_ALPHANUMERIC).to_string()
 }
 
-/// A helper process command with the protocol pipes wired up and the given
-/// `UNISON_FSMONITOR_BACKEND`.
 pub fn helper_command(backend: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_unison-fsmonitor"));
     command
         .env("UNISON_FSMONITOR_BACKEND", backend)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     command
 }
 
-/// Run the helper to completion on `input` with extra environment.
 pub async fn run_helper(backend: &str, input: &[u8], env: &[(&str, &str)]) -> Output {
     let mut command = helper_command(backend);
     command.envs(env.iter().copied());
@@ -108,10 +87,12 @@ pub async fn run_helper(backend: &str, input: &[u8], env: &[(&str, &str)]) -> Ou
     let mut stdin = child.stdin.take().expect("child stdin");
     stdin.write_all(input).await.expect("write protocol input");
     drop(stdin);
-    child.wait_with_output().await.expect("wait helper")
+    timeout(RESPONSE_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("helper did not exit")
+        .expect("wait helper")
 }
 
-/// The helper's exit status and everything it printed.
 pub struct Finished {
     pub status: ExitStatus,
     pub stdout: Vec<String>,
@@ -124,7 +105,6 @@ impl Finished {
     }
 }
 
-/// A running helper process driven line by line.
 pub struct Helper {
     child: Child,
     stdin: ChildStdin,
@@ -193,7 +173,6 @@ impl Helper {
         }
     }
 
-    /// Close stdin, then collect the remaining output and exit status.
     pub async fn finish(self) -> Finished {
         let Self {
             child,
@@ -222,7 +201,8 @@ impl Helper {
 /// whole replica (empty path).
 fn reports_path_or_ancestor(line: &str, expected: &str) -> bool {
     line.strip_prefix("RECURSIVE ").is_some_and(|value| {
-        let value = Path::new(value);
+        let value = percent_decode_str(value).decode_utf8_lossy();
+        let value = Path::new(value.as_ref());
         value.as_os_str().is_empty() || Path::new(expected).starts_with(value)
     })
 }
@@ -270,7 +250,7 @@ pub async fn exercise_file_and_missing_routes(helper: &mut Helper, root: &Path) 
     let watched = root.join("watched.txt");
     std::fs::write(&watched, b"before").expect("create watched file");
     helper
-        .send(&format!("START file {} watched.txt\n", root.display()))
+        .send(&format!("START file {} watched.txt\n", arg(root)))
         .await;
     helper.expect("OK", "file-root acknowledgement").await;
     std::fs::write(&watched, b"after").expect("modify watched file");
@@ -281,7 +261,7 @@ pub async fn exercise_file_and_missing_routes(helper: &mut Helper, root: &Path) 
     helper
         .send(&format!(
             "START missing {} nested/appearing.txt\n",
-            root.display()
+            arg(root)
         ))
         .await;
     helper.expect("OK", "missing-path acknowledgement").await;
@@ -308,12 +288,12 @@ pub fn watchman_binary() -> PathBuf {
     binary
 }
 
+/// Kill a child process and reap it.
 pub async fn stop(child: &mut Child) {
     let _ignored = child.kill().await;
     let _ignored = child.wait().await;
 }
 
-/// Put a fixture's `bin/` first on PATH for a child process.
 pub fn prepend_path(directory: &Path) -> OsString {
     let mut paths = vec![directory.to_path_buf()];
     paths.extend(std::env::split_paths(
@@ -340,7 +320,7 @@ impl DaemonFixture {
     pub fn new() -> Self {
         let dir = workspace_tempdir();
         let base = dir.path().to_path_buf();
-        let root = marked_dir(&base.join("root"));
+        let root = test_support::marked_dir(&base.join("root"));
         // The daemon creates and marks the runtime directory itself;
         // precreating it would be rejected by its runtime-dir guard.
         let socket = base.join("runtime").join("watchman.sock");
@@ -378,16 +358,29 @@ impl DaemonFixture {
             .kill_on_drop(true)
             .spawn()
             .expect("start daemon");
-        for _ in 0..100 {
-            if tokio::net::UnixStream::connect(&self.socket).await.is_ok() {
-                return child;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let socket = self.socket.clone();
+        let accepting = tokio::task::spawn_blocking(move || {
+            test_support::poll_until(Duration::from_secs(10), || {
+                std::os::unix::net::UnixStream::connect(&socket).is_ok()
+            })
+        })
+        .await
+        .expect("socket poll should not panic");
+        if accepting {
+            return child;
         }
         stop(&mut child).await;
         panic!(
             "daemon did not accept connections; log: {}",
             std::fs::read_to_string(&self.log).unwrap_or_default()
         );
+    }
+
+    /// Stop a daemon started by [`DaemonFixture::start_daemon`]. A killed
+    /// daemon leaves its socket file behind, which would make a restart
+    /// look reachable.
+    pub async fn stop_daemon(&self, daemon: &mut Child) {
+        stop(daemon).await;
+        let _ignored = std::fs::remove_file(&self.socket);
     }
 }

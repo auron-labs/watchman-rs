@@ -15,28 +15,17 @@ use watchman::expr::{Expr, NameTerm};
 use watchman::fields::NameOnly;
 use watchman::pdu::QueryRequestCommon;
 use watchman::protocol::ProtocolState;
-use watchman::{CanonicalPath, Connector};
 
 mod common;
 
 #[tokio::test]
 async fn typed_client_observes_live_watcher_backed_watch_flow() {
-    let dir = common::temp_dir();
-    let root = common::subdir(&dir, "root");
-    fs::write(root.join(".watchmanconfig"), b"{}\n").unwrap();
+    let dir = common::tempdir();
+    let root = common::marked_dir(&dir.path().join("root"));
 
     let sock = dir.path().join("sock");
-    let _server = common::spawn_state_server(&sock, ProtocolState::default());
-
-    let client = Connector::new()
-        .unix_domain_socket(&sock)
-        .connect()
-        .await
-        .unwrap();
-    let resolved = client
-        .resolve_root(CanonicalPath::canonicalize(&root).unwrap())
-        .await
-        .unwrap();
+    let server = common::spawn_state_server(&sock, ProtocolState::default());
+    let (client, resolved) = common::connect_and_resolve(&sock, &root).await;
     assert_eq!(resolved.watcher(), common::PLATFORM_WATCHER);
 
     fs::write(root.join("typed-live.txt"), b"first").unwrap();
@@ -44,6 +33,9 @@ async fn typed_client_observes_live_watcher_backed_watch_flow() {
 
     let watch_list = client.watch_list().await.unwrap();
     assert!(watch_list.roots.contains(&root));
+
+    drop(client);
+    server.finished().await;
 }
 
 async fn wait_for_query_name(

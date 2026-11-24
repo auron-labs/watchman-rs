@@ -6,12 +6,13 @@
  */
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::atomic_file::write_file_atomically;
 use crate::root::RootRegistry;
 use crate::trigger::TriggerRegistry;
 
@@ -33,6 +34,11 @@ impl Default for RestoreReport {
 }
 
 impl RestoreReport {
+    /// Records a skipped trigger, which does not stop later saves.
+    fn warn(&mut self, warning: String) {
+        self.warnings.push(warning);
+    }
+
     fn prevent_persisting(&mut self, warning: String) {
         self.warnings.push(warning);
         self.can_persist = false;
@@ -40,19 +46,19 @@ impl RestoreReport {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct PersistedState {
-    pub version: String,
-    pub watched: Vec<PersistedRoot>,
+struct PersistedState {
+    version: String,
+    watched: Vec<PersistedRoot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct PersistedRoot {
-    pub path: PathBuf,
+struct PersistedRoot {
+    path: PathBuf,
     #[serde(default)]
-    pub triggers: Vec<Value>,
+    triggers: Vec<Value>,
 }
 
-pub fn snapshot(roots: &RootRegistry, triggers: &TriggerRegistry) -> PersistedState {
+fn snapshot(roots: &RootRegistry, triggers: &TriggerRegistry) -> PersistedState {
     let watched = roots
         .list_roots()
         .into_iter()
@@ -82,21 +88,6 @@ pub fn save_statefile(
         fs::create_dir_all(parent)?;
     }
     write_file_atomically(statefile, &data)
-}
-
-/// Replaces `path` so readers see either the old or the new contents, never a
-/// partial write. The temporary file lives beside `path` so the final rename
-/// stays on one filesystem; it is removed if any step fails.
-pub(crate) fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.write_all(contents)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|err| err.error)?;
-    Ok(())
 }
 
 pub fn restore_statefile(
@@ -161,9 +152,14 @@ pub fn restore_statefile(
         }
 
         for trigger in root.triggers {
+            let name = trigger
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if let Err(err) = triggers.register(restored.canonical_path(), trigger) {
-                report.prevent_persisting(format!(
-                    "failed to restore trigger for {}: {}",
+                report.warn(format!(
+                    "failed to restore trigger {} for {}: {}",
+                    name.as_deref().unwrap_or("<unnamed>"),
                     restored.canonical_path().display(),
                     err
                 ));
@@ -172,35 +168,4 @@ pub fn restore_statefile(
     }
 
     Ok(report)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn atomic_write_replaces_contents_and_leaves_no_temporary_file() {
-        let dir = crate::test_support::tempdir();
-        let target = dir.path().join("state.json");
-
-        write_file_atomically(&target, b"first").unwrap();
-        write_file_atomically(&target, b"second").unwrap();
-
-        assert_eq!(fs::read(&target).unwrap(), b"second");
-        let entries: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(entries, vec![target]);
-    }
-
-    #[test]
-    fn atomic_write_fails_without_creating_a_missing_directory() {
-        let dir = crate::test_support::tempdir();
-        let target = dir.path().join("missing").join("state.json");
-
-        let err = write_file_atomically(&target, b"data").unwrap_err();
-
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
 }

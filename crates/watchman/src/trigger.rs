@@ -5,21 +5,20 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use serde_json::Value;
+use watchman_client::pdu::{TRIGGER_STDIN_DEV_NULL, TRIGGER_STDIN_NAME_PER_LINE};
 
-use crate::view::InMemoryView;
-use crate::watcher::WatcherOutcome;
-
-const STDIN_NULL: &str = "/dev/null";
-const STDIN_NAME_PER_LINE: &str = "NAME_PER_LINE";
+use crate::query::QueryTarget;
+use crate::root::RootRegistry;
+use crate::wire_value::path_to_bytes;
 
 type TriggerStdinWriter = JoinHandle<io::Result<()>>;
 type SpawnedTrigger = (Child, Option<TriggerStdinWriter>);
@@ -30,11 +29,187 @@ enum TriggerRunOutcome {
     Deferred,
 }
 
+/// What a trigger writes to its stdin.
+#[derive(Clone, Debug)]
+enum TriggerStdin {
+    Null,
+    NamePerLine,
+    /// A JSON array of the listed query fields for every changed file.
+    Fields(Vec<Value>),
+}
+
+/// A `>path` or `>>path` redirect of a trigger's stdout or stderr.
+#[derive(Clone, Debug)]
+struct Redirect {
+    append: bool,
+    path: PathBuf,
+}
+
+/// A trigger as registered, validated once. `raw` is the definition as the
+/// client sent it, which `trigger-list` and the statefile return unchanged.
+#[derive(Clone, Debug)]
+struct TriggerDefinition {
+    raw: Value,
+    name: String,
+    program: String,
+    args: Vec<String>,
+    append_files: bool,
+    stdin: TriggerStdin,
+    stdout: Option<Redirect>,
+    stderr: Option<Redirect>,
+    max_files_stdin: Option<usize>,
+    chdir: Option<PathBuf>,
+    /// Passed to the trigger's queries as the client wrote it.
+    relative_root_value: Option<Value>,
+    relative_root: Option<PathBuf>,
+    expression: Option<Value>,
+}
+
+impl TriggerDefinition {
+    fn parse(raw: Value) -> Result<Self, String> {
+        let Some(object) = raw.as_object() else {
+            return Err("invalid or missing name".to_string());
+        };
+        let Some(name) = object.get("name").and_then(Value::as_str) else {
+            return Err("invalid or missing name".to_string());
+        };
+
+        let command = object
+            .get("command")
+            .and_then(Value::as_array)
+            .filter(|command| !command.is_empty())
+            .and_then(|command| {
+                command
+                    .iter()
+                    .map(|entry| entry.as_str().map(ToOwned::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| "invalid command array".to_string())?;
+        let (program, args) = command
+            .split_first()
+            .ok_or_else(|| "invalid command array".to_string())?;
+
+        let stdin = match object.get("stdin") {
+            None => TriggerStdin::Null,
+            Some(Value::String(value)) if value == TRIGGER_STDIN_DEV_NULL => TriggerStdin::Null,
+            Some(Value::String(value)) if value == TRIGGER_STDIN_NAME_PER_LINE => {
+                TriggerStdin::NamePerLine
+            }
+            Some(Value::String(value)) => return Err(format!("invalid stdin value {value}")),
+            Some(Value::Array(fields)) => TriggerStdin::Fields(fields.clone()),
+            Some(_) => return Err("invalid value for stdin".to_string()),
+        };
+
+        let max_files_stdin = parse_max_files_stdin(object.get("max_files_stdin"))?;
+        let relative_root_value = object.get("relative_root").cloned();
+        let relative_root = crate::query::parse_relative_root(relative_root_value.as_ref())?;
+        Ok(Self {
+            name: name.to_string(),
+            program: program.clone(),
+            args: args.to_vec(),
+            append_files: object
+                .get("append_files")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            stdin,
+            max_files_stdin,
+            stdout: parse_redirect(object.get("stdout"), "stdout")?,
+            stderr: parse_redirect(object.get("stderr"), "stderr")?,
+            chdir: match object.get("chdir") {
+                None => None,
+                Some(Value::String(chdir)) => Some(PathBuf::from(chdir)),
+                Some(_) => return Err("trigger chdir must be a string".to_string()),
+            },
+            relative_root,
+            relative_root_value,
+            expression: object.get("expression").cloned(),
+            raw,
+        })
+    }
+
+    /// The directory the trigger's files and working directory are relative to.
+    fn base_dir(&self, root: &Path) -> PathBuf {
+        match &self.relative_root {
+            Some(relative_root) => root.join(relative_root),
+            None => root.to_path_buf(),
+        }
+    }
+
+    fn working_dir(&self, root: &Path) -> PathBuf {
+        let base_dir = self.base_dir(root);
+        match &self.chdir {
+            Some(chdir) if chdir.is_absolute() => chdir.clone(),
+            Some(chdir) => base_dir.join(chdir),
+            None => base_dir,
+        }
+    }
+
+    fn query(&self, since: Option<&str>, fields: Vec<Value>) -> Value {
+        let mut query = serde_json::Map::new();
+        query.insert("fields".to_string(), Value::Array(fields));
+        if let Some(since) = since {
+            query.insert("since".to_string(), Value::String(since.to_string()));
+        }
+        if let Some(relative_root) = &self.relative_root_value {
+            query.insert("relative_root".to_string(), relative_root.clone());
+        }
+        if let Some(expression) = &self.expression {
+            query.insert("expression".to_string(), expression.clone());
+        }
+        Value::Object(query)
+    }
+}
+
+fn parse_redirect(value: Option<&Value>, label: &str) -> Result<Option<Redirect>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let text = value.as_str().unwrap_or_default();
+    let redirect = if let Some(path) = text.strip_prefix(">>") {
+        Redirect {
+            append: true,
+            path: PathBuf::from(path),
+        }
+    } else if let Some(path) = text.strip_prefix('>') {
+        Redirect {
+            append: false,
+            path: PathBuf::from(path),
+        }
+    } else {
+        return Err(format!(
+            "{label}: must be prefixed with either > or >>, got {text}"
+        ));
+    };
+    Ok(Some(redirect))
+}
+
+/// How many files a trigger passes on stdin; `None` means all of them.
+fn parse_max_files_stdin(value: Option<&Value>) -> Result<Option<usize>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(max) = value.as_i64() else {
+        return Err("max_files_stdin must be an integer".to_string());
+    };
+    if max < 0 {
+        return Err("max_files_stdin must be >= 0".to_string());
+    }
+    Ok(usize::try_from(max).ok().filter(|&max| max > 0))
+}
+
 #[derive(Debug)]
 struct TriggerEntry {
-    definition: Value,
+    definition: TriggerDefinition,
     since: Option<String>,
     running: Option<RunningTrigger>,
+}
+
+impl Drop for TriggerEntry {
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.reap_in_background();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -49,11 +224,39 @@ struct PendingTriggerWork {
     deferred_until_watcher_outcome: bool,
 }
 
+impl PendingTriggerWork {
+    fn mark(&mut self, deferred_until_watcher_outcome: bool) {
+        self.dirty = true;
+        self.deferred_until_watcher_outcome = deferred_until_watcher_outcome;
+    }
+}
+
 #[derive(Debug)]
 struct RunningTrigger {
     child: Child,
     stdin_writer: Option<TriggerStdinWriter>,
     previous_since: Option<String>,
+}
+
+impl RunningTrigger {
+    /// Waits for a trigger that was replaced or removed while running, so its
+    /// exit status is collected instead of leaving a zombie process.
+    fn reap_in_background(self) {
+        let Self {
+            mut child,
+            stdin_writer,
+            ..
+        } = self;
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            if let Some(writer) = stdin_writer {
+                let _ = writer.join();
+            }
+        });
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,19 +282,14 @@ impl TriggerRegistry {
         root: &Path,
         trigger: Value,
     ) -> Result<(String, TriggerDisposition), String> {
-        validate_trigger_definition(&trigger)?;
-        let Some(name) = trigger
-            .as_object()
-            .and_then(|obj| obj.get("name"))
-            .and_then(|value| value.as_str())
-        else {
-            return Err("invalid or missing name".to_string());
-        };
-        let name = name.to_string();
+        let definition = TriggerDefinition::parse(trigger)?;
+        let name = definition.name.clone();
 
         let triggers = self.roots.entry(root.to_path_buf()).or_default();
         let disposition = match triggers.get(&name) {
-            Some(existing) if existing.definition == trigger => TriggerDisposition::AlreadyDefined,
+            Some(existing) if existing.definition.raw == definition.raw => {
+                TriggerDisposition::AlreadyDefined
+            }
             Some(_) => TriggerDisposition::Replaced,
             None => TriggerDisposition::Created,
         };
@@ -99,68 +297,34 @@ impl TriggerRegistry {
             triggers.insert(
                 name.clone(),
                 TriggerEntry {
-                    definition: trigger,
+                    definition,
                     since: None,
                     running: None,
                 },
             );
-            let pending = self.pending.entry(root.to_path_buf()).or_default();
-            pending.dirty = true;
-            pending.deferred_until_watcher_outcome = false;
+            self.mark_pending(root, false);
         }
         Ok((name, disposition))
     }
 
-    pub fn execute_matching(
+    fn mark_pending(&mut self, root: &Path, deferred_until_watcher_outcome: bool) {
+        self.pending
+            .entry(root.to_path_buf())
+            .or_default()
+            .mark(deferred_until_watcher_outcome);
+    }
+
+    /// Marks `root`'s triggers as having changes to run on.
+    pub fn mark_dirty(&mut self, root: &Path) {
+        self.mark_pending(root, false);
+    }
+
+    pub fn execute_pending(
         &mut self,
         root: &Path,
-        view: &Arc<InMemoryView>,
+        socket: Option<&OsStr>,
+        view: QueryTarget<'_>,
     ) -> Result<(), String> {
-        let Some(triggers) = self.roots.get_mut(root) else {
-            return Ok(());
-        };
-
-        for entry in triggers.values_mut() {
-            if reap_finished_trigger(root, entry)? {
-                let pending = self.pending.entry(root.to_path_buf()).or_default();
-                pending.dirty = true;
-                pending.deferred_until_watcher_outcome = true;
-                continue;
-            }
-            if entry.running.is_some() {
-                continue;
-            }
-            if run_trigger(root, view, entry)? == TriggerRunOutcome::Deferred {
-                let pending = self.pending.entry(root.to_path_buf()).or_default();
-                pending.dirty = true;
-                pending.deferred_until_watcher_outcome = true;
-            }
-        }
-
-        Ok(())
-    }
-
-    pub fn record_watcher_outcome(&mut self, root: &Path, outcome: &WatcherOutcome) {
-        match outcome {
-            WatcherOutcome::CancelRoot => {
-                self.pending.remove(root);
-            }
-            WatcherOutcome::DesyncedRecrawl { .. } => {
-                let pending = self.pending.entry(root.to_path_buf()).or_default();
-                pending.dirty = true;
-                pending.deferred_until_watcher_outcome = false;
-            }
-            WatcherOutcome::ApplyEvents(changes) => {
-                if !changes.is_empty() {
-                    let pending = self.pending.entry(root.to_path_buf()).or_default();
-                    pending.dirty = true;
-                    pending.deferred_until_watcher_outcome = false;
-                }
-            }
-        }
-    }
-
-    pub fn execute_pending(&mut self, root: &Path, view: &Arc<InMemoryView>) -> Result<(), String> {
         let Some(triggers) = self.roots.get_mut(root) else {
             self.pending.remove(root);
             return Ok(());
@@ -177,19 +341,33 @@ impl TriggerRegistry {
 
         let mut keep_pending = false;
         let mut defer_pending = false;
+        let mut failures = Vec::new();
         for entry in triggers.values_mut() {
-            if reap_finished_trigger(root, entry)? {
-                keep_pending = true;
-                defer_pending = true;
-                continue;
+            match reap_finished_trigger(root, entry) {
+                Ok(true) => {
+                    keep_pending = true;
+                    defer_pending = true;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    failures.push(format!("trigger '{}': {error}", entry.definition.name));
+                    continue;
+                }
             }
             if entry.running.is_some() {
                 keep_pending = true;
                 continue;
             }
-            if run_trigger(root, view, entry)? == TriggerRunOutcome::Deferred {
-                keep_pending = true;
-                defer_pending = true;
+            match run_trigger(root, socket, view, entry) {
+                Ok(TriggerRunOutcome::Deferred) => {
+                    keep_pending = true;
+                    defer_pending = true;
+                }
+                Ok(TriggerRunOutcome::Completed) => {}
+                Err(error) => {
+                    failures.push(format!("trigger '{}': {error}", entry.definition.name));
+                }
             }
         }
         if keep_pending {
@@ -201,7 +379,11 @@ impl TriggerRegistry {
                 },
             );
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
     }
 
     pub fn remove(&mut self, root: &Path, name: &str) -> bool {
@@ -215,25 +397,19 @@ impl TriggerRegistry {
         deleted
     }
 
-    pub fn remove_root(&mut self, root: &Path) {
-        self.roots.remove(root);
-        self.pending.remove(root);
-    }
-
-    pub fn remove_roots<I>(&mut self, roots: I)
-    where
-        I: IntoIterator<Item = PathBuf>,
-    {
-        for root in roots {
-            self.remove_root(&root);
-        }
+    /// Drops the triggers and pending work of every root that is no longer
+    /// watched, so a trigger never outlives its root.
+    pub fn retain_roots(&mut self, roots: &RootRegistry) {
+        let watched: BTreeSet<PathBuf> = roots.list_roots().into_iter().collect();
+        self.roots.retain(|root, _| watched.contains(root));
+        self.pending.retain(|root, _| watched.contains(root));
     }
 
     pub fn list(&self, root: &Path) -> Vec<Value> {
         self.roots.get(root).map_or_default(|triggers| {
             triggers
                 .values()
-                .map(|entry| entry.definition.clone())
+                .map(|entry| entry.definition.raw.clone())
                 .collect()
         })
     }
@@ -257,93 +433,28 @@ impl TriggerRegistry {
             retry_pending |= reap_finished_trigger(root, entry)?;
         }
         if retry_pending {
-            let pending = self.pending.entry(root.to_path_buf()).or_default();
-            pending.dirty = true;
-            pending.deferred_until_watcher_outcome = true;
+            self.mark_pending(root, true);
         }
         Ok(())
     }
 }
 
-fn validate_trigger_definition(trigger: &Value) -> Result<(), String> {
-    let Some(object) = trigger.as_object() else {
-        return Err("invalid or missing name".to_string());
-    };
-
-    if object.get("name").and_then(Value::as_str).is_none() {
-        return Err("invalid or missing name".to_string());
-    }
-
-    let Some(command) = object.get("command").and_then(Value::as_array) else {
-        return Err("invalid command array".to_string());
-    };
-    if command.is_empty() || command.iter().any(|entry| !entry.is_string()) {
-        return Err("invalid command array".to_string());
-    }
-
-    if let Some(stdin) = object.get("stdin") {
-        if let Some(value) = stdin.as_str() {
-            if value != STDIN_NULL && value != STDIN_NAME_PER_LINE {
-                return Err(format!("invalid stdin value {value}"));
-            }
-        } else if !stdin.is_array() {
-            return Err("invalid value for stdin".to_string());
-        }
-    }
-
-    parse_max_files_stdin(trigger)?;
-
-    validate_redirect_prefix(object.get("stdout"), "stdout")?;
-    validate_redirect_prefix(object.get("stderr"), "stderr")?;
-
-    Ok(())
-}
-
-fn validate_redirect_prefix(value: Option<&Value>, label: &str) -> Result<(), String> {
-    let Some(value) = value else {
-        return Ok(());
-    };
-    let Some(path) = value.as_str() else {
-        return Err(format!(
-            "{label}: must be prefixed with either > or >>, got "
-        ));
-    };
-    if parse_redirect(path).is_some() {
-        return Ok(());
-    }
-    Err(format!(
-        "{label}: must be prefixed with either > or >>, got {path}"
-    ))
-}
-
-/// Splits a `>path` or `>>path` redirect into whether it appends and the path.
-fn parse_redirect(redirect: &str) -> Option<(bool, &str)> {
-    if let Some(path) = redirect.strip_prefix(">>") {
-        Some((true, path))
-    } else {
-        redirect.strip_prefix('>').map(|path| (false, path))
-    }
-}
-
 fn run_trigger(
     root: &Path,
-    view: &Arc<InMemoryView>,
+    socket: Option<&OsStr>,
+    view: QueryTarget<'_>,
     entry: &mut TriggerEntry,
 ) -> Result<TriggerRunOutcome, String> {
     let definition = &entry.definition;
     let previous_since = entry.since.clone();
-    let name_query = build_trigger_query(
-        definition,
+    let name_query = definition.query(
         previous_since.as_deref(),
-        &[Value::String("name".to_string())],
+        vec![Value::String("name".to_string())],
     );
-    let name_result = crate::query::execute_query(view, &name_query, None, None);
-    let current_clock = name_result
-        .get("clock")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "trigger query did not return a clock".to_string())?
-        .to_string();
-    let files = extract_file_names(&name_result)?;
+    let name_result = crate::query::execute_query(view, &name_query, None)
+        .map_err(|err| format!("trigger query failed: {err}"))?;
+    let current_clock = name_result.clock;
+    let files = file_names(&name_result.files)?;
     if files.is_empty() {
         entry.since = Some(current_clock);
         return Ok(TriggerRunOutcome::Completed);
@@ -351,6 +462,7 @@ fn run_trigger(
 
     match spawn_trigger_command(
         root,
+        socket,
         definition,
         previous_since.as_deref(),
         &current_clock,
@@ -367,13 +479,13 @@ fn run_trigger(
             Ok(TriggerRunOutcome::Completed)
         }
         Err(err) => {
-            let trigger_name = definition
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unknown>");
-            let _ = crate::logging::write_log(
+            crate::logging::write_log(
                 crate::logging::LogLevel::Err,
-                &format!("trigger {}:{trigger_name} failed: {err}", root.display()),
+                &format!(
+                    "trigger {}:{} failed: {err}",
+                    root.display(),
+                    definition.name
+                ),
             );
             Ok(TriggerRunOutcome::Deferred)
         }
@@ -398,14 +510,14 @@ fn reap_finished_trigger(root: &Path, entry: &mut TriggerEntry) -> Result<bool, 
             .is_some_and(|writer| match writer.join() {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
-                    let _ = crate::logging::write_log(
+                    crate::logging::write_log(
                         crate::logging::LogLevel::Err,
                         &format!("failed to write trigger stdin: {err}"),
                     );
                     true
                 }
                 Err(_) => {
-                    let _ = crate::logging::write_log(
+                    crate::logging::write_log(
                         crate::logging::LogLevel::Err,
                         "trigger stdin writer panicked",
                     );
@@ -413,16 +525,12 @@ fn reap_finished_trigger(root: &Path, entry: &mut TriggerEntry) -> Result<bool, 
                 }
             });
     if !status.success() {
-        let trigger_name = entry
-            .definition
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("<unknown>");
-        let _ = crate::logging::write_log(
+        crate::logging::write_log(
             crate::logging::LogLevel::Err,
             &format!(
-                "trigger {}:{trigger_name} failed with status {status}",
-                root.display()
+                "trigger {}:{} failed with status {status}",
+                root.display(),
+                entry.definition.name
             ),
         );
     }
@@ -433,29 +541,11 @@ fn reap_finished_trigger(root: &Path, entry: &mut TriggerEntry) -> Result<bool, 
     Ok(stdin_delivery_failed)
 }
 
-fn build_trigger_query(definition: &Value, since: Option<&str>, fields: &[Value]) -> Value {
-    let mut query = serde_json::Map::new();
-    query.insert("fields".to_string(), Value::Array(fields.to_vec()));
-    if let Some(since) = since {
-        query.insert("since".to_string(), Value::String(since.to_string()));
-    }
-    if let Some(relative_root) = definition.get("relative_root") {
-        query.insert("relative_root".to_string(), relative_root.clone());
-    }
-    if let Some(expression) = definition.get("expression") {
-        query.insert("expression".to_string(), expression.clone());
-    }
-    Value::Object(query)
-}
-
-fn extract_file_names(result: &Value) -> Result<Vec<PathBuf>, String> {
-    let Some(files) = result.get("files").and_then(Value::as_array) else {
-        return Err("trigger query did not return a files array".to_string());
-    };
+fn file_names(files: &[Value]) -> Result<Vec<PathBuf>, String> {
     files
         .iter()
         .map(|file| {
-            crate::protocol_value::path_from_value(file)
+            crate::wire_value::path_from_value(file)
                 .ok_or_else(|| "trigger query returned a non-string file entry".to_string())
         })
         .collect()
@@ -463,50 +553,30 @@ fn extract_file_names(result: &Value) -> Result<Vec<PathBuf>, String> {
 
 fn spawn_trigger_command(
     root: &Path,
-    definition: &Value,
+    socket: Option<&OsStr>,
+    definition: &TriggerDefinition,
     since: Option<&str>,
     current_clock: &str,
     files: &[PathBuf],
-    view: &Arc<InMemoryView>,
+    view: QueryTarget<'_>,
 ) -> Result<SpawnedTrigger, String> {
-    let command = definition
-        .get("command")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "trigger definition must include a command array".to_string())?;
-    let Some(program) = command.first().and_then(Value::as_str) else {
-        return Err("trigger command must begin with a string program name".to_string());
-    };
-
-    let trigger_name = definition
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "trigger definition must include a string name".to_string())?;
-    let max_files_stdin = max_files_stdin(definition);
+    let max_files_stdin = definition.max_files_stdin;
     let stdin_files = match max_files_stdin {
         Some(max) => &files[..files.len().min(max)],
         None => files,
     };
 
-    let mut child = Command::new(program);
-    for arg in &command[1..] {
-        let Some(arg) = arg.as_str() else {
-            return Err("trigger command arguments must be strings".to_string());
-        };
-        child.arg(arg);
-    }
-    if definition
-        .get("append_files")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    let mut child = Command::new(&definition.program);
+    child.args(&definition.args);
+    if definition.append_files {
         child.args(files);
     }
 
-    child.env("WATCHMAN_ROOT", root);
-    if let Ok(sock) = std::env::var("WATCHMAN_SOCK") {
-        child.env("WATCHMAN_SOCK", sock);
+    if let Some(socket) = socket {
+        child.env("WATCHMAN_SOCK", socket);
     }
-    child.env("WATCHMAN_TRIGGER", trigger_name);
+    child.env("WATCHMAN_ROOT", root);
+    child.env("WATCHMAN_TRIGGER", &definition.name);
     child.env("WATCHMAN_CLOCK", current_clock);
     match max_files_stdin {
         Some(max) => child.env(
@@ -520,171 +590,203 @@ fn spawn_trigger_command(
     } else {
         child.env_remove("WATCHMAN_SINCE");
     }
-    if let Some(relative_root) = definition
-        .get("relative_root")
-        .and_then(crate::protocol_value::path_from_value)
-    {
-        child.env("WATCHMAN_RELATIVE_ROOT", root.join(relative_root));
+    if definition.relative_root.is_some() {
+        child.env("WATCHMAN_RELATIVE_ROOT", definition.base_dir(root));
     }
-    child.current_dir(resolve_working_dir(root, definition)?);
+    child.current_dir(definition.working_dir(root));
 
-    if let Some(stdout) = definition.get("stdout") {
+    if let Some(stdout) = &definition.stdout {
         child.stdout(open_redirect(stdout, "stdout")?);
     }
-    if let Some(stderr) = definition.get("stderr") {
+    if let Some(stderr) = &definition.stderr {
         child.stderr(open_redirect(stderr, "stderr")?);
     }
 
-    let stdin_payload = build_stdin_payload(definition, stdin_files, since, view)?;
-    if let Some(payload) = stdin_payload {
-        child.stdin(Stdio::piped());
-        let mut child = child
-            .spawn()
-            .map_err(|err| format!("failed to spawn trigger command: {err}"))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "trigger stdin pipe was not created".to_string())?;
-        let stdin_writer = match std::thread::Builder::new()
-            .name("watchman-trigger-stdin".to_string())
-            .spawn(move || stdin.write_all(&payload))
-        {
-            Ok(writer) => writer,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("failed to start trigger stdin writer: {err}"));
-            }
-        };
-        Ok((child, Some(stdin_writer)))
-    } else {
+    let Some(payload) = build_stdin_payload(definition, stdin_files, since, view)? else {
         child.stdin(Stdio::null());
-        child
+        return child
             .spawn()
             .map(|child| (child, None))
-            .map_err(|err| format!("failed to spawn trigger command: {err}"))
-    }
-}
-
-/// How many files a trigger passes on stdin; `None` means all of them.
-fn parse_max_files_stdin(definition: &Value) -> Result<Option<usize>, String> {
-    let Some(max) = definition.get("max_files_stdin").and_then(Value::as_i64) else {
-        return Ok(None);
+            .map_err(|err| format!("failed to spawn trigger command: {err}"));
     };
-    if max < 0 {
-        return Err("max_files_stdin must be >= 0".to_string());
-    }
-    Ok(usize::try_from(max).ok().filter(|&max| max > 0))
-}
-
-/// Registration rejected invalid values, so only a valid limit reaches here.
-fn max_files_stdin(definition: &Value) -> Option<usize> {
-    parse_max_files_stdin(definition).ok().flatten()
-}
-
-fn resolve_working_dir(root: &Path, definition: &Value) -> Result<PathBuf, String> {
-    let base_dir = if let Some(relative_root) = definition
-        .get("relative_root")
-        .and_then(crate::protocol_value::path_from_value)
+    child.stdin(Stdio::piped());
+    let mut child = child
+        .spawn()
+        .map_err(|err| format!("failed to spawn trigger command: {err}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "trigger stdin pipe was not created".to_string())?;
+    let stdin_writer = match std::thread::Builder::new()
+        .name("watchman-trigger-stdin".to_string())
+        .spawn(move || stdin.write_all(&payload))
     {
-        root.join(relative_root)
-    } else {
-        root.to_path_buf()
+        Ok(writer) => writer,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to start trigger stdin writer: {err}"));
+        }
     };
-    let Some(chdir) = definition.get("chdir") else {
-        return Ok(base_dir);
-    };
-    let Some(chdir) = chdir.as_str() else {
-        return Err("trigger chdir must be a string".to_string());
-    };
-    let path = PathBuf::from(chdir);
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Ok(base_dir.join(path))
-    }
+    Ok((child, Some(stdin_writer)))
 }
 
 fn build_stdin_payload(
-    definition: &Value,
+    definition: &TriggerDefinition,
     files: &[PathBuf],
     since: Option<&str>,
-    view: &Arc<InMemoryView>,
+    view: QueryTarget<'_>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let stdin = definition.get("stdin");
-    let Some(stdin) = stdin else {
-        return Ok(None);
-    };
-
-    if stdin.as_str() == Some(STDIN_NULL) {
-        return Ok(None);
-    }
-
-    if stdin.as_str() == Some(STDIN_NAME_PER_LINE) {
-        let mut payload = Vec::new();
-        for file in files {
-            extend_with_path_bytes(&mut payload, file);
-            payload.push(b'\n');
+    match &definition.stdin {
+        TriggerStdin::Null => Ok(None),
+        TriggerStdin::NamePerLine => {
+            let mut payload = Vec::new();
+            for file in files {
+                payload.extend_from_slice(&path_to_bytes(file));
+                payload.push(b'\n');
+            }
+            Ok(Some(payload))
         }
-        return Ok(Some(payload));
+        TriggerStdin::Fields(fields) => {
+            render_structured_stdin(definition, fields, since, view).map(Some)
+        }
     }
-
-    if let Some(fields) = stdin.as_array() {
-        return render_structured_stdin(definition, fields, since, view).map(Some);
-    }
-
-    Err("unsupported trigger stdin configuration".to_string())
-}
-
-/// Appends a path's raw bytes, which keeps non-UTF-8 names exact.
-#[cfg(unix)]
-fn extend_with_path_bytes(payload: &mut Vec<u8>, path: &Path) {
-    use std::os::unix::ffi::OsStrExt;
-
-    payload.extend_from_slice(path.as_os_str().as_bytes());
-}
-
-#[cfg(not(unix))]
-fn extend_with_path_bytes(payload: &mut Vec<u8>, path: &Path) {
-    payload.extend_from_slice(path.to_string_lossy().as_bytes());
 }
 
 fn render_structured_stdin(
-    definition: &Value,
+    definition: &TriggerDefinition,
     fields: &[Value],
     since: Option<&str>,
-    view: &Arc<InMemoryView>,
+    view: QueryTarget<'_>,
 ) -> Result<Vec<u8>, String> {
-    let query = build_trigger_query(definition, since, fields);
-    let result = crate::query::execute_query(view, &query, None, None);
-    let mut files = result
-        .get("files")
-        .cloned()
-        .ok_or_else(|| "trigger query did not return stdin payload".to_string())?;
-    if let Some(max) = max_files_stdin(definition) {
-        let Some(files_array) = files.as_array_mut() else {
-            return Err("trigger query returned a non-array stdin payload".to_string());
-        };
-        files_array.truncate(max);
+    let query = definition.query(since, fields.to_vec());
+    let result = crate::query::execute_query(view, &query, None)
+        .map_err(|err| format!("trigger query failed: {err}"))?;
+    let mut files = result.files;
+    if let Some(max) = definition.max_files_stdin {
+        files.truncate(max);
     }
     serde_json::to_vec(&files).map_err(|err| format!("failed to encode trigger stdin: {err}"))
 }
 
-fn open_redirect(value: &Value, label: &str) -> Result<Stdio, String> {
-    let Some(path) = value.as_str() else {
-        return Err(format!("trigger {label} must be a string"));
-    };
-    let Some((append, path)) = parse_redirect(path) else {
-        return Err(format!("trigger {label} must start with > or >>"));
-    };
+fn open_redirect(redirect: &Redirect, label: &str) -> Result<Stdio, String> {
     let mut file = OpenOptions::new();
     file.create(true).write(true);
-    if append {
+    if redirect.append {
         file.append(true);
     } else {
         file.truncate(true);
     }
-    file.open(path)
+    file.open(&redirect.path)
         .map(Stdio::from)
         .map_err(|err| format!("failed to open trigger {label} redirection: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn register_err(trigger: Value) -> String {
+        TriggerRegistry::default()
+            .register(Path::new("/root"), trigger)
+            .unwrap_err()
+    }
+
+    #[test]
+    fn registration_rejects_invalid_definitions_with_the_wire_messages() {
+        let valid = json!({"name": "t", "command": ["true"]});
+        let with = |key: &str, value: Value| {
+            let mut trigger = valid.clone();
+            trigger[key] = value;
+            trigger
+        };
+
+        assert_eq!(
+            register_err(json!({"command": ["true"]})),
+            "invalid or missing name"
+        );
+        assert_eq!(
+            register_err(with("command", json!([]))),
+            "invalid command array"
+        );
+        assert_eq!(
+            register_err(with("command", json!(["true", 1]))),
+            "invalid command array"
+        );
+        assert_eq!(
+            register_err(with("stdin", json!("bogus"))),
+            "invalid stdin value bogus"
+        );
+        assert_eq!(
+            register_err(with("stdin", json!(3))),
+            "invalid value for stdin"
+        );
+        assert_eq!(
+            register_err(with("stdout", json!("out.txt"))),
+            "stdout: must be prefixed with either > or >>, got out.txt"
+        );
+        assert_eq!(
+            register_err(with("max_files_stdin", json!(-1))),
+            "max_files_stdin must be >= 0"
+        );
+    }
+
+    #[test]
+    fn registration_rejects_a_non_string_chdir_and_a_non_integer_max_files_stdin() {
+        let valid = json!({"name": "t", "command": ["true"]});
+        for (key, value) in [
+            ("chdir", json!(7)),
+            ("max_files_stdin", json!("2")),
+            ("max_files_stdin", json!(1.5)),
+        ] {
+            let mut trigger = valid.clone();
+            trigger[key] = value;
+            assert!(
+                TriggerRegistry::default()
+                    .register(Path::new("/root"), trigger)
+                    .is_err(),
+                "{key} must be rejected at registration"
+            );
+        }
+    }
+
+    #[test]
+    fn registering_the_same_definition_again_is_reported_and_the_list_keeps_the_original_json() {
+        let mut registry = TriggerRegistry::default();
+        let trigger = json!({"name": "t", "command": ["true"], "stdin": ["name"]});
+        let root = Path::new("/root");
+
+        assert_eq!(
+            registry.register(root, trigger.clone()).unwrap().1,
+            TriggerDisposition::Created
+        );
+        assert_eq!(
+            registry.register(root, trigger.clone()).unwrap().1,
+            TriggerDisposition::AlreadyDefined
+        );
+        assert_eq!(registry.list(root), vec![trigger]);
+    }
+
+    #[test]
+    fn triggers_do_not_outlive_their_root() {
+        let dir = test_support::tempdir();
+        let mut roots = RootRegistry::default();
+        let root = roots.watch_path(dir.path()).unwrap();
+        let mut registry = TriggerRegistry::default();
+        registry
+            .register(
+                root.canonical_path(),
+                json!({"name": "t", "command": ["true"]}),
+            )
+            .unwrap();
+
+        registry.retain_roots(&roots);
+        assert_eq!(registry.list(root.canonical_path()).len(), 1);
+
+        roots.remove(dir.path()).unwrap();
+        registry.retain_roots(&roots);
+        assert_eq!(registry.list(root.canonical_path()), Vec::<Value>::new());
+        assert!(!registry.has_pending(root.canonical_path()));
+    }
 }

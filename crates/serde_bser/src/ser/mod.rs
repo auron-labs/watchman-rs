@@ -5,15 +5,12 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#[cfg(test)]
-mod test;
-
 use std::io;
 
 use serde::ser;
 
 use crate::errors::{Error, Result};
-use crate::header::{
+use crate::opcode::{
     BSER_ARRAY, BSER_BYTESTRING, BSER_CAP_DISABLE_UNICODE, BSER_CAP_DISABLE_UNICODE_FOR_ERRORS,
     BSER_FALSE, BSER_MAGIC, BSER_NULL, BSER_OBJECT, BSER_REAL, BSER_TRUE, BSER_UTF8STRING,
     BSER_V1_HEADER, BSER_VERSION_1, BSER_VERSION_2, encode_int,
@@ -220,7 +217,7 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     }
 
     fn serialize_char(self, v: char) -> Result<()> {
-        self.serialize_str(&v.to_string())
+        self.serialize_str(v.encode_utf8(&mut [0; 4]))
     }
 
     fn serialize_str(self, v: &str) -> Result<()> {
@@ -306,7 +303,7 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple> {
         self.out.push(BSER_ARRAY);
         self.put_len(len);
-        Ok(Compound { ser: self })
+        Ok(Compound::new(self, len))
     }
 
     fn serialize_tuple_struct(
@@ -339,7 +336,7 @@ impl<'a> ser::Serializer for &'a mut Serializer {
         // BSER objects are serialized as <BSER_OBJECT><len>(<key><value>...).
         self.out.push(BSER_OBJECT);
         self.put_len(len);
-        Ok(Compound { ser: self })
+        Ok(Compound::new(self, len))
     }
 
     fn serialize_struct_variant(
@@ -354,8 +351,35 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     }
 }
 
+/// The header of an array or object is written before its elements, so the
+/// length hint serde supplies must match the number of elements actually
+/// written.
 struct Compound<'a> {
     ser: &'a mut Serializer,
+    expected: usize,
+    written: usize,
+}
+
+impl<'a> Compound<'a> {
+    fn new(ser: &'a mut Serializer, expected: usize) -> Self {
+        Compound {
+            ser,
+            expected,
+            written: 0,
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.written == self.expected {
+            return Ok(());
+        }
+        Err(Error::SerCustom {
+            msg: format!(
+                "serialized {} elements but the declared length was {}",
+                self.written, self.expected
+            ),
+        })
+    }
 }
 
 macro_rules! impl_compound {
@@ -368,11 +392,12 @@ macro_rules! impl_compound {
             where
                 T: ?Sized + ser::Serialize,
             {
+                self.written += 1;
                 value.serialize(&mut *self.ser)
             }
 
             fn end(self) -> Result<()> {
-                Ok(())
+                self.finish()
             }
         }
     };
@@ -391,6 +416,7 @@ impl ser::SerializeMap for Compound<'_> {
     where
         T: ?Sized + ser::Serialize,
     {
+        self.written += 1;
         self.ser.serialize_map_key(value)
     }
 
@@ -402,7 +428,7 @@ impl ser::SerializeMap for Compound<'_> {
     }
 
     fn end(self) -> Result<()> {
-        Ok(())
+        self.finish()
     }
 }
 
