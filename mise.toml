@@ -17,7 +17,7 @@ run = "bash scripts/run-compatibility-parity.sh"
 
 [tasks.build-local]
 description = "Build watchman and fsmonitor, and install to the current user"
-run = "mbx build --release && cp target/release/watchman target/release/unison-fsmonitor ~/.local/bin/"
+run = "mbx build --release --locked && install -m 755 target/release/watchman target/release/unison-fsmonitor ~/.local/bin/"
 
 [env]
 BETTERLEAKS_CONFIG = "{{ config_root }}/.betterleaks.toml"
