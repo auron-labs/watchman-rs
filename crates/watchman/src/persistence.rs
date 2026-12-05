@@ -143,6 +143,7 @@ pub fn restore_statefile(
             }
         };
         if let Err(err) = restored.prepare_for_use() {
+            roots.set_aside(&restored);
             report.prevent_persisting(format!(
                 "failed to prepare restored watch root {}: {}",
                 restored.canonical_path().display(),

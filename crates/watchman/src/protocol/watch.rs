@@ -75,8 +75,7 @@ pub(super) fn watch(state: &mut ProtocolState, request: &Request<'_>) -> Command
         .roots
         .watch_path(&path)
         .map_err(|err| watch_error(&path, &err))?;
-    root.prepare_for_use()
-        .map_err(|err| format!("failed to attach watcher backend: {err}"))?;
+    state.attach(&root)?;
     state.persist()?;
     let mut response = json!({
         "version": crate::PROTOCOL_VERSION,
@@ -95,10 +94,7 @@ pub(super) fn watch_project(state: &mut ProtocolState, request: &Request<'_>) ->
         .roots
         .watch_project_path(&path)
         .map_err(|err| watch_project_error(&path, &err))?;
-    resolution
-        .root
-        .prepare_for_use()
-        .map_err(|err| format!("failed to attach watcher backend: {err}"))?;
+    state.attach(&resolution.root)?;
     state.persist()?;
     let mut response = json!({
         "version": crate::PROTOCOL_VERSION,

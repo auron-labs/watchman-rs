@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use crate::daemon_diagnostics::DaemonDiagnostics;
 use crate::persistence;
 use crate::poison;
-use crate::root::{RootDiagnosticsSnapshot, RootRegistry, RootResolution};
+use crate::root::{RootDiagnosticsSnapshot, RootRegistry, RootResolution, WatchedRoot};
 use crate::scm::query_requests_scm;
 use crate::signals;
 use crate::subscription::{OutputLimitExceeded, Session, SessionHandle, SessionId, Sessions};
@@ -346,6 +346,54 @@ impl ProtocolState {
         self.handle(session, request, None)
     }
 
+    /// The root `request` has to see attached before it is served, so the
+    /// caller can attach it ([`WatchedRoot::prepare_for_use`]) without
+    /// holding the state lock. Ask again afterwards, until there is none.
+    pub(crate) fn plan_attach(
+        &mut self,
+        session: &SessionHandle,
+        request: &[Value],
+    ) -> Option<Arc<WatchedRoot>> {
+        let command = command(request.first()?.as_str()?).filter(|command| command.takes_root)?;
+        if poison::poisoned_reason().is_some() {
+            return None;
+        }
+        let path = request
+            .get(1)
+            .and_then(crate::wire_value::path_from_value)?;
+        let watches = matches!(command.name, "watch" | "watch-project");
+        if watches
+            && (!path.is_absolute()
+                || (!self.is_owner(session.id())
+                    && self.roots.resolve_existing(&path).ok()?.is_none()))
+        {
+            return None;
+        }
+        // A root that cannot be created is left for the handler to report.
+        let root = match command.name {
+            "watch" => self.roots.stage_path(&path).ok()?,
+            "watch-project" => self.roots.stage_project_path(&path).ok()?.root,
+            _ => self.roots.unready_root(&path)?,
+        };
+        match root.attach_succeeded() {
+            None => Some(root),
+            Some(true) => {
+                self.roots.promote(&root);
+                None
+            }
+            Some(false) => None,
+        }
+    }
+
+    /// Attaches `root` for a command, unless that already happened. A root
+    /// that fails is no longer watched.
+    fn attach(&mut self, root: &Arc<WatchedRoot>) -> Result<(), CommandError> {
+        root.prepare_for_use().map_err(|err| {
+            self.roots.set_aside(root);
+            format!("failed to attach watcher backend: {err}").into()
+        })
+    }
+
     /// The cookie synchronization `request` would wait for, so the caller can
     /// perform it ([`PendingSync::wait`]) without holding the state lock and
     /// hand the result to [`Self::handle`].
@@ -507,6 +555,27 @@ mod tests {
 
     use super::fixtures::state_with_silent_watched_root;
     use super::{PreparedSync, ProtocolState, SessionHandle};
+
+    #[test]
+    fn a_root_is_not_watched_until_its_attach_has_finished() {
+        let (_dir, root) = test_support::temp_root();
+        std::fs::write(root.join(".watchmanconfig"), b"{}\n").expect("write root marker");
+        let mut state = ProtocolState::default();
+        let session = SessionHandle::new();
+        let watch = [json!("watch-project"), json!(root)];
+        let clock = [json!("clock"), json!(root)];
+
+        let attaching = state.plan_attach(&session, &watch).expect("attach planned");
+        assert_eq!(state.roots().list_roots(), Vec::<std::path::PathBuf>::new());
+        assert!(
+            state.plan_attach(&session, &clock).is_some(),
+            "a request naming the root waits for the same attach"
+        );
+
+        attaching.prepare_for_use().expect("attach");
+        assert!(state.plan_attach(&session, &clock).is_none());
+        assert_eq!(state.roots().list_roots(), [root]);
+    }
 
     #[test]
     fn daemon_pre_sync_covers_only_read_only_sync_paths() {

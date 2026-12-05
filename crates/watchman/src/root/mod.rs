@@ -20,7 +20,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::Configuration;
@@ -47,6 +47,9 @@ const DEFAULT_SYMLINK_TARGET_MAX_ITEMS: usize = 32 * 1024;
 const DEFAULT_GC_AGE_SECONDS: u64 = 43_200;
 const DEFAULT_GC_INTERVAL_SECONDS: u64 = 86_400;
 const DEFAULT_IDLE_REAP_AGE_SECONDS: u64 = 0;
+/// How long a root that failed to attach reports that failure again before the
+/// next request tries to attach it afresh.
+const ATTACH_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// The settings read when a root is created. They stay fixed for the life of
 /// the root; the settings read per call (`gc_*`, `idle_reap_age*`,
@@ -153,6 +156,13 @@ pub struct RootActivity {
 }
 
 #[derive(Debug)]
+struct AttachFailure {
+    kind: ErrorKind,
+    message: String,
+    at: Instant,
+}
+
+#[derive(Debug)]
 pub struct WatchedRoot {
     canonical_path: PathBuf,
     watcher: WatcherKind,
@@ -162,6 +172,8 @@ pub struct WatchedRoot {
     expensive_field_caches: Arc<ExpensiveFieldCaches>,
     cookie_sync: CookieSync,
     backend: Mutex<Option<WatcherBackendRuntime>>,
+    /// The outcome of the one attempt to attach this root.
+    attach: OnceLock<Result<(), AttachFailure>>,
     pending_watcher_events: Arc<AtomicUsize>,
     canceled: AtomicBool,
     crawl_status: Mutex<CrawlStatus>,
@@ -200,6 +212,7 @@ impl WatchedRoot {
             )),
             watcher,
             backend: Mutex::new(None),
+            attach: OnceLock::new(),
             pending_watcher_events: Arc::new(AtomicUsize::new(0)),
             canceled: AtomicBool::new(false),
             crawl_status: Mutex::new(CrawlStatus::Pending),
@@ -276,44 +289,58 @@ impl WatchedRoot {
             .map(|backend| backend.watcher_name().to_string())
     }
 
+    /// Attaches the watcher and crawls the root. This runs once: concurrent
+    /// callers wait for it, and later callers get the same result.
     pub fn prepare_for_use(&self) -> io::Result<()> {
-        if !self.has_backend() {
-            let backend = match attach_watcher_backend(
-                self.watcher,
-                self.canonical_path(),
-                Arc::clone(&self.pending_watcher_events),
-            ) {
-                Ok(backend) => backend,
-                Err(err) => {
-                    self.set_failure_reason(Some(format!(
-                        "failed to attach watcher backend: {err}"
-                    )));
-                    crate::logging::write_log(
-                        crate::logging::LogLevel::Err,
-                        &format!(
-                            "watcher error attaching to {}: {err}",
-                            self.canonical_path().display()
-                        ),
-                    );
-                    return Err(err);
-                }
-            };
-            let installed = {
-                let mut slot = lock(&self.backend);
-                if slot.is_none() {
-                    *slot = Some(backend);
-                    true
-                } else {
-                    false
-                }
-            };
-            if installed {
-                self.set_failure_reason(None);
-                self.mark_ready();
-            }
+        if let Err(failure) = self.attach.get_or_init(|| self.attach_and_crawl()) {
+            return Err(io::Error::new(failure.kind, failure.message.clone()));
         }
         self.view.wait_until_ready();
         Ok(())
+    }
+
+    fn attach_and_crawl(&self) -> Result<(), AttachFailure> {
+        if self.has_backend() {
+            return Ok(());
+        }
+        let backend = match attach_watcher_backend(
+            self.watcher,
+            self.canonical_path(),
+            self.view.ignore_rules(),
+            Arc::clone(&self.pending_watcher_events),
+        ) {
+            Ok(backend) => backend,
+            Err(err) => {
+                self.set_failure_reason(Some(format!("failed to attach watcher backend: {err}")));
+                crate::logging::write_log(
+                    crate::logging::LogLevel::Err,
+                    &format!(
+                        "watcher error attaching to {}: {err}",
+                        self.canonical_path().display()
+                    ),
+                );
+                return Err(AttachFailure {
+                    kind: err.kind(),
+                    message: err.to_string(),
+                    at: Instant::now(),
+                });
+            }
+        };
+        // The backend is installed after the crawl, so events queued meanwhile
+        // are applied on top of it.
+        self.mark_ready();
+        *lock(&self.backend) = Some(backend);
+        self.set_failure_reason(None);
+        Ok(())
+    }
+
+    /// Whether attaching succeeded, or `None` while it has not finished.
+    pub(crate) fn attach_succeeded(&self) -> Option<bool> {
+        self.attach.get().map(Result::is_ok)
+    }
+
+    fn attach_retry_due(&self) -> bool {
+        matches!(self.attach.get(), Some(Err(failure)) if failure.at.elapsed() >= ATTACH_RETRY_DELAY)
     }
 
     pub fn view(&self) -> Arc<InMemoryView> {
@@ -438,8 +465,8 @@ impl WatchedRoot {
         }
 
         let outcomes = {
-            let slot = lock(&self.backend);
-            let Some(backend) = slot.as_ref() else {
+            let mut slot = lock(&self.backend);
+            let Some(backend) = slot.as_mut() else {
                 return;
             };
             backend.drain_outcomes(self.canonical_path(), &self.pending_watcher_events)
@@ -480,6 +507,7 @@ impl WatchedRoot {
         let old_backend = lock(&self.backend).replace(WatcherBackendRuntime::new(
             WatcherKind::Inotify,
             &self.canonical_path,
+            self.view.ignore_rules().clone(),
             watcher,
             rx,
         ));
@@ -695,6 +723,9 @@ impl RootDiagnosticsSnapshot {
 #[derive(Debug, Default)]
 pub struct RootRegistry {
     roots: BTreeMap<PathBuf, Arc<WatchedRoot>>,
+    /// Roots that are still attaching, or recently failed to. Requests do not
+    /// see them as watched.
+    unready: BTreeMap<PathBuf, Arc<WatchedRoot>>,
     roots_created: u64,
     diagnostic_snapshot: Arc<RootDiagnosticsSnapshot>,
 }
@@ -705,15 +736,46 @@ impl RootRegistry {
     }
 
     pub fn watch_path(&mut self, path: impl AsRef<Path>) -> io::Result<Arc<WatchedRoot>> {
+        let root = self.stage_path(path)?;
+        self.promote(&root);
+        Ok(root)
+    }
+
+    pub fn watch_project_path(&mut self, path: impl AsRef<Path>) -> io::Result<RootResolution> {
+        let resolution = self.stage_project_path(path)?;
+        self.promote(&resolution.root);
+        Ok(resolution)
+    }
+
+    /// As [`Self::watch_path`], without making a new root visible as watched.
+    pub(crate) fn stage_path(&mut self, path: impl AsRef<Path>) -> io::Result<Arc<WatchedRoot>> {
         let canonical = std::fs::canonicalize(path.as_ref())?;
         admission::validate(&canonical)?;
         self.get_or_create(canonical)
     }
 
-    pub fn watch_project_path(&mut self, path: impl AsRef<Path>) -> io::Result<RootResolution> {
+    /// As [`Self::watch_project_path`], without making a new root visible as
+    /// watched.
+    pub(crate) fn stage_project_path(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> io::Result<RootResolution> {
         let canonical = std::fs::canonicalize(path.as_ref())?;
         if let Some(resolution) = self.resolve_enclosing(&canonical) {
             return Ok(resolution);
+        }
+        let attaching = self
+            .unready
+            .iter()
+            .filter(|(root, watched)| {
+                canonical.starts_with(root) && watched.attach_succeeded() != Some(false)
+            })
+            .max_by_key(|(root, _)| root.components().count());
+        if let Some((root, watched)) = attaching {
+            return Ok(RootResolution {
+                root: Arc::clone(watched),
+                relative_path: relative_to_root(root, &canonical),
+            });
         }
 
         let (root_path, relative_path) = match admission::find_project_root(&canonical)? {
@@ -728,6 +790,28 @@ impl RootRegistry {
             root: self.get_or_create(root_path)?,
             relative_path,
         })
+    }
+
+    /// The root at `path` that is not yet visible as watched.
+    pub(crate) fn unready_root(&self, path: impl AsRef<Path>) -> Option<Arc<WatchedRoot>> {
+        let canonical = std::fs::canonicalize(path.as_ref()).ok()?;
+        self.unready.get(&canonical).cloned()
+    }
+
+    /// Makes `root` visible as watched.
+    pub(crate) fn promote(&mut self, root: &Arc<WatchedRoot>) {
+        let path = root.canonical_path().to_path_buf();
+        self.unready.remove(&path);
+        self.roots.insert(path, Arc::clone(root));
+        self.refresh_diagnostic_snapshot();
+    }
+
+    /// Stops treating `root`, which failed to attach, as watched.
+    pub(crate) fn set_aside(&mut self, root: &Arc<WatchedRoot>) {
+        let path = root.canonical_path().to_path_buf();
+        self.roots.remove(&path);
+        self.unready.insert(path, Arc::clone(root));
+        self.refresh_diagnostic_snapshot();
     }
 
     pub fn resolve_existing(&self, path: impl AsRef<Path>) -> io::Result<Option<RootResolution>> {
@@ -781,6 +865,11 @@ impl RootRegistry {
                 return Ok(Arc::clone(existing));
             }
         }
+        if let Some(existing) = self.unready.get(&canonical) {
+            if !existing.attach_retry_due() {
+                return Ok(Arc::clone(existing));
+            }
+        }
 
         let config = Configuration::for_root(&canonical)?;
         let settings = RootSettings::from_config(&config)?;
@@ -795,13 +884,18 @@ impl RootRegistry {
             settings,
             case_sensitive,
         ));
-        self.roots.insert(canonical, Arc::clone(&root));
+        self.unready.insert(canonical, Arc::clone(&root));
         self.refresh_diagnostic_snapshot();
         Ok(root)
     }
 
     fn refresh_diagnostic_snapshot(&self) {
-        *write(&self.diagnostic_snapshot.roots) = self.roots.values().cloned().collect();
+        *write(&self.diagnostic_snapshot.roots) = self
+            .roots
+            .values()
+            .chain(self.unready.values())
+            .cloned()
+            .collect();
     }
 
     fn resolve_enclosing(&self, path: &Path) -> Option<RootResolution> {

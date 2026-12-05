@@ -215,9 +215,18 @@ pub(super) fn handle_client(
             }
             continue;
         }
-        // A cookie synchronization can wait for a stalled watcher up to the
-        // request timeout, so the wait happens without the daemon-wide lock
-        // and an unrelated healthy client can still make progress.
+        // Attaching a root walks its whole tree, and a cookie synchronization
+        // can wait for a stalled watcher up to the request timeout. Both
+        // happen without the daemon-wide lock, so unrelated clients still
+        // make progress.
+        loop {
+            let attaching = shared.lock().plan_attach(&session, &request);
+            let Some(root) = attaching else {
+                break;
+            };
+            // The handler reports a failure, which the root remembers.
+            let _ = root.prepare_for_use();
+        }
         let planned = shared.lock().plan_sync(&request);
         let prepared = planned.map(PendingSync::wait);
         let responses = shared.lock().handle(&session, &request, prepared);

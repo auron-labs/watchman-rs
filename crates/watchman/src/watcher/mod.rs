@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,12 +13,14 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{
-    Config, Error as NotifyError, Event as NotifyEvent, EventKind, RecommendedWatcher,
-    RecursiveMode, Watcher,
+    Config, Error as NotifyError, ErrorKind as NotifyErrorKind, Event as NotifyEvent, EventKind,
+    RecommendedWatcher, RecursiveMode, Watcher,
 };
+use walkdir::WalkDir;
 
 use crate::file_metadata::PlatformMetadataExt;
-use crate::root_relative::rebase_under_root;
+use crate::root_relative::{rebase_under_root, relative_to_root};
+use crate::view::IgnoreRules;
 use fsevents::DirectoryCaseCache;
 
 mod fsevents;
@@ -190,8 +192,9 @@ impl RootIdentity {
 pub struct WatcherBackendRuntime {
     kind: WatcherKind,
     root_identity: Option<RootIdentity>,
+    ignore_rules: IgnoreRules,
     /// Dropping the watcher unregisters the OS watch.
-    _watcher: RecommendedWatcher,
+    watcher: RecommendedWatcher,
     receiver: Receiver<Result<NotifyEvent, NotifyError>>,
 }
 
@@ -199,13 +202,15 @@ impl WatcherBackendRuntime {
     pub(crate) fn new(
         kind: WatcherKind,
         root_path: &Path,
+        ignore_rules: IgnoreRules,
         watcher: RecommendedWatcher,
         receiver: Receiver<Result<NotifyEvent, NotifyError>>,
     ) -> Self {
         Self {
             kind,
             root_identity: RootIdentity::for_path(root_path),
-            _watcher: watcher,
+            ignore_rules,
+            watcher,
             receiver,
         }
     }
@@ -230,7 +235,7 @@ impl WatcherBackendRuntime {
     }
 
     pub(crate) fn drain_outcomes(
-        &self,
+        &mut self,
         root_path: &Path,
         pending_events: &AtomicUsize,
     ) -> Vec<WatcherOutcome> {
@@ -241,10 +246,28 @@ impl WatcherBackendRuntime {
             match self.receiver.try_recv() {
                 Ok(Ok(event)) => {
                     decrement_pending_events(pending_events);
+                    let mut failure = None;
+                    if self.kind == WatcherKind::Inotify {
+                        if is_subdirectory_self_move(root_path, &event) {
+                            continue;
+                        }
+                        // Watched before the view reads the new directory, so
+                        // nothing created in between is missed.
+                        if let Some(dir) = new_directory(&event) {
+                            failure =
+                                watch_tree(&mut self.watcher, root_path, dir, &self.ignore_rules)
+                                    .err();
+                        }
+                    }
                     outcomes.push(
                         self.kind
                             .translate_cached(root_path, event, &mut case_cache),
                     );
+                    if let Some(err) = failure {
+                        outcomes.push(WatcherOutcome::DesyncedRecrawl {
+                            reason: format!("{NOTIFY_ERROR_REASON_PREFIX} {err}"),
+                        });
+                    }
                 }
                 Ok(Err(err)) => {
                     decrement_pending_events(pending_events);
@@ -272,11 +295,82 @@ fn decrement_pending_events(pending_events: &AtomicUsize) {
     });
 }
 
+/// A directory under the root reporting its own move. Its parent reports the
+/// same move, and the path here is the one it had when it was first watched.
+fn is_subdirectory_self_move(root_path: &Path, event: &NotifyEvent) -> bool {
+    matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Name(RenameMode::From))
+    ) && event.tracker().is_none()
+        && event.paths.first().is_some_and(|path| path != root_path)
+}
+
+/// The directory `event` says appeared, which inotify does not yet watch.
+fn new_directory(event: &NotifyEvent) -> Option<&Path> {
+    if !matches!(
+        event.kind,
+        EventKind::Create(CreateKind::Folder) | EventKind::Modify(ModifyKind::Name(RenameMode::To))
+    ) {
+        return None;
+    }
+    let path = event.paths.first()?;
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+        .then_some(path)
+}
+
+/// Adds an inotify watch to `dir` and every directory under it that the view
+/// tracks. `notify`'s recursive mode is not used: it fails the whole watch on
+/// the first directory it cannot read, watches ignored directories and follows
+/// symlinks.
+///
+/// A directory that cannot be read, or vanishes mid-walk, is skipped unless it
+/// is the root. One that becomes readable later stays unwatched until the root
+/// is watched again.
+fn watch_tree(
+    watcher: &mut RecommendedWatcher,
+    root_path: &Path,
+    dir: &Path,
+    ignore_rules: &IgnoreRules,
+) -> notify::Result<()> {
+    let skippable = |kind| matches!(kind, ErrorKind::PermissionDenied | ErrorKind::NotFound);
+    let walk = WalkDir::new(dir).into_iter().filter_entry(|entry| {
+        entry.file_type().is_dir()
+            && relative_to_root(root_path, entry.path())
+                .is_none_or(|path| ignore_rules.watches_dir(&path))
+    });
+    for entry in walk {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err)
+                if err.path() != Some(root_path)
+                    && err.io_error().is_some_and(|io| skippable(io.kind())) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(NotifyError::io(err.into())),
+        };
+        match watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
+            Ok(()) => {}
+            Err(err)
+                if entry.path() != root_path
+                    && match &err.kind {
+                        NotifyErrorKind::PathNotFound => true,
+                        NotifyErrorKind::Io(io) => skippable(io.kind()),
+                        _ => false,
+                    } => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// Starts watching `root_path` with the platform's native watcher. The caller
 /// has validated that `kind` is the platform's backend.
 pub(crate) fn attach_watcher_backend(
     kind: WatcherKind,
     root_path: &Path,
+    ignore_rules: &IgnoreRules,
     pending_events: Arc<AtomicUsize>,
 ) -> io::Result<WatcherBackendRuntime> {
     let name = kind.name();
@@ -289,13 +383,16 @@ pub(crate) fn attach_watcher_backend(
         Config::default(),
     )
     .map_err(|err| io::Error::other(format!("failed to create {name} watcher: {err}")))?;
-    notify_watcher
-        .watch(root_path, RecursiveMode::Recursive)
-        .map_err(|err| io::Error::other(format!("failed to watch root with {name}: {err}")))?;
+    match kind {
+        WatcherKind::Inotify => watch_tree(&mut notify_watcher, root_path, root_path, ignore_rules),
+        WatcherKind::Fsevents => notify_watcher.watch(root_path, RecursiveMode::Recursive),
+    }
+    .map_err(|err| io::Error::other(format!("failed to watch root with {name}: {err}")))?;
 
     Ok(WatcherBackendRuntime::new(
         kind,
         root_path,
+        ignore_rules.clone(),
         notify_watcher,
         rx,
     ))
@@ -378,8 +475,13 @@ mod tests {
             notify::Config::default(),
         )
         .unwrap();
-        let runtime =
-            WatcherBackendRuntime::new(WatcherKind::Inotify, Path::new("/tmp"), watcher, rx);
+        let mut runtime = WatcherBackendRuntime::new(
+            WatcherKind::Inotify,
+            Path::new("/tmp"),
+            IgnoreRules::default(),
+            watcher,
+            rx,
+        );
         let sender = WatcherEventSender::new(tx, Arc::clone(&pending_events));
 
         sender

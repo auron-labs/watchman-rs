@@ -231,6 +231,12 @@ re-watch a root to reload it. `SIGHUP` reloads the selected global config on
 the next daemon runtime poll, including dynamically read values such as idle
 reaping.
 
+A root appears as watched once its watcher is attached and the initial crawl
+has finished. Attaching does not block requests for other roots; requests that
+name the attaching root wait for it. A root that fails to attach is not
+watched, and watch requests for it within the next 60 seconds report the same
+failure without trying again.
+
 ## Capability negotiation
 
 `list-capabilities` and `version` advertise only executable protocol paths:

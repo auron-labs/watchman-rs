@@ -49,6 +49,12 @@ impl IgnoreRules {
         })
     }
 
+    /// Whether changes inside the directory `path` have to be watched. VCS
+    /// directories stay watched even when ignored: sync cookies live there.
+    pub(crate) fn watches_dir(&self, path: &Path) -> bool {
+        self.ignored_vcs_dirs.iter().any(|vcs| vcs == path) || self.should_recurse_into_dir(path)
+    }
+
     /// A directory is entered exactly when its children would be tracked.
     fn should_recurse_into_dir(&self, path: &Path) -> bool {
         !self.ignores_path(path) && !self.under_ignored_vcs_dir(path, 1)
@@ -188,6 +194,16 @@ mod tests {
             ]
             .map(PathBuf::from)
         );
+    }
+
+    #[test]
+    fn vcs_directories_are_watched_even_when_ignored() {
+        let rules = IgnoreRules::new(vec![".git".into(), "out".into()], vec![".git".into()]);
+
+        assert!(rules.watches_dir(Path::new(".git")));
+        assert!(!rules.watches_dir(Path::new(".git/objects")));
+        assert!(!rules.watches_dir(Path::new("out")));
+        assert!(rules.watches_dir(Path::new("src")));
     }
 
     #[test]

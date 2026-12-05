@@ -153,6 +153,10 @@ impl InMemoryView {
         self.ignore_rules = ignore_rules;
     }
 
+    pub(crate) fn ignore_rules(&self) -> &IgnoreRules {
+        &self.ignore_rules
+    }
+
     pub fn wait_until_ready(&self) {
         self.ready.wait();
     }

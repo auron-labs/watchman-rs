@@ -210,7 +210,13 @@ rejected with `Expected config value <name> to be a non-negative integer`:
 | `idle_reap_age_seconds` | non-negative integer | `0` | Global value is read during idle reaping; a root-local value overrides it. |
 
 Changing `.watchmanconfig` does not alter an active root. Use `watch-del` and
-watch again to load its new root-local configuration. `SIGHUP` reloads the
+watch again to load its new root-local configuration.
+
+On Linux the daemon adds one inotify watch per tracked directory. Directories
+under `ignore_dirs`, and those below the first level of a root-level
+`ignore_vcs` directory, take no watch. Symlinks are not followed. A directory
+below the root that cannot be read is skipped; if it becomes readable later,
+use `watch-del` and watch again. `SIGHUP` reloads the
 global file at the daemon's next runtime poll (the global file is otherwise read once, on first use); dynamically read global values,
 including idle reaping, then affect active roots.
 
