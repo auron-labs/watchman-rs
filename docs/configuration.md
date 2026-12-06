@@ -206,6 +206,7 @@ rejected with `Expected config value <name> to be a non-negative integer`:
 | Key | Type | Default | Scope and timing |
 | --- | --- | --- | --- |
 | `ignore_dirs` | array of strings | `[]` | Root-relative directories ignored when the root is created. |
+| `ignore_globs` | array of strings | `[]` | Glob patterns for root-relative paths ignored when the root is created; not read by upstream Watchman. See below. |
 | `ignore_vcs` | array of strings | `['.git', '.svn', '.hg', '.jj']` | Root-relative VCS directories ignored when the root is created. The first one that exists also holds the root's sync cookie files. |
 | `settle` | non-negative integer | `20` ms | `.watchmanconfig` only; read when the root is created. |
 | `idle_reap_age_seconds` | non-negative integer | `0` | Global value is read during idle reaping; a root-local value overrides it. |
@@ -213,8 +214,15 @@ rejected with `Expected config value <name> to be a non-negative integer`:
 Changing `.watchmanconfig` does not alter an active root. Use `watch-del` and
 watch again to load its new root-local configuration.
 
+`ignore_globs` patterns use the `match` query term's wholename syntax: `*`
+and `?` stay within one path component, `**/` spans any number of components,
+and `*` also matches names that start with a `.`. A matching path is ignored
+together with everything below it. For example, `["**/node_modules",
+"**/*.log"]` ignores every `node_modules` directory and every `.log` file in
+the root, at any depth.
+
 On Linux the daemon adds one inotify watch per tracked directory. Directories
-under `ignore_dirs`, and those below the first level of a root-level
+under `ignore_dirs` or matching `ignore_globs`, and those below the first level of a root-level
 `ignore_vcs` directory, take no watch. Symlinks are not followed. A directory
 below the root that cannot be read is skipped; if it becomes readable later,
 use `watch-del` and watch again. `SIGHUP` reloads the
@@ -255,4 +263,4 @@ including idle reaping, then affect active roots.
 - `crates/watchman/src/root/` — root admission (`admission.rs`), ignore settings (`ignore.rs`), GC timers and idle reaping (`mod.rs`).
 - `crates/watchman/src/daemon/` — startup arguments and persisted state paths (`paths.rs`).
 - `crates/watchman-client/src/client.rs` — platform transport discovery via `WATCHMAN_SOCK` or `watchman` CLI.
-- `crates/watchman/src/cli/audit.rs` — uses `ignore_dirs` while comparing Watchman state with the filesystem.
+- `crates/watchman/src/cli/audit.rs` — uses `ignore_dirs` and `ignore_globs` while comparing Watchman state with the filesystem.

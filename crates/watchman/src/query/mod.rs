@@ -11,7 +11,7 @@
 mod eval;
 mod expensive;
 mod generate;
-mod glob;
+pub(crate) mod glob;
 mod parse;
 mod render;
 

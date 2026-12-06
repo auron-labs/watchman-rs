@@ -8,20 +8,27 @@
 //! Directory walks that feed the view, and the rules for which paths it
 //! tracks.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
+use crate::query::glob::{GlobMatcher, GlobOptions};
 use crate::root_relative::relative_to_root;
 
-/// Directories the view does not track (`ignore_dirs`) and VCS directories it
-/// tracks only to the second level (`ignore_vcs`).
+/// Directories the view does not track (`ignore_dirs`), paths matching an
+/// `ignore_globs` pattern, and VCS directories it tracks only to the second
+/// level (`ignore_vcs`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct IgnoreRules {
     ignored_dirs: Vec<PathBuf>,
     ignored_vcs_dirs: Vec<PathBuf>,
+    ignored_globs: Vec<GlobMatcher>,
+    /// Joined in front of a path before glob matching, for rules applied
+    /// below the directory the globs are relative to.
+    glob_prefix: PathBuf,
 }
 
 impl IgnoreRules {
@@ -29,16 +36,60 @@ impl IgnoreRules {
         Self {
             ignored_dirs,
             ignored_vcs_dirs,
+            ..Self::default()
         }
+    }
+
+    /// Adds `ignore_globs` patterns, matched against paths with `prefix`
+    /// joined in front. `*` and `?` stay within one component, `**/` spans
+    /// any number of them, and dotfiles need no explicit leading `.`.
+    pub(crate) fn with_globs(mut self, patterns: &[String], prefix: PathBuf) -> Self {
+        let options = GlobOptions {
+            noescape: false,
+            include_dotfiles: true,
+            case_sensitive: true,
+        };
+        self.ignored_globs = patterns
+            .iter()
+            .map(|pattern| GlobMatcher::new(pattern, options))
+            .collect();
+        self.glob_prefix = prefix;
+        self
     }
 
     /// Whether `path` (relative to the root) is left out of the view. The
     /// VCS directory itself and its direct children are tracked.
     pub(super) fn ignores_path(&self, path: &Path) -> bool {
+        self.ignores_entry(path)
+            || path
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| self.glob_ignores(ancestor))
+    }
+
+    /// As [`Self::ignores_path`], for a walk that has already skipped every
+    /// ignored directory above `path`, so only `path` itself is matched
+    /// against the globs.
+    fn ignores_entry(&self, path: &Path) -> bool {
         self.ignored_dirs
             .iter()
             .any(|ignored| path.starts_with(ignored))
             || self.under_ignored_vcs_dir(path, 2)
+            || self.glob_ignores(path)
+    }
+
+    fn glob_ignores(&self, path: &Path) -> bool {
+        if self.ignored_globs.is_empty() || path.as_os_str().is_empty() {
+            return false;
+        }
+        let path = if self.glob_prefix.as_os_str().is_empty() {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(self.glob_prefix.join(path))
+        };
+        self.ignored_globs
+            .iter()
+            .any(|glob| glob.matches_term(&path, true))
     }
 
     /// Whether `path` is inside an ignored VCS directory with more than
@@ -51,13 +102,15 @@ impl IgnoreRules {
 
     /// Whether changes inside the directory `path` have to be watched. VCS
     /// directories stay watched even when ignored: sync cookies live there.
+    /// Like [`Self::ignores_entry`], it expects a walk that prunes ignored
+    /// directories.
     pub(crate) fn watches_dir(&self, path: &Path) -> bool {
         self.ignored_vcs_dirs.iter().any(|vcs| vcs == path) || self.should_recurse_into_dir(path)
     }
 
     /// A directory is entered exactly when its children would be tracked.
     fn should_recurse_into_dir(&self, path: &Path) -> bool {
-        !self.ignores_path(path) && !self.under_ignored_vcs_dir(path, 1)
+        !self.ignores_entry(path) && !self.under_ignored_vcs_dir(path, 1)
     }
 }
 
@@ -114,7 +167,7 @@ pub(crate) fn crawl_directory_limited(
         // `skip_current_dir` applies to the entry just yielded only when it is
         // a directory.
         let is_dir = entry.file_type().is_dir();
-        if ignore_rules.ignores_path(&path) {
+        if ignore_rules.ignores_entry(&path) {
             if is_dir {
                 walk.skip_current_dir();
             }
@@ -194,6 +247,44 @@ mod tests {
             ]
             .map(PathBuf::from)
         );
+    }
+
+    #[test]
+    fn ignore_globs_prune_matching_paths_at_any_depth() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["node_modules/pkg", "app/node_modules/pkg", "app/src"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        for file in [
+            "node_modules/pkg/a.js",
+            "app/node_modules/pkg/b.js",
+            "app/src/main.rs",
+            "app/src/debug.log",
+            ".env",
+        ] {
+            std::fs::write(root.path().join(file), "").unwrap();
+        }
+        let rules = IgnoreRules::default().with_globs(
+            &["**/node_modules".into(), "**/*.log".into(), "*.env".into()],
+            PathBuf::new(),
+        );
+
+        assert_eq!(
+            crawl(root.path(), root.path(), &rules),
+            ["app", "app/src", "app/src/main.rs"].map(PathBuf::from)
+        );
+        assert!(!rules.watches_dir(Path::new("app/node_modules")));
+        // Recursive watchers report paths inside ignored directories too.
+        assert!(rules.ignores_path(Path::new("app/node_modules/pkg/b.js")));
+        assert!(!rules.ignores_path(Path::new("app/src/main.rs")));
+    }
+
+    #[test]
+    fn ignore_globs_match_below_their_prefix() {
+        let rules = IgnoreRules::default().with_globs(&["sub/gen/**".into()], "sub".into());
+
+        assert!(rules.ignores_path(Path::new("gen/out.txt")));
+        assert!(!rules.ignores_path(Path::new("src/gen/out.txt")));
     }
 
     #[test]

@@ -227,7 +227,8 @@ Global root admission uses `illegal_fstypes`, `illegal_fstypes_advice`,
 markers default to `.watchmanconfig`, `.hg`, `.git`, and `.svn`, and enforcement
 defaults to false. Root-local `ignore_dirs` defaults empty, `ignore_vcs`
 defaults to `.git`, `.svn`, `.hg`, and `.jj`, and local `settle` defaults to
-20 ms. Root-local configuration is fixed when a root is created; remove and
+20 ms. The `ignore_globs` setting is an addition that
+upstream does not read; a config relying on it ignores less under upstream. Root-local configuration is fixed when a root is created; remove and
 re-watch a root to reload it. `SIGHUP` reloads the selected global config on
 the next daemon runtime poll, including dynamically read values such as idle
 reaping.

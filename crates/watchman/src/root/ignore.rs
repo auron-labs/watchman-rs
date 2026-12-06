@@ -12,7 +12,8 @@ use crate::config::{Configuration, VCS_DIRS};
 use crate::root_relative::normalize_relative_root;
 use crate::view::IgnoreRules;
 
-/// The `ignore_dirs` and `ignore_vcs` settings of a root, parsed once.
+/// The `ignore_dirs`, `ignore_globs` and `ignore_vcs` settings of a root,
+/// parsed once.
 pub(super) struct RootIgnore {
     pub(super) rules: IgnoreRules,
     /// Directories the cookie files are created in, in preference order.
@@ -22,6 +23,7 @@ pub(super) struct RootIgnore {
 impl RootIgnore {
     pub(super) fn from_config(config: &Configuration) -> io::Result<Self> {
         let dirs = string_array(config, "ignore_dirs")?.unwrap_or_default();
+        let globs = string_array(config, "ignore_globs")?.unwrap_or_default();
         let vcs_dirs = string_array(config, "ignore_vcs")?
             .unwrap_or_else(|| VCS_DIRS.iter().map(|entry| (*entry).to_string()).collect());
         let normalize = |entries: Vec<String>| -> Vec<PathBuf> {
@@ -32,7 +34,8 @@ impl RootIgnore {
         };
         let vcs_dirs = normalize(vcs_dirs);
         Ok(Self {
-            rules: IgnoreRules::new(normalize(dirs), vcs_dirs.clone()),
+            rules: IgnoreRules::new(normalize(dirs), vcs_dirs.clone())
+                .with_globs(&globs, PathBuf::new()),
             vcs_dirs,
         })
     }

@@ -153,10 +153,15 @@ pub(crate) async fn prepare_audit_repo(
         })
         .chain(VCS_DIRS.map(PathBuf::from))
         .collect();
+    // Globs cannot be rebased, so crawled paths get the prefix back instead.
+    let ignore_rules = IgnoreRules::new(ignored_dirs, Vec::new()).with_globs(
+        &config.ignore_globs.unwrap_or_default(),
+        audited_subdir.map_or_else(PathBuf::new, Path::to_path_buf),
+    );
 
     Ok(PreparedAuditRepo {
         resolved,
-        ignore_rules: IgnoreRules::new(ignored_dirs, Vec::new()),
+        ignore_rules,
     })
 }
 

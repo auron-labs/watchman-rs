@@ -57,7 +57,7 @@ watchman audit /path/to/repo
 - Resolves the target root through `watchman_client::Connector` (re-exported by the daemon crate for compatibility).
 - Connection precedence is `--socket`, then `WATCHMAN_SOCK`, then `watchman --output-encoding bser-v2 get-sockname`.
 - Skips `.watchman-cookie-*` entries when comparing filesystem state.
-- Crawls the filesystem with the daemon's own ignore rules, so `ignore_dirs` entries at any depth are left out, as are the version control directories.
+- Crawls the filesystem with the daemon's own ignore rules, so `ignore_dirs` entries at any depth and paths matching `ignore_globs` are left out, as are the version control directories.
 - Prints a diff between Watchman results and the filesystem.
 
 ### Exit codes

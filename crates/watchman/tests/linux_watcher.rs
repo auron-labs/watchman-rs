@@ -205,6 +205,28 @@ mod native {
     }
 
     #[test]
+    fn ignore_globs_skip_existing_and_new_matching_directories() {
+        let (_dir, root) = test_support::temp_root();
+        fs::write(
+            root.join(".watchmanconfig"),
+            br#"{"ignore_globs":["**/node_modules"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("a/node_modules/pkg")).unwrap();
+
+        let mut state = ProtocolState::default();
+        let watched = request(&mut state, &json!(["watch", root]));
+        assert_eq!(watched.get("error"), None, "{watched}");
+
+        fs::create_dir_all(root.join("b/node_modules/pkg")).unwrap();
+        assert_eq!(files(&mut state, &root), Vec::<String>::new());
+        fs::write(root.join("a/node_modules/pkg/old.js"), "").unwrap();
+        fs::write(root.join("b/node_modules/pkg/new.js"), "").unwrap();
+        fs::write(root.join("b/kept.js"), "").unwrap();
+        assert_eq!(files(&mut state, &root), ["b/kept.js"]);
+    }
+
+    #[test]
     fn a_root_that_fails_to_attach_is_not_watched() {
         let (_dir, root) = test_support::temp_root();
         fs::write(root.join(".watchmanconfig"), b"{}").unwrap();

@@ -61,6 +61,7 @@ pub struct GetConfigRequest(pub &'static str, pub PathBuf);
 #[derive(Deserialize, Debug)]
 pub struct WatchmanConfig {
     pub ignore_dirs: Option<Vec<PathBuf>>,
+    pub ignore_globs: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Debug)]

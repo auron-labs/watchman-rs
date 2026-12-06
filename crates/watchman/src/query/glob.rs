@@ -338,10 +338,10 @@ fn bracket(pat: &[u8], mut p: usize, t_ch: u8, flags: u8) -> Result<(usize, bool
 /// (or the `match` term's `noescape` / `includedotfiles` options) and the
 /// query's case sensitivity.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct GlobOptions {
-    pub(super) noescape: bool,
-    pub(super) include_dotfiles: bool,
-    pub(super) case_sensitive: bool,
+pub(crate) struct GlobOptions {
+    pub(crate) noescape: bool,
+    pub(crate) include_dotfiles: bool,
+    pub(crate) case_sensitive: bool,
 }
 
 impl GlobOptions {
@@ -360,14 +360,14 @@ impl GlobOptions {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct GlobMatcher {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GlobMatcher {
     pattern: Vec<u8>,
     flags: u8,
 }
 
 impl GlobMatcher {
-    pub(super) fn new(pattern: &str, options: GlobOptions) -> Self {
+    pub(crate) fn new(pattern: &str, options: GlobOptions) -> Self {
         Self {
             pattern: pattern.as_bytes().to_vec(),
             flags: options.flags(),
@@ -420,7 +420,7 @@ impl GlobMatcher {
 
     /// Whether the `match` / `imatch` term accepts `candidate`: the base name
     /// without `WM_PATHNAME`, or the whole relative name with it.
-    pub(super) fn matches_term(&self, candidate: &Path, wholename: bool) -> bool {
+    pub(crate) fn matches_term(&self, candidate: &Path, wholename: bool) -> bool {
         let flags = if wholename {
             self.flags | WM_PATHNAME
         } else {
