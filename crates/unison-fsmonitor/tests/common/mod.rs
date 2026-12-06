@@ -2,7 +2,6 @@
 // Every test target compiles this module but uses only part of it.
 #![allow(dead_code)]
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
@@ -292,14 +291,6 @@ pub fn watchman_binary() -> PathBuf {
 pub async fn stop(child: &mut Child) {
     let _ignored = child.kill().await;
     let _ignored = child.wait().await;
-}
-
-pub fn prepend_path(directory: &Path) -> OsString {
-    let mut paths = vec![directory.to_path_buf()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    std::env::join_paths(paths).expect("valid PATH entries")
 }
 
 /// Isolated daemon endpoint: a unique runtime socket, log and pidfile beside

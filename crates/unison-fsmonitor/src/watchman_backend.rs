@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep, timeout};
 use watchman_client::fields::NameOnly;
-use watchman_client::pdu::{SubscribeRequest, SyncTimeout};
+use watchman_client::pdu::{Clock, SubscribeRequest, SyncTimeout};
 use watchman_client::{CanonicalPath, Client, Connector, SubscriptionData};
 
 use crate::backend::{
@@ -236,19 +236,26 @@ async fn subscribe(
         .resolve_root(canonical)
         .await
         .map_err(backend_error("resolve Watchman root"))?;
-    let (subscription, _response) = client
-        .subscribe::<NameOnly>(&root, SubscribeRequest::default())
-        .await
-        .map_err(backend_error("subscribe to Watchman root"))?;
-    tracing::debug!(watch_root = %root.path().display(), "started Watchman subscription");
-    // A subscription response confirms registration, but not necessarily that
-    // the underlying watcher has observed its first event. A synchronized
-    // clock writes and observes a cookie, making `START`'s later `OK` a real
-    // monitoring-activation boundary rather than a best-effort one.
-    client
+    // A synchronized clock writes and observes a cookie, so the watcher is
+    // live from this point. Subscribing from it reports exactly the changes
+    // after it, making `START`'s later `OK` a real monitoring-activation
+    // boundary. Without `since`, the first delivery would list every existing
+    // file and send Unison into another full scan.
+    let since = client
         .clock(&root, SyncTimeout::Default)
         .await
         .map_err(backend_error("synchronize Watchman clock"))?;
+    let (subscription, _response) = client
+        .subscribe::<NameOnly>(
+            &root,
+            SubscribeRequest {
+                since: Some(Clock::Spec(since)),
+                ..SubscribeRequest::default()
+            },
+        )
+        .await
+        .map_err(backend_error("subscribe to Watchman root"))?;
+    tracing::debug!(watch_root = %root.path().display(), "started Watchman subscription");
     let root_path = root.path();
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let task = tokio::spawn(async move {

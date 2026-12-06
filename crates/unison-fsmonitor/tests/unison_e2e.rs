@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 mod common;
 
-use common::{DaemonFixture, prepend_path, stop, watchman_binary};
+use common::{DaemonFixture, stop, watchman_binary};
 
 /// A real Unison acceptance test. It is ignored by default because CI must
 /// deliberately provide a compatible Unison binary through `UNISON_BIN`.
@@ -29,14 +29,22 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
     } else {
         None
     };
-    let helper = env!("CARGO_BIN_EXE_unison-fsmonitor");
-    let helper_link = fixture.bin.join("unison-fsmonitor");
-    std::os::unix::fs::symlink(helper, &helper_link).expect("make helper discoverable on PATH");
+    // Unison looks for its helper beside its own executable before `PATH`,
+    // and for `unison-fsmonitor-<major>` before `unison-fsmonitor`. A release
+    // archive ships upstream's helper next to `unison`, so run a copy from a
+    // directory holding only this helper, with nothing else on `PATH`.
+    let unison_copy = fixture.bin.join("unison");
+    std::fs::copy(&unison, &unison_copy).expect("copy Unison beside the helper");
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_unison-fsmonitor"),
+        fixture.bin.join("unison-fsmonitor"),
+    )
+    .expect("place the helper beside Unison");
 
-    let mut command = Command::new(unison);
+    let mut command = Command::new(&unison_copy);
     command
         .env("HOME", &fixture.home)
-        .env("PATH", prepend_path(&fixture.bin))
+        .env("PATH", &fixture.bin)
         .env("UNISON_FSMONITOR_BACKEND", &backend)
         .args([
             fixture.left.to_str().expect("UTF-8 left root"),
@@ -66,19 +74,29 @@ async fn repeat_watch_discovers_the_helper_and_synchronizes_a_change() {
     if backend == "watchman" {
         assert_watchman_backend_selected(&fixture).await;
     }
-    std::fs::write(fixture.left.join("changed.txt"), b"changed").expect("write source change");
-    let target = fixture.right.join("changed.txt");
-    let synchronized = tokio::task::spawn_blocking(move || {
-        test_support::poll_until(Duration::from_secs(10), || target.exists())
-    })
-    .await
-    .expect("synchronization poll should not panic");
+    // Unison rescans only the changed path, so the second change, in
+    // another directory, proves that scan kept the rest of the replica
+    // watched.
+    let mut unsynchronized = None;
+    for changed in ["a/first.txt", "b/second.txt"] {
+        std::fs::write(fixture.left.join(changed), changed).expect("write source change");
+        let target = fixture.right.join(changed);
+        let synchronized = tokio::task::spawn_blocking(move || {
+            test_support::poll_until(Duration::from_secs(10), || target.exists())
+        })
+        .await
+        .expect("synchronization poll should not panic");
+        if !synchronized {
+            unsynchronized = Some(changed);
+            break;
+        }
+    }
     stop(&mut child).await;
     if let Some(daemon) = daemon.as_mut() {
         fixture.daemon.stop_daemon(daemon).await;
     }
-    assert!(
-        synchronized,
+    assert_eq!(
+        unsynchronized, None,
         "Unison did not synchronize the watched file within ten seconds"
     );
 }
@@ -137,6 +155,9 @@ impl Fixture {
         // on every supported host.
         std::fs::create_dir_all(home.join(".unison")).expect("create Unison state directory");
         std::fs::write(left.join(".watchmanconfig"), "{}\n").expect("write left root marker");
+        for dir in ["a", "b"] {
+            std::fs::create_dir(left.join(dir)).expect("create source directory");
+        }
         std::fs::write(right.join(".watchmanconfig"), "{}\n").expect("write right root marker");
         Self {
             daemon,

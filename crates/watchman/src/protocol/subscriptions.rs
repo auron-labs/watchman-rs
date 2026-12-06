@@ -88,7 +88,10 @@ fn initial(
 ) -> Result<Initial, CommandError> {
     if !query_requests_scm(query) {
         let result = execute_query(root.query_target(), query, None)?;
-        let clock = json!(root.view().current_clock_string());
+        // The query's own snapshot clock: cookie syncs apply watcher events
+        // outside the protocol lock, so the view's current clock may already
+        // include changes this result does not.
+        let clock = json!(result.clock);
         return Ok(Initial {
             clock: clock.clone(),
             unilateral_since: None,

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::backend::{
     Backend, BackendEvent, BackendWatch, TaggedBackendEvent, backend_error, nearest_existing_dir,
@@ -70,12 +71,20 @@ impl Backend for NotifyBackend {
     }
 }
 
+/// Opening or reading a file is not a change: Unison's own scan opens every
+/// file it hashes, so reporting those accesses would make it scan again. Only
+/// closing a file opened for writing counts.
+///
 /// Explicit overflow remains recoverable. A callback error cannot guarantee
 /// continued coverage, so it is fatal rather than an attempted rescan.
 /// Rescans carry the watched path so the monitor scopes them to the owning
 /// replica instead of rescanning every replica on one watch's signal.
 fn normalize(result: notify::Result<Event>, rescan_root: &Path) -> Vec<BackendEvent> {
     match result {
+        Ok(Event {
+            kind: EventKind::Access(access),
+            ..
+        }) if access != AccessKind::Close(AccessMode::Write) => Vec::new(),
         Ok(event) if event.need_rescan() || event.paths.is_empty() => {
             vec![BackendEvent::RescanRequired(rescan_root.to_path_buf())]
         }
@@ -99,6 +108,27 @@ mod tests {
                 Path::new("/watched")
             ),
             vec![BackendEvent::Failed]
+        );
+    }
+
+    #[test]
+    fn only_closing_a_written_file_counts_as_an_access_change() {
+        let access = |kind| {
+            normalize(
+                Ok(Event::new(EventKind::Access(kind)).add_path("/watched/file".into())),
+                Path::new("/watched"),
+            )
+        };
+        for read in [
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Read,
+        ] {
+            assert_eq!(access(read), Vec::new(), "{read:?}");
+        }
+        assert_eq!(
+            access(AccessKind::Close(AccessMode::Write)),
+            vec![BackendEvent::Changed("/watched/file".into())]
         );
     }
 

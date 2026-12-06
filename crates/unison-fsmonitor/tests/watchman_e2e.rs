@@ -153,6 +153,27 @@ async fn stdin_is_served_while_watchman_recovery_is_pending() {
 /// The injected schedule bounds recovery: one immediate attempt against a
 /// stopped daemon ends in a terminal failure instead of waiting out the
 /// default back-off.
+/// Files that existed before the watch are not changes. Reporting them would
+/// make Unison rescan, re-register its watches and receive them again,
+/// never settling.
+#[tokio::test]
+async fn watchman_backend_reports_only_changes_after_the_watch() {
+    let fixture = DaemonFixture::new();
+    let mut daemon = fixture.start_daemon().await;
+    std::fs::write(fixture.root.join("existing.txt"), b"old").expect("create existing file");
+    let mut backend = connect_backend(&fixture, RecoveryLimits::default()).await;
+    watch(&mut backend, fixture.root.clone()).await;
+
+    std::fs::write(fixture.root.join("fresh.txt"), b"new").expect("create fresh file");
+    let first = timeout(EVENT_TIMEOUT, backend.next_event())
+        .await
+        .expect("timed out waiting for the first event")
+        .expect("Watchman backend event stream closed");
+    let root = fixture.root.canonicalize().expect("canonicalize root");
+    assert_eq!(first.event, BackendEvent::Changed(root.join("fresh.txt")));
+    fixture.stop_daemon(&mut daemon).await;
+}
+
 #[tokio::test]
 async fn watchman_backend_exhausts_its_injected_recovery_schedule() {
     let fixture = DaemonFixture::new();
@@ -165,7 +186,6 @@ async fn watchman_backend_exhausts_its_injected_recovery_schedule() {
     watch(&mut backend, fixture.root.clone()).await;
 
     fixture.stop_daemon(&mut daemon).await;
-    // The initial subscription batch precedes the terminal failure.
     let failure = timeout(Duration::from_secs(5), async {
         next_matching(&mut backend, "terminal failure", |event| {
             matches!(event.event, BackendEvent::Failed)
@@ -187,9 +207,6 @@ async fn watchman_backend_reports_directory_metadata_rename_delete_and_nested_ch
         .send(&format!("START replica {} .\n", arg(&fixture.root)))
         .await;
     helper.expect("OK", "directory acknowledgement").await;
-    // A fresh Watchman subscription may include the fixture's root marker.
-    helper.send("CHANGES replica\n").await;
-    helper.drain_events("initial directory drain").await;
 
     std::fs::write(fixture.root.join("tracked.txt"), b"created").expect("create tracked file");
     helper

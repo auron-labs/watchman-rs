@@ -19,7 +19,8 @@ struct Replica {
     /// Canonical spelling of `fspath` for matching canonicalized backend
     /// rescan paths.
     fspath_canonical: PathBuf,
-    /// The `START` route first, then one per `DIR`/`LINK`.
+    /// One per `START`, `DIR` and `LINK` still in force. A `START` scans only
+    /// its own subtree, so routes outside it survive the scan.
     routes: Vec<Route>,
     pending: BTreeSet<PathBuf>,
 }
@@ -53,13 +54,28 @@ impl Route {
     }
 }
 
+/// The `START` that `DIR` and `LINK` belong to until `DONE`.
+#[derive(Debug)]
+struct ActiveScan {
+    replica: Vec<u8>,
+    /// Physical directory the scan started at, which `DIR`/`LINK` paths are
+    /// relative to.
+    source: PathBuf,
+    /// `source` in the replica namespace.
+    report: PathBuf,
+    /// Routes inside the scanned subtree that predate this scan. Unison
+    /// re-registers every directory it still scans, so these are retired at
+    /// `DONE`; keeping them until then avoids unwatching directories the scan
+    /// is about to watch again.
+    superseded: Vec<u64>,
+}
+
 /// Serial protocol state.
 #[derive(Debug)]
 pub struct Monitor<B> {
     backend: B,
     replicas: HashMap<Vec<u8>, Replica>,
-    /// The replica charged by `DIR` and `LINK` until `DONE`.
-    active_scan: Option<Vec<u8>>,
+    active_scan: Option<ActiveScan>,
     waiting: HashSet<Vec<u8>>,
     watches: WatchRegistry,
     logical_ids: Sequence,
@@ -99,7 +115,7 @@ impl<B: Backend> Monitor<B> {
             Command::Dir(path) => self.add_path(path, false).await,
             Command::Link(path) => self.add_path(path, true).await,
             Command::Done => {
-                self.active_scan = None;
+                self.finish_scan().await?;
                 Ok(Vec::new())
             }
             Command::Wait(replica) => {
@@ -226,27 +242,49 @@ impl<B: Backend> Monitor<B> {
         if physical.strip_prefix(&fspath).is_err() {
             return Err(ProtocolError::InvalidPath);
         }
-        self.active_scan = Some(replica.clone());
-        if let Some(stale) = self.replicas.remove(&replica) {
-            let stale_ids = stale.routes.iter().map(|route| route.logical_id);
-            self.watches
-                .remove_many(&mut self.backend, stale_ids)
-                .await?;
+        self.finish_scan().await?;
+        if self
+            .replicas
+            .get(&replica)
+            .is_some_and(|state| state.fspath != fspath)
+        {
+            self.reset(&replica).await?;
         }
         let logical_id = self.allocate_logical_id();
         self.watches
             .add(&mut self.backend, logical_id, physical.clone())
             .await?;
         tracing::debug!(replica = ?replica, watch = %physical.display(), "added replica watch");
-        self.replicas.insert(
-            replica,
-            Replica {
+        let state = self
+            .replicas
+            .entry(replica.clone())
+            .or_insert_with(|| Replica {
                 fspath_canonical: canonical_or_literal(&fspath),
                 fspath,
-                routes: vec![Route::new(logical_id, physical, scan_base, relative)],
+                routes: Vec::new(),
                 pending: BTreeSet::new(),
-            },
-        );
+            });
+        // The scan observes everything under its start, so changes queued
+        // there are accounted for; changes elsewhere still need reporting.
+        state.pending.retain(|path| !path.starts_with(&relative));
+        let superseded = state
+            .routes
+            .iter()
+            .filter(|route| route.report.starts_with(&relative))
+            .map(|route| route.logical_id)
+            .collect();
+        state.routes.push(Route::new(
+            logical_id,
+            physical,
+            scan_base.clone(),
+            relative.clone(),
+        ));
+        self.active_scan = Some(ActiveScan {
+            replica,
+            source: scan_base,
+            report: relative,
+            superseded,
+        });
         Ok(vec![Response::Ok])
     }
 
@@ -255,18 +293,13 @@ impl<B: Backend> Monitor<B> {
         path: Vec<u8>,
         follow_link: bool,
     ) -> Result<Vec<Response>, ProtocolError> {
-        let replica_id = self
+        let scan = self
             .active_scan
-            .clone()
+            .as_ref()
             .ok_or(ProtocolError::InvalidState)?;
         let relative = relative_path(&argument_path(path)?)?;
-        let current = self
-            .replicas
-            .get(&replica_id)
-            .ok_or(ProtocolError::InvalidState)?;
-        let start = &current.routes[0];
-        let requested = start.source.join(&relative);
-        let report = start.report.join(&relative);
+        let requested = scan.source.join(&relative);
+        let report = scan.report.join(&relative);
         let source = if follow_link {
             CanonicalPath::canonicalize(&requested)
                 .map_err(|_| ProtocolError::InvalidPath)?
@@ -279,16 +312,32 @@ impl<B: Backend> Monitor<B> {
         self.watches
             .add(&mut self.backend, logical_id, physical.clone())
             .await?;
-        #[expect(
-            clippy::expect_used,
-            reason = "the active scan's replica was checked above"
-        )]
+        let replica_id = self
+            .active_scan
+            .as_ref()
+            .map(|scan| scan.replica.clone())
+            .ok_or(ProtocolError::InvalidState)?;
         self.replicas
             .get_mut(&replica_id)
-            .expect("active scan has a replica")
+            .ok_or(ProtocolError::InvalidState)?
             .routes
             .push(Route::new(logical_id, physical, source, report));
         Ok(vec![Response::Ok])
+    }
+
+    /// Ends the active scan, retiring the routes it superseded.
+    async fn finish_scan(&mut self) -> Result<(), ProtocolError> {
+        let Some(scan) = self.active_scan.take() else {
+            return Ok(());
+        };
+        if let Some(state) = self.replicas.get_mut(&scan.replica) {
+            state
+                .routes
+                .retain(|route| !scan.superseded.contains(&route.logical_id));
+        }
+        self.watches
+            .remove_many(&mut self.backend, scan.superseded)
+            .await
     }
 
     fn drain(&mut self, replica: &[u8]) -> Result<Vec<Response>, ProtocolError> {
@@ -307,7 +356,11 @@ impl<B: Backend> Monitor<B> {
 
     async fn reset(&mut self, replica: &[u8]) -> Result<(), ProtocolError> {
         self.waiting.remove(replica);
-        if self.active_scan.as_deref() == Some(replica) {
+        if self
+            .active_scan
+            .as_ref()
+            .is_some_and(|scan| scan.replica == replica)
+        {
             self.active_scan = None;
         }
         if let Some(state) = self.replicas.remove(replica) {
@@ -592,6 +645,47 @@ mod tests {
             ]
         );
         assert_eq!(changes(&mut monitor, b"one").await, vec![Response::Done]);
+    }
+
+    /// Unison rescans only the paths that changed, each with its own
+    /// `START`. Such a scan must not drop watches or pending changes outside
+    /// its subtree, and retires only the routes inside it that it no longer
+    /// registers.
+    #[tokio::test]
+    async fn a_subtree_start_keeps_routes_and_changes_outside_it() {
+        let base = tempfile::tempdir().expect("create temporary root");
+        let root = base.path();
+        for dir in ["a/gone", "b"] {
+            std::fs::create_dir_all(root.join(dir)).expect("create replica directories");
+        }
+
+        let mut monitor = Monitor::new(FakeBackend::default());
+        start_at(&mut monitor, b"one", root, b"").await.unwrap();
+        for dir in ["a", "a/gone", "b"] {
+            command(&mut monitor, Command::Dir(dir.as_bytes().to_vec())).await;
+        }
+        command(&mut monitor, Command::Done).await;
+        assert_eq!(monitor.backend.open_watches(), 4);
+
+        inject(&mut monitor, BackendEvent::Changed(root.join("a/before")));
+        inject(&mut monitor, BackendEvent::Changed(root.join("b/before")));
+        start_at(&mut monitor, b"one", root, b"a").await.unwrap();
+        command(&mut monitor, Command::Done).await;
+        // `a/gone` was not scanned again; `a` itself is still watched by the
+        // new scan's own route.
+        assert_eq!(monitor.backend.open_watches(), 3);
+
+        inject(&mut monitor, BackendEvent::Changed(root.join("a/after")));
+        inject(&mut monitor, BackendEvent::Changed(root.join("b/after")));
+        assert_eq!(
+            changes(&mut monitor, b"one").await,
+            vec![
+                Response::Recursive(b"a/after".to_vec()),
+                Response::Recursive(b"b/after".to_vec()),
+                Response::Recursive(b"b/before".to_vec()),
+                Response::Done
+            ]
+        );
     }
 
     #[tokio::test]

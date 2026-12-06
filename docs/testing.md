@@ -38,6 +38,10 @@ UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=watchman \
   mise exec -- cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
 ```
 
+Each run copies `UNISON_BIN` into a directory that holds only the Rust helper
+and uses that directory as `PATH`, because Unison prefers a helper beside its
+own executable, such as the one a release archive ships.
+
 These are separate helper-backend acceptance runs. The downstream Unison
 application scenario instead forces the Rust helper's Watchman backend in both
 daemon lanes; it does not compare the native-notify backend or an upstream
