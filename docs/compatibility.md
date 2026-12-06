@@ -155,9 +155,10 @@ once.
 
 On a clean same-version restart, the daemon restores watched roots and trigger
 registrations from its statefile. This persistence is best-effort rather than
-crash-durable. An unusable, corrupt, unreadable, unsupported, or partially
-restored statefile causes conservative recovery and is not overwritten for that
-daemon run. On Unix filesystems that can represent non-UTF-8 path components,
+crash-durable. An unusable, corrupt, unreadable, or unsupported statefile
+causes conservative recovery and is not overwritten for that daemon run. A root
+that cannot be restored is skipped with a warning and dropped from the
+statefile at the next save. On Unix filesystems that can represent non-UTF-8 path components,
 watches rooted at such paths remain usable at runtime but are omitted from the
 JSON statefile and must be registered again after a restart. Filesystems that
 cannot represent those names (such as APFS on macOS) reject the path with

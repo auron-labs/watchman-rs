@@ -110,9 +110,10 @@ for the exact fields, units, and health states.
 
 Clean same-version restarts restore watched roots and trigger registrations.
 Persistence is best-effort, not crash-durable, and does not provide backups or
-transactional mutation rollback. Unusable, corrupt, unreadable, unsupported,
-or partially restored state starts conservatively and is not overwritten for
-that daemon run. Upstream state import and
+transactional mutation rollback. Unusable, corrupt, unreadable, or unsupported
+state starts conservatively and is not overwritten for that daemon run. A root
+that cannot be restored is skipped with a warning and dropped from the
+statefile at the next save. Upstream state import and
 byte-identical statefile compatibility are not supported or claimed.
 
 ### Global and local Watchman config

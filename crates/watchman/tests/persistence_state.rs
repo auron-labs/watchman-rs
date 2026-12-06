@@ -120,7 +120,7 @@ fn restore_continues_after_invalid_root_or_trigger_entries() {
             .iter()
             .any(|warning| warning.contains("failed to restore trigger"))
     );
-    assert!(!report.can_persist, "the unrestorable root stops saving");
+    assert!(report.can_persist, "a skipped root does not stop saving");
     assert_eq!(roots.list_roots().len(), 1);
     assert_eq!(
         triggers
@@ -232,11 +232,10 @@ fn restore_treats_unreadable_statefile_as_warning_instead_of_fatal_error() {
 }
 
 #[test]
-fn unusable_or_partial_statefile_is_never_overwritten() {
+fn unusable_statefile_is_never_overwritten() {
     let dir = common::tempdir();
     let restored_root = common::subdir(&dir, "restored-root");
     let new_root = common::subdir(&dir, "new-root");
-    let missing_root = dir.path().join("missing-root");
 
     let cases = [
         (
@@ -254,19 +253,6 @@ fn unusable_or_partial_statefile_is_never_overwritten() {
             .unwrap(),
             "unsupported statefile version '0.2'",
             0,
-        ),
-        (
-            "partial",
-            serde_json::to_vec_pretty(&json!({
-                "version": "0.1",
-                "watched": [
-                    {"path": restored_root, "triggers": []},
-                    {"path": missing_root, "triggers": []}
-                ]
-            }))
-            .unwrap(),
-            "failed to restore watched root",
-            1,
         ),
     ];
 
@@ -382,4 +368,52 @@ fn non_utf8_root_does_not_prevent_persisting_representable_roots_and_triggers() 
         json!(fs::canonicalize(&valid_root).unwrap())
     );
     assert_eq!(watched[0]["triggers"][0]["name"], "build");
+}
+
+#[test]
+fn unrestorable_root_is_dropped_at_the_next_save() {
+    let dir = common::tempdir();
+    let restored_root = common::subdir(&dir, "restored-root");
+    let new_root = common::subdir(&dir, "new-root");
+    let missing_root = dir.path().join("missing-root");
+    let statefile = common::subdir(&dir, "state").join("state.json");
+    fs::write(
+        &statefile,
+        serde_json::to_vec_pretty(&json!({
+            "version": "0.1",
+            "watched": [
+                {"path": restored_root, "triggers": []},
+                {"path": missing_root, "triggers": []}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (mut state, warnings) =
+        ProtocolState::restore_from_statefile(Some(statefile.clone()), "/tmp/sock").unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("failed to restore watched root")),
+        "{warnings:?}"
+    );
+
+    let response = state.handle_request(&[json!("watch"), json!(new_root)]);
+    assert!(response[0].get("error").is_none(), "{response:?}");
+
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&statefile).unwrap()).unwrap();
+    let mut saved_roots: Vec<_> = saved["watched"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|root| std::path::PathBuf::from(root["path"].as_str().unwrap()))
+        .collect();
+    saved_roots.sort();
+    let mut expected = vec![
+        fs::canonicalize(&restored_root).unwrap(),
+        fs::canonicalize(&new_root).unwrap(),
+    ];
+    expected.sort();
+    assert_eq!(saved_roots, expected);
 }

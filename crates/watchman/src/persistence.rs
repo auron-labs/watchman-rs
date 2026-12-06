@@ -34,7 +34,7 @@ impl Default for RestoreReport {
 }
 
 impl RestoreReport {
-    /// Records a skipped trigger, which does not stop later saves.
+    /// Records a skipped root or trigger, which does not stop later saves.
     fn warn(&mut self, warning: String) {
         self.warnings.push(warning);
     }
@@ -134,7 +134,7 @@ pub fn restore_statefile(
         let restored = match roots.watch_path(&root.path) {
             Ok(root_ref) => root_ref,
             Err(err) => {
-                report.prevent_persisting(format!(
+                report.warn(format!(
                     "failed to restore watched root {}: {}",
                     root.path.display(),
                     err
@@ -144,7 +144,7 @@ pub fn restore_statefile(
         };
         if let Err(err) = restored.prepare_for_use() {
             roots.set_aside(&restored);
-            report.prevent_persisting(format!(
+            report.warn(format!(
                 "failed to prepare restored watch root {}: {}",
                 restored.canonical_path().display(),
                 err

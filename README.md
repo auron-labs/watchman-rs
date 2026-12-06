@@ -99,8 +99,9 @@ selected Unix listener. The default `.sock` listener uses
 directory is unset); a custom `/path/name.sock` listener uses
 `/path/name.sock.state`.
 Clean same-version restarts restore watched roots and trigger registrations.
-Unusable, corrupt, unreadable, unsupported, or partial state starts
-conservatively and is not overwritten for that daemon run. State is not
+Unusable, corrupt, unreadable, or unsupported state starts conservatively and
+is not overwritten for that daemon run; a root that cannot be restored is
+skipped and dropped at the next save. State is not
 crash-durable, and upstream state import or byte-identical state compatibility
 is not supported.
 
