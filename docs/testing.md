@@ -80,6 +80,78 @@ above to run them before claiming candidate qualification; routine CI success
 does not replace that evidence. The separate weekly/manual protocol-fuzz
 workflow remains bounded to ten minutes.
 
+## Vendored upstream Python tests
+
+`tests/upstream-python/` vendors the public Python test suite from upstream
+Watchman revision `765774121ba10a0d4bd8c458a8a76ab44af2dfa5`, the modern
+revision in [`compatibility-profile.json`](compatibility-profile.json). It is
+an independently runnable uv project managed by `tests/upstream-python/pyproject.toml`
+and `uv.lock`; `tests/upstream-python/upstream-manifest.json` records the copied
+upstream paths and local harness adaptations. Eden tests are not vendored. The
+runner also excludes `test_cppclient.py`, `test_nodejs.py`, and
+`test_sock_perms.py` by default because they need non-Python client artifacts
+or behavior outside the owner-only socket boundary; explicitly naming a file
+runs it anyway.
+
+Run the harness from the repository root. The wrapper rebuilds the debug
+daemon first, then invokes the uv environment with the locked dependencies:
+
+```sh
+bash scripts/run-upstream-python-tests.sh --retry-flaky 0 \
+  integration/test_clock.py integration/test_name.py \
+  integration/test_match.py integration/test_suffix.py \
+  integration/test_type.py integration/test_fields.py
+```
+
+The Python-client codec tests and the small asyncio client tests can be
+selected as files or directories. On hosts reporting less than 12 GiB of
+available memory, the upstream multi-gibibyte codec length cases skip rather
+than invoking the kernel OOM killer:
+
+```sh
+bash scripts/run-upstream-python-tests.sh --retry-flaky 0 \
+  python/tests/tests.py test/async
+```
+
+A broad inventory run is intentionally not expected to be green. Many tests
+exercise commands, subscription behavior, capabilities, and SCM/saved-state
+features that this daemon has not completed. Use `--retry-flaky 0` for
+inventory so failures are not hidden by upstream's default two retries, and
+expect individual tests to be able to wait for upstream's 80-second socket
+timeouts:
+
+```sh
+timeout 45m bash scripts/run-upstream-python-tests.sh \
+  --retry-flaky 0 --concurrency 4
+```
+
+The default concurrency is at most four. Lower it (for example,
+`--concurrency 1` or `--concurrency 2`) on hosts with small inotify or memory
+limits because concurrent tests run multiple daemon processes. Focused file
+or `--method` selections are preferable during development.
+
+Mercurial is an optional uv dependency group because SCM tests need the `hg`
+executable and its fsmonitor extension. After building the daemon, opt in
+from the uv project directory:
+
+```sh
+cargo build --locked -p watchman
+cd tests/upstream-python
+uv run --locked --group scm python -m watchman.runtests \
+  --watchman-path ../../target/debug/watchman --retry-flaky 0 \
+  integration/test_scm.py integration/test_local_saved_state.py
+uv run --locked --group scm python -c 'import shutil; print(shutil.which("hg"))'
+```
+
+Missing or unsupported Watchman SCM behavior is a daemon compatibility gap;
+installing the group only removes the missing-client dependency from the
+harness.
+
+These results are a gap-inventory and development signal, not compatibility
+qualification evidence. They are not wired into CI, do not replace the clean
+checkout gate or pinned-oracle parity evidence, and initial validation is
+Linux-only unless a separate host-specific run is recorded.
+
 ## What the tests cover
 
 From the source tree, tests are concentrated around:
