@@ -469,8 +469,17 @@ mod tests {
     use super::*;
     use crate::fake_backend::{FakeBackend, Operation};
 
+    #[cfg(unix)]
     fn encoded(path: &Path) -> Vec<u8> {
         unison_path_bytes(path).expect("encode path")
+    }
+
+    #[cfg(windows)]
+    fn encoded(path: &Path) -> Vec<u8> {
+        path.to_str()
+            .expect("Unicode test path")
+            .replace('\\', "/")
+            .into_bytes()
     }
 
     async fn start_at(
