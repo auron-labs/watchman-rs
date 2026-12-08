@@ -105,7 +105,7 @@ fn prepare_for_use_attaches_fsevents_backend_before_marking_ready() {
 
     assert!(root.has_backend());
     assert_eq!(root.backend_name().as_deref(), Some("fsevents"));
-    assert_eq!(root.view().snapshot_files().len(), 1);
+    assert_eq!(root.view().snapshot_files().len(), 2);
 }
 
 #[test]
