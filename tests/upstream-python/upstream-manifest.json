@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "repository": "https://github.com/facebook/watchman.git",
+    "revision": "765774121ba10a0d4bd8c458a8a76ab44af2dfa5",
+    "license": "MIT at the upstream repository root; watchman/python has its own BSD-style license with an MIT-licensed six portion"
+  },
+  "copied_paths": [
+    "watchman/runtests.py",
+    "LICENSE",
+    "watchman/integration/*.py (all 73 top-level Python files: 65 test modules plus 8 trigger/helper modules; integration/eden and integration/facebook omitted)",
+    "watchman/integration/lib/__init__.py",
+    "watchman/integration/lib/Interrupt.py",
+    "watchman/integration/lib/TempDir.py",
+    "watchman/integration/lib/WatchmanInstance.py",
+    "watchman/integration/lib/WatchmanSCMTestCase.py",
+    "watchman/integration/lib/WatchmanTestCase.py",
+    "watchman/integration/lib/node.py",
+    "watchman/integration/lib/path_utils.py",
+    "watchman/python/tests/__init__.py",
+    "watchman/python/LICENSE",
+    "watchman/python/tests/tests.py",
+    "watchman/python/pywatchman_aio/__init__.py",
+    "watchman/test/async/AsyncWatchmanTestCase.py",
+    "watchman/test/async/test_dead_socket.py",
+    "watchman/test/async/test_subscribe_async.py"
+  ],
+  "local_harness_additions": [
+    "watchman/__init__.py",
+    "watchman/python/__init__.py",
+    "watchman/test/__init__.py",
+    "watchman/test/async/__init__.py",
+    "pyproject.toml",
+    "uv.lock",
+    ".python-version"
+  ],
+  "local_harness_adaptations": [
+    "runtests.py resolves suite paths from __file__, imports helpers through package-qualified names, discovers watchman/test/async rather than the stale upstream tests/async path, and uses the uv-installed pywatchman package instead of CMake --pybuild-dir output",
+    "runtests.py no longer starts or assigns a process-wide shared daemon; tests use WatchmanInstance.getSharedInstance(), which lazily creates per-thread instances keyed by test configuration while retaining concurrency, file/method selection, keep/keep-if-fail, watcher selection, and flaky retry options",
+    "runtests.py sets WATCHMAN_BINARY, WATCHMAN_SRC_DIR, WATCHMAN_INTEGRATION_HELPERS, WATCHMAN_PYTHON_BIN, and WATCHMAN_WAIT_PATH when the uv environment provides watchman-wait",
+    "WatchmanInstance places each Unix socket in a run/ child that does not exist before daemon startup so the Rust daemon can create and mark its owner-only runtime directory; --test-state-dir is not implemented or enabled",
+    "async test modules import WatchmanInstance through watchman.integration.lib and resolve AsyncWatchmanTestCase with importlib because async is a Python keyword",
+    "python/tests/tests.py skips test_big_string_lengths when the host reports less than 12 GiB of available memory because the upstream test otherwise allocates enough memory to trigger the Linux OOM killer on small hosts",
+    "runtests.py delegates non-softspace attributes such as sys.stdout.buffer through its thread-safe output wrapper so the vendored site-spawner tests can write captured bytes",
+    "pywatchman_aio accepts the pywatchman SockPath objects returned by WatchmanInstance by converting them with legacy_sockpath() before opening the Unix socket",
+    "runtests.py propagates --debug-watchman to lazily created shared instances through WATCHMAN_DEBUG_WATCHMAN"
+  ],
+  "default_exclusions": [
+    {
+      "path": "watchman/integration/test_cppclient.py",
+      "reason": "non-Python client harness requiring external C++ build artifacts"
+    },
+    {
+      "path": "watchman/integration/test_nodejs.py",
+      "reason": "non-Python client harness requiring external Node.js artifacts"
+    },
+    {
+      "path": "watchman/integration/test_sock_perms.py",
+      "reason": "covers multi-user socket sharing and --test-state-dir, both outside the owner-only compatibility boundary"
+    }
+  ],
+  "omitted_upstream_tests": [
+    {
+      "path": "watchman/integration/eden",
+      "reason": "requires Eden and fbthrift, outside this repository's compatibility boundary"
+    },
+    {
+      "path": "watchman/integration/lib/WatchmanEdenTestCase.py",
+      "reason": "only supports the omitted Eden integration tests"
+    },
+    {
+      "path": "watchman/integration/facebook",
+      "reason": "Meta-internal tests are not part of the public pinned suite"
+    }
+  ]
+}
