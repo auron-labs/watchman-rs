@@ -235,6 +235,7 @@ rustc-ice-*.txt
 /target/
 /parity.log
 /parity.log.json
+/tests/upstream-python/.venv/
 __pycache__/
 *.py[cod]
 /litho.toml

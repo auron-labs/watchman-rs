@@ -1,0 +1,16 @@
+[project]
+name = "watchman-upstream-tests"
+version = "0.0.0"
+description = "Vendored upstream Watchman Python test harness"
+requires-python = ">=3.10"
+dependencies = [
+  "pywatchman==4.0.1",
+]
+
+[dependency-groups]
+scm = [
+  "mercurial==7.2.6",
+]
+
+[tool.uv]
+package = false
