@@ -1,16 +1,15 @@
 """Byte-transparent Watchman socket observer for native protocol clients."""
 
 import asyncio
-from collections import deque
 import json
-from pathlib import Path
 import signal
 import sys
-
-import pywatchman.bser as bser
+from collections import deque
+from pathlib import Path
 
 import trace_clients
 from contract import append_row
+from pywatchman import bser
 
 
 class FrameDecoder:
@@ -87,7 +86,7 @@ async def relay(reader, writer, peer, decoder):
         await peer.drain()
         try:
             decoder.feed(chunk)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - tracing must not interrupt the relay
             log_event("decode_error", error=repr(error))
 
 

@@ -8,24 +8,24 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import platform
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/modern-watchman-oracle.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 spec = importlib.util.spec_from_file_location("modern_oracle", SCRIPT)
+assert spec is not None and spec.loader is not None
 oracle = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oracle)
 
-GIT_IDENTITY = ["-c", "user.name=Oracle Test", "-c", "user.email=oracle@example.invalid",
-                "-c", "commit.gpgsign=false"]
-FAKE_GETDEPS = '''import json, os, sys
+GIT_IDENTITY = ["-c", "user.name=Oracle Test", "-c", "user.email=oracle@example.invalid", "-c", "commit.gpgsign=false"]
+FAKE_GETDEPS = """import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 def option(name):
@@ -41,7 +41,7 @@ defines = json.loads(option("--extra-cmake-defines"))
 binary = install / "bin/watchman"
 binary.write_text("#!/bin/sh\\nprintf '%s\\\\n' VERSION\\n")
 binary.chmod(0o755)
-'''
+"""
 
 
 def digest(path):
@@ -92,8 +92,10 @@ class ModernOracleTests(OracleTestCase):
         self.modern["source_revision"] = run_git(self.source, "rev-parse", "HEAD")
         self.binary = self.write_binary("watchman", self.modern["version"])
         self.cache = self.base / "CMakeCache.txt"
-        self.cache.write_text("".join(f"{key}:STRING={value}\n" for key, value in self.modern["cmake_defines"].items())
-                              + f"CMAKE_HOME_DIRECTORY:INTERNAL={self.source}\n")
+        self.cache.write_text(
+            "".join(f"{key}:STRING={value}\n" for key, value in self.modern["cmake_defines"].items())
+            + f"CMAKE_HOME_DIRECTORY:INTERNAL={self.source}\n"
+        )
         self.identity = {
             "repository": self.modern["repository"],
             "revision": self.modern["source_revision"],
@@ -103,14 +105,18 @@ class ModernOracleTests(OracleTestCase):
             "oracle": str(self.binary),
             "version": self.modern["version"],
             "sha256": digest(self.binary),
-            "host": {"os": {"Linux": "linux", "Darwin": "macos"}[platform.system()],
-                     "architecture": platform.machine()},
+            "host": {
+                "os": {"Linux": "linux", "Darwin": "macos"}[platform.system()],
+                "architecture": platform.machine(),
+            },
         }
         self.receipt = self.base / "receipt.json"
         self.receipt.write_text(json.dumps(self.identity))
-        self.env = {"WATCHMAN_CPP_BIN": str(self.binary),
-                    "WATCHMAN_ORACLE_SOURCE_DIR": str(self.source),
-                    "WATCHMAN_ORACLE_RECEIPT": str(self.receipt)}
+        self.env = {
+            "WATCHMAN_CPP_BIN": str(self.binary),
+            "WATCHMAN_ORACLE_SOURCE_DIR": str(self.source),
+            "WATCHMAN_ORACLE_RECEIPT": str(self.receipt),
+        }
 
     def check(self):
         return oracle.check(self.data, self.modern, self.env)
@@ -119,8 +125,11 @@ class ModernOracleTests(OracleTestCase):
         self.assertEqual(self.check(), digest(self.binary))
 
     def test_profile_rejects_incomplete_pins_or_build_controls(self):
-        for field, value in [("source_revision", "main"), ("version", ""),
-                             ("cmake_defines", {"CMAKE_BUILD_TYPE": "Release"})]:
+        for field, value in [
+            ("source_revision", "main"),
+            ("version", ""),
+            ("cmake_defines", {"CMAKE_BUILD_TYPE": "Release"}),
+        ]:
             with self.subTest(field=field):
                 data = copy.deepcopy(self.data)
                 data["modern_oracle"][field] = value
@@ -181,8 +190,7 @@ class ModernOracleTests(OracleTestCase):
 
     def test_rejects_different_build_flags_or_source_directory(self):
         original = self.cache.read_text()
-        self.cache.write_text(original.replace("ENABLE_EDEN_SUPPORT:STRING=OFF",
-                                               "ENABLE_EDEN_SUPPORT:STRING=ON"))
+        self.cache.write_text(original.replace("ENABLE_EDEN_SUPPORT:STRING=OFF", "ENABLE_EDEN_SUPPORT:STRING=ON"))
         with self.assertRaisesRegex(ValueError, "ENABLE_EDEN_SUPPORT"):
             self.check()
         self.cache.write_text(original.replace(str(self.source), str(self.base)))
@@ -190,9 +198,13 @@ class ModernOracleTests(OracleTestCase):
             self.check()
 
     def test_rejects_altered_receipt(self):
-        for field, value in [("sha256", "0" * 64), ("revision", "0" * 40),
-                             ("cache_sha256", "0" * 64), ("oracle", "/wrong/watchman"),
-                             ("host", {"os": "macos", "architecture": "wrong"})]:
+        for field, value in [
+            ("sha256", "0" * 64),
+            ("revision", "0" * 40),
+            ("cache_sha256", "0" * 64),
+            ("oracle", "/wrong/watchman"),
+            ("host", {"os": "macos", "architecture": "wrong"}),
+        ]:
             with self.subTest(field=field):
                 self.receipt.write_text(json.dumps(dict(self.identity, **{field: value})))
                 with self.assertRaises(ValueError):
@@ -211,27 +223,39 @@ class ModernOracleTests(OracleTestCase):
         origin = self.base / "origin"
         origin.mkdir()
         run_git(origin, "init", "--quiet")
-        commit_fixture(origin, {"build/fbcode_builder/getdeps.py":
-                                FAKE_GETDEPS.replace("VERSION", self.modern["version"])})
+        commit_fixture(
+            origin, {"build/fbcode_builder/getdeps.py": FAKE_GETDEPS.replace("VERSION", self.modern["version"])}
+        )
         target = dict(self.modern, repository=str(origin), source_revision=run_git(origin, "rev-parse", "HEAD"))
         prefix = self.base / "private build"
         getdeps_log = self.base / "getdeps.json"
-        with patch.dict(os.environ, {"WATCHMAN_VERSION_OVERRIDE": "wrong", "FBSOURCE_DATE": "wrong",
-                                     "FAKE_GETDEPS_LOG": str(getdeps_log)}), \
-                contextlib.redirect_stdout(io.StringIO()) as printed:
+        with (
+            patch.dict(
+                os.environ,
+                {"WATCHMAN_VERSION_OVERRIDE": "wrong", "FBSOURCE_DATE": "wrong", "FAKE_GETDEPS_LOG": str(getdeps_log)},
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as printed,
+        ):
             oracle.build(prefix, self.data, target)
         recorded = json.loads(getdeps_log.read_text())
         self.assertEqual(recorded["env"], {})
         self.assertNotIn("--allow-system-packages", recorded["args"])
         self.assertIn(f"WATCHMAN_CPP_BIN={prefix / 'install/bin/watchman'}", printed.getvalue())
-        env = {"WATCHMAN_CPP_BIN": str(prefix / "install/bin/watchman"),
-               "WATCHMAN_ORACLE_SOURCE_DIR": str(prefix / "source"),
-               "WATCHMAN_ORACLE_RECEIPT": str(prefix / "watchman-oracle-receipt.json")}
+        env = {
+            "WATCHMAN_CPP_BIN": str(prefix / "install/bin/watchman"),
+            "WATCHMAN_ORACLE_SOURCE_DIR": str(prefix / "source"),
+            "WATCHMAN_ORACLE_RECEIPT": str(prefix / "watchman-oracle-receipt.json"),
+        }
         self.assertEqual(oracle.check(self.data, target, env), digest(prefix / "install/bin/watchman"))
 
     def test_cli_requires_the_oracle_environment(self):
-        result = subprocess.run(["python3", str(SCRIPT), "check"], env={"PATH": "/usr/bin:/bin"},
-                                capture_output=True, text=True)
+        result = subprocess.run(
+            ["python3", str(SCRIPT), "check"],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("WATCHMAN_CPP_BIN", result.stderr)
         self.assertEqual(result.stdout, "")
@@ -251,9 +275,11 @@ class LegacyOracleTests(OracleTestCase):
         with contextlib.redirect_stdout(io.StringIO()) as printed:
             oracle.record_legacy(self.prefix, self.source, self.data)
         self.printed = printed.getvalue()
-        self.env = {"WATCHMAN_CPP_BIN": str(self.binary),
-                    "WATCHMAN_ORACLE_SOURCE_DIR": str(self.source),
-                    "WATCHMAN_ORACLE_RECEIPT": str(self.prefix / "watchman-oracle-receipt.json")}
+        self.env = {
+            "WATCHMAN_CPP_BIN": str(self.binary),
+            "WATCHMAN_ORACLE_SOURCE_DIR": str(self.source),
+            "WATCHMAN_ORACLE_RECEIPT": str(self.prefix / "watchman-oracle-receipt.json"),
+        }
 
     def test_recorded_receipt_is_accepted_and_environment_is_printed(self):
         self.assertEqual(oracle.check(self.data, self.data["macos_oracle"], self.env, legacy=True), digest(self.binary))

@@ -4,7 +4,6 @@
 import argparse
 import datetime
 import json
-from pathlib import Path
 import re
 import shlex
 import shutil
@@ -12,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+from pathlib import Path
 
 from filehash import sha256_file
 
@@ -21,34 +21,41 @@ from contract import PROJECTS, cases
 
 
 def bundle(destination, root=ROOT):
-    inputs = [root / p for p in ("Cargo.toml", "Cargo.lock", "crates",
-              "docs/compatibility-profile.json", "tests/compatibility-consumers",
-              "scripts/run-downstream-boat-remote.sh")]
+    inputs = [
+        root / p
+        for p in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates",
+            "docs/compatibility-profile.json",
+            "tests/compatibility-consumers",
+            "scripts/run-downstream-boat-remote.sh",
+        )
+    ]
     files = []
     for item in inputs:
         if any(path.is_symlink() for path in (item, *item.parents) if root in path.parents):
             raise ValueError(f"refusing source symlink: {item.relative_to(root)}")
         for path in sorted(item.rglob("*") if item.is_dir() else [item]):
             relative = path.relative_to(root)
-            if any(part in {"target", "node_modules", "__pycache__", ".git"}
-                   or part.startswith(".") for part in relative.parts):
+            if any(
+                part in {"target", "node_modules", "__pycache__", ".git"} or part.startswith(".")
+                for part in relative.parts
+            ):
                 continue
             if path.is_symlink():
                 raise ValueError(f"refusing source symlink: {relative}")
             if path.is_file():
                 files.append(path)
     manifest = {
-        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
-                                             text=True).strip(),
-        "files": {str(p.relative_to(root)): sha256_file(p)
-                  for p in files},
+        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
+        "files": {str(p.relative_to(root)): sha256_file(p) for p in files},
     }
     (destination / "source.json").write_text(json.dumps(manifest, indent=2) + "\n")
     archive = destination / "inputs.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         for path in files:
-            tar.add(path, arcname="watchman-downstream/" + str(path.relative_to(root)),
-                    recursive=False)
+            tar.add(path, arcname="watchman-downstream/" + str(path.relative_to(root)), recursive=False)
         tar.add(destination / "source.json", arcname="watchman-downstream/source.json")
     return archive
 
@@ -76,13 +83,18 @@ def created_id(log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--projects", nargs="+", choices=PROJECTS, default=list(PROJECTS))
-    parser.add_argument("--output", type=Path, default=Path("/tmp") /
-                        ("watchman-downstream-" + datetime.datetime.now(datetime.timezone.utc)
-                         .strftime("%Y%m%dT%H%M%S%fZ")), help="new results directory")
-    parser.add_argument("--bundle-only", action="store_true",
-                        help="prepare and inspect the input archive without contacting Boat")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("/tmp")
+        / ("watchman-downstream-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")),
+        help="new results directory",
+    )
+    parser.add_argument(
+        "--bundle-only", action="store_true", help="prepare and inspect the input archive without contacting Boat"
+    )
     args = parser.parse_args()
-    boat = shutil.which("boat")
+    boat = shutil.which("boat") or ""
     if not args.bundle_only and not boat:
         parser.error("boat is not installed; install it and sign in using https://docs.boat.dev/quickstart")
     args.output = args.output.resolve()
@@ -96,20 +108,27 @@ def main():
     def command(arguments, log, timeout, input=None):
         print(shlex.join(["boat", *arguments]), flush=True)
         with (args.output / log).open("w") as output:
-            return subprocess.run([boat, "--no-update", *arguments], stdout=output,
-                                  stderr=subprocess.STDOUT, timeout=timeout, input=input).returncode
+            return subprocess.run(
+                [boat, "--no-update", *arguments],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+                input=input,
+                check=False,
+            ).returncode
 
     sandbox = None
     status = 1
     exported = False
     create_log = args.output / "create.jsonl"
+
     def interrupted(*_):
         raise KeyboardInterrupt()
+
     signal.signal(signal.SIGTERM, interrupted)
     try:
         try:
-            rc = command(["new", "--no-env", "--no-snapshots", "--ttl", "7200", "--json"],
-                         "create.jsonl", 600)
+            rc = command(["new", "--no-env", "--no-snapshots", "--ttl", "7200", "--json"], "create.jsonl", 600)
         finally:
             if create_log.exists():
                 sandbox, ready = created_id(create_log)
@@ -118,12 +137,14 @@ def main():
         (args.output / "sandbox-id.txt").write_text(sandbox + "\n")
         if command(["scp", str(archive), f"{sandbox}:/home/user/inputs.tar.gz"], "upload.log", 300):
             raise RuntimeError("input upload failed")
-        remote = ("set -eu\nmkdir -p /home/user/watchman-downstream\n"
-                  "tar -xzf /home/user/inputs.tar.gz -C /home/user\n"
-                  "exec bash /home/user/watchman-downstream/scripts/run-downstream-boat-remote.sh "
-                  + shlex.join(args.projects) + "\n")
-        status = command(["ssh", sandbox, "--", "bash", "-s"], "remote.log", 6600,
-                         input=remote.encode())
+        remote = (
+            "set -eu\nmkdir -p /home/user/watchman-downstream\n"
+            "tar -xzf /home/user/inputs.tar.gz -C /home/user\n"
+            "exec bash /home/user/watchman-downstream/scripts/run-downstream-boat-remote.sh "
+            + shlex.join(args.projects)
+            + "\n"
+        )
+        status = command(["ssh", sandbox, "--", "bash", "-s"], "remote.log", 6600, input=remote.encode())
     except KeyboardInterrupt:
         print("Interrupted; collecting results and deleting the owned sandbox.", file=sys.stderr)
         status = 130
@@ -134,9 +155,19 @@ def main():
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if sandbox:
             try:
-                exported = command(["scp", "--recursive",
-                    f"{sandbox}:/home/user/watchman-downstream/results", str(args.output / "results")],
-                    "download.log", 180) == 0
+                exported = (
+                    command(
+                        [
+                            "scp",
+                            "--recursive",
+                            f"{sandbox}:/home/user/watchman-downstream/results",
+                            str(args.output / "results"),
+                        ],
+                        "download.log",
+                        180,
+                    )
+                    == 0
+                )
             except (OSError, subprocess.TimeoutExpired) as error:
                 print(f"Result export failed: {error}", file=sys.stderr)
             try:
@@ -147,8 +178,9 @@ def main():
                 print(f"Cleanup failed for {sandbox}: {error}; TTL remains active.", file=sys.stderr)
                 status = status or 1
         elif create_log.exists():
-            print("No sandbox ID was returned. Inspect create.jsonl and boat list for partial creation.",
-                  file=sys.stderr)
+            print(
+                "No sandbox ID was returned. Inspect create.jsonl and boat list for partial creation.", file=sys.stderr
+            )
     summary = args.output / "results/summary.json"
     if exported and summary.exists():
         report = json.loads(summary.read_text())

@@ -4,11 +4,11 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from filehash import sha256_file
 
@@ -30,13 +30,21 @@ def profile(path=PROFILE):
     if not isinstance(target["version"], str) or not target["version"]:
         raise ValueError("modern oracle requires a version")
     required_settings = {
-        "CMAKE_BUILD_TYPE", "BUILD_SHARED_LIBS", "USE_SYS_PYTHON", "ENABLE_EDEN_SUPPORT",
-        "WATCHMAN_STATE_DIR", "INSTALL_WATCHMAN_STATE_DIR", "WATCHMAN_USE_XDG_STATE_HOME",
+        "CMAKE_BUILD_TYPE",
+        "BUILD_SHARED_LIBS",
+        "USE_SYS_PYTHON",
+        "ENABLE_EDEN_SUPPORT",
+        "WATCHMAN_STATE_DIR",
+        "INSTALL_WATCHMAN_STATE_DIR",
+        "WATCHMAN_USE_XDG_STATE_HOME",
         "WATCHMAN_VERSION_OVERRIDE",
     }
     settings = target["cmake_defines"]
-    if (not isinstance(settings, dict) or set(settings) != required_settings
-            or not all(isinstance(value, str) for value in settings.values())):
+    if (
+        not isinstance(settings, dict)
+        or set(settings) != required_settings
+        or not all(isinstance(value, str) for value in settings.values())
+    ):
         raise ValueError("modern oracle requires a version and build settings")
     return data, target
 
@@ -56,8 +64,7 @@ def output(args, cwd=None):
 def host(data):
     system = {"Linux": "linux", "Darwin": "macos"}.get(platform.system())
     architecture = platform.machine()
-    if not any(h["os"] == system and h["architecture"] == architecture
-               for h in data["supported_hosts"]):
+    if not any(h["os"] == system and h["architecture"] == architecture for h in data["supported_hosts"]):
         raise ValueError(f"unsupported parity host: {platform.system()} {architecture}")
     return {"os": system, "architecture": architecture}
 
@@ -137,9 +144,14 @@ def record_legacy(prefix, source, data):
     target = data["macos_oracle"]
     oracle = prefix / "bin/watchman"
     receipt = prefix / "watchman-oracle-receipt.json"
-    receipt.write_text(json.dumps(oracle_identity(source, oracle, target, "legacy", exact_version=False), indent=2) + "\n")
-    for name, value in [("WATCHMAN_CPP_BIN", oracle), ("WATCHMAN_ORACLE_RECEIPT", receipt),
-                        ("WATCHMAN_ORACLE_SOURCE_DIR", source)]:
+    receipt.write_text(
+        json.dumps(oracle_identity(source, oracle, target, "legacy", exact_version=False), indent=2) + "\n"
+    )
+    for name, value in [
+        ("WATCHMAN_CPP_BIN", oracle),
+        ("WATCHMAN_ORACLE_RECEIPT", receipt),
+        ("WATCHMAN_ORACLE_SOURCE_DIR", source),
+    ]:
         print(f"{name}={value}")
 
 
@@ -164,18 +176,37 @@ def build(prefix, data, target):
     for name in ("WATCHMAN_VERSION_OVERRIDE", "FBSOURCE_DATE", "FBSOURCE_HASH"):
         env.pop(name, None)
     # getdeps owns dependency preparation; no system-package substitutions or sudo.
-    subprocess.run([
-        sys.executable, "build/fbcode_builder/getdeps.py", "build", "watchman",
-        "--src-dir", str(source), "--build-dir", str(build_dir),
-        "--install-dir", str(install), "--scratch-path", str(prefix / "deps"),
-        "--build-type", "Release", "--num-jobs", "2", "--no-build-cache",
-        "--extra-cmake-defines", json.dumps(target["cmake_defines"]),
-    ], cwd=source, env=env, check=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "build/fbcode_builder/getdeps.py",
+            "build",
+            "watchman",
+            "--src-dir",
+            str(source),
+            "--build-dir",
+            str(build_dir),
+            "--install-dir",
+            str(install),
+            "--scratch-path",
+            str(prefix / "deps"),
+            "--build-type",
+            "Release",
+            "--num-jobs",
+            "2",
+            "--no-build-cache",
+            "--extra-cmake-defines",
+            json.dumps(target["cmake_defines"]),
+        ],
+        cwd=source,
+        env=env,
+        check=True,
+    )
     oracle = install / "bin/watchman"
     receipt = prefix / "watchman-oracle-receipt.json"
     identity = build_identity(source, build_dir / "CMakeCache.txt", oracle, data, target)
     receipt.write_text(json.dumps(identity, indent=2) + "\n")
-    for name, value in zip(ORACLE_ENV, [oracle, receipt, source]):
+    for name, value in zip(ORACLE_ENV, [oracle, receipt, source], strict=True):
         print(f"{name}={value}")
 
 
@@ -183,16 +214,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("profile", help="validate the modern target declaration and the macOS installer command")
-    checker = commands.add_parser(
-        "check", help="validate WATCHMAN_CPP_BIN and its source/build receipt; print SHA-256")
-    checker.add_argument("--target", choices=["modern", "legacy"], default="modern",
-                         help="legacy validates the source-built macOS 4.9 oracle")
+    checker = commands.add_parser("check", help="validate WATCHMAN_CPP_BIN and its source/build receipt; print SHA-256")
+    checker.add_argument(
+        "--target",
+        choices=["modern", "legacy"],
+        default="modern",
+        help="legacy validates the source-built macOS 4.9 oracle",
+    )
     builder = commands.add_parser("build", help="build into a new private directory and record identity")
     builder.add_argument("prefix", type=Path)
     fetcher = commands.add_parser("fetch-legacy", help="fetch the pinned macOS 4.9 source into a new directory")
     fetcher.add_argument("source", type=Path)
     recorder = commands.add_parser(
-        "record-legacy", help="record the receipt of a macOS 4.9 oracle installed under PREFIX")
+        "record-legacy", help="record the receipt of a macOS 4.9 oracle installed under PREFIX"
+    )
     recorder.add_argument("prefix", type=Path)
     recorder.add_argument("source", type=Path)
     args = parser.parse_args()
@@ -201,8 +236,14 @@ def main():
         if args.command == "profile":
             check_installer(data)
         elif args.command == "check":
-            print(check(data, data["macos_oracle"] if args.target == "legacy" else target, os.environ,
-                        legacy=args.target == "legacy"))
+            print(
+                check(
+                    data,
+                    data["macos_oracle"] if args.target == "legacy" else target,
+                    os.environ,
+                    legacy=args.target == "legacy",
+                )
+            )
         elif args.command == "fetch-legacy":
             fetch_source(args.source.resolve(), data["macos_oracle"])
         elif args.command == "record-legacy":

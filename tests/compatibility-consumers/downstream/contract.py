@@ -25,16 +25,50 @@ BUCK2_BINARY = Path("/opt/buck2")
 DAEMON_UNREACHABLE = frozenset({"ENOENT", "ECONNREFUSED"})
 
 SCENARIOS = {
-    "git": ["cold", "warm", "edit-create-ignore", "rename-delete", "ignore-change", "nested-create", "nested-delete", "recovery"],
+    "git": [
+        "cold",
+        "warm",
+        "edit-create-ignore",
+        "rename-delete",
+        "ignore-change",
+        "nested-create",
+        "nested-delete",
+        "recovery",
+    ],
     "jest": ["cold", "execute", "warm", "create", "rename-delete", "edit-execute", "nested-root", "recovery"],
     "django": ["initial", "atomic-save", "syntax-error", "syntax-repair", "template-change"],
-    "metro": ["initial", "atomic-save", "create", "delete", "missing-import-recovery", "watch-folder", "daemon-recovery"],
-    "mercurial": [f"{mode}-{step}" for mode in ("paranoid", "on")
-                  for step in ("cold", "warm", "edit-create-ignore", "rename-delete", "ignore-change", "update", "recovery")],
-    "unison": ["initial", "left-create-edit", "right-create-edit", "atomic-save", "rename-delete",
-               "nested-create", "nested-delete", "daemon-recovery"],
-    "watchman-make": ["initial-run", "matching-edit", "nonmatching-edit", "nested-create", "atomic-save",
-                       "settled-burst"],
+    "metro": [
+        "initial",
+        "atomic-save",
+        "create",
+        "delete",
+        "missing-import-recovery",
+        "watch-folder",
+        "daemon-recovery",
+    ],
+    "mercurial": [
+        f"{mode}-{step}"
+        for mode in ("paranoid", "on")
+        for step in ("cold", "warm", "edit-create-ignore", "rename-delete", "ignore-change", "update", "recovery")
+    ],
+    "unison": [
+        "initial",
+        "left-create-edit",
+        "right-create-edit",
+        "atomic-save",
+        "rename-delete",
+        "nested-create",
+        "nested-delete",
+        "daemon-recovery",
+    ],
+    "watchman-make": [
+        "initial-run",
+        "matching-edit",
+        "nonmatching-edit",
+        "nested-create",
+        "atomic-save",
+        "settled-burst",
+    ],
     "buck2": ["cold", "warm", "edit", "create", "rename-delete", "directory-change", "daemon-recovery"],
 }
 PROJECTS = tuple(SCENARIOS)
@@ -49,8 +83,7 @@ def lanes_for(project):
 
 def cases(projects):
     """(project, lane, control) in execution order."""
-    return [(project, lane, control) for project in projects
-            for lane in lanes_for(project) for control in CONTROLS]
+    return [(project, lane, control) for project in projects for lane in lanes_for(project) for control in CONTROLS]
 
 
 def watchman_bin(lane):
@@ -70,21 +103,24 @@ def parse_result_name(stem):
 
 def isolation_flags(sockname):
     """Flags that keep a Watchman CLI or daemon inside the container's private state."""
-    return [f"--sockname={sockname}", f"--statefile={STATEFILE}", f"--pidfile={PIDFILE}",
-            f"--logfile={DAEMON_LOG}"]
+    return [f"--sockname={sockname}", f"--statefile={STATEFILE}", f"--pidfile={PIDFILE}", f"--logfile={DAEMON_LOG}"]
 
 
 def cli_argv(sockname, *args):
     """Arguments (after the binary) for a Watchman CLI call confined to the container's daemon."""
-    return [*isolation_flags(sockname), "--no-spawn", "--no-local", "--no-save-state",
-            "--output-encoding=json", *args]
+    return [*isolation_flags(sockname), "--no-spawn", "--no-local", "--no-save-state", "--output-encoding=json", *args]
 
 
 def succeeded(row):
     """Whether a trace row records a Watchman command that completed without an error."""
     response = row.get("response")
-    return bool(row.get("command")) and "response" in row and not row.get("error") \
-        and not (isinstance(response, dict) and response.get("error")) and row.get("exit_code", 0) == 0
+    return (
+        bool(row.get("command"))
+        and "response" in row
+        and not row.get("error")
+        and not (isinstance(response, dict) and response.get("error"))
+        and row.get("exit_code", 0) == 0
+    )
 
 
 def read_rows(path):
@@ -99,7 +135,9 @@ def append_row(path, row):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Print the container runs for PROJECTS, one 'name project lane control' per line.")
+    parser = argparse.ArgumentParser(
+        description="Print the container runs for PROJECTS, one 'name project lane control' per line."
+    )
     parser.add_argument("projects", nargs="*", help=f"any of: {' '.join(PROJECTS)} (default: all)")
     selected = parser.parse_args().projects or PROJECTS
     unknown = sorted(set(selected) - set(PROJECTS))

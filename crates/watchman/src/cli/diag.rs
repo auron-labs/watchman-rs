@@ -17,6 +17,7 @@ use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
+use error_reporting::redact_paths;
 use regex::{Captures, Regex};
 use serde_json::Value;
 
@@ -544,18 +545,6 @@ static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("secret assignment pattern is valid")
 });
 
-/// An absolute path: POSIX, UNC, or drive-letter. A path directly after a
-/// quote runs to the matching closing quote; otherwise it ends at whitespace
-/// or a delimiter.
-#[expect(clippy::expect_used, reason = "the pattern is built from constants")]
-static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    let start = r"(?:[A-Za-z]:[/\\]|\\\\|/)";
-    Regex::new(&format!(
-        r#""{start}[^"]*|'{start}[^']*|{start}[^\s"',;)\]}}]*"#
-    ))
-    .expect("local path pattern is valid")
-});
-
 fn redact_assignment(captures: &Captures<'_>) -> String {
     let value = if captures.name("dq").is_some() {
         if captures.name("dq_end").is_some() {
@@ -575,26 +564,17 @@ fn redact_assignment(captures: &Captures<'_>) -> String {
     format!("{}{value}", &captures["head"])
 }
 
-fn redact_path(captures: &Captures<'_>) -> String {
-    match captures[0].chars().next() {
-        Some(quote @ ('"' | '\'')) => format!("{quote}<path>"),
-        _ => String::from("<path>"),
-    }
-}
-
 fn redact_line(line: &str) -> String {
     if let Ok(mut value) = serde_json::from_str::<Value>(line) {
         if redact_json_value(&mut value) {
             let rendered =
                 serde_json::to_string(&value).unwrap_or_else(|_| String::from("<redacted>"));
-            return LOCAL_PATH.replace_all(&rendered, redact_path).into_owned();
+            return redact_paths(&rendered).into_owned();
         }
     }
 
     let without_secrets = SECRET_ASSIGNMENT.replace_all(line, redact_assignment);
-    LOCAL_PATH
-        .replace_all(&without_secrets, redact_path)
-        .into_owned()
+    redact_paths(&without_secrets).into_owned()
 }
 
 fn redact_json_value(value: &mut Value) -> bool {

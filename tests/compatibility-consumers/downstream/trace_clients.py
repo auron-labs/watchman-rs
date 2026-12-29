@@ -14,9 +14,22 @@ def clean(value):
         return [clean(v) for v in value]
     if type(value).__name__ == "bserobj_tuple":
         # Mercurial's immutable BSER objects expose fields as attributes.
-        keys = ("version", "watch", "relative_path", "clock", "files", "error",
-                "is_fresh_instance", "state-enter", "state-leave", "name", "mode",
-                "mtime", "size", "exists")
+        keys = (
+            "version",
+            "watch",
+            "relative_path",
+            "clock",
+            "files",
+            "error",
+            "is_fresh_instance",
+            "state-enter",
+            "state-leave",
+            "name",
+            "mode",
+            "mtime",
+            "size",
+            "exists",
+        )
         return {key: clean(getattr(value, key)) for key in keys if hasattr(value, key)}
     return value
 
@@ -69,4 +82,5 @@ def observe_django():
 def uisetup(ui):
     # Mercurial uses its bundled client, rather than the PyPI pywatchman module.
     from hgext.fsmonitor import pywatchman
+
     observe(pywatchman)

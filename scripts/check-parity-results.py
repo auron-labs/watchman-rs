@@ -2,14 +2,14 @@
 """Check libtest results against the existing profile; retain failed runs too."""
 
 import argparse
-from collections import Counter
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import subprocess
 import sys
+from collections import Counter
+from pathlib import Path
 
 from filehash import sha256_file
 
@@ -49,26 +49,49 @@ def check_results(required, gate, log, status):
             errors.append(f"{name}: {outcome}")
     summaries = re.findall(
         r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;.*$",
-        log, re.MULTILINE,
+        log,
+        re.MULTILINE,
     )
     if len(summaries) != 1:
         errors.append("expected exactly one libtest summary")
     else:
         result, passed, failed, ignored = summaries[0]
-        if (result != "ok" or int(failed) or int(ignored)
-                or int(passed) != sum(outcome == "ok" for _, outcome in entries)):
+        if (
+            result != "ok"
+            or int(failed)
+            or int(ignored)
+            or int(passed) != sum(outcome == "ok" for _, outcome in entries)
+        ):
             errors.append("libtest summary does not establish a complete successful run")
     return results, errors
 
 
 def input_fingerprints(root):
-    paths = subprocess.check_output([
-        "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-        "Cargo.toml", "Cargo.lock", "crates", "scripts", "tests",
-        "docs/compatibility-profile.json", "docs/upstream-contract", ".github/workflows",
-    ], cwd=root).split(b"\0")
-    return {str(Path(path.decode())): sha256_file(root / path.decode())
-            for path in sorted(set(paths)) if path and (root / path.decode()).is_file()}
+    paths = subprocess.check_output(
+        [
+            "git",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates",
+            "scripts",
+            "tests",
+            "docs/compatibility-profile.json",
+            "docs/upstream-contract",
+            ".github/workflows",
+        ],
+        cwd=root,
+    ).split(b"\0")
+    return {
+        str(Path(path.decode())): sha256_file(root / path.decode())
+        for path in sorted(set(paths))
+        if path and (root / path.decode()).is_file()
+    }
 
 
 def main():
@@ -80,12 +103,16 @@ def main():
     parser.add_argument("--oracle", required=True, type=Path)
     parser.add_argument("--rust-bin", required=True, type=Path)
     parser.add_argument("--rustc", required=True, help="version string of the toolchain that ran the command")
-    parser.add_argument("--command", required=True, metavar="COMMAND...",
-                        help="the executed test command; must be last, everything after it is taken verbatim")
+    parser.add_argument(
+        "--command",
+        required=True,
+        metavar="COMMAND...",
+        help="the executed test command; must be last, everything after it is taken verbatim",
+    )
     argv = sys.argv[1:]
     # argparse.REMAINDER stops at a "--" inside the command on newer Pythons, and cargo commands contain one.
     split = argv.index("--command") if "--command" in argv else len(argv)
-    command = argv[split + 1:]
+    command = argv[split + 1 :]
     args = parser.parse_args(argv[:split] + ["--command", ""])
     if not command:
         parser.error("--command requires the executed test command")
@@ -105,8 +132,10 @@ def main():
         "command": args.command,
         "exit_status": args.status,
         "log": {"path": str(args.log.resolve()), "sha256": sha256_file(args.log)},
-        "binaries": {name: {"path": str(path.resolve()), "sha256": sha256_file(path)}
-                     for name, path in [("oracle", args.oracle), ("rust", args.rust_bin)]},
+        "binaries": {
+            name: {"path": str(path.resolve()), "sha256": sha256_file(path)}
+            for name, path in [("oracle", args.oracle), ("rust", args.rust_bin)]
+        },
         "inputs": input_fingerprints(args.root),
         "results": results,
         "errors": errors,

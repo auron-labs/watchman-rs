@@ -14,6 +14,7 @@ use watchman::daemon::run_foreground;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _error_reporting = error_reporting::init(env!("CARGO_PKG_NAME"), watchman::PACKAGE_VERSION);
     match parse_invocation(std::env::args_os()) {
         Ok(invocation) => dispatch(invocation).await,
         Err(err) => exit_with(err),
@@ -61,6 +62,8 @@ async fn dispatch(invocation: Invocation) -> anyhow::Result<()> {
             request::RequestOutcome::Done => Ok(()),
             outcome @ request::RequestOutcome::Invalid => std::process::exit(outcome.exit_code()),
         },
-        Invocation::Daemon(args) => run_foreground(args),
+        Invocation::Daemon(args) => {
+            run_foreground(args).inspect_err(|err| error_reporting::capture(err.as_ref()))
+        }
     }
 }

@@ -580,6 +580,7 @@ mod tests {
         ]);
         assert!(args.foreground && args.inetd && args.no_site_spawner);
         assert!(args.verbose && args.no_save_state);
+        #[cfg(unix)]
         assert_eq!(args.listener, PathBuf::from("/tmp/watchman.sock"));
         assert_eq!(args.logfile, Some(PathBuf::from("/tmp/watchman.log")));
         assert_eq!(args.log_level, Some(LogLevel::Debug));
@@ -596,11 +597,15 @@ mod tests {
             "-n",
         ]);
         assert!(short.foreground && short.no_save_state);
+        #[cfg(unix)]
         assert_eq!(short.listener, PathBuf::from("/tmp/watchman.sock"));
         assert_eq!(short.logfile, Some(PathBuf::from("/tmp/watchman.log")));
 
-        let sockname = daemon_args(["watchman", "-f", "--sockname", "/tmp/watchman.sock"]);
-        assert_eq!(sockname.listener, PathBuf::from("/tmp/watchman.sock"));
+        #[cfg(unix)]
+        {
+            let sockname = daemon_args(["watchman", "-f", "--sockname", "/tmp/watchman.sock"]);
+            assert_eq!(sockname.listener, PathBuf::from("/tmp/watchman.sock"));
+        }
     }
 
     #[cfg(unix)]
@@ -923,6 +928,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValueValidation);
     }
 
+    #[cfg(unix)]
     #[test]
     fn listener_aliases_must_agree() {
         for argv in [

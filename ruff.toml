@@ -1,0 +1,13 @@
+# CI runs these scripts on Ubuntu 22.04's Python 3.10.
+target-version = "py310"
+# hk passes files explicitly, so exclusions must apply to those too.
+line-length = 120
+force-exclude = true
+# Vendored upstream tests.
+extend-exclude = ["tests/upstream-python"]
+
+[lint]
+extend-select = ["I", "B", "UP", "SIM"]
+
+[format]
+docstring-code-format = true

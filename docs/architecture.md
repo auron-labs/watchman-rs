@@ -2,12 +2,13 @@
 
 ## Workspace layout
 
-The workspace in `Cargo.toml` contains five members:
+The workspace in `Cargo.toml` contains six members:
 
 - `crates/watchman` → `watchman`
 - `crates/watchman-client` → `watchman_client`
 - `crates/unison-fsmonitor` → `unison-fsmonitor`
 - `crates/serde_bser` → `serde_bser`
+- `crates/error-reporting` → `error-reporting` (unpublished Sentry setup for the two binaries, and local path redaction)
 - `crates/test-support` → `test-support` (unpublished test fixtures, dev-dependency only)
 
 ## Runtime flow

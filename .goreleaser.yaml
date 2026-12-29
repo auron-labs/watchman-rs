@@ -64,15 +64,21 @@ brews:
       owner: aaronflorey
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    # The workflow publishes this generated formula only after it verifies the
-    # archives and their checksums.
+    # The workflow commits the formula after it verifies and publishes the release.
     skip_upload: true
     homepage: "https://github.com/{{ .Env.GITHUB_REPOSITORY }}"
     description: "Standalone Rust Watchman daemon and diagnostics CLI"
     license: "MIT"
     ids:
-      - daemon
-      - unison-fsmonitor
+      - daemon-archives
     install: |
       bin.install "watchman"
       bin.install "unison-fsmonitor"
+
+release:
+  draft: true
+  use_existing_draft: true
+  mode: keep-existing
+  extra_files:
+    # Carries the formula to the job that commits it to the tap.
+    - glob: dist/homebrew/Formula/watchman.rb

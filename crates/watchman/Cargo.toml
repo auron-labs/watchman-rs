@@ -1,12 +1,12 @@
 [package]
 name = "watchman"
-version = "0.2.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.100"
 description = "Standalone Rust Watchman-compatible daemon, client API, and diagnostics CLI"
 documentation = "https://docs.rs/watchman"
 readme = "../../README.md"
-repository = "https://github.com/auron-labs/watchman-rs"
+repository = "https://github.com/aaronflorey/watchman-rs"
 license = "MIT"
 keywords = ["bser", "cli", "daemon", "filesystem", "watchman"]
 categories = ["api-bindings", "command-line-utilities", "filesystem"]
@@ -23,6 +23,7 @@ required-features = ["test-trigger-helper"]
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5.7", features = ["derive"] }
+error-reporting = { workspace = true }
 libc = "0.2"
 lru = "0.19.0"
 notify = "8.2.0"
@@ -31,19 +32,19 @@ pcre2 = "0.2"
 process_control = "5"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
-serde_bser = { path = "../serde_bser", version = "0.5.0" }
+serde_bser = { workspace = true }
 serde_json = "1.0"
 sha1 = "0.11"
 tempfile = "3"
 tokio = { version = "1.45", features = ["full", "test-util"] }
 walkdir = "2.5"
-watchman-client = { path = "../watchman-client", version = "0.2.0" }
+watchman-client = { workspace = true }
 
 [dev-dependencies]
 futures = "0.3.13"
 hex = "0.4"
 sha2 = "0.11"
-test-support = { path = "../test-support", version = "0.0.0" }
+test-support = { workspace = true }
 watchman = { path = ".", features = ["test-hooks", "test-trigger-helper"] }
 
 [target."cfg(unix)".dependencies]

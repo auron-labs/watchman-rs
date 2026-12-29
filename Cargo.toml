@@ -1,7 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["crates/serde_bser", "crates/test-support", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
-default-members = ["crates/serde_bser", "crates/test-support", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
+members = ["crates/error-reporting", "crates/serde_bser", "crates/test-support", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
+default-members = ["crates/error-reporting", "crates/serde_bser", "crates/test-support", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
+
+[workspace.package]
+version = "0.2.0"
+
+[workspace.dependencies]
+error-reporting = { path = "crates/error-reporting", version = "0.2.0" }
+serde_bser = { path = "crates/serde_bser", version = "0.2.0" }
+test-support = { path = "crates/test-support", version = "0.2.0" }
+watchman-client = { path = "crates/watchman-client", version = "0.2.0" }
 
 [workspace.lints.clippy]
 allow_attributes = "deny"

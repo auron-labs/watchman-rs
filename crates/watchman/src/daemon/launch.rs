@@ -58,11 +58,15 @@ impl ProcessLock {
             Ok(()) => Ok(Self { lock_file }),
             Err(TryLockError::WouldBlock) => {
                 let mut owner = String::new();
+                // Windows denies reads of the locked file, so the pid is unknown there.
                 let _ = lock_file.read_to_string(&mut owner);
+                let owner = match owner.trim() {
+                    "" => String::from("another process"),
+                    pid => format!("process {pid}"),
+                };
                 anyhow::bail!(
-                    "failed to lock pidfile {}: process {} owns it, and my pid = {}",
+                    "failed to lock pidfile {}: {owner} owns it, and my pid = {}",
                     pidfile.display(),
-                    owner.trim(),
                     std::process::id()
                 );
             }
@@ -304,11 +308,12 @@ mod tests {
             .err()
             .expect("a held pidfile must not be lockable again");
 
-        assert!(
-            err.to_string()
-                .contains(&format!("process {} owns it", std::process::id())),
-            "{err}"
-        );
+        let owner = if cfg!(windows) {
+            String::from("another process owns it")
+        } else {
+            format!("process {} owns it", std::process::id())
+        };
+        assert!(err.to_string().contains(&owner), "{err}");
         drop(first);
         ProcessLock::try_acquire(&pidfile).expect("the lock is released when its owner drops");
     }

@@ -1,0 +1,9 @@
+[environment]
+# CI runs these scripts on Ubuntu 22.04's Python 3.10.
+python-version = "3.10"
+# The scripts extend sys.path with these at run time.
+root = [".", "scripts", "tests/compatibility-consumers/downstream"]
+
+[analysis]
+# Installed only on hosts that run the compatibility and downstream suites.
+allowed-unresolved-imports = ["django.**", "hgext.**", "pywatchman.**"]
