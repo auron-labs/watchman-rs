@@ -3,13 +3,12 @@
 
 import asyncio
 import json
-from pathlib import Path
 import tempfile
 import unittest
-
-import pywatchman.bser as bser
+from pathlib import Path
 
 import trace_socket
+from pywatchman import bser
 
 
 class FrameDecoderTests(unittest.TestCase):
@@ -58,9 +57,7 @@ class SocketTransparencyTests(unittest.IsolatedAsyncioTestCase):
 
             upstream_server = await asyncio.start_unix_server(upstream_client, path=upstream)
             proxy_server = await asyncio.start_unix_server(
-                lambda reader, writer: trace_socket.handle_connection(
-                    reader, writer, str(upstream), trace_path
-                ),
+                lambda reader, writer: trace_socket.handle_connection(reader, writer, str(upstream), trace_path),
                 path=proxy,
             )
             try:
@@ -92,13 +89,15 @@ class SocketTransparencyTests(unittest.IsolatedAsyncioTestCase):
         request = bser.dumps(["version", {}], version=1)
         response = bser.dumps({"version": "fixture"}, version=1)
         await self.assert_forwarded_unchanged(
-            request, response, (request[:2], request[2:6], request[6:]), (response[:3], response[3:]))
+            request, response, (request[:2], request[2:6], request[6:]), (response[:3], response[3:])
+        )
 
     async def test_fragmented_json_is_forwarded_unchanged(self):
         request = b'["version",{}]\n'
         response = b'{"version":"fixture"}\n'
         await self.assert_forwarded_unchanged(
-            request, response, (request[:2], request[2:8], request[8:]), (response[:5], response[5:]))
+            request, response, (request[:2], request[2:8], request[8:]), (response[:5], response[5:])
+        )
 
 
 if __name__ == "__main__":

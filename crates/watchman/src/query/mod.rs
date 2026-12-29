@@ -250,10 +250,11 @@ mod tests {
         let path = root.path().join("sample.txt");
         let file = fs::File::create(&path).unwrap();
         let epoch = std::time::SystemTime::UNIX_EPOCH;
+        // NTFS stores timestamps in units of 100 ns.
         file.set_times(
             fs::FileTimes::new()
-                .set_modified(epoch + Duration::new(1_700_000_000, 123_456_789))
-                .set_accessed(epoch + Duration::new(1_600_000_000, 987_654_321)),
+                .set_modified(epoch + Duration::new(1_700_000_000, 123_456_700))
+                .set_accessed(epoch + Duration::new(1_600_000_000, 987_654_300)),
         )
         .unwrap();
         drop(file);
@@ -270,7 +271,7 @@ mod tests {
         );
         assert_eq!(
             fixture.field_value("mtime_ns"),
-            json!(1_700_000_000_123_456_789_i64)
+            json!(1_700_000_000_123_456_700_i64)
         );
         assert_eq!(fixture.field_value("atime"), json!(1_600_000_000));
         assert_eq!(
@@ -279,7 +280,7 @@ mod tests {
         );
         assert_eq!(
             fixture.field_value("atime_ns"),
-            json!(1_600_000_000_987_654_321_i64)
+            json!(1_600_000_000_987_654_300_i64)
         );
         let mtime_f = fixture.field_value("mtime_f").as_f64().unwrap();
         assert!((mtime_f - 1_700_000_000.123_456).abs() < 1e-3);

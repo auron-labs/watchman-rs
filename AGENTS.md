@@ -26,7 +26,8 @@ must not be edited manually.
 ## Preserve these boundaries
 
 - Keep the dependency direction: `watchman-client` depends on `serde_bser`;
-  `watchman` and `unison-fsmonitor` depend on `watchman-client`. New client code
+  `watchman` and `unison-fsmonitor` depend on `watchman-client` and
+  `error-reporting`; the client library never reports errors itself. New client code
   belongs in `watchman-client`; preserve the compatibility re-exports in
   [the daemon library](crates/watchman/src/lib.rs).
 - Keep `PROTOCOL_VERSION` separate from the Rust package version. Consumers
@@ -56,7 +57,8 @@ must not be edited manually.
 | Request framing, request decoding, envelope encoding | `wire_codec::{split_frame, decode_request, decode_envelope, encode_envelope}` (the daemon and the CLI request client) |
 | BSER capability bits, opcodes, magic, versions | the `BSER_*` constants exported by `serde_bser` |
 | Splitting BSER frames off a byte stream, size limits | `serde_bser::frame::{complete_frame_len, FrameHeader, Limits}` |
-| Diagnostic redaction | `redact_*` in `crates/watchman/src/cli/diag.rs` |
+| Diagnostic redaction | `redact_*` in `crates/watchman/src/cli/diag.rs`; local paths with `error_reporting::redact_paths` |
+| Reporting a fatal error or panic to Sentry | `error_reporting::{init, capture}` |
 | Watcher names, `auto` resolution, backend selection, notify failure reasons | `watcher::{WatcherKind, default_watcher, known_watcher_names, is_notify_failure_reason}` (`WatcherKind::platform_default`, `name`, `from_name`) |
 | Temp dirs (`tempdir`, `temp_root`, `subdir`, `marked_dir`), `wait_until`/`wait_for_socket`/`connect_unix_stream`, `env_lock` + `EnvVarGuard`, `write_executable`, scripted `watchman` CLI (`FakeCli`), fake BSER daemon (`spawn_fake_daemon`) | the dev-only `test-support` crate (`crates/test-support`); a dev-dependency of `watchman`, `watchman-client` and `unison-fsmonitor`, shared by unit and integration tests |
 | Daemon-specific fixtures: `Daemon`, `ForegroundDaemon`, `RunningDaemon`, in-process state server, `GlobalConfig`, git fixtures, `output_within` | `crates/watchman/tests/common/` (`mod common;`) |

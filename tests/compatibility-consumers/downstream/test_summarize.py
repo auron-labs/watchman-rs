@@ -4,15 +4,15 @@
 import base64
 import io
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
 import unittest.mock
 import zipfile
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import summarize  # noqa: E402
+import summarize
 
 SCENARIOS = {"cold": "a", "warm": "b"}
 
@@ -26,15 +26,20 @@ class SummarizeTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def write_case(self, lane, control="positive", status="pass", exit_code=0, scenarios=None,
-                   result=True, **extra):
+    def write_case(self, lane, control="positive", status="pass", exit_code=0, scenarios=None, result=True, **extra):
         stem = f"git-{lane}-{control}"
         (self.results / f"{stem}.exit").write_text(f"{exit_code}\n")
         (self.results / f"{stem}.log").write_text("")
         if result:
             (self.results / stem).mkdir()
-            row = {"project": "git", "lane": lane, "control": control, "status": status,
-                   "scenarios": SCENARIOS if scenarios is None else scenarios, **extra}
+            row = {
+                "project": "git",
+                "lane": lane,
+                "control": control,
+                "status": status,
+                "scenarios": SCENARIOS if scenarios is None else scenarios,
+                **extra,
+            }
             (self.results / stem / "result.json").write_text(json.dumps(row))
 
     def parity(self):
@@ -43,8 +48,9 @@ class SummarizeTests(unittest.TestCase):
     def test_matching_scenarios_pass(self):
         self.write_case("original")
         self.write_case("rust")
-        self.assertEqual(self.parity(), [
-            {"project": "git", "baseline": "original", "status": "pass", "scenarios_compared": 2}])
+        self.assertEqual(
+            self.parity(), [{"project": "git", "baseline": "original", "status": "pass", "scenarios_compared": 2}]
+        )
 
     def test_divergence_names_the_first_scenario_and_fails_the_rust_row(self):
         self.write_case("original")
@@ -53,8 +59,9 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(report["parity"][0]["status"], "compatibility failure")
         self.assertEqual(report["parity"][0]["first_divergent_scenario"], "warm")
         rust = next(r for r in report["results"] if r["lane"] == "rust")
-        self.assertEqual((rust["status"], rust["error"]),
-                         ("compatibility failure", "Application output differs at warm"))
+        self.assertEqual(
+            (rust["status"], rust["error"]), ("compatibility failure", "Application output differs at warm")
+        )
 
     def test_failing_original_turns_rust_compatibility_failure_into_baseline_failure(self):
         self.write_case("original", status="baseline failure", error="original broke")

@@ -36,7 +36,7 @@ cargo build --workspace
 ## Launch from a verified release archive
 
 Download the matching `tar.gz` asset and `checksums.txt` from the [latest
-GitHub release](https://github.com/auron-labs/watchman-rs/releases/latest).
+GitHub release](https://github.com/aaronflorey/watchman-rs/releases/latest).
 Archives are named `watchman_<version>_linux_x86_64.tar.gz`,
 `watchman_<version>_macos_x86_64.tar.gz`, or
 `watchman_<version>_macos_arm64.tar.gz`. They unpack to a directory of the

@@ -1,11 +1,11 @@
 [package]
 name = "watchman-client"
-version = "0.2.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.100"
 description = "Rust client bindings for the Watchman filesystem watching service"
 documentation = "https://docs.rs/watchman-client"
-repository = "https://github.com/auron-labs/watchman-rs"
+repository = "https://github.com/aaronflorey/watchman-rs"
 license = "MIT"
 keywords = ["api-bindings", "bser", "filesystem", "watchman"]
 categories = ["api-bindings", "filesystem"]
@@ -15,7 +15,7 @@ bytes = "1.9"
 dunce = "1.0"
 futures-util = { version = "0.3", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
-serde_bser = { path = "../serde_bser", version = "0.5.0" }
+serde_bser = { workspace = true }
 thiserror = "2.0"
 tokio = { version = "1.45", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
@@ -28,7 +28,7 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1.0"
 temp-env = { version = "0.3", features = ["async_closure"] }
 tempfile = "3"
-test-support = { path = "../test-support", version = "0.0.0" }
+test-support = { workspace = true }
 tokio = { version = "1.45", features = ["macros", "rt-multi-thread", "time"] }
 
 [target."cfg(unix)".dependencies]

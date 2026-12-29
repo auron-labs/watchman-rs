@@ -26,7 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust 1.100.0 with verification components
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.100.0
           components: rustfmt, clippy
@@ -62,7 +62,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-audit
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-audit
       - name: Audit committed lockfile for vulnerabilities
@@ -70,6 +70,7 @@ jobs:
 
   clean-checkout:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
@@ -85,7 +86,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust 1.100.0
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.100.0
       - name: Cache Rust artifacts
@@ -108,7 +109,7 @@ jobs:
       - name: Test workspace doctests
         run: cargo test --locked --workspace --doc
       - name: Test workspace
-        run: cargo test --locked --workspace --tests -- --test-threads=1
+        run: cargo test --locked --workspace --tests --no-fail-fast -- --test-threads=1
       - name: Prove real Unison native watch mode
         run: UNISON_BIN="$(command -v unison)" UNISON_FSMONITOR_BACKEND=notify cargo test --locked -p unison-fsmonitor --test unison_e2e -- --ignored --test-threads=1
       - name: Prove real Unison Watchman watch mode
@@ -149,7 +150,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust 1.100.0
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.100.0
       - name: Cache Rust artifacts
@@ -157,4 +158,4 @@ jobs:
       - name: Build workspace
         run: cargo build --locked --workspace
       - name: Test workspace
-        run: cargo test --locked --workspace -- --test-threads=1
+        run: cargo test --locked --workspace --no-fail-fast -- --test-threads=1

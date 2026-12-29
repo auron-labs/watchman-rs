@@ -1,19 +1,29 @@
 {
-  "plugins": [
-    {
-      "type": "cargo-workspace"
-    }
-  ],
-  "release-type": "rust",
-  "include-component-in-tag": true,
-  "include-v-in-tag": true,
-  "skip-changelog": true,
   "packages": {
-    "crates/serde_bser": {},
-    "crates/unison-fsmonitor": {},
-    "crates/watchman-client": {},
-    "crates/watchman": {
-      "include-component-in-tag": false
+    ".": {
+      "release-type": "simple",
+      "include-component-in-tag": false,
+      "include-v-in-tag": true,
+      "skip-changelog": true,
+      "draft": true,
+      "force-tag-creation": true,
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.dependencies[?(@.path)].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(!@.source)].version"
+        }
+      ]
     }
   }
 }

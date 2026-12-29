@@ -922,7 +922,7 @@ mod tests {
 
     use crate::query::{ExpensiveField, ExpensiveFieldCacheStats};
     use std::fs;
-    use test_support::tempdir;
+    use test_support::{temp_root, tempdir};
 
     fn watch_error_for_config(contents: &str) -> io::Error {
         let root_dir = tempdir();
@@ -1172,14 +1172,14 @@ mod tests {
 
     #[test]
     fn cookie_files_complete_a_sync_without_entering_the_view() {
-        let root_dir = tempdir();
-        let watched = RootRegistry::default().watch_path(root_dir.path()).unwrap();
+        let (_dir, root) = temp_root();
+        let watched = RootRegistry::default().watch_path(&root).unwrap();
         let pending = watched.cookie_sync.sync().unwrap();
         let cookie = pending.cookie_path().to_path_buf();
 
         watched.apply_watcher_outcome(WatcherOutcome::ApplyEvents(vec![
             crate::watcher::FileChange {
-                path: root_dir.path().join("visible.txt"),
+                path: root.join("visible.txt"),
                 kind: crate::watcher::FileChangeKind::Create,
             },
             crate::watcher::FileChange {

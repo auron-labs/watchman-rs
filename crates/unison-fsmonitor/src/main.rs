@@ -12,13 +12,16 @@ use unison_fsmonitor::runtime_backend::RuntimeBackend;
 #[tokio::main]
 #[expect(clippy::print_stderr, reason = "a fatal error is reported on stderr")]
 async fn main() {
+    let error_reporting = error_reporting::init(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let exit_code = match run().await {
         Ok(()) => 0,
         Err(error) => {
+            error_reporting::capture(error.as_ref());
             eprintln!("unison-fsmonitor: {error}");
             1
         }
     };
+    drop(error_reporting);
     std::process::exit(exit_code);
 }
 

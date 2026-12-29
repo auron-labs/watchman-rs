@@ -1,19 +1,58 @@
 [tools]
 betterleaks = "1.9.0"
-"cargo:cargo-deny" = "0.20.2"
+cargo-deny = "0.20.2"
+cargo-zigbuild = "0.25.1"
 hk = "2.5.0"
-mr-boxington = "1.22.0"
+ls-lint = "2.3.2"
+mr-boxington = "2.6.1"
 pinact = "5.0.0"
 pkl = "0.32.1"
+ruff = "0.17.8"
 rust = "1.100.0"
 shellcheck = "0.11.0"
 shfmt = "3.14.1"
 tombi = "1.7.2"
+ty = "1.5.0"
 uv = "0.12.0"
 yq = "4.47.1"
+zig = "0.17.1"
 zizmor = "1.30.1"
 
+[tasks.setup]
+description = "Install dependencies and Git hooks"
+depends = ["deps"]
+run = "hk install --mise"
+
+[tasks.deps]
+description = "Fetch the locked Cargo dependencies"
+run = "cargo fetch --locked"
+
+[tasks.build]
+description = "Build the workspace"
+run = "cargo build --locked --workspace"
+
+[tasks.run]
+description = "Run the watchman daemon or CLI from source"
+run = "cargo run --locked -p watchman --bin watchman --"
+
+[tasks.test]
+description = "Build the workspace and run its tests serially"
+depends = ["build"]
+run = [
+  "cargo test --locked --workspace --doc",
+  "cargo test --locked --workspace --tests -- --test-threads=1",
+]
+
+[tasks.check]
+description = "Run every lint and format check"
+run = "hk check --all"
+
+[tasks.fix]
+description = "Apply automatic lint and format fixes"
+run = "hk fix --all"
+
 [tasks.parity]
+description = "Run the pinned Watchman compatibility parity suite"
 run = "bash scripts/run-compatibility-parity.sh"
 
 [tasks.build-local]

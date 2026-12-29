@@ -1,0 +1,12 @@
+ls:
+  .py: snake_case | kebab-case
+  .rs: snake_case
+  .sh: kebab-case
+
+ignore:
+  - .git
+  - .scratch
+  - .worktrees
+  - target
+  - tests/upstream-python
+  - "**/node_modules"

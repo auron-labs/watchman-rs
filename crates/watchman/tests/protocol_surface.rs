@@ -903,6 +903,7 @@ fn assert_cache_stats(state: &mut ProtocolState, root: &Path, expected: &serde_j
 /// must not take the daemon down.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS rejects non-UTF-8 file names")]
 fn debug_commands_report_a_root_whose_name_is_not_utf8() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;

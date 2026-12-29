@@ -4,7 +4,6 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -12,6 +11,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -19,14 +19,15 @@ ROOT = HERE.parents[2]
 SCRIPT = ROOT / "scripts/run-downstream-boat.py"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "scripts"))
-import contract  # noqa: E402
-import run  # noqa: E402
+import contract
+import run
 
 spec = importlib.util.spec_from_file_location("boat_runner", SCRIPT)
+assert spec is not None and spec.loader is not None
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
-FAKE = '''#!/usr/bin/env python3
+FAKE = """#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 sys.path.insert(0, os.environ['DOWNSTREAM_DIR'])
 import contract
@@ -62,7 +63,7 @@ elif args[:2]==['scp','--recursive']:
     if mode=='parity-failure': parity[0]['status']='compatibility failure'
     (output/'summary.json').write_text(json.dumps({'results':rows,'parity':parity}))
 elif args[0]=='delete' and mode=='cleanup-failure': sys.exit(1)
-'''
+"""
 
 OUTAGE_LOG = """throw er; // Unhandled 'error' event
     at WatchmanWatcher.emitError (/work/node_modules/metro-file-map/src/watchers/AbstractWatcher.js:75:19)
@@ -74,8 +75,7 @@ class MetroOutageClassificationTests(unittest.TestCase):
         for code in ("ENOENT", "ECONNREFUSED", "ECONNRESET"):
             with self.subTest(code=code):
                 error = {"connection_error_code": code}
-                self.assertEqual(
-                    run.metro_restart_outage_errors([{"command": ["clock"]}, error], OUTAGE_LOG), [error])
+                self.assertEqual(run.metro_restart_outage_errors([{"command": ["clock"]}, error], OUTAGE_LOG), [error])
 
     def test_other_failures_stay_failures(self):
         reset = [{"connection_error_code": "ECONNRESET"}]
@@ -117,14 +117,21 @@ class SubscriptionReadyTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def test_metro_compares_against_the_modern_original(self):
-        self.assertEqual(contract.cases(["metro"]), [
-            ("metro", "original_modern", "positive"), ("metro", "original_modern", "negative"),
-            ("metro", "rust", "positive"), ("metro", "rust", "negative")])
+        self.assertEqual(
+            contract.cases(["metro"]),
+            [
+                ("metro", "original_modern", "positive"),
+                ("metro", "original_modern", "negative"),
+                ("metro", "rust", "positive"),
+                ("metro", "rust", "negative"),
+            ],
+        )
         self.assertEqual({lane for _, lane, _ in contract.cases(["git"])}, {"original", "rust"})
 
     def test_result_names_split_from_the_right(self):
-        self.assertEqual(contract.parse_result_name("watchman-make-rust-positive"),
-                         ("watchman-make", "rust", "positive"))
+        self.assertEqual(
+            contract.parse_result_name("watchman-make-rust-positive"), ("watchman-make", "rust", "positive")
+        )
         with self.assertRaises(ValueError):
             contract.parse_result_name("malformed")
 
@@ -134,10 +141,15 @@ class BoatRunnerTests(unittest.TestCase):
 
     def run_mode(self, work, mode):
         log = work / (mode + ".jsonl")
-        env = dict(os.environ, PATH=str(work) + ":" + os.environ["PATH"],
-                   FAKE_LOG=str(log), FAKE_MODE=mode, DOWNSTREAM_DIR=str(HERE),
-                   FAKE_REMOTE=str(work / (mode + ".remote")),
-                   FAKE_PROJECTS=str(work / (mode + ".projects")))
+        env = dict(
+            os.environ,
+            PATH=str(work) + ":" + os.environ["PATH"],
+            FAKE_LOG=str(log),
+            FAKE_MODE=mode,
+            DOWNSTREAM_DIR=str(HERE),
+            FAKE_REMOTE=str(work / (mode + ".remote")),
+            FAKE_PROJECTS=str(work / (mode + ".projects")),
+        )
         args = [sys.executable, str(SCRIPT), "--projects", *self.projects, "--output", str(work / mode)]
         with (work / (mode + ".log")).open("w") as output:
             process = subprocess.Popen(args, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -153,9 +165,19 @@ class BoatRunnerTests(unittest.TestCase):
 
     def test_lifecycle_modes(self):
         expected_exit = {"success": 0, "interrupt": 130}
-        modes = ("success", "create-failure", "remote-failure", "download-failure",
-                 "cleanup-failure", "incomplete", "missing-parity", "parity-failure",
-                 "missing-new-project-case", "missing-new-project-comparison", "interrupt")
+        modes = (
+            "success",
+            "create-failure",
+            "remote-failure",
+            "download-failure",
+            "cleanup-failure",
+            "incomplete",
+            "missing-parity",
+            "parity-failure",
+            "missing-new-project-case",
+            "missing-new-project-comparison",
+            "interrupt",
+        )
         with tempfile.TemporaryDirectory(prefix="test-downstream-boat-") as temporary:
             work = Path(temporary)
             fake = work / "boat"
@@ -185,15 +207,22 @@ class BoatRunnerTests(unittest.TestCase):
             fake.chmod(0o700)
             self.assertEqual(self.run_mode(work, "success")[0], 0)
             report = json.loads((work / "success/results/summary.json").read_text())
-            self.assertEqual({(r["project"], r["lane"], r["control"]) for r in report["results"]}, {
-                (project, lane, control) for project in self.projects for lane in ("original", "rust")
-                for control in ("positive", "negative")})
+            self.assertEqual(
+                {(r["project"], r["lane"], r["control"]) for r in report["results"]},
+                {
+                    (project, lane, control)
+                    for project in self.projects
+                    for lane in ("original", "rust")
+                    for control in ("positive", "negative")
+                },
+            )
             with tarfile.open(work / "success/inputs.tar.gz") as archive:
                 names = archive.getnames()
             self.assertIn("watchman-downstream/Cargo.lock", names)
             self.assertIn("watchman-downstream/tests/compatibility-consumers/downstream/run.py", names)
-            self.assertFalse(any(set(Path(n).parts) & {".git", ".aws", ".codex", "node_modules", "target"}
-                                 for n in names), names)
+            self.assertFalse(
+                any(set(Path(n).parts) & {".git", ".aws", ".codex", "node_modules", "target"} for n in names), names
+            )
             source = json.loads((work / "success/source.json").read_text())
             self.assertTrue(source["files"]["Cargo.lock"])
 

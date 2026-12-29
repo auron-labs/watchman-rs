@@ -700,12 +700,16 @@ mod tests {
         assert!(generated_with(insensitive, "**/*.RS", "a/main.rs"));
         assert!(!generated("Src/*.RS", "src/main.rs"));
 
-        let noescape = GlobOptions {
-            noescape: true,
-            ..DEFAULT
-        };
-        assert!(generated_with(noescape, "a\\b", "a\\b"));
-        assert!(!generated("a\\b", "a\\b"));
+        // On Windows the backslash in the path is a separator.
+        #[cfg(unix)]
+        {
+            let noescape = GlobOptions {
+                noescape: true,
+                ..DEFAULT
+            };
+            assert!(generated_with(noescape, "a\\b", "a\\b"));
+            assert!(!generated("a\\b", "a\\b"));
+        }
     }
 
     #[test]

@@ -1,8 +1,8 @@
 # watchman-rs
 
-[![License](https://img.shields.io/github/license/auron-labs/watchman-rs?style=flat-square)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/auron-labs/watchman-rs/rust.yml?branch=main&style=flat-square&label=ci)](https://github.com/auron-labs/watchman-rs/actions/workflows/rust.yml)
-[![Release](https://img.shields.io/github/v/release/auron-labs/watchman-rs?sort=semver&style=flat-square)](https://github.com/auron-labs/watchman-rs/releases)
+[![License](https://img.shields.io/github/license/aaronflorey/watchman-rs?style=flat-square)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/aaronflorey/watchman-rs/rust.yml?branch=main&style=flat-square&label=ci)](https://github.com/aaronflorey/watchman-rs/actions/workflows/rust.yml)
+[![Release](https://img.shields.io/github/v/release/aaronflorey/watchman-rs?sort=semver&style=flat-square)](https://github.com/aaronflorey/watchman-rs/releases)
 
 `watchman-rs` is a Rust workspace for running a Watchman-compatible daemon, using a Rust client API, and working with BSER payloads.
 
@@ -17,7 +17,7 @@ This repo is useful if you want to:
 - embed Watchman client support in a Rust application, or
 - read and write BSER data in Rust.
 
-The workspace has four crates, plus the unpublished `crates/test-support` test fixtures:
+The workspace has four crates, plus the unpublished `crates/error-reporting` and `crates/test-support`:
 
 - `crates/watchman`: the `watchman` daemon binary and diagnostics CLI
 - `crates/watchman-client`: the standalone `watchman_client` Rust client API
@@ -168,6 +168,12 @@ for optional-state removal and uninstall or downgrade steps.
 - `watchman_client::Connector::new()` initializes its endpoint from `WATCHMAN_SOCK` when set, and otherwise falls back to `watchman --output-encoding bser-v2 get-sockname`. Calling `unix_domain_socket` or `watchman_cli_path` on the builder overrides the corresponding default. The daemon's `audit` and `diag` subcommands expose these as `--socket` and `--watchman-cli-path`.
 - Root detection defaults to `.watchmanconfig`, `.hg`, `.git`, and `.svn`.
 - Configuration uses `WATCHMAN_CONFIG_FILE` (or `/etc/watchman.json`) plus root-local `.watchmanconfig`: malformed selected-global config is logged and starts empty, malformed global reloads retain the prior value, and malformed root-local JSON is ignored for that root. See [Configuration](docs/configuration.md#global-and-local-watchman-config) for source, scope, and reload details.
+
+## Error reports
+
+Release binaries send crashes and fatal errors to the maintainers through
+Sentry. Reports leave out your host name and replace local paths with `<path>`.
+Binaries you build from source send nothing.
 
 ## Troubleshooting
 
