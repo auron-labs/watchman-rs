@@ -55,7 +55,7 @@ signal-hook = { version = "0.4", default-features = false }
 nix = { version = "0.31.3", features = ["signal"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [features]
 # Exposes `ProtocolState::apply_watcher_outcome` to the integration tests, which
