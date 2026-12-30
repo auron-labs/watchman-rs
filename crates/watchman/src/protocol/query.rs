@@ -427,6 +427,11 @@ mod tests {
 
         let root_resolution = state.roots().resolve_existing(&root).unwrap().unwrap();
         let view = root_resolution.root.view();
+        // Queries go straight to the view. A request first applies queued
+        // watcher events, which waits for the view lock without a timeout, and
+        // only this thread can release that lock.
+        let run_query =
+            |query| crate::query::execute_query(root_resolution.root.query_target(), &query, None);
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -435,29 +440,17 @@ mod tests {
             std::thread::spawn(move || blocked_view.hold_query_lock(ready_tx, release_rx));
         ready_rx.recv().unwrap();
 
-        let zero_timeout = state.handle_request(&[
-            json!("query"),
-            json!(root.clone()),
-            json!({"fields": ["name"], "lock_timeout": 0, "sync_timeout": 0}),
-        ]);
-        assert!(
-            zero_timeout[0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("timed out waiting for view lock after 0 ms")
-        );
+        let zero_timeout =
+            run_query(json!({"fields": ["name"], "lock_timeout": 0, "sync_timeout": 0}))
+                .unwrap_err()
+                .to_string();
+        assert!(zero_timeout.contains("timed out waiting for view lock after 0 ms"));
 
-        let short_timeout = state.handle_request(&[
-            json!("query"),
-            json!(root.clone()),
-            json!({"fields": ["name"], "lock_timeout": 10, "sync_timeout": 0}),
-        ]);
-        assert!(
-            short_timeout[0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("timed out waiting for view lock after 10 ms")
-        );
+        let short_timeout =
+            run_query(json!({"fields": ["name"], "lock_timeout": 10, "sync_timeout": 0}))
+                .unwrap_err()
+                .to_string();
+        assert!(short_timeout.contains("timed out waiting for view lock after 10 ms"));
 
         release_tx.send(()).unwrap();
         blocker.join().unwrap();
@@ -473,16 +466,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
             release_tx.send(()).unwrap();
         });
-        let default_timeout = state.handle_request(&[
-            json!("query"),
-            json!(root),
-            json!({"fields": ["name"], "sync_timeout": 0}),
-        ]);
-        assert!(
-            default_timeout[0].get("error").is_none(),
-            "{default_timeout:?}"
-        );
-        assert_eq!(default_timeout[0]["files"], json!(["tracked.txt"]));
+        let default_timeout = run_query(json!({"fields": ["name"], "sync_timeout": 0})).unwrap();
+        assert_eq!(json!(default_timeout.files), json!(["tracked.txt"]));
 
         releaser.join().unwrap();
         blocker.join().unwrap();
