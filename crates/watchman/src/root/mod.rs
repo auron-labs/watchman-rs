@@ -1135,7 +1135,11 @@ mod tests {
         let root = root_dir.path().to_path_buf();
         let mut registry = RootRegistry::default();
         let watched = registry.watch_path(&root).unwrap();
-        let quiet = Duration::from_millis(200);
+        let quiet = Duration::from_secs(60);
+        // Ages the last activity instead of sleeping, which can overshoot.
+        let let_time_pass = |elapsed: Duration| {
+            *lock(&watched.last_watcher_activity) -= elapsed;
+        };
         let activity = |name: &str| {
             let path = root.join(name);
             fs::write(&path, b"x").unwrap();
@@ -1155,15 +1159,15 @@ mod tests {
 
         // Just inside the first quiet period, a second event restarts it: a
         // full quiet period after the first event is still not quiet.
-        std::thread::sleep(Duration::from_millis(150));
+        let_time_pass(quiet * 3 / 4);
         activity("second.txt");
-        std::thread::sleep(Duration::from_millis(100));
+        let_time_pass(quiet * 3 / 4);
         assert!(
             !watched.poll_settle_ready(quiet),
             "a later watcher event must restart the quiet period"
         );
 
-        std::thread::sleep(quiet);
+        let_time_pass(quiet);
         assert!(
             watched.poll_settle_ready(quiet),
             "completion requires a full quiet period with no watcher activity"
