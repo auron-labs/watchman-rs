@@ -36,6 +36,12 @@ The workspace has four crates, plus the unpublished `crates/error-reporting` and
 
 ### 1. Choose a launch path
 
+Install `watchman` and `unison-fsmonitor` with Homebrew:
+
+```sh
+brew install aaronflorey/tap/watchman
+```
+
 Supported releases are Linux x86_64 and macOS x86_64/arm64 `tar.gz` archives,
 each containing `watchman`, `unison-fsmonitor`, and `LICENSE` in one top-level
 directory. Only the latest release is supported. For checksum verification and

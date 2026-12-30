@@ -4,11 +4,19 @@
 
 - The latest release only is supported. Release archives are published for
   Linux x86_64, macOS x86_64, and macOS arm64; Windows has no release archive.
-- Rust 1.100 or newer (the crates' `rust-version`).
-- `cargo`.
+- To build from source: `cargo` and Rust 1.100 or newer (the crates'
+  `rust-version`).
 - Optional: `mise`, which pins this repo to Rust 1.100.0 via `mise.toml`.
 
 The daemon and client use Unix domain sockets on Unix and named pipes on Windows. `watchman_client::Connector` falls back to `watchman --output-encoding bser-v2 get-sockname`, and the same Rust `watchman` binary now serves that discovery flow once a daemon has published its endpoint.
+
+## Install with Homebrew
+
+```sh
+brew install aaronflorey/tap/watchman
+```
+
+The formula installs both `watchman` and `unison-fsmonitor`.
 
 ## Install and build from a checkout
 
