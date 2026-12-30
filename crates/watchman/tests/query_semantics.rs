@@ -41,8 +41,14 @@ fn query(state: &mut ProtocolState, root: &Path, query: Value) -> Value {
         .swap_remove(0)
 }
 
+/// A clock taken after a real sync: FSEvents can deliver events for files
+/// written just before the watch began, which would otherwise land after it.
 fn clock(state: &mut ProtocolState, root: &Path) -> String {
-    let response = state.handle_request(&[json!("clock"), json!(root), json!({"sync_timeout": 0})]);
+    let response = state.handle_request(&[
+        json!("clock"),
+        json!(root),
+        json!({"sync_timeout": CLOCK_SYNC_TIMEOUT_MS}),
+    ]);
     response[0]["clock"].as_str().unwrap().to_string()
 }
 
@@ -1002,7 +1008,8 @@ fn query_since_unions_with_glob_generator_and_dedups_overlap() {
 }
 
 /// The error texts are upstream Watchman's own wording, which clients match
-/// on, so they are pinned verbatim.
+/// on, so they are pinned verbatim. The `name` cases set `case_sensitive`
+/// because a case-insensitive root reports the term as `iname`.
 #[test]
 fn query_rejects_invalid_payloads_with_parse_errors() {
     let (_root_dir, root) = temp_root();
@@ -1037,19 +1044,19 @@ fn query_rejects_invalid_payloads_with_parse_errors() {
             "failed to parse query: Expected array for 'name' term",
         ),
         (
-            json!({"fields": ["name"], "expression": ["name", "one", "two", "three"]}),
+            json!({"fields": ["name"], "expression": ["name", "one", "two", "three"], "case_sensitive": true}),
             "failed to parse query: Invalid number of arguments for 'name' term",
         ),
         (
-            json!({"fields": ["name"], "expression": ["name", 2]}),
+            json!({"fields": ["name"], "expression": ["name", 2], "case_sensitive": true}),
             "failed to parse query: Argument 2 to 'name' must be either a string or an array of string",
         ),
         (
-            json!({"fields": ["name"], "expression": ["name", "tracked.txt", "oops"]}),
+            json!({"fields": ["name"], "expression": ["name", "tracked.txt", "oops"], "case_sensitive": true}),
             "failed to parse query: Invalid scope 'oops' for name expression",
         ),
         (
-            json!({"fields": ["name"], "expression": ["name", "one", 2]}),
+            json!({"fields": ["name"], "expression": ["name", "one", 2], "case_sensitive": true}),
             "Argument 3 to 'name' must be a string",
         ),
         (

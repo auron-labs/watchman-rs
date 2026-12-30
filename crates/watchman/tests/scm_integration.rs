@@ -239,7 +239,13 @@ fn git_scm_query_preserves_paths_with_surrounding_spaces() {
     let (_dir, root) = temp_root();
     init_git_repo(&root);
     git(&root, &["checkout", "-b", "feature"]);
-    commit_file(&root, " spaced.txt ", "changed\n", "changed");
+    // Windows strips trailing spaces from file names.
+    let name = if cfg!(windows) {
+        " spaced.txt"
+    } else {
+        " spaced.txt "
+    };
+    commit_file(&root, name, "changed\n", "changed");
 
     let mut state = watching(&root);
     let response = query(
@@ -248,7 +254,7 @@ fn git_scm_query_preserves_paths_with_surrounding_spaces() {
         json!({"fields": ["name"], "since": since_mergebase_with_main()}),
     );
 
-    assert_eq!(response["files"], json!([" spaced.txt "]));
+    assert_eq!(response["files"], json!([name]));
 }
 
 // SCM command output is NUL-separated raw path bytes. Distinct non-UTF-8 names
