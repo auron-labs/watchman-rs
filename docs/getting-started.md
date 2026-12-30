@@ -16,7 +16,7 @@ The daemon and client use Unix domain sockets on Unix and named pipes on Windows
 brew install aaronflorey/tap/watchman
 ```
 
-The formula installs both `watchman` and `unison-fsmonitor`.
+The cask installs both `watchman` and `unison-fsmonitor`.
 
 ## Install and build from a checkout
 

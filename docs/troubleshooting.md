@@ -119,7 +119,7 @@ else
 fi
 ```
 
-For a Homebrew installation, run `brew uninstall watchman`.
+For a Homebrew installation, run `brew uninstall --cask watchman`.
 For a checkout installation, run `cargo uninstall watchman unison-fsmonitor`.
 For an archive installation, remove its extracted top-level directory after
 stopping its daemon. To replace binaries with another release, stop the daemon

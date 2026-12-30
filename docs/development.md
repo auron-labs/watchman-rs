@@ -38,7 +38,7 @@ The [release workflow](../.github/workflows/release.yaml) calls
 `release-please` keeps one release pull request for the whole workspace: every
 crate shares one version and each release has one `v<version>` tag. Merging that
 pull request creates a draft release, which GoReleaser fills. The workflow then
-verifies the draft's archives, publishes it, and updates the Homebrew formula.
+verifies the draft's archives, publishes it, and updates the Homebrew cask.
 
 It uses two repository secrets:
 
@@ -50,9 +50,9 @@ It uses two repository secrets:
 Binary packaging builds both `watchman` and `unison-fsmonitor` for Linux
 x86_64, macOS x86_64, and macOS arm64. Archives include both executables and
 the license under one `watchman_<version>_<platform>_<arch>` directory, and
-the Homebrew formula installs both. They are `tar.gz` assets accompanied by
+the Homebrew cask installs both. They are `tar.gz` assets accompanied by
 `checksums.txt`; the release workflow verifies the exact archives before
-publishing them or updating the formula. Windows is built and tested in the
+publishing them or updating the cask. Windows is built and tested in the
 workspace but has no release artifact yet. Only the latest release is
 supported.
 

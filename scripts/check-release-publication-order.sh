@@ -22,7 +22,7 @@ step_index() {
 download=$(step_index 'Download draft release')
 verify=$(step_index 'Verify release archives')
 publish=$(step_index 'Publish verified release')
-brew_upload=$(step_index 'Publish verified Homebrew formula')
+brew_upload=$(step_index 'Publish verified Homebrew cask')
 
 ((download < verify)) || fail 'archive verification must check the draft release'
 ((verify < publish)) || fail 'archive verification must precede release publication'
@@ -35,8 +35,8 @@ verify_run=$(yq "${steps}[$verify].run" "$workflow")
 draft_only=$(yq '.jobs.release.with.publish' "$workflow")
 [[ $draft_only == false ]] || fail 'the release build must leave the release as a draft'
 
-brew_uploads=$(yq '[.brews[].skip_upload] | unique' "$config" -o=json -I=0)
-[[ $brew_uploads == '[true]' ]] || fail 'GoReleaser must not directly upload Homebrew formulas'
+brew_uploads=$(yq '[.homebrew_casks[].skip_upload] | unique' "$config" -o=json -I=0)
+[[ $brew_uploads == '[true]' ]] || fail 'GoReleaser must not directly upload Homebrew casks'
 
 for build_id in daemon unison-fsmonitor; do
   build_count=$(yq "[.builds[] | select(.id == \"$build_id\")] | length" "$config")

@@ -50,16 +50,16 @@ jobs:
           command: publish
           tag: ${{ needs.release.outputs.tag }}
           preview: ${{ needs.release.outputs.preview }}
-      - name: Publish verified Homebrew formula
+      - name: Publish verified Homebrew cask
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          existing_sha=$(gh api /repos/aaronflorey/homebrew-tap/contents/Formula/watchman.rb --jq .sha 2>/dev/null || true)
+          existing_sha=$(gh api /repos/aaronflorey/homebrew-tap/contents/Casks/watchman.rb --jq .sha 2>/dev/null || true)
           sha_arg=()
           [[ -z "$existing_sha" ]] || sha_arg=(-f "sha=$existing_sha")
-          gh api --method PUT /repos/aaronflorey/homebrew-tap/contents/Formula/watchman.rb \
-            -f "message=Brew formula update for watchman version $RELEASE_TAG" \
+          gh api --method PUT /repos/aaronflorey/homebrew-tap/contents/Casks/watchman.rb \
+            -f "message=Brew cask update for watchman version $RELEASE_TAG" \
             -f "content=$(base64 < dist/watchman.rb | tr -d '\n')" \
             -f 'author[name]=goreleaserbot' \
             -f 'author[email]=bot@goreleaser.com' \

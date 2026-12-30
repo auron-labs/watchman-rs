@@ -57,28 +57,36 @@ archives:
 checksum:
   name_template: checksums.txt
 
-brews:
+homebrew_casks:
   - name: watchman
-    directory: Formula
+    directory: Casks
     repository:
       owner: aaronflorey
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    # The workflow commits the formula after it verifies and publishes the release.
+    # The workflow commits the cask after it verifies and publishes the release.
     skip_upload: true
     homepage: "https://github.com/{{ .Env.GITHUB_REPOSITORY }}"
     description: "Standalone Rust Watchman daemon and diagnostics CLI"
     license: "MIT"
     ids:
       - daemon-archives
-    install: |
-      bin.install "watchman"
-      bin.install "unison-fsmonitor"
+    binaries:
+      - watchman
+      - unison-fsmonitor
+    # The binaries are not notarized, so Gatekeeper blocks quarantined copies.
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/watchman"]
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/unison-fsmonitor"]
+          end
 
 release:
   draft: true
   use_existing_draft: true
   mode: keep-existing
   extra_files:
-    # Carries the formula to the job that commits it to the tap.
-    - glob: dist/homebrew/Formula/watchman.rb
+    # Carries the cask to the job that commits it to the tap.
+    - glob: dist/homebrew/Casks/watchman.rb
