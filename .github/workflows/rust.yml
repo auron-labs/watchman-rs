@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: boat
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,7 +62,7 @@ jobs:
           python3 -m unittest discover -s tests/compatibility-consumers/downstream -p 'test_*.py'
 
   audit:
-    runs-on: boat
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
