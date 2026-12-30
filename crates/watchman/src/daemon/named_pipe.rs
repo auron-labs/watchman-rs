@@ -63,12 +63,11 @@ pub(super) struct PipeStream {
 
 impl Read for PipeStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.pipe.read(buf);
-        match self
-            .runtime
-            .handle
-            .block_on(tokio::time::timeout(self.idle_timeout, read))
-        {
+        let idle_timeout = self.idle_timeout;
+        // `timeout` registers its timer when called, so it must be called
+        // inside the runtime rather than passed to `block_on` ready-made.
+        let read = async { tokio::time::timeout(idle_timeout, self.pipe.read(buf)).await };
+        match self.runtime.handle.block_on(read) {
             Ok(result) => result,
             Err(_elapsed) => Err(io::ErrorKind::TimedOut.into()),
         }
