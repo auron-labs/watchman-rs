@@ -32,11 +32,6 @@ fn shared_translations() -> Vec<(&'static str, Event, WatcherOutcome)> {
     };
     vec![
         (
-            "create",
-            event(EventKind::Create(CreateKind::File), &["/tmp/root/file.txt"]),
-            apply(vec![("/tmp/root/file.txt", FileChangeKind::Create)]),
-        ),
-        (
             "delete",
             event(EventKind::Remove(RemoveKind::File), &["/tmp/root/file.txt"]),
             apply(vec![("/tmp/root/file.txt", FileChangeKind::Delete)]),
@@ -82,6 +77,29 @@ fn both_backends_translate_shared_events_identically() {
                 backend.name()
             );
         }
+    }
+}
+
+#[test]
+fn both_backends_report_the_creation_of_an_existing_path() {
+    let root_dir = test_support::tempdir();
+    let path = root_dir.path().join("file.txt");
+    std::fs::write(&path, b"created").unwrap();
+    for backend in [WatcherKind::Inotify, WatcherKind::Fsevents] {
+        let event = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![path.clone()],
+            attrs: notify::event::EventAttributes::default(),
+        };
+        assert_eq!(
+            backend.translate(root_dir.path(), event),
+            WatcherOutcome::ApplyEvents(vec![FileChange {
+                path: path.clone(),
+                kind: FileChangeKind::Create,
+            }]),
+            "{}",
+            backend.name()
+        );
     }
 }
 

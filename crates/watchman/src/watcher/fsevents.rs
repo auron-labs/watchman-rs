@@ -62,7 +62,7 @@ pub(super) fn translate(
         event,
         "FSEvents dropped stream",
         |role, path, changes| match role {
-            PathRole::Created | PathRole::RenamedTo => changes.push(FileChange {
+            PathRole::RenamedTo => changes.push(FileChange {
                 path: current_filesystem_path(root_path, path, case_cache),
                 kind: FileChangeKind::Create,
             }),
@@ -74,7 +74,8 @@ pub(super) fn translate(
             // reports each path as `Name(Any)`. Classify a side by its current
             // state: the destination now exists (create) while the source does
             // not (delete). Dropping these would lose the new name entirely.
-            PathRole::RenamedUnknown => {
+            // A create can also arrive after its file is already gone.
+            PathRole::Created | PathRole::RenamedUnknown => {
                 push_existence_classified(
                     root_path,
                     path,

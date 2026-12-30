@@ -8,7 +8,7 @@
 #![cfg(test)]
 use std::fs;
 
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind};
 
 use watchman::watcher::{FileChange, FileChangeKind, WatcherKind, WatcherOutcome};
@@ -130,23 +130,29 @@ fn modify_of_an_existing_path_maps_to_modify() {
 }
 
 #[test]
-fn generic_modify_for_missing_path_maps_to_delete() {
+fn create_or_modify_for_missing_path_maps_to_delete() {
     let root_dir = common::tempdir();
     let root = root_dir.path();
     let path = root.join("removed.txt");
-    let event = Event {
-        kind: EventKind::Modify(ModifyKind::Any),
-        paths: vec![path.clone()],
-        attrs: notify::event::EventAttributes::default(),
-    };
+    for kind in [
+        EventKind::Create(CreateKind::File),
+        EventKind::Modify(ModifyKind::Any),
+    ] {
+        let event = Event {
+            kind,
+            paths: vec![path.clone()],
+            attrs: notify::event::EventAttributes::default(),
+        };
 
-    assert_eq!(
-        WatcherKind::Fsevents.translate(root, event),
-        WatcherOutcome::ApplyEvents(vec![FileChange {
-            path,
-            kind: FileChangeKind::Delete,
-        }])
-    );
+        assert_eq!(
+            WatcherKind::Fsevents.translate(root, event),
+            WatcherOutcome::ApplyEvents(vec![FileChange {
+                path: path.clone(),
+                kind: FileChangeKind::Delete,
+            }]),
+            "{kind:?}"
+        );
+    }
 }
 
 #[test]
