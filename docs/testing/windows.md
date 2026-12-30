@@ -62,7 +62,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed' }
 ```
 
 Build before process tests and serialize them. The
-[Windows CI job](../../.github/workflows/rust.yml) currently runs a locked build
+[Windows CI job](../../.github/workflows/rust.yml) (temporarily disabled) runs a locked build
 and workspace tests. The formatting, Clippy, and explicit doctest checks above
 are additional local checks, not a claim that Windows CI runs them separately.
 

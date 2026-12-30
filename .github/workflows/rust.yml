@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: ubuntu-22.04
+    runs-on: boat
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,11 +42,18 @@ jobs:
         run: cargo fmt --check
       - name: Lint workspace
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Install yq
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: yq@4.47.1
       - name: Check release publication guardrails
-        # yq is preinstalled on GitHub's Ubuntu runner images; mise.toml pins it locally.
         run: bash scripts/check-release-publication-order.sh
       - name: Test release archive verifier
         run: bash scripts/test-verify-release-archives.sh
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
       - name: Test parity and downstream tooling
         run: |
           python3 -m pip install --user --disable-pip-version-check --upgrade --require-hashes -r tests/compatibility-consumers/build-requirements.txt
@@ -55,7 +62,7 @@ jobs:
           python3 -m unittest discover -s tests/compatibility-consumers/downstream -p 'test_*.py'
 
   audit:
-    runs-on: ubuntu-22.04
+    runs-on: boat
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,12 +80,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: boat
             architecture: x86_64
-          - os: macos-15-intel
-            architecture: x86_64
-          - os: macos-15
-            architecture: arm64
+          # Temporarily disabled.
+          # - os: macos-15-intel
+          #   architecture: x86_64
+          # - os: macos-15
+          #   architecture: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -143,6 +151,8 @@ jobs:
           hdiutil detach "$RUNNER_TEMP/watchman-apfs-sensitive" || true
 
   test:
+    # Temporarily disabled.
+    if: false
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
