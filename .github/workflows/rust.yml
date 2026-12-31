@@ -45,7 +45,7 @@ jobs:
       - name: Install yq
         uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: yq@4.47.1
+          tool: yq@4.55.1
       - name: Check release publication guardrails
         run: bash scripts/check-release-publication-order.sh
       - name: Test release archive verifier
