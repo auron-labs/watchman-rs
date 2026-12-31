@@ -1,8 +1,8 @@
 # watchman-rs
 
-[![License](https://img.shields.io/github/license/aaronflorey/watchman-rs?style=flat-square)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/aaronflorey/watchman-rs/rust.yml?branch=main&style=flat-square&label=ci)](https://github.com/aaronflorey/watchman-rs/actions/workflows/rust.yml)
-[![Release](https://img.shields.io/github/v/release/aaronflorey/watchman-rs?sort=semver&style=flat-square)](https://github.com/aaronflorey/watchman-rs/releases)
+[![License](https://img.shields.io/github/license/auron-labs/watchman-rs?style=flat-square)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/auron-labs/watchman-rs/rust.yml?branch=main&style=flat-square&label=ci)](https://github.com/auron-labs/watchman-rs/actions/workflows/rust.yml)
+[![Release](https://img.shields.io/github/v/release/auron-labs/watchman-rs?sort=semver&style=flat-square)](https://github.com/auron-labs/watchman-rs/releases)
 
 `watchman-rs` is a Rust workspace for running a Watchman-compatible daemon, using a Rust client API, and working with BSER payloads.
 
@@ -39,7 +39,7 @@ The workspace has four crates, plus the unpublished `crates/error-reporting` and
 Install `watchman` and `unison-fsmonitor` with Homebrew:
 
 ```sh
-brew install aaronflorey/tap/watchman
+brew install auron-labs/tap/watchman
 ```
 
 Supported releases are Linux x86_64 and macOS x86_64/arm64 `tar.gz` archives,

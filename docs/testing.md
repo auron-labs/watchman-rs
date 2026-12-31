@@ -17,7 +17,7 @@ skipped test, or successful run on another OS does not establish qualification.
 Routine CI runs formatting, workspace Clippy, lockfile validation, release
 guardrail tests, and a dependency audit on Linux. The `clean-checkout` job
 builds and tests with locked dependencies and verifies each declared
-architecture. Linux jobs run on Boat runners (`runs-on: boat`). The macOS 15
+architecture. Linux jobs run on GitHub-hosted `ubuntu-latest` runners. The macOS 15
 Intel and arm64 `clean-checkout` entries and the Windows job are temporarily
 disabled, so CI currently tests Linux x86_64 only. The equivalent local source
 gate is:

@@ -80,7 +80,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: boat
+          - os: ubuntu-latest
             architecture: x86_64
           # Temporarily disabled.
           # - os: macos-15-intel

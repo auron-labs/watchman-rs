@@ -45,7 +45,7 @@ It uses two repository secrets:
 - `SENTRY_DSN` is compiled into the release binaries for error reporting.
   Builds without it, including every build from source, send nothing.
 - `HOMEBREW_TAP_GITHUB_TOKEN` can write the contents of
-  `aaronflorey/homebrew-tap`.
+  `auron-labs/homebrew-tap`.
 
 Binary packaging builds both `watchman` and `unison-fsmonitor` for Linux
 x86_64, macOS x86_64, and macOS arm64. Archives include both executables and

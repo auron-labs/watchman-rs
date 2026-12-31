@@ -23,6 +23,8 @@ jobs:
       # The job below publishes the draft once its archives are verified.
       publish: false
     secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
       SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
 
   publish:
@@ -55,10 +57,10 @@ jobs:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          existing_sha=$(gh api /repos/aaronflorey/homebrew-tap/contents/Casks/watchman.rb --jq .sha 2>/dev/null || true)
+          existing_sha=$(gh api /repos/auron-labs/homebrew-tap/contents/Casks/watchman.rb --jq .sha 2>/dev/null || true)
           sha_arg=()
           [[ -z "$existing_sha" ]] || sha_arg=(-f "sha=$existing_sha")
-          gh api --method PUT /repos/aaronflorey/homebrew-tap/contents/Casks/watchman.rb \
+          gh api --method PUT /repos/auron-labs/homebrew-tap/contents/Casks/watchman.rb \
             -f "message=Brew cask update for watchman version $RELEASE_TAG" \
             -f "content=$(base64 < dist/watchman.rb | tr -d '\n')" \
             -f 'author[name]=goreleaserbot' \

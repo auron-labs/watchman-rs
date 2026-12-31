@@ -61,7 +61,7 @@ homebrew_casks:
   - name: watchman
     directory: Casks
     repository:
-      owner: aaronflorey
+      owner: auron-labs
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
     # The workflow commits the cask after it verifies and publishes the release.
