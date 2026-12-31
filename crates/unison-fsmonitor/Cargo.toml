@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 error-reporting = { workspace = true }
-notify = "8.2.0"
+notify = "9.0.1"
 percent-encoding = "2.3"
 thiserror = "2.0"
 tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
