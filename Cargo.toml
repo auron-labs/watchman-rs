@@ -4,13 +4,13 @@ members = ["crates/error-reporting", "crates/serde_bser", "crates/test-support",
 default-members = ["crates/error-reporting", "crates/serde_bser", "crates/test-support", "crates/unison-fsmonitor", "crates/watchman", "crates/watchman-client"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 
 [workspace.dependencies]
-error-reporting = { path = "crates/error-reporting", version = "0.2.0" }
-serde_bser = { path = "crates/serde_bser", version = "0.2.0" }
-test-support = { path = "crates/test-support", version = "0.2.0" }
-watchman-client = { path = "crates/watchman-client", version = "0.2.0" }
+error-reporting = { path = "crates/error-reporting", version = "0.3.0" }
+serde_bser = { path = "crates/serde_bser", version = "0.3.0" }
+test-support = { path = "crates/test-support", version = "0.3.0" }
+watchman-client = { path = "crates/watchman-client", version = "0.3.0" }
 
 [workspace.lints.clippy]
 allow_attributes = "deny"
