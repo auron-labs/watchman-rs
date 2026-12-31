@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "error-reporting"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "regex",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "serde_bser"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "proptest",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_bser",
  "serde_json",
@@ -2430,7 +2430,7 @@ checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
 
 [[package]]
 name = "unison-fsmonitor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "error-reporting",
  "notify",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "watchman"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2660,7 +2660,7 @@ dependencies = [
 
 [[package]]
 name = "watchman-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",
